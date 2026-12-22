@@ -1,7 +1,7 @@
-//! Halo 2 pixel shaders as GLSL, for the model preview.
+//! Halo 2 pixel shaders as GLSL.
 //!
 //! The kit ships each pass's pixel shader as generated HLSL
-//! (`tags/rasterizer/pixel_shaders_dx9/*.psh`), and the game compiles those
+//! (`tags\rasterizer\pixel_shaders_dx9\*.psh`), and the game compiles those
 //! same files at map bake. They are read from the user's kit and translated
 //! when needed, so no shader source lives in this repo.
 //!
@@ -12,227 +12,178 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use super::*;
+use blam_tags::bitmap::SamplerKind;
+use blam_tags::render_method::{AlphaCompare, AlphaTest};
 
-#[derive(Debug, Clone, Default)]
-pub struct PixelShaderOptions {
-    /// `$name` values selecting a `#case` section. A name left out reads 0.
-    pub cases: HashMap<String, i32>,
-    pub alpha_test: Option<AlphaTest>,
-}
+use super::{
+    Dx9Pixel, RegisterConstant, SamplerBinding, component_count, convert_assignments, float_literal, global_declaration, pixel_stage, preprocessed,
+    renamed, rewrite_registers, shaded_depth, statement_head, strip_block_comments, translate_statement,
+};
+use crate::hlsl::parse::{Direction, Expression, Scalar, TextureKind, Type, parse};
+use crate::hlsl::pre::tokenize;
+use crate::link_dx9::{VARYINGS, word_count};
+use crate::shader_library::{ShaderFault, ShaderFaultKind};
 
 /// `#const C1.rgb= $change_color_primary`: what fills a constant register.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Halo CE's files say it by the constant's name, a row of an array as
+/// `stages[2]`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConstantBinding {
     pub register: u32,
     pub components: String,
     pub source: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TranslatedPixelShader {
-    pub glsl: String,
-    pub constants: Vec<ConstantBinding>,
-    pub samplers: Vec<SamplerBinding>,
-    /// What the stage binds and reads, for [`Target::Wgpu450`].
-    pub interface: Option<crate::interface::WgpuInterface>,
-}
-
-/// Each input's semantic: the vertex stage's `oD0`, `oD1`, `oT0`..`oT7` and fog.
-const WGPU_VARYINGS: [(&str, &str); 11] = [
-    ("v_color0", "COLOR0"), ("v_color1", "COLOR1"), ("v_tc0", "TEXCOORD0"), ("v_tc1", "TEXCOORD1"),
-    ("v_tc2", "TEXCOORD2"), ("v_tc3", "TEXCOORD3"), ("v_tc4", "TEXCOORD4"), ("v_tc5", "TEXCOORD5"),
-    ("v_tc6", "TEXCOORD6"), ("v_tc7", "TEXCOORD7"), ("v_fog", "FOG0"),
-];
-
-/// What the game's vertex stage hands the pixel stage. HLSL may write to its
-/// parameters and GLSL may not, so the body gets local copies.
-const INPUTS: [&str; 10] = [
-    "color0", "color1", "tc0", "tc1", "tc2", "tc3", "tc4", "tc5", "tc6", "tc7",
-];
-
 /// Some kit files stop before their `return` or hold only combiner source, so
 /// they could not compile in the game either.
-pub const INCOMPLETE: &str = "The pixel shader file is incomplete.";
+const INCOMPLETE: &str = "The pixel shader file is incomplete.";
 
-pub fn translate(
-    source: &str,
-    version_declaration: &str,
-    options: &PixelShaderOptions,
-) -> Result<TranslatedPixelShader, String> {
-    translate_for(Target::Gl330, source, version_declaration, options)
+/// The section of the file `text` that `cases` selects (`$name` values; one
+/// left out reads 0), under the pass's alpha test. The game's own rule for a
+/// test against 0 counts: `greater` drops what is fully transparent.
+pub fn translate_halo2(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTest>) -> Result<Dx9Pixel, ShaderFault> {
+    translated(text, cases, alpha_test)
+        .map_err(|why| ShaderFault { what: "a Halo 2 pixel shader".to_owned(), why: ShaderFaultKind::Translate(why) })
 }
 
-/// [`translate`] for `target`. `version_declaration` is OpenGL's; wgpu's
-/// stage is `#version 450`.
-pub fn translate_for(
-    target: Target,
-    source: &str,
-    version_declaration: &str,
-    options: &PixelShaderOptions,
-) -> Result<TranslatedPixelShader, String> {
-    // wgpu's text is rewritten from OpenGL's (`wgpu_pixel_stage`).
-    let version_declaration = if target == Target::Wgpu450 { "#version 330\n" } else { version_declaration };
-    let source = strip_block_comments(&source.replace("\r\n", "\n"));
-    let (header, section) = select_section(&source, &options.cases)?;
-    if !section.contains("main(") {
+fn translated(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTest>) -> Result<Dx9Pixel, String> {
+    let source = strip_block_comments(&text.replace("\r\n", "\n"));
+    let (header, section) = select_section(&source, cases)?;
+    if !section.match_indices("main").any(|(at, name)| section[at + name.len()..].trim_start().starts_with('(')) {
         return Err(INCOMPLETE.to_owned());
     }
-    let constants = header
+    let registers = header
         .lines()
         .filter_map(|line| line.strip_prefix("#const"))
         .map(parse_constant)
         .collect::<Result<Vec<_>, _>>()?;
-    let lines = preprocess(section, options.alpha_test)?;
+    let lines = live_code(section, alpha_test)?;
 
-    let mut samplers = Vec::new();
-    let mut uniforms = String::new();
-    let mut body = String::new();
-    let mut in_signature = false;
-    let mut in_struct = false;
-    let mut brace_depth = 0usize;
-    let mut widths = HashMap::new();
-    // A helper function a hand-written pass declares before `main` (Halo 2
-    // Rebalanced's scopes), and those finished.
-    let mut helper: Option<Helper> = None;
+    let mut textures = Vec::new();
+    let mut constants = Vec::new();
+    // The file's own constants, and the functions a hand-written pass declares
+    // before `main` (Halo 2 Rebalanced's scopes).
     let mut helpers = String::new();
-    for line in &lines {
-        let code = line.split("//").next().unwrap_or("").trim();
-        if code.is_empty() || code.starts_with(';') {
-            continue;
-        }
-        if let Some(open) = helper.as_mut() {
-            let opens = code.matches('{').count();
-            let closes = code.matches('}').count();
-            if open.in_signature {
-                open.text.push_str(&translate_statement(code, None));
-                open.text.push('\n');
-                if opens > 0 {
-                    open.in_signature = false;
-                    open.depth = opens.saturating_sub(closes);
-                }
-            } else {
-                open.depth = (open.depth + opens).saturating_sub(closes);
-                let statement = translate_statement(code, options.alpha_test);
-                open.text.push_str("    ");
-                open.text.push_str(&convert_assignments(&statement, &mut open.widths));
-                open.text.push('\n');
-            }
-            if !open.in_signature && open.depth == 0 {
-                helpers.push_str(&open.text);
-                helper = None;
-            }
-            continue;
-        }
-        if in_struct {
-            in_struct = !code.starts_with('}');
-            continue;
-        }
+    let mut main = None;
+    let mut lines = lines.iter().map(String::as_str);
+    while let Some(code) = lines.next() {
         if code.starts_with("struct ") {
-            in_struct = true;
-            continue;
+            lines.by_ref().take_while(|line| *line != "}").for_each(drop);
+        } else if code.contains("main(") {
+            if lines.next() != Some("{") {
+                return Err(INCOMPLETE.to_owned());
+            }
+            main = Some((code, function_body(&mut lines, &constants)));
+        } else if is_function(code) {
+            if lines.next() != Some("{") {
+                return Err(format!("Unsupported declaration: {code}"));
+            }
+            let _ = writeln!(helpers, "{} {{\n{}}}", translate_statement(&renamed(code)), function_body(&mut lines, &constants));
+        } else if let Some(constant) = code.strip_prefix("static const ").or_else(|| code.strip_prefix("const ")) {
+            let _ = writeln!(helpers, "const {}", translate_statement(&renamed(constant)));
+        } else {
+            declaration(code, &mut textures, &mut constants)?;
         }
-        if brace_depth == 0 {
-            if in_signature {
-                if code == "{" {
-                    in_signature = false;
-                    brace_depth = 1;
-                }
-                continue;
-            }
-            if code.contains("main(") {
-                in_signature = true;
-                continue;
-            }
-            if is_helper_signature(code) {
-                let mut open = Helper { text: translate_statement(code, None), in_signature: true, depth: 0, widths: HashMap::new() };
-                open.text.push('\n');
-                let (opens, closes) = (code.matches('{').count(), code.matches('}').count());
-                if opens > 0 {
-                    open.in_signature = false;
-                    open.depth = opens.saturating_sub(closes);
-                }
-                if !open.in_signature && open.depth == 0 {
-                    helpers.push_str(&open.text);
-                } else {
-                    helper = Some(open);
-                }
-                continue;
-            }
-            // A constant of the file's own: `static const float scale = 1;`.
-            if let Some(constant) = code.strip_prefix("static const ").or_else(|| code.strip_prefix("const ")) {
-                uniforms.push_str("const ");
-                uniforms.push_str(&translate_statement(constant, None));
-                uniforms.push('\n');
-                continue;
-            }
-            if let Some(uniform) = translate_declaration(code, &mut samplers)? {
-                uniforms.push_str(&uniform);
-            }
-            continue;
-        }
-        brace_depth += code.matches('{').count();
-        brace_depth -= code.matches('}').count().min(brace_depth);
-        if brace_depth == 0 {
-            continue;
-        }
-        body.push_str("    ");
-        let statement = translate_statement(code, options.alpha_test);
-        body.push_str(&convert_assignments(&statement, &mut widths));
-        body.push('\n');
     }
-    if !body.contains("return ") {
+    let Some((signature, body)) = main.filter(|(_, body)| word_count(body, "return") > 0) else {
         return Err(INCOMPLETE.to_owned());
-    }
+    };
 
-    let mut glsl = version_declaration.to_owned();
-    for input in INPUTS {
-        let _ = writeln!(glsl, "in vec4 v_{input};");
-    }
-    glsl.push_str("in float v_fog;\nout vec4 out_color;\n");
-    glsl.push_str(&uniforms);
-    glsl.push_str(HELPERS);
-    glsl.push_str(&promoting_helpers());
-    glsl.push_str(&helpers);
-    glsl.push_str("vec4 pixel_main() {\n");
-    for input in INPUTS {
-        let _ = writeln!(glsl, "    vec4 {input} = v_{input};");
-    }
-    glsl.push_str(
-        "    vec4 tc[8] = vec4[8](tc0, tc1, tc2, tc3, tc4, tc5, tc6, tc7);\n\
-         \x20   float fog = v_fog;\n    vec4 pos_unused = gl_FragCoord;\n",
-    );
-    glsl.push_str(&body);
-    glsl.push_str("}\nvoid main() { out_color = pixel_main(); }\n");
-    if target == Target::Wgpu450 {
-        let (glsl, interface) = wgpu_pixel_stage(&glsl, &WGPU_VARYINGS)?;
-        return Ok(TranslatedPixelShader { glsl, constants, samplers, interface: Some(interface) });
-    }
-    Ok(TranslatedPixelShader { glsl, constants, samplers, interface: None })
+    let mut code = helpers;
+    code.push_str("vec4 pixel_main() {\n");
+    write_inputs(&mut code, signature, &body)?;
+    code.push_str(&body);
+    let _ = write!(code, "}}\nvoid main() {{\n    out_color = pixel_main();\n{}}}\n", shaded_depth());
+    Ok(pixel_stage(&textures, registers, &code))
 }
 
-/// A helper function being read: its GLSL so far, whether its signature
-/// is still open, how deep its braces are, and its locals' widths.
-struct Helper {
-    text: String,
-    in_signature: bool,
-    depth: usize,
-    widths: HashMap<String, usize>,
+/// Inputs are local copies because the generated code may assign to them.
+/// Use the semantic, rather than the generator's choice of parameter name.
+fn write_inputs(code: &mut String, signature: &str, body: &str) -> Result<(), String> {
+    let program = parse(&tokenize(&format!("{signature} {{}}")))?;
+    let function = program.functions.first().ok_or_else(|| INCOMPLETE.to_owned())?;
+    for parameter in &function.parameters {
+        let input = &parameter.variable;
+        let name = renamed(&input.name);
+        if word_count(body, &name) == 0 {
+            continue;
+        }
+        let unsupported = || format!("Unsupported pixel input: {}", input.name);
+        if parameter.direction != Direction::In {
+            return Err(unsupported());
+        }
+        let mut semantic = input.semantic.as_deref().ok_or_else(unsupported)?.to_ascii_uppercase();
+        if let Some(base) = semantic.strip_suffix("_CENTROID") {
+            semantic = base.to_owned();
+        }
+        if !semantic.ends_with(|c: char| c.is_ascii_digit()) && semantic != "SV_POSITION" {
+            semantic.push('0');
+        }
+        let source = if semantic == "SV_POSITION" {
+            "gl_FragCoord"
+        } else {
+            VARYINGS.iter().find(|(_, known)| *known == semantic).ok_or_else(unsupported)?.0
+        };
+        match (&input.ty, input.dimensions.as_slice()) {
+            (Type::Scalar(Scalar::Float), []) => {
+                let component = if source == "v_fog" { "" } else { ".x" };
+                let _ = writeln!(code, "    float {name} = {source}{component};");
+            }
+            (Type::Vector(Scalar::Float, width), []) if source != "v_fog" => {
+                let swizzle = ["", "", ".xy", ".xyz", ""][*width];
+                let _ = writeln!(code, "    vec{width} {name} = {source}{swizzle};");
+            }
+            (Type::Vector(Scalar::Float, 4), [Some(Expression::Number(count))]) => {
+                let start = semantic.strip_prefix("TEXCOORD").and_then(|index| index.parse::<usize>().ok()).ok_or_else(unsupported)?;
+                let count = count.parse::<usize>().ok().filter(|count| *count > 0 && *count <= 8_usize.saturating_sub(start)).ok_or_else(unsupported)?;
+                let varyings: Vec<_> = (start..start + count).map(|index| format!("v_tc{index}")).collect();
+                let _ = writeln!(code, "    vec4 {name}[{count}] = vec4[{count}]({});", varyings.join(", "));
+            }
+            _ => return Err(unsupported()),
+        }
+    }
+    Ok(())
 }
 
-/// Whether `code` opens a function's signature: a return type, a name and
-/// its parameters, and no register or semicolon (a declaration has those).
-fn is_helper_signature(code: &str) -> bool {
-    const TYPES: [&str; 11] =
-        ["void", "float", "float2", "float3", "float4", "half", "half2", "half3", "half4", "bool", "int"];
+/// The statements of a function behind its `{`, up to the `}` that closes it.
+fn function_body<'a>(lines: &mut impl Iterator<Item = &'a str>, constants: &[RegisterConstant]) -> String {
+    let mut out = String::new();
+    let mut widths = HashMap::new();
+    let mut depth = 1usize;
+    for line in lines {
+        match line {
+            "{" => depth += 1,
+            "}" => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        let _ = writeln!(out, "    {}", statement(&rewrite_registers(&renamed(line), constants), &mut widths));
+    }
+    out
+}
+
+/// One statement. What an `if` or a loop is before is converted like any
+/// other.
+fn statement(code: &str, widths: &mut HashMap<String, usize>) -> String {
+    match statement_head(code) {
+        Some((head, rest)) if rest.trim().is_empty() => translate_statement(head),
+        Some((head, rest)) => format!("{} {}", translate_statement(head), statement(rest.trim(), widths)),
+        None => convert_assignments(&translate_statement(code), widths),
+    }
+}
+
+/// Whether `code` is a function's head: a return type, a name and its
+/// parameters, and no register or semicolon (a declaration has those).
+fn is_function(code: &str) -> bool {
     let mut words = code.split_whitespace();
     let (Some(ty), Some(name)) = (words.next(), words.next()) else {
         return false;
     };
-    TYPES.contains(&ty)
-        && name.contains('(')
-        && !code.contains(':')
-        && !code.trim_end().ends_with(';')
+    (ty == "void" || component_count(ty).is_some()) && name.contains('(') && !code.contains(':') && !code.ends_with(';')
 }
 
 /// Split a file into its shared header and the section `cases` selects. A
@@ -240,7 +191,7 @@ fn is_helper_signature(code: &str) -> bool {
 /// on, so an unselected variant is an error rather than a guess.
 fn select_section<'a>(
     source: &'a str,
-    cases: &HashMap<String, i32>,
+    cases: &[(Box<str>, i32)],
 ) -> Result<(&'a str, &'a str), String> {
     let mut starts = source
         .match_indices("#case")
@@ -258,7 +209,8 @@ fn select_section<'a>(
             let Some((name, value)) = pair.split_once('=') else {
                 return false;
             };
-            let wanted = cases.get(name.trim_start_matches('$')).copied().unwrap_or(0);
+            let name = name.trim_start_matches('$');
+            let wanted = cases.iter().find(|(known, _)| **known == *name).map_or(0, |(_, value)| *value);
             value.parse::<i32>() == Ok(wanted)
         });
         if matches {
@@ -283,117 +235,61 @@ fn parse_constant(text: &str) -> Result<ConstantBinding, String> {
     })
 }
 
-/// Resolve the `#ifdef` family. The files use no `#define` of their own, and
-/// `#elif NAME` means "NAME is defined" as the game's compile defines it.
-fn preprocess(section: &str, alpha_test: Option<AlphaTest>) -> Result<Vec<String>, String> {
-    let mut defines = vec!["DX11"];
+/// The section's code, one statement to a line, under what the game's compile
+/// defines.
+fn live_code(section: &str, alpha_test: Option<AlphaTest>) -> Result<Vec<String>, String> {
+    // A `;` in front makes a line a remark of the generator.
+    let source: Vec<&str> = section.lines().filter(|line| !line.starts_with(';') || line.trim_end() == ";").collect();
+    let reference = float_literal(alpha_test.map_or(0.0, |test| test.reference));
+    let mut defines = vec![("DX11", "1")];
     if let Some(test) = alpha_test {
-        defines.push("ALPHA_TEST");
+        defines.push(("ALPHA_TEST", reference.as_str()));
         defines.push(match test.compare {
-            AlphaCompare::Greater => "ALPHA_TEST_GREATER",
-            AlphaCompare::Less => "ALPHA_TEST_LESS",
-            AlphaCompare::NotEqual => "ALPHA_TEST_NOT_EQUAL",
+            AlphaCompare::Greater => ("ALPHA_TEST_GREATER", "1"),
+            AlphaCompare::Less => ("ALPHA_TEST_LESS", "1"),
+            AlphaCompare::NotEqual => ("ALPHA_TEST_NOT_EQUAL", "1"),
         });
     }
-    let defined = |name: &str| defines.contains(&name);
-
-    // (branch is live, some branch of this #if has already been taken)
-    let mut stack: Vec<(bool, bool)> = Vec::new();
-    let mut lines = Vec::new();
-    for line in section.lines() {
-        let trimmed = line.trim_start();
-        let word = trimmed.split_whitespace().nth(1).unwrap_or("");
-        let enclosing = stack.iter().all(|(live, _)| *live);
-        if trimmed.starts_with("#ifdef") {
-            stack.push((defined(word), defined(word)));
-        } else if trimmed.starts_with("#ifndef") {
-            stack.push((!defined(word), !defined(word)));
-        } else if trimmed.starts_with("#elif") {
-            let (live, taken) = stack.last_mut().ok_or("#elif with no #if")?;
-            *live = !*taken && defined(word);
-            *taken |= *live;
-        } else if trimmed.starts_with("#else") {
-            let (live, taken) = stack.last_mut().ok_or("#else with no #if")?;
-            *live = !*taken;
-            *taken = true;
-        } else if trimmed.starts_with("#endif") {
-            stack.pop().ok_or("#endif with no #if")?;
-        } else if trimmed.starts_with("#if") && !enclosing {
-            // A conditional this code can't read is harmless while dead,
-            // but its `#endif` must close it rather than the one around it.
-            stack.push((false, true));
-        } else if trimmed.starts_with('#') {
-            // `#const` binds a constant in the header and changes no code;
-            // any other directive would be silently dropped here.
-            if enclosing && !trimmed.starts_with("#const") {
-                return Err(format!("Unsupported directive: {}", trimmed.trim_end()));
-            }
-        } else if enclosing {
-            lines.push(line.to_owned());
-        }
-    }
-    if stack.is_empty() {
-        Ok(lines)
-    } else {
-        Err("An #if is never closed.".to_owned())
-    }
+    preprocessed(&source.join("\n"), &defines, &mut |_: &str, _: &str| None)
 }
 
-/// A global declaration: textures and constant registers become uniforms, and
-/// `SamplerState` has no GLSL counterpart.
-fn translate_declaration(
-    code: &str,
-    samplers: &mut Vec<SamplerBinding>,
-) -> Result<Option<String>, String> {
-    for (prefix, kind, glsl_type) in [
-        ("DX11_sampler2D(", SamplerKind::Texture2D, "sampler2D"),
-        ("DX11_samplerCUBE(", SamplerKind::Cube, "samplerCube"),
-    ] {
+/// A global declaration: a texture, or a constant by its register. A
+/// `SamplerState` belongs to its texture, and a `cbuffer`'s members follow as
+/// ordinary declarations.
+fn declaration(code: &str, textures: &mut Vec<SamplerBinding>, constants: &mut Vec<RegisterConstant>) -> Result<(), String> {
+    for (prefix, kind) in [("DX11_sampler2D(", SamplerKind::Texture2D), ("DX11_samplerCUBE(", SamplerKind::Cube)] {
         if let Some(rest) = code.strip_prefix(prefix) {
-            let slot = rest
-                .split(')')
-                .next()
-                .and_then(|number| number.trim().parse().ok())
-                .ok_or_else(|| format!("Unreadable sampler: {code}"))?;
-            samplers.push(SamplerBinding { slot, kind });
-            return Ok(Some(format!("uniform {glsl_type} s{slot};\n")));
+            let slot = rest.split(')').next().and_then(|number| number.trim().parse().ok()).ok_or_else(|| format!("Unreadable sampler: {code}"))?;
+            textures.push(SamplerBinding { slot, kind });
+            return Ok(());
         }
     }
-    let declaration = code.split(':').next().unwrap_or(code).trim();
-    let mut words = declaration.trim_end_matches(';').split_whitespace();
-    let (Some(kind), Some(name)) = (words.next(), words.next()) else {
-        return Ok(None);
-    };
-    let texture = match kind {
-        "SamplerState" => return Ok(None),
-        "Texture2D" => Some((SamplerKind::Texture2D, "sampler2D")),
-        "TextureCube" => Some((SamplerKind::Cube, "samplerCube")),
-        "Texture3D" => Some((SamplerKind::Volume, "sampler3D")),
-        _ => None,
-    };
-    if let Some((kind, glsl_type)) = texture {
-        let slot = name
-            .strip_prefix('s')
+    if matches!(code, "{" | "}") || code.starts_with("cbuffer ") {
+        return Ok(());
+    }
+    for variable in global_declaration(code)? {
+        let kind = match variable.ty {
+            Type::Sampler => continue,
+            Type::Texture(TextureKind::Flat) => SamplerKind::Texture2D,
+            Type::Texture(TextureKind::Cube) => SamplerKind::Cube,
+            Type::Texture(TextureKind::Volume) => SamplerKind::Volume,
+            _ => {
+                constants.push(RegisterConstant::of(&variable, None)?.0);
+                continue;
+            }
+        };
+        let slot = variable.name.strip_prefix('s')
             .and_then(|rest| rest.strip_suffix("tex"))
             .and_then(|number| number.parse().ok())
-            .ok_or_else(|| format!("Unreadable texture name: {name}"))?;
-        samplers.push(SamplerBinding { slot, kind });
-        return Ok(Some(format!("uniform {glsl_type} s{slot};\n")));
+            .ok_or_else(|| format!("Unreadable texture name: {}", variable.name))?;
+        textures.push(SamplerBinding { slot, kind });
     }
-    match kind {
-        "float4" => Ok(Some(format!("uniform vec4 {name};\n"))),
-        "float3" => Ok(Some(format!("uniform vec3 {name};\n"))),
-        "float2" => Ok(Some(format!("uniform vec2 {name};\n"))),
-        "float" => Ok(Some(format!("uniform float {name};\n"))),
-        // Its members follow as ordinary declarations.
-        "cbuffer" => Ok(None),
-        _ if code.contains('$') => Ok(None),
-        _ => Err(format!("Unsupported declaration: {code}")),
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::vertex_stages_tests::linked;
     use super::*;
 
     /// Hand-written in the shape of a generated file, with both API branches.
@@ -419,21 +315,28 @@ mod tests {
         #case $variant=1\n\
         float4 main()\n{\n    return 1;\n}\n";
 
+    fn cases(values: &[(&str, i32)]) -> Vec<(Box<str>, i32)> {
+        values.iter().map(|(name, value)| ((*name).into(), *value)).collect()
+    }
+
+    fn text(source: &str) -> String {
+        translate_halo2(source, &[], None).unwrap().text
+    }
+
     /// A hand-written pass (Halo 2 Rebalanced's scrolling compass) may call
     /// HLSL intrinsics GLSL spells otherwise; the control is `frac`, which
     /// already was.
     #[test]
     fn hlsl_intrinsics_become_glsls() {
-        let source = FIXTURE.replacen(
+        let text = text(&FIXTURE.replacen(
             "r0= s0tex.Sample(s0, tc0.xy/tc0.w);",
             "float yaw = atan2(c1.g, c1.r); float s = rsqrt(fmod(yaw, 2.0)); r0= s0tex.Sample(s0, tc0.xy/tc0.w) * s;",
             1,
-        );
-        let shader = translate(&source, "#version 330\n", &Default::default()).unwrap();
-        assert!(shader.glsl.contains("atan(c1.g, c1.r)"), "{}", shader.glsl);
-        assert!(shader.glsl.contains("inversesqrt(hlsl_fmod(yaw, 2.0))"), "{}", shader.glsl);
-        assert!(shader.glsl.contains("fract("), "{}", shader.glsl);
-        assert!(!shader.glsl.contains("atan2"), "{}", shader.glsl);
+        ));
+        assert!(text.contains("atan(c[1].g, c[1].r)"), "{text}");
+        assert!(text.contains("inversesqrt(hlsl_fmod(yaw, 2.0))"), "{text}");
+        assert!(text.contains("fract("), "{text}");
+        assert!(!text.contains("atan2"), "{text}");
     }
 
     /// A hand-written pass's own constant and helper function (Halo 2
@@ -444,55 +347,114 @@ mod tests {
         let source = FIXTURE
             .replacen(
                 "float4 c1 : register(C1);\n",
-                "float4 c1 : register(C1);\nstatic const float scrollScale = 2;\nfloat2 scrolled(float2 uv,\n    float amount)\n{\n    float2 moved = uv;\n    moved.x = frac(moved.x + amount * scrollScale);\n    float2x2 turn = float2x2(1, 0, 0, 1);\n    moved = mul(moved, turn);\n    return moved;\n}\n",
+                "float4 c1 : register(C1);\nstatic const float scrollScale = 2;\n\
+                 float2 scrolled(float2 uv,\n    float amount)\n{\n    float2 moved = uv;\n\
+                 \x20   moved.x = frac(moved.x + amount * scrollScale);\n    float2x2 turn = float2x2(1, 0, 0, 1);\n\
+                 \x20   moved = mul(moved, turn);\n    return moved;\n}\n",
                 1,
             )
             .replacen("r0= s0tex.Sample(s0, tc0.xy/tc0.w);", "r0= s0tex.Sample(s0, scrolled(tc0.xy, c1.x));", 1);
-        let shader = translate(&source, "#version 330\n", &Default::default()).unwrap();
-        assert!(shader.glsl.contains("const float scrollScale = 2.0;"), "{}", shader.glsl);
-        assert!(shader.glsl.contains("vec2 scrolled(vec2 uv,"), "{}", shader.glsl);
-        assert!(shader.glsl.contains("fract(moved.x + amount * scrollScale)"), "{}", shader.glsl);
-        assert!(shader.glsl.contains("mat2 turn= mat2(1.0, 0.0, 0.0, 1.0);"), "{}", shader.glsl);
-        assert!(shader.glsl.contains("moved= to2(hlsl_mul(moved, turn));"), "{}", shader.glsl);
-        assert!(shader.glsl.contains("texture(s0, scrolled(tc0.xy, c1.x))"), "{}", shader.glsl);
-        assert!(!shader.glsl.contains("float2"), "{}", shader.glsl);
-        let helper = shader.glsl.find("vec2 scrolled(").unwrap();
-        assert!(helper < shader.glsl.find("vec4 pixel_main()").unwrap(), "{}", shader.glsl);
+        let pixel = translate_halo2(&source, &[], None).unwrap();
+        let text = &pixel.text;
+        assert!(text.contains("const float scrollScale = 2.0;"), "{text}");
+        assert!(text.contains("vec2 scrolled(vec2 uv, float amount) {"), "{text}");
+        assert!(text.contains("fract(moved.x + amount * scrollScale)"), "{text}");
+        assert!(text.contains("mat2 turn= mat2(1.0, 0.0, 0.0, 1.0);"), "{text}");
+        assert!(text.contains("moved= to2(hlsl_mul(moved, turn));"), "{text}");
+        assert!(text.contains("texture(s0, scrolled(tc0.xy, c[1].x))"), "{text}");
+        assert!(!text.contains("float2"), "{text}");
+        assert!(text.find("vec2 scrolled(").unwrap() < text.find("vec4 pixel_main()").unwrap(), "{text}");
+        linked(&pixel).unwrap();
+    }
+
+    /// Hand-written in the shape of the files with more than one narrow
+    /// register, an indexed input and a loop.
+    #[test]
+    fn a_narrow_constant_and_an_indexed_input_are_read_by_their_width() {
+        let source = "SamplerState s1 : register(s1);\nTexture2D s1tex : register(t1);\n\
+            float3 fog_color : register(C3);\n\
+            cbuffer cbPerObject : register(b0)\n{\n    float4 distortion_scale : packoffset(c1);\n};\n\
+            float4 main(\n    float4 tc[3] : TEXCOORD0\n) : COLOR\n{\n\
+            \x20   float4 r0= 0;\n    tc[0].xyz/=tc[0].w;\n\
+            \x20   for (int i = 0; i < 3; i++)\n    {\n        if (tc[i].b < 0.5f)\n            r0.rgb= fog_color;\n    }\n\
+            \x20   r0.a= s1tex.Sample(s1, tc[1].xy).a * distortion_scale.x;\n    return r0;\n}\n";
+        let pixel = translate_halo2(source, &[], None).unwrap();
+        let text = &pixel.text;
+        assert!(text.contains("vec4 tc[3] = vec4[3](v_tc0, v_tc1, v_tc2);"), "{text}");
+        assert!(text.contains("if (tc[i].b < 0.5) r0.rgb= to3(c[3].xyz);"), "{text}");
+        assert!(text.contains("* c[1].x"), "{text}");
+        assert!(!text.contains("v_tc3") && !text.contains("v_fog"), "what the code does not read is no input: {text}");
+        linked(&pixel).unwrap();
+        let past = source.replace("register(C3)", "register(C32)");
+        assert!(translate_halo2(&past, &[], None).is_err());
+    }
+
+    #[test]
+    fn packed_constants_and_named_inputs_follow_their_declarations() {
+        let source = "cbuffer Pixel { float2 bias : packoffset(c4.z); };\n\
+            float4 main(float2 uv : TEXCOORD1) : COLOR {\n\
+                return float4(uv + bias.yx, 0.0, 1.0);\n\
+            }";
+        let pixel = translate_halo2(source, &[], None).unwrap();
+        assert!(pixel.text.contains("vec2 uv = v_tc1.xy;"));
+        assert!(pixel.text.contains("uv + c[4].wz"));
+        linked(&pixel).unwrap();
+    }
+
+    #[test]
+    fn halo2_depth_write_back_is_a_fragment_variant() {
+        use crate::hlsl::emit::{SHADED_DEPTH, Stage};
+        use crate::hlsl::naga_check::naga_check;
+        use crate::link_dx9::{Dx9LinkRules, link_dx9};
+
+        let pixel = translate_halo2("float4 main() : COLOR { return float4(0.0, 0.0, 0.0, 1.0); }", &[], None).unwrap();
+        let vertex = "void main() { gl_Position = vec4(1.0); }\n";
+        let rules = Dx9LinkRules { kit_clip: false, vertex_bank: None, pin_far: false };
+        let pass = link_dx9(vertex, &pixel, &rules).unwrap();
+        let fragment = pass.pixel.unwrap();
+        assert!(fragment.contains(&format!("#ifdef {SHADED_DEPTH}\n    gl_FragDepth = gl_FragCoord.z;")));
+        naga_check(&fragment, Stage::Pixel).unwrap();
+        let enabled = fragment.replacen("#version 450 core\n", &format!("#version 450 core\n#define {SHADED_DEPTH} 1\n"), 1);
+        naga_check(&enabled, Stage::Pixel).unwrap();
     }
 
     #[test]
     fn the_dx11_branch_of_the_selected_case_is_translated() {
-        let shader = translate(FIXTURE, "#version 330\n", &Default::default()).unwrap();
-        assert!(shader.glsl.contains("texture(s0, tc0.xy/tc0.w)"), "{}", shader.glsl);
-        assert!(shader.glsl.contains("fract(saturate(r0.rgb)*2.0)"), "{}", shader.glsl);
-        assert!(!shader.glsl.contains("sampler2D s0 :"), "{}", shader.glsl);
-        assert!(!shader.glsl.contains("clip(r0.a"), "no alpha test was asked for");
-        assert_eq!(shader.samplers, [SamplerBinding { slot: 0, kind: SamplerKind::Texture2D }]);
-        assert_eq!(
-            shader.constants,
-            [ConstantBinding { register: 1, components: "rgb".into(), source: "tint".into() }]
-        );
+        let pixel = translate_halo2(FIXTURE, &[], None).unwrap();
+        let text = &pixel.text;
+        assert!(text.contains("r0= to4(texture(s0, tc0.xy / tc0.w));"), "{text}");
+        assert!(text.contains("fract(saturate(r0.rgb) * 2.0) * c[1].rgb"), "{text}");
+        assert!(!text.contains("clip(r0.a"), "no alpha test was asked for");
+        assert_eq!(*pixel.samplers, [SamplerBinding { slot: 0, kind: SamplerKind::Texture2D }]);
+        assert_eq!(*pixel.registers, [ConstantBinding { register: 1, components: "rgb".into(), source: "tint".into() }]);
+        assert_eq!(pixel.interface.textures[0].name, "s0");
+        linked(&pixel).unwrap();
     }
 
     #[test]
     fn cases_select_a_section_and_an_unknown_value_is_an_error() {
-        let pick = |value| {
-            let cases = HashMap::from([("variant".to_owned(), value)]);
-            translate(FIXTURE, "", &PixelShaderOptions { cases, alpha_test: None })
-        };
-        assert!(pick(1).unwrap().glsl.contains("return 1.0;"));
-        assert!(pick(0).unwrap().glsl.contains("return r0;"));
+        let pick = |value| translate_halo2(FIXTURE, &cases(&[("variant", value)]), None);
+        assert!(pick(1).unwrap().text.contains("return 1.0;"));
+        assert!(pick(0).unwrap().text.contains("return r0;"));
         assert!(pick(2).is_err());
     }
 
     #[test]
     fn alpha_test_uses_the_pass_reference() {
-        let options = PixelShaderOptions {
-            alpha_test: Some(AlphaTest { compare: AlphaCompare::Greater, reference: 0.5 }),
-            ..Default::default()
-        };
-        let shader = translate(FIXTURE, "", &options).unwrap();
-        assert!(shader.glsl.contains("clip(r0.a - 0.5);"), "{}", shader.glsl);
+        let test = AlphaTest { compare: AlphaCompare::Greater, reference: 0.5 };
+        let text = translate_halo2(FIXTURE, &[], Some(test)).unwrap().text;
+        assert!(text.contains("clip(r0.a - 0.5);"), "{text}");
+    }
+
+    /// The generated files' own shape: the comparison picks the branch.
+    #[test]
+    fn the_comparison_picks_its_branch() {
+        let source = "#ifdef ALPHA_TEST\n#ifdef ALPHA_TEST_NOT_EQUAL\nnot_equal;\n#elif ALPHA_TEST_GREATER\ngreater;\n#elif ALPHA_TEST_LESS\nless;\n#endif\n#endif\n";
+        let live = |compare| live_code(source, Some(AlphaTest { compare, reference: 0.0 })).unwrap();
+        assert_eq!(live(AlphaCompare::NotEqual), ["not_equal;"]);
+        assert_eq!(live(AlphaCompare::Greater), ["greater;"]);
+        assert_eq!(live(AlphaCompare::Less), ["less;"]);
+        assert!(live_code(source, None).unwrap().is_empty());
     }
 
     #[test]
@@ -502,52 +464,45 @@ mod tests {
         assert_eq!(convert("vec3 a, b;", &mut widths), "vec3 a, b;");
         assert_eq!(convert("a= 1.0;", &mut widths), "a= to3(1.0);");
         assert_eq!(convert("vec4 c= b.r;", &mut widths), "vec4 c= to4(b.r);");
-        assert_eq!(
-            convert("a.r= b.g= 0.0;", &mut widths),
-            "a.r= to1(b.g= to1(0.0));"
-        );
+        assert_eq!(convert("a.r= b.g= 0.0;", &mut widths), "a.r= to1(b.g= to1(0.0));");
         assert_eq!(convert("a.rg= f(x == 1.0);", &mut widths), "a.rg= to2(f(x == 1.0));");
+        assert_eq!(statement("if (x) a = 1;", &mut widths), "if (x) a= to3(1.0);");
     }
 
     #[test]
     fn block_comments_do_not_reach_the_body() {
         assert_eq!(strip_block_comments("a/*\nb\n*/c/* open"), "ac");
         let source = format!("{FIXTURE}/*\nR0a= C0a*C1a\n*/");
-        assert!(translate(&source, "", &Default::default()).is_ok());
+        assert!(translate_halo2(&source, &[], None).is_ok());
     }
 
     #[test]
     fn array_indices_and_loop_counters_stay_integers() {
-        assert_eq!(translate_statement("r0= tc[1].xy;", None), "r0= tc[1].xy;");
-        assert_eq!(translate_statement("r0= 1.5 + 2;", None), "r0= 1.5 + 2.0;");
-        assert_eq!(translate_statement("r0= 1.f / 2.f;", None), "r0= 1. / 2.;");
-        assert_eq!(
-            translate_statement("for (int i = 0; i < 3; i++)", None),
-            "for (int i = 0; i < 3; i++)"
-        );
+        assert_eq!(translate_statement("r0= tc[1].xy;"), "r0= tc[1].xy;");
+        assert_eq!(translate_statement("r0= 1.5 + 2;"), "r0= 1.5 + 2.0;");
+        assert_eq!(translate_statement("r0= 1.f / 2.f;"), "r0= 1. / 2.;");
+        assert_eq!(translate_statement("for (int i = 0; i < 3; i++)"), "for (int i = 0; i < 3; i++)");
     }
 
     #[test]
     fn unbalanced_conditionals_are_errors() {
-        assert!(preprocess("#ifdef DX11\n", None).is_err());
-        assert!(preprocess("#endif\n", None).is_err());
+        assert!(live_code("#ifdef DX11\n", None).is_err());
+        assert!(live_code("#endif\n", None).is_err());
     }
 
     #[test]
     fn an_unknown_directive_in_live_code_is_refused_rather_than_dropped() {
-        assert!(preprocess("#if X\na\n#endif\n", None).is_err());
-        assert!(preprocess("#define X 1\n", None).is_err());
+        assert!(live_code("#pragma once\na;\n", None).is_err());
         // A `#const` binding changes no code, and dead code may hold anything.
-        assert_eq!(preprocess("#const C1.rgb= $tint\na\n", None).unwrap(), ["a"]);
-        let dead = "#ifdef NOPE\n#if X\nb\n#endif\nc\n#endif\nd\n";
-        assert_eq!(preprocess(dead, None).unwrap(), ["d"]);
+        assert_eq!(live_code("; remark\n#const C1.rgb= $tint\na;\n", None).unwrap(), ["a;"]);
+        assert_eq!(live_code("#ifdef NOPE\n#if X\nb;\n#pragma once\n#endif\nc;\n#endif\nd;\n", None).unwrap(), ["d;"]);
     }
 
     #[test]
     fn an_exponent_stays_part_of_its_number() {
-        assert_eq!(translate_statement("x = 1e-3 * y;", None), "x = 1e-3 * y;");
-        assert_eq!(translate_statement("x = 2.5E+2;", None), "x = 2.5E+2;");
-        assert_eq!(translate_statement("x = 2;", None), "x = 2.0;");
+        assert_eq!(translate_statement("x = 1e-3 * y;"), "x = 1e-3 * y;");
+        assert_eq!(translate_statement("x = 2.5E+2;"), "x = 2.5E+2;");
+        assert_eq!(translate_statement("x = 2;"), "x = 2.0;");
     }
 
     #[test]
@@ -559,7 +514,7 @@ mod tests {
     }
 
     /// Every `#case` of a file as option sets.
-    fn variants(source: &str) -> Vec<HashMap<String, i32>> {
+    fn variants(source: &str) -> Vec<Vec<(Box<str>, i32)>> {
         let found: Vec<_> = source
             .lines()
             .filter(|line| line.starts_with("#case"))
@@ -568,28 +523,29 @@ mod tests {
                     .skip(1)
                     .filter_map(|pair| {
                         let (name, value) = pair.split_once('=')?;
-                        Some((name.trim_start_matches('$').to_owned(), value.parse().ok()?))
+                        Some((name.trim_start_matches('$').into(), value.parse().ok()?))
                     })
                     .collect()
             })
             .collect();
-        if found.is_empty() { vec![HashMap::new()] } else { found }
+        if found.is_empty() { vec![Vec::new()] } else { found }
     }
 
-    /// With `BLAM_TEST_H2EK` and `glslangValidator`, compile every variant of
-    /// every shader the kit ships.
+    /// With `BLAM_TEST_H2EK`, every variant of every pixel shader the kit
+    /// ships links with a vertex stage and passes naga, under each kind of
+    /// alpha test.
     #[test]
-    fn every_kit_pixel_shader_compiles_under_glslang() {
+    fn every_kit_pixel_shader_validates() {
         let Some(root) = blam_tags::test_kits::kit_tags("BLAM_TEST_H2EK") else {
             return;
         };
-        if std::process::Command::new("glslangValidator").arg("--version").output().is_err() {
-            eprintln!("skipping: glslangValidator is not on PATH");
-            return;
-        }
         let shaders = std::path::Path::new(&root).join("rasterizer/pixel_shaders_dx9");
-        let dir = blam_tags::test_kits::unique_temp_dir("h2_pixel_shaders");
-        let (mut compiled, mut incomplete, mut failures) = (0usize, 0usize, Vec::new());
+        let tests = [
+            None,
+            Some(AlphaTest { compare: AlphaCompare::Greater, reference: 0.5 }),
+            Some(AlphaTest { compare: AlphaCompare::NotEqual, reference: 0.0 }),
+        ];
+        let (mut validated, mut incomplete, mut failures) = (0usize, 0usize, Vec::new());
         for entry in std::fs::read_dir(&shaders).unwrap().flatten() {
             let path = entry.path();
             if path.extension().is_none_or(|extension| extension != "psh") {
@@ -597,104 +553,20 @@ mod tests {
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let source = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
-            let tests = [
-                None,
-                Some(AlphaTest { compare: AlphaCompare::Greater, reference: 0.5 }),
-                Some(AlphaTest { compare: AlphaCompare::NotEqual, reference: 0.0 }),
-            ];
-            let variants = variants(&source);
-            let runs = variants.iter().enumerate().flat_map(|(index, cases)| {
-                tests.iter().map(move |alpha_test| (index, cases.clone(), *alpha_test))
-            });
-            for (index, cases, alpha_test) in runs {
-                let options = PixelShaderOptions { cases, alpha_test };
-                let glsl = match translate(&source, "#version 330\n", &options) {
-                    Ok(shader) => shader.glsl,
-                    Err(error) if error == INCOMPLETE => {
-                        incomplete += 1;
-                        continue;
-                    }
-                    Err(error) => {
-                        failures.push(format!("{name}#{index}: {error}"));
-                        continue;
-                    }
-                };
-                let file = dir.join("shader.frag");
-                std::fs::write(&file, glsl).unwrap();
-                let output = std::process::Command::new("glslangValidator").arg(&file).output().unwrap();
-                if output.status.success() {
-                    compiled += 1;
-                } else {
-                    let log = String::from_utf8_lossy(&output.stdout).into_owned();
-                    let first = log.lines().find(|line| line.starts_with("ERROR")).unwrap_or("").to_owned();
-                    failures.push(format!("{name}#{index}: {first}"));
-                }
-            }
-        }
-        eprintln!("{compiled} variants compiled, {incomplete} incomplete in the kit");
-        assert!(compiled > 0, "no shaders under {}", shaders.display());
-        assert!(
-            failures.is_empty(),
-            "{compiled} compiled, {incomplete} incomplete, {} failed:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
-
-    /// With `BLAM_TEST_H2EK`, every variant of every kit pixel shader the
-    /// OpenGL target translates also translates for wgpu and passes naga.
-    #[test]
-    fn wgpu_every_kit_pixel_shader_validates_in_naga() {
-        let Some(root) = blam_tags::test_kits::kit_tags("BLAM_TEST_H2EK") else {
-            return;
-        };
-        let shaders = std::path::Path::new(&root).join("rasterizer/pixel_shaders_dx9");
-        let (mut validated, mut failures) = (0usize, Vec::new());
-        for entry in std::fs::read_dir(&shaders).unwrap().flatten() {
-            let path = entry.path();
-            if path.extension().is_none_or(|extension| extension != "psh") {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let source = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
-            for (index, cases) in variants(&source).into_iter().enumerate() {
-                for alpha_test in [None, Some(AlphaTest { compare: AlphaCompare::Greater, reference: 0.5 })] {
-                    let options = PixelShaderOptions { cases: cases.clone(), alpha_test };
-                    if translate(&source, "#version 330\n", &options).is_err() {
-                        continue;
-                    }
-                    let shader = match translate_for(Target::Wgpu450, &source, "", &options) {
-                        Ok(shader) => shader,
-                        Err(error) => {
-                            failures.push(format!("{name}#{index}: {error}"));
-                            continue;
-                        }
-                    };
-                    match crate::hlsl::naga_check::naga_check(&shader.glsl, crate::hlsl::emit::Stage::Pixel) {
-                        Ok(_) => validated += 1,
-                        Err(error) => failures.push(format!("{name}#{index}: {}", error.lines().take(3).collect::<Vec<_>>().join(" "))),
+            for (index, cases) in variants(&source).iter().enumerate() {
+                for alpha_test in tests {
+                    let done = translate_halo2(&source, cases, alpha_test).map_err(|fault| fault.why);
+                    match done.map(|pixel| linked(&pixel)) {
+                        Ok(Ok(())) => validated += 1,
+                        Ok(Err(why)) => failures.push(format!("{name}#{index}: {}", why.lines().take(3).collect::<Vec<_>>().join(" "))),
+                        Err(ShaderFaultKind::Translate(why)) if why == INCOMPLETE => incomplete += 1,
+                        Err(why) => failures.push(format!("{name}#{index}: {why:?}")),
                     }
                 }
             }
         }
-        eprintln!("NOTE H2 WGPU {validated} variants validated, {} failed", failures.len());
+        eprintln!("{validated} stages validated, {incomplete} incomplete in the kit");
         assert!(validated > 0, "no shaders under {}", shaders.display());
         assert!(failures.is_empty(), "{} failed:\n{}", failures.len(), failures.join("\n"));
-    }
-
-    /// The fixture for wgpu: its uniforms in the block, its texture and
-    /// sampler apart and paired by the macro, its inputs at fixed locations.
-    #[test]
-    fn wgpu_a_pixel_shader_is_bound_by_the_convention() {
-        let shader = translate_for(Target::Wgpu450, FIXTURE, "", &Default::default()).unwrap();
-        let interface = shader.interface.clone().unwrap();
-        assert_eq!(interface.textures[0].name, "s0");
-        assert_eq!(interface.varyings.iter().find(|varying| varying.semantic == "FOG0").map(|varying| varying.location), Some(15));
-        crate::hlsl::naga_check::naga_check(&shader.glsl, crate::hlsl::emit::Stage::Pixel)
-            .unwrap_or_else(|error| panic!("{error}\n{}", shader.glsl));
-        // The OpenGL text is no wgpu stage.
-        let gl = translate(FIXTURE, "#version 330\n", &Default::default()).unwrap();
-        assert!(gl.interface.is_none());
-        assert!(crate::hlsl::naga_check::naga_check(&gl.glsl, crate::hlsl::emit::Stage::Pixel).is_err());
     }
 }

@@ -1,8 +1,8 @@
-//! A material's decoded textures and detail composition: what its shader
-//! describes. The passes a renderer compiles from it are the renderer's.
+//! A surface's bitmaps by slot, and how its detail map combines with its base
+//! map.
 
+use super::binding::SlotBitmap;
 use super::slots::{SLOT_COUNT, TextureSlot};
-use crate::bitmaps::bitmap_texels::TextureImage;
 
 /// How a material's detail map combines with its base map.
 ///
@@ -14,7 +14,7 @@ use crate::bitmaps::bitmap_texels::TextureImage;
 pub enum DetailFunction {
     #[default]
     LinearBiasedMultiply,
-    /// `base · detail · 2`; mid-grey leaves the base untouched.
+    /// `base · detail · 2`; mid-gray leaves the base untouched.
     BiasedMultiply,
     /// `base · detail`.
     Multiply,
@@ -23,7 +23,7 @@ pub enum DetailFunction {
 }
 
 /// What masks a material's detail map, as Halo CE's `detail mask` numbers it:
-/// 0 is none; then reflection, self-illumination, change-colour and the
+/// 0 is none; then reflection, self-illumination, change-color and the
 /// multipurpose alpha, each as inverse (odd) then direct (even). Each reads one
 /// multipurpose-map channel (`b`, `g`, `a`, `r`) after the optional Xbox
 /// channel reorder.
@@ -35,50 +35,33 @@ pub struct DetailComposition {
     pub xbox_channel_order: bool,
 }
 
-/// Every texture one material draws with, and what its resolve found to say
-/// about it.
-#[derive(Debug, Clone, Default)]
+/// Every bitmap one surface shows, and what there is to say about it.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MaterialTextures {
-    pub slots: [Option<TextureImage>; SLOT_COUNT],
+    pub slots: [Option<SlotBitmap>; SLOT_COUNT],
     pub detail: DetailComposition,
-    /// Why this material has no textures, when it has none. Kept so a panel
-    /// can say what went wrong instead of silently drawing it untextured.
+    /// Why there is nothing to show, when there is nothing. Kept so a panel can
+    /// say what went wrong instead of drawing it bare without a word.
     pub error: Option<String>,
-    /// Set when the render-method definition could not be read and the slots
-    /// came from the shader's own parameter block alone. Everything the shader
-    /// authors is still found; what is missed are values that would have come
-    /// from an option default — including the detail maps' tiling, which lives
-    /// there and defaults to 16.
-    pub used_shader_parameters_only: bool,
-    /// Why Game Shaders could not translate the game's own shader for this
-    /// material (a gen3 definition, or Halo CE's kit source): it draws its
-    /// slots instead, which with Game Shaders on is worth saying.
-    pub game_shaders_error: Option<String>,
     /// Reach's `only render for shields`: `render_model_postprocess` (the
     /// 360's) makes its parts a shield's, which no ordinary pass draws.
     pub shield_only: bool,
     /// Reach's `never render for shields`: an ordinary part the shield skips.
     pub never_shield: bool,
-    /// Why it draws bare unless its passes do.
-    pub bare_without_passes: Option<String>,
-    /// Why one of its game passes' layers was left out (Halo 2's, when a
-    /// pass's `.psh` is missing or does not translate): the material then
-    /// draws without that layer, which with Game Shaders on is worth saying.
-    pub passes_dropped: Option<String>,
 }
 
 impl MaterialTextures {
-    pub fn get(&self, slot: TextureSlot) -> Option<&TextureImage> {
+    pub fn get(&self, slot: TextureSlot) -> Option<&SlotBitmap> {
         self.slots[slot as usize].as_ref()
     }
 
-    /// Puts `image` in `slot`, or empties it.
-    pub fn set(&mut self, slot: TextureSlot, image: Option<TextureImage>) {
-        self.slots[slot as usize] = image;
+    /// Puts `map` in `slot`, or empties it.
+    pub fn set(&mut self, slot: TextureSlot, map: Option<SlotBitmap>) {
+        self.slots[slot as usize] = map;
     }
 
-    /// Gives an empty alpha-test slot the base map's image, for a material
-    /// that cuts out on its base map's alpha.
+    /// Gives an empty alpha-test slot the base map, for a surface that cuts out
+    /// on its base map's alpha.
     pub fn alpha_test_from_base(&mut self) {
         if self.get(TextureSlot::AlphaTest).is_none() {
             let base = self.get(TextureSlot::Base).cloned();
@@ -86,11 +69,8 @@ impl MaterialTextures {
         }
     }
 
-    /// A material that resolved to nothing, and why.
+    /// A surface that shows nothing, and why.
     pub fn failed(error: impl Into<String>) -> Self {
-        Self {
-            error: Some(error.into()),
-            ..Default::default()
-        }
+        Self { error: Some(error.into()), ..Default::default() }
     }
 }

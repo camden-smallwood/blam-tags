@@ -1,8 +1,8 @@
 //! `global_render_method`'s blend modes.
 
-use blam_tags::render_method::RenderMethodDefinition;
-use blam_tags::render_method::dialect::RenderMethodDialect;
-use blam_tags::render_method::AlphaBlendMode;
+use blam_tags::render_method::{AlphaBlendMode, Gen3Dialect, RenderMethodDefinition};
+
+use crate::render_methods::render_method_definitions::{RenderMethodCategory, RenderMethodOptions};
 
 /// The blend a render method definition's `blend_mode` choice bakes to.
 pub trait RenderMethodDefinitionBlend {
@@ -22,9 +22,9 @@ pub trait RenderMethodDefinitionBlend {
 
 impl RenderMethodDefinitionBlend for RenderMethodDefinition {
     fn blend_of(&self, options: &[usize], glass: bool) -> AlphaBlendMode {
-        let chosen = crate::render_methods::render_method_definitions::RenderMethodOptions::new(self, options);
-        let Some(name) = chosen.name(crate::render_methods::render_method_definitions::RenderMethodCategory::BlendMode) else {
-            return if glass && self.dialect == RenderMethodDialect::Reach {
+        let chosen = RenderMethodOptions::new(self, options);
+        let Some(name) = chosen.name(RenderMethodCategory::BlendMode) else {
+            return if glass && self.dialect == Gen3Dialect::Reach {
                 AlphaBlendMode::AlphaBlend
             } else {
                 AlphaBlendMode::Opaque
@@ -32,8 +32,10 @@ impl RenderMethodDefinitionBlend for RenderMethodDefinition {
         };
         let index = self.dialect.mode_index(name);
         match self.dialect {
-            RenderMethodDialect::Halo3 => AlphaBlendMode::HALO3_TABLE[index],
-            RenderMethodDialect::Reach => AlphaBlendMode::from_reach_index(index),
+            Gen3Dialect::Halo3 => AlphaBlendMode::HALO3_TABLE.get(index).copied().unwrap_or(AlphaBlendMode::Opaque),
+            Gen3Dialect::Reach => AlphaBlendMode::from_reach_index(index),
+            // Its materials name their mode in a field of their own.
+            Gen3Dialect::Halo4 => AlphaBlendMode::Opaque,
         }
     }
 }
@@ -58,7 +60,7 @@ mod definition_blend_tests {
         RenderMethodDefinition {
             name: "shader".to_owned(),
             path: "shaders\\shader".to_owned(),
-            dialect: RenderMethodDialect::Reach,
+            dialect: Gen3Dialect::Reach,
             source_file: "templated\\shader.fx".to_owned(),
             categories: vec![
                 category("albedo", &["default", "detail", "constant"]),
@@ -75,15 +77,15 @@ mod definition_blend_tests {
         assert_eq!(reach.blend(&[0, 1]), AlphaBlendMode::Opaque, "Reach minds case");
         assert_eq!(reach.blend(&[0, 3]), AlphaBlendMode::AlphaBlend);
         // Halo 3's `blend_mode_from_string` is a `strncmp` loop: it minds
-        // case too (E08a-14).
-        reach.dialect = RenderMethodDialect::Halo3;
+        // case too.
+        reach.dialect = Gen3Dialect::Halo3;
         assert_eq!(reach.blend(&[0, 1]), AlphaBlendMode::Opaque, "Halo 3 minds case too");
 
         let mut glass = definition();
         glass.categories.truncate(1);
         assert_eq!(glass.blend_of(&[0], true), AlphaBlendMode::AlphaBlend);
         assert_eq!(glass.blend_of(&[0], false), AlphaBlendMode::Opaque);
-        glass.dialect = RenderMethodDialect::Halo3;
+        glass.dialect = Gen3Dialect::Halo3;
         assert_eq!(glass.blend_of(&[0], true), AlphaBlendMode::Opaque);
     }
 }

@@ -1,18 +1,12 @@
-//! Pure tests of Halo 2's pass descriptions: the parameter lookup, the
-//! blends, the frame textures a pass may need, the externs' defaults and the
-//! pass options by name.
+//! Pure tests of Halo 2's shader forms: the parameter lookup, which
+//! animations a template takes, the blends, the faces, the frame textures a
+//! pass may need and the pass options by name.
 
 use super::passes::*;
-use super::{ChannelMask, ComponentMask, Dx9ParameterValue, Dx9Pass, Dx9PassTexture, ParameterKind, RegisterBank};
+use super::{ChannelMask, ComponentMask, Dx9ParameterValue, Dx9Pass, Dx9PassTexture, H2TemplateParameter, ParameterKind, RegisterBank};
 use crate::render::render_blend_dx9::Dx9BlendFactor;
 use crate::render::render_layers_dx9::Dx9Layer;
-use crate::render_methods::render_state_dx9::Dx9Depth;
-
-#[test]
-fn object_env_brightness_is_the_luminance_of_the_lighting() {
-    let [brightness, ..] = extern_value("LIGHTMAP object env brightness", 1.0);
-    assert!((brightness - 0.554).abs() < 0.001, "{brightness}");
-}
+use crate::render_methods::render_state_dx9::Dx9Cull;
 
 fn level(entries: &[(&str, &str, &str, f32)]) -> Parameters {
     entries
@@ -41,29 +35,70 @@ fn the_shader_wins_then_the_template_then_the_pass() {
         ("b", "value", "", 3.0),
         ("c", "value", "", 3.0),
     ]);
-    let levels = [&shader, &template, &pass];
     for (name, expected) in [("a", 1.0), ("b", 2.0), ("c", 3.0)] {
         assert_eq!(
-            resolve_parameter(levels, name, Some(ParameterKind::Value)),
+            resolve_parameter(&shader, &template, &pass, name, Some(ParameterKind::Value)),
             Dx9ParameterValue::Value(expected)
         );
     }
     assert_eq!(
-        resolve_parameter(levels, "d", Some(ParameterKind::Value)),
+        resolve_parameter(&shader, &template, &pass, "d", Some(ParameterKind::Value)),
         Dx9ParameterValue::Missing
     );
 }
 
+/// 0x83CF80: a shader that has the map and leaves it empty draws the default
+/// picture; only a template's empty default is left to the pass. A level of
+/// another kind does not answer.
 #[test]
-fn a_bitmap_with_no_tag_falls_through_and_kinds_do_not_cross() {
-    let shader = level(&[("map", "bitmap", "", 0.0)]);
-    let template = level(&[("map", "value", "", 5.0)]);
-    let pass = level(&[("map", "bitmap", "default", 0.0)]);
-    let levels = [&shader, &template, &pass];
-    assert_eq!(
-        resolve_parameter(levels, "map", Some(ParameterKind::Bitmap)),
-        Dx9ParameterValue::Bitmap("default".to_owned())
-    );
+fn an_empty_map_is_the_shaders_word_and_kinds_do_not_cross() {
+    let none = Parameters::new();
+    let empty = level(&[("map", "bitmap", "", 0.0)]);
+    let named = level(&[("map", "bitmap", "default", 0.0)]);
+    let other = level(&[("map", "value", "", 5.0)]);
+    let resolve = |shader: &Parameters, template: &Parameters| resolve_parameter(shader, template, &named, "map", Some(ParameterKind::Bitmap));
+    assert_eq!(resolve(&empty, &named), Dx9ParameterValue::Missing);
+    let from_pass = Dx9ParameterValue::Bitmap("default".to_owned());
+    assert_eq!(resolve(&none, &empty), from_pass);
+    assert_eq!(resolve(&other, &other), from_pass);
+}
+
+/// The two functions a property must pass: 0x831990 for `animated`, the kind
+/// and the depth of the map, 0x837BF0 for a bitmap's own flags.
+#[test]
+fn a_template_parameter_takes_the_animations_it_is_flagged_for() {
+    let parameter = |kind, flags, bitmap_type: &str, animation_flags| H2TemplateParameter {
+        name: "parameter".into(),
+        explanation: "".into(),
+        kind: Some(kind),
+        flags,
+        default_bitmap: None,
+        default_value: 0.0,
+        default_color: [0.0; 3],
+        bitmap_type: bitmap_type.into(),
+        animation_flags,
+        bitmap_scale: 0.0,
+    };
+    const ANIMATED: u16 = 1;
+    let value = parameter(ParameterKind::Value, ANIMATED, "2D", 0);
+    assert!(value.takes_animation("value") && !value.takes_animation("color"));
+    let color = parameter(ParameterKind::Color, ANIMATED, "2D", 0);
+    assert!(color.takes_animation("color") && !color.takes_animation("value"));
+    // Warlock's base lights: a color on a parameter nobody flagged.
+    assert!(!parameter(ParameterKind::Color, 0, "2D", 0).takes_animation("color"));
+
+    const ALL: u16 = 0b1_1111;
+    let flat = parameter(ParameterKind::Bitmap, ANIMATED, "2D", ALL);
+    let volume = parameter(ParameterKind::Bitmap, ANIMATED, "3D", ALL);
+    for property in ["bitmap scale uniform", "bitmap scale x", "bitmap translation y", "bitmap rotation angle", "bitmap index"] {
+        assert!(flat.takes_animation(property) && volume.takes_animation(property), "{property}");
+        assert!(!parameter(ParameterKind::Bitmap, 0, "2D", ALL).takes_animation(property), "{property}");
+        assert!(!parameter(ParameterKind::Bitmap, ANIMATED, "2D", 0).takes_animation(property), "{property}");
+    }
+    for property in ["bitmap scale z", "bitmap translation z"] {
+        assert!(!flat.takes_animation(property) && volume.takes_animation(property), "{property}");
+    }
+    assert!(!volume.takes_animation("bitmap rotation axis x") && !volume.takes_animation("value"));
 }
 
 #[test]
@@ -94,6 +129,7 @@ fn frame_textures_other_than_normalization_are_refused() {
             mode: String::new(),
             value: Dx9ParameterValue::Extern(name.to_owned()),
             address: None,
+            anisotropy: 1,
         }],
         ..Default::default()
     };
@@ -125,7 +161,9 @@ fn frame_textures_other_than_normalization_are_refused() {
 }
 
 #[test]
-fn the_lights_choose_between_the_game_s_two_lightmap_paths() {
+fn the_lightmap_layers_are_the_lightmap_passs_implementations() {
+    assert_eq!(Dx9Layer::LightmapPerPixel.implementation(), 0);
+    assert_eq!(Dx9Layer::LightmapPerVertex.implementation(), 1);
     assert_eq!(Dx9Layer::Lightmap.implementation(), 3);
     assert_eq!(Dx9Layer::ObjectLightmap.implementation(), 2);
     assert_eq!(
@@ -138,22 +176,7 @@ fn the_lights_choose_between_the_game_s_two_lightmap_paths() {
 fn the_source_file_follows_the_pass_path() {
     let pass = Dx9Pass {
         path: "shaders\\shader_passes\\transparent\\lit".to_owned(),
-        implementation: 0,
-        vertex_shader: String::new(),
-        blend: None,
-        depth: Dx9Depth {
-            compare: None,
-            write: false,
-        },
-        depth_bias: Default::default(),
-        cull: Default::default(),
-        channels: ChannelMask::All,
-        custom_channels: None,
-        alpha_test: None,
-        textures: Vec::new(),
-        parameters: Vec::new(),
-        vertex_constants: Vec::new(),
-        animations: Default::default(),
+        ..Dx9Pass::default()
     };
     assert_eq!(
         pass.pixel_shader_file(),
@@ -161,7 +184,17 @@ fn the_source_file_follows_the_pass_path() {
     );
 }
 
-/// WP15-07: a pass's option names are decoded once, by name: every
+/// `none` draws both sides and `CCW` the side `CW` culls; an empty block is
+/// the compiler's `CW`.
+#[test]
+fn the_cull_state_picks_the_faces() {
+    assert_eq!(cull_from_mode(Some("none")), Dx9Cull::None);
+    assert_eq!(cull_from_mode(Some("CCW")), Dx9Cull::Front);
+    assert_eq!(cull_from_mode(Some("CW")), Dx9Cull::Frame);
+    assert_eq!(cull_from_mode(None), Dx9Cull::Frame);
+}
+
+/// A pass's option names are decoded once, by name: every
 /// `component mask` option lands on the mask its tiling and registers read,
 /// and the banks, channels and parameter types likewise.
 #[test]

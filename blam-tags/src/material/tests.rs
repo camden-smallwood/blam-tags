@@ -465,26 +465,48 @@ fn ramp(min: f32, max: f32) -> TagFunction {
     blob.into()
 }
 
+/// The names the tests' functions read; a draw tells them apart by place.
+const NAMES: [&str; 4] = ["a", "b", "cortana_lgt_key_forward", "scenario_interpolator3"];
+
+fn key(name: &str) -> usize {
+    NAMES.iter().position(|known| *known == name).unwrap_or_else(|| panic!("{name} is not in NAMES"))
+}
+
 struct Object {
     values: Vec<(&'static str, f32)>,
-    time: f32,
+    /// Without an object behind the draw a name has no value.
+    placed: bool,
+    interpolator: f32,
+    index: u32,
+    time: f64,
+}
+
+impl Object {
+    fn at(time: f64, values: Vec<(&'static str, f32)>) -> Self {
+        Self { values, placed: true, interpolator: 0.0, index: 0, time }
+    }
 }
 
 impl FunctionContext for Object {
-    fn object_function(&self, name: &str) -> f32 {
-        self.values.iter().find(|(known, _)| *known == name).map_or(0.0, |(_, value)| *value)
+    type Name = usize;
+
+    fn object_function(&self, name: usize) -> Option<f32> {
+        self.placed.then(|| self.values.iter().find(|(known, _)| *known == NAMES[name]).map_or(0.0, |(_, value)| *value))
     }
-    fn time(&self) -> f32 {
+    fn interpolator(&self, _: usize) -> f32 {
+        self.interpolator
+    }
+    fn time(&self) -> f64 {
         self.time
     }
     fn object_index(&self) -> u32 {
-        0
+        self.index
     }
 }
 
 fn run(function: &MaterialFunctionParameter, object: &Object) -> [f32; 4] {
     let mut lanes = [9.0; 4];
-    evaluate_function_output(function, object, &mut lanes);
+    evaluate_function_output(function, &FunctionInputs::of(function, key), object, |lane, value| lanes[lane] = value);
     lanes
 }
 
@@ -495,11 +517,57 @@ fn a_function_reads_its_objects_value_or_else_the_clock() {
     let mut named = function(MaterialFunctionType::Value, ramp(-100.0, 100.0));
     named.input_name = "cortana_lgt_key_forward".to_owned();
     named.time_period = 1.0;
-    let object = Object { values: vec![("cortana_lgt_key_forward", 0.25)], time: 7.0 };
+    let object = Object::at(7.0, vec![("cortana_lgt_key_forward", 0.25)]);
     assert_eq!(run(&named, &object)[0], -50.0);
     let mut clocked = function(MaterialFunctionType::Value, ramp(0.0, 1.0));
     clocked.time_period = 2.0;
-    assert_eq!(run(&clocked, &Object { values: Vec::new(), time: 3.0 })[0], 0.5, "3 s over 2 s wraps to 0.5");
+    assert_eq!(run(&clocked, &Object::at(3.0, Vec::new()))[0], 0.5, "3 s over 2 s wraps to 0.5");
+}
+
+/// H4-A13 (Halo 4 Sapien 0x140C26550): with no object behind the draw a
+/// function that names one of its functions runs on the clock. The control:
+/// the same function on an object that lacks the name stands still at 0.
+#[test]
+fn a_function_with_no_object_behind_it_runs_on_the_clock() {
+    let mut named = function(MaterialFunctionType::Value, ramp(0.0, 1.0));
+    named.input_name = "a".to_owned();
+    named.time_period = 2.0;
+    let level = |time: f64| Object { placed: false, ..Object::at(time, Vec::new()) };
+    assert_eq!(run(&named, &level(1.0))[0], 0.5);
+    assert_eq!(run(&named, &level(3.5))[0], 0.75);
+    assert_eq!(run(&named, &Object::at(1.0, Vec::new()))[0], 0.0);
+    let inputs = FunctionInputs::of(&named, key);
+    assert!(inputs.moves(&named, false) && !inputs.moves(&named, true));
+}
+
+/// H4-A14 (0x1406EAB60): a scenario interpolator answers with an object and
+/// without one, and holds still.
+#[test]
+fn a_scenario_interpolator_answers_with_and_without_an_object() {
+    let mut named = function(MaterialFunctionType::Value, ramp(0.0, 1.0));
+    named.input_name = "scenario_interpolator3".to_owned();
+    named.time_period = 1.0;
+    let inputs = FunctionInputs::of(&named, key);
+    assert_eq!(inputs.input, FunctionInput::Interpolator(3));
+    for placed in [false, true] {
+        let object = Object { placed, interpolator: 0.75, ..Object::at(4.25, Vec::new()) };
+        assert_eq!(run(&named, &object)[0], 0.75);
+        assert!(!inputs.moves(&named, placed));
+    }
+}
+
+/// `unique_id` on a curve that is not periodic is the object's number, spread
+/// by 1.37317 and wrapped, whatever the time.
+#[test]
+fn unique_id_holds_still_off_a_periodic_curve() {
+    let mut spread = function(MaterialFunctionType::Value, ramp(0.0, 1.0));
+    spread.input_name = "unique_id".to_owned();
+    spread.time_period = 1.0;
+    let object = |time: f64| Object { index: 0x1001, ..Object::at(time, Vec::new()) };
+    assert!((run(&spread, &object(0.0))[0] - 0.37317).abs() < 1e-5, "the low 12 bits: 1");
+    assert_eq!(run(&spread, &object(0.0)), run(&spread, &object(7.3)));
+    let inputs = FunctionInputs::of(&spread, key);
+    assert!(!inputs.moves(&spread, true) && inputs.follows_object());
 }
 
 /// `EvaluateFunction`: a modifier with an input scales or offsets what the
@@ -511,7 +579,7 @@ fn an_output_modifier_scales_or_offsets_the_mapped_value() {
     scaled.output_modifier = MaterialOutputModifier::Multiply;
     scaled.output_modifier_input = "b".to_owned();
     scaled.time_period = 1.0;
-    let object = Object { values: vec![("a", 0.5), ("b", 0.5)], time: 0.0 };
+    let object = Object::at(0.0, vec![("a", 0.5), ("b", 0.5)]);
     assert_eq!(run(&scaled, &object)[0], 2.5);
     scaled.output_modifier = MaterialOutputModifier::Add;
     assert_eq!(run(&scaled, &object)[0], 5.5);
@@ -521,7 +589,7 @@ fn an_output_modifier_scales_or_offsets_the_mapped_value() {
 /// register's lane, and a colour degammas into three.
 #[test]
 fn each_kind_writes_its_own_lanes() {
-    let object = Object { values: vec![("a", 0.5)], time: 0.0 };
+    let object = Object::at(0.0, vec![("a", 0.5)]);
     let at = |kind| {
         let mut function = function(kind, ramp(0.0, 1.0));
         function.input_name = "a".to_owned();
@@ -537,26 +605,6 @@ fn each_kind_writes_its_own_lanes() {
     assert_eq!(at(MaterialFunctionType::Color), [gray, gray, gray, 9.0], "a scalar graph is gray");
 }
 
-/// `MaterialSubmitUpdateConstants`: a function lands at its register's lane
-/// within the range it was handed, and only for the phases asked for.
-#[test]
-fn constants_update_in_range_and_phase() {
-    let shader = shader(vec![real("a", 161, 2, 1, [0.0; 4]), real("b", 240, 0, 1, [0.0; 4])]);
-    let dynamic = |name: &str| {
-        let mut function = function(MaterialFunctionType::Value, ramp(0.0, 4.0));
-        function.input_name = "a".to_owned();
-        MaterialParameter { functions: vec![function], ..parameter(name, MaterialParameterType::Real) }
-    };
-    let mut baked = bake(&material(vec![dynamic("a"), dynamic("b")]), &shader, &any_bitmap);
-    let object = Object { values: vec![("a", 0.5)], time: 0.0 };
-    let mut pixel = [[0.0; 4]; 24];
-    assert_eq!(update_constants(&baked, 0, PIXEL_REGISTERS, &mut pixel, &object), 1, "the vertex one is not in range");
-    assert_eq!(pixel[1], [0.0, 0.0, 2.0, 0.0]);
-    baked.functions[0].phase_mask = 1;
-    assert_eq!(update_constants(&baked, 4, PIXEL_REGISTERS, &mut pixel, &object), 0, "albedo-only, drawn single pass");
-    assert_eq!(update_constants(&baked, 1, PIXEL_REGISTERS, &mut pixel, &object), 1);
-}
-
 /// `MaterialSubmitGetBitmapIndex`: the mapped value wraps by the image count;
 /// one image, or another kind, picks the first.
 #[test]
@@ -564,13 +612,13 @@ fn a_frame_index_function_picks_an_image_by_its_value() {
     let mut frames = function(MaterialFunctionType::FrameIndex, ramp(0.0, 10.0));
     frames.input_name = "a".to_owned();
     frames.time_period = 1.0;
-    let at = |value: f32, count: usize| bitmap_index(&frames, &Object { values: vec![("a", value)], time: 0.0 }, count);
+    let at = |value: f32, count: usize| bitmap_index(&frames, &FunctionInputs::of(&frames, key), &Object::at(0.0, vec![("a", value)]), count);
     assert_eq!(at(0.25, 4), 2, "2.5 of 4 images");
     assert_eq!(at(0.65, 4), 2, "6.5 wraps to 2.5");
     assert_eq!(at(0.65, 1), 0, "one image");
     let mut value = frames.clone();
     value.kind = MaterialFunctionType::Value;
-    assert_eq!(bitmap_index(&value, &Object { values: vec![("a", 0.5)], time: 0.0 }, 4), 0);
+    assert_eq!(bitmap_index(&value, &FunctionInputs::of(&value, key), &Object::at(0.0, vec![("a", 0.5)]), 4), 0);
 }
 
 #[test]
@@ -582,29 +630,24 @@ fn a_real_whose_register_offset_is_past_the_lanes_writes_nothing_rather_than_pan
     assert_eq!(baked.real_vectors[1], [0.0, 0.0, 0.0, 0.25]);
 }
 
-/// A bitmap's frame-index function picks the image; in the texture-transform
-/// pass it must leave the sampler's scale alone while a scroll beside it runs.
+/// A bitmap's frame-index function picks the image and leaves the sampler's
+/// scale alone; a scroll beside it writes its lane. An entry point runs the
+/// functions of its own phases, 0 runs all.
 #[test]
-fn a_flipbook_frame_index_does_not_overwrite_its_samplers_scale() {
-    let mut baked = bake(&material(Vec::new()), &shader(Vec::new()), &any_bitmap);
-    let queued = |kind: MaterialFunctionType| {
-        let mut curve = function(kind, ramp(0.0, 10.0));
-        curve.input_name = "a".to_owned();
-        BakedFunction {
-            parameter: "color_map".to_owned(),
-            parameter_kind: MaterialParameterType::Bitmap,
-            function: curve,
-            phase_mask: 0,
-            register_index: 0,
-            register_offset: 0,
-            vertex: false,
-        }
+fn a_flipbook_owns_no_constant_and_phases_choose_the_functions() {
+    let queued = |kind: MaterialFunctionType, parameter_kind: MaterialParameterType| BakedFunction {
+        parameter: "color_map".to_owned(),
+        parameter_kind,
+        function: function(kind, ramp(0.0, 10.0)),
+        phase_mask: 1,
+        register_index: 0,
+        register_offset: 0,
+        vertex: false,
     };
-    baked.functions = vec![queued(MaterialFunctionType::FrameIndex), queued(MaterialFunctionType::OffsetU)];
-    let object = Object { values: vec![("a", 0.5)], time: 0.0 };
-    let mut transforms = [[1.0, 1.0, 0.0, 0.0]; 12];
-    assert_eq!(update_constants(&baked, 0, TEXTURE_TRANSFORM_REGISTERS, &mut transforms, &object), 1);
-    assert_eq!(transforms[0], [1.0, 1.0, 5.0, 0.0], "the scale stays; only the scroll lands");
+    assert!(!queued(MaterialFunctionType::FrameIndex, MaterialParameterType::Bitmap).writes_constant());
+    let scroll = queued(MaterialFunctionType::OffsetU, MaterialParameterType::Bitmap);
+    assert!(scroll.writes_constant());
+    assert!(scroll.runs_in(0) && scroll.runs_in(1) && !scroll.runs_in(4), "albedo only, not in a single pass");
 }
 
 /// The output modifier and register set resolve by the definitions' option

@@ -7,55 +7,137 @@
 //! its input lambda 0x83B06B48. MCC `halo4_tag_test`: 0x1408CAE80 and
 //! 0x1408C9E60, which agree.
 
-use super::{BakedMaterial, MaterialFunctionParameter, MaterialFunctionType, MaterialOutputModifier, MaterialParameterType};
+use super::{MaterialFunctionParameter, MaterialFunctionType, MaterialOutputModifier};
 use crate::math::color_math::color_degamma;
 use crate::tag_function::FunctionType;
 
-/// What a material's functions read: the drawn object's function values by
-/// name, the game's clock, and the object.
+/// What a material's functions read at one draw: the drawn object's function
+/// values, the scenario's interpolators, the clock, and the object's number.
 pub trait FunctionContext {
-    /// `object_get_function_value` for the drawn object.
-    fn object_function(&self, name: &str) -> f32;
-    /// `game_time_get_safe_in_seconds`.
-    fn time(&self) -> f32;
-    /// The low 12 bits of the object's handle, which `unique_id` spreads
-    /// objects apart by.
+    /// How the caller tells function names apart, so that a draw compares no
+    /// text ([`FunctionInputs::of`]).
+    type Name: Copy;
+    /// `object_get_function_value` for the drawn object. `None` when no object
+    /// stands behind the draw (a cluster, an instance, water): the input then
+    /// runs on the clock, whatever it names (Halo 4 Sapien `0x140C26550`, its
+    /// first test; H2A `0x140C251A0`).
+    fn object_function(&self, name: Self::Name) -> Option<f32>;
+    /// `scenario_interpolator1` to `scenario_interpolator32`, which come from
+    /// the scenario with an object and without one (`0x1406EAB60`).
+    fn interpolator(&self, name: Self::Name) -> f32;
+    /// Seconds, as the game's materials count them.
+    fn time(&self) -> f64;
+    /// The number `unique_id` spreads draws apart by. Its low 12 bits count.
     fn object_index(&self) -> u32;
 }
 
 /// `unique_id`: each object's own value.
 const UNIQUE_ID: &str = "unique_id";
-/// How far apart `unique_id` sets neighbouring objects.
+/// How far apart `unique_id` sets neighboring objects.
 const UNIQUE_ID_STEP: f32 = 1.37317;
+const SCENARIO_INTERPOLATOR: &str = "scenario_interpolator";
 
-/// The register ranges `SetMaterial*Constants` hand to
-/// [`update_constants`] (MCC 0x1408CA980): the transforms by sampler, then
-/// the pixel and vertex constants by register.
+/// The register ranges `SetMaterial*Constants` update (MCC 0x1408CA980), as
+/// (first, count): the transforms by sampler, then the pixel and vertex
+/// constants by register.
 pub const TEXTURE_TRANSFORM_REGISTERS: (u8, u8) = (0, 12);
 pub const PIXEL_REGISTERS: (u8, u8) = (160, 24);
 pub const VERTEX_REGISTERS: (u8, u8) = (240, 8);
+
+/// What an input, range or modifier name of a function reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionInput<N> {
+    /// No name: the clock.
+    Clock,
+    /// `unique_id`: the clock, set apart by the object's number.
+    UniqueId,
+    /// One of the scenario's interpolators.
+    Interpolator(N),
+    /// A function of the drawn object.
+    Object(N),
+}
+
+impl<N> FunctionInput<N> {
+    fn of(name: &str, key: &impl Fn(&str) -> N) -> Self {
+        let numbered = |number: &str| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+        match name {
+            "" => Self::Clock,
+            UNIQUE_ID => Self::UniqueId,
+            _ if name.strip_prefix(SCENARIO_INTERPOLATOR).is_some_and(numbered) => Self::Interpolator(key(name)),
+            _ => Self::Object(key(name)),
+        }
+    }
+}
+
+/// A function's names, sorted out once when its material is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FunctionInputs<N> {
+    pub input: FunctionInput<N>,
+    pub range: FunctionInput<N>,
+    /// `Output Modifier Input`; `None` without a name.
+    pub modifier: Option<FunctionInput<N>>,
+}
+
+impl<N: Copy> FunctionInputs<N> {
+    /// `function`'s names, each other than the clock's as `key` gives it.
+    pub fn of(function: &MaterialFunctionParameter, key: impl Fn(&str) -> N) -> Self {
+        let modifier = function.output_modifier_input.as_str();
+        Self {
+            input: FunctionInput::of(&function.input_name, &key),
+            range: FunctionInput::of(&function.range_name, &key),
+            modifier: (!modifier.is_empty()).then(|| FunctionInput::of(modifier, &key)),
+        }
+    }
+
+    /// Whether `function`'s output changes while time passes and the values
+    /// it reads by name stay as they are. `object`: an object stands behind
+    /// the draw; without one every name but an interpolator's is the clock.
+    pub fn moves(&self, function: &MaterialFunctionParameter, object: bool) -> bool {
+        let Some(curve) = function.function.as_ref() else { return false };
+        let clocked = |input: FunctionInput<N>| match input {
+            FunctionInput::Clock => true,
+            // Off a periodic curve it is the object's number, which stays.
+            FunctionInput::UniqueId => is_periodic(function),
+            FunctionInput::Object(_) => !object,
+            FunctionInput::Interpolator(_) => false,
+        };
+        let modified = function.output_modifier != MaterialOutputModifier::None && self.modifier.is_some_and(clocked);
+        modified || (!curve.is_constant() && (clocked(self.input) || (curve.is_ranged() && clocked(self.range))))
+    }
+
+    /// Whether two objects can see different values: something reads a
+    /// function by name or the object's number.
+    pub fn follows_object(&self) -> bool {
+        [Some(self.input), Some(self.range), self.modifier]
+            .into_iter()
+            .flatten()
+            .any(|input| matches!(input, FunctionInput::UniqueId | FunctionInput::Object(_)))
+    }
+}
 
 fn is_periodic(function: &MaterialFunctionParameter) -> bool {
     function.function.as_ref().is_some_and(|curve| curve.function_type() == FunctionType::Periodic)
 }
 
-/// The input lambda: what a function's input, range or modifier name reads.
-/// No name, `unique_id` and a scenario interpolator run on the clock, over
-/// the function's period, wrapped to 0..1 unless the curve is periodic; any
-/// other name is the object's value. The preview has no scenario, so no
-/// name is an interpolator's.
-fn input(function: &MaterialFunctionParameter, name: &str, context: &impl FunctionContext) -> f32 {
-    let unique = name == UNIQUE_ID;
-    if !name.is_empty() && !unique {
-        return context.object_function(name);
+/// The input lambda. The clock runs over the function's period, wrapped to
+/// 0..1 unless the curve is periodic. `unique_id` shifts it by the object's
+/// number for a periodic curve; any other curve reads that number itself.
+fn input<C: FunctionContext>(function: &MaterialFunctionParameter, input: FunctionInput<C::Name>, context: &C) -> f32 {
+    let spread = match input {
+        FunctionInput::Interpolator(name) => return context.interpolator(name),
+        FunctionInput::Object(name) => match context.object_function(name) {
+            Some(value) => return value,
+            None => None,
+        },
+        FunctionInput::Clock => None,
+        FunctionInput::UniqueId => Some((context.object_index() & 0xFFF) as f32 * UNIQUE_ID_STEP),
+    };
+    let period = f64::from(function.time_period);
+    match (spread, is_periodic(function)) {
+        (Some(spread), false) => spread % 1.0,
+        (None, false) => (context.time() / period % 1.0) as f32,
+        (spread, true) => ((context.time() + f64::from(spread.unwrap_or(0.0))) / period) as f32,
     }
-    let periodic = is_periodic(function);
-    let mut value = context.time() / function.time_period;
-    if unique {
-        let spread = (context.object_index() & 0xFFF) as f32 * UNIQUE_ID_STEP;
-        value = if periodic { value + spread / function.time_period } else { spread };
-    }
-    if periodic { value } else { value % 1.0 }
 }
 
 /// `EvaluateFunction`: the curve's normalized output, and the scale and
@@ -63,14 +145,18 @@ fn input(function: &MaterialFunctionParameter, name: &str, context: &impl Functi
 /// input name scales (multiply) or offsets (add) the output by that input; a
 /// ranged curve with none instead takes its range curve's value at the range
 /// input onto the input, and is then read at range 0.
-fn evaluate(function: &MaterialFunctionParameter, context: &impl FunctionContext) -> Option<(f32, f32, f32, f32)> {
+fn evaluate<C: FunctionContext>(
+    function: &MaterialFunctionParameter,
+    inputs: &FunctionInputs<C::Name>,
+    context: &C,
+) -> Option<(f32, f32, f32, f32)> {
     let curve = function.function.as_ref()?;
-    let mut value = input(function, &function.input_name, context);
-    let mut range = input(function, &function.range_name, context);
+    let mut value = input(function, inputs.input, context);
+    let mut range = input(function, inputs.range, context);
     let (mut scale, mut offset) = (1.0, 0.0);
     if function.output_modifier != MaterialOutputModifier::None {
-        let modifier = if !function.output_modifier_input.is_empty() {
-            Some((input(function, &function.output_modifier_input, context), false))
+        let modifier = if let Some(modifier) = inputs.modifier {
+            Some((input(function, modifier, context), false))
         } else if curve.is_ranged() {
             let onto_input = curve.evaluate_legacy(range, 1.0);
             range = 0.0;
@@ -108,18 +194,18 @@ pub(super) fn scalar_lanes(kind: MaterialFunctionType) -> &'static [usize] {
     }
 }
 
-/// `EvaluateFunctionOutput`: write the function into `lanes`, which start at
-/// its register's lane. A colour fills three lanes; a scalar goes by what it
-/// drives, and a kind with no lane of its own (value, alpha, frame index)
-/// writes the first.
-pub fn evaluate_function_output(function: &MaterialFunctionParameter, context: &impl FunctionContext, lanes: &mut [f32]) {
+/// `EvaluateFunctionOutput`: hands `write` each lane the function sets,
+/// counted from its register's, and the value. A color fills three lanes; a
+/// scalar goes by what it drives, and a kind with no lane of its own (value,
+/// alpha, frame index) writes the first.
+pub fn evaluate_function_output<C: FunctionContext>(
+    function: &MaterialFunctionParameter,
+    inputs: &FunctionInputs<C::Name>,
+    context: &C,
+    mut write: impl FnMut(usize, f32),
+) {
     let Some(curve) = function.function.as_ref() else { return };
-    let Some((value, range, scale, offset)) = evaluate(function, context) else { return };
-    let mut write = |lane: usize, value: f32| {
-        if let Some(slot) = lanes.get_mut(lane) {
-            *slot = value;
-        }
-    };
+    let Some((value, range, scale, offset)) = evaluate(function, inputs, context) else { return };
     if function.kind == MaterialFunctionType::Color {
         let color = curve.evaluate_color(value, range);
         for (lane, channel) in degamma_lanes(color).into_iter().enumerate() {
@@ -139,45 +225,17 @@ pub fn evaluate_function_output(function: &MaterialFunctionParameter, context: &
 /// before truncating, which changes nothing for a whole number). A bitmap of
 /// one image, or a function of another kind, picks the first. Negative when
 /// the value is.
-pub fn bitmap_index(function: &MaterialFunctionParameter, context: &impl FunctionContext, image_count: usize) -> i32 {
+pub fn bitmap_index<C: FunctionContext>(
+    function: &MaterialFunctionParameter,
+    inputs: &FunctionInputs<C::Name>,
+    context: &C,
+    image_count: usize,
+) -> i32 {
     if image_count <= 1 || function.kind != MaterialFunctionType::FrameIndex {
         return 0;
     }
     let Some(curve) = function.function.as_ref() else { return 0 };
-    let Some((value, range, scale, offset)) = evaluate(function, context) else { return 0 };
+    let Some((value, range, scale, offset)) = evaluate(function, inputs, context) else { return 0 };
     let mapped = curve.evaluate(value, range) * scale + offset;
     (mapped % image_count as f32).floor() as i32
-}
-
-/// `MaterialSubmitUpdateConstants`: every queued function whose register
-/// falls in `start..start + count` and whose phases meet `phase_mask` (0
-/// meets all) rewrites `constants`, which hold that range from `start`. The
-/// number run.
-pub fn update_constants(
-    baked: &BakedMaterial,
-    phase_mask: u8,
-    (start, count): (u8, u8),
-    constants: &mut [[f32; 4]],
-    context: &impl FunctionContext,
-) -> usize {
-    let mut run = 0;
-    for function in &baked.functions {
-        let Some(slot) = function.register_index.checked_sub(start).filter(|slot| *slot < count) else { continue };
-        if phase_mask != 0 && function.phase_mask & phase_mask == 0 {
-            continue;
-        }
-        // A bitmap's frame-index function picks which image is bound
-        // (`bitmap_index`); it owns no transform lane, so it must not land in
-        // the sampler's scale, the same as the bake leaves it out.
-        if function.parameter_kind == MaterialParameterType::Bitmap && function.function.kind == MaterialFunctionType::FrameIndex {
-            continue;
-        }
-        let lanes = constants.as_flattened_mut();
-        let from = usize::from(slot) * 4 + usize::from(function.register_offset);
-        if let Some(lanes) = lanes.get_mut(from..) {
-            evaluate_function_output(&function.function, context, lanes);
-        }
-        run += 1;
-    }
-    run
 }

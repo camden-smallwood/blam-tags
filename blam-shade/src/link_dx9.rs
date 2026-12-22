@@ -1,89 +1,63 @@
-//! Linking a dx9 pass's two GL stages into one wgpu pass, as text (Halo 2's
-//! object and level passes, H2-B): the vertex stage (the dx9 family's GL
-//! stage text, or one translated from a vertex shader tag's HLSL) and the
-//! pixel stage `translate_halo2` writes, rewritten for the binding
-//! convention ([`crate::interface`]) and given one uniform block. The
-//! renderer (blam-render `rasterizer_shader_definitions_halo2`) wraps the
-//! linked text as its stages.
+//! Linking a pass of Halo CE or Halo 2: a vertex stage
+//! ([`vertex_stages`](crate::translate::vertex_stages)) and a translated pixel
+//! stage become two GLSL 450 texts with one interface
+//! ([`crate::interface`]).
 //!
-//! What the rewrite does, and nothing more, so the GL preview stays the
-//! pixel oracle of the same text:
+//! Both come in as GLSL without `#version` and without places: `uniform vec4`
+//! for each register or bank of them, `in` and `out` by name. The linker gives
+//! them their places:
 //!
-//! - **Uniforms.** Every loose `uniform` of either stage becomes a member of
-//!   one std140 block (`hlsl_Params`, group 0 binding 0), declared alike in
-//!   both stages, with the executor's 96-byte header first
-//!   ([`HEADER_MEMBERS`]): view-projection, eye, params.
-//! - **Attributes and varyings.** The vertex stage's `a_*` inputs sit at the
-//!   fixed locations of their semantics (`core::hlsl::wgpu`), its `v_*`
-//!   outputs at the locations the pixel stage's inputs have
-//!   ([`H2_VARYINGS`], the same table `shader_translate::h2` uses). The GL
-//!   prelude's own outputs (`v_uv`, `v_normal`, ...), which no pass reads,
-//!   become private globals.
-//! - **Clip space.** `gl_Position = clip_position(...)` becomes
-//!   [`BABOON_CLIP`]: under the object view's `GlFixup` (header `params.x`)
-//!   the GL preview's own projection with the reversed-depth fix-up
-//!   `z = (w - z) / 2`; under the level view's `Direct` depth the header's
-//!   view-projection. Then the y turn every renderer stage makes (FrontFace
-//!   `Cw`); a pass's depth bias is its pipeline's. The turn keeps the
-//!   targets in GL's rows, so a varying computed from `gl_Position` (the
-//!   texaccum and frame-copy reads) must read GL's clip: every pass, the
-//!   object path's (`pass_stages`, SW-H2CE) and the level path's
-//!   (`level_pass_stages`, [`link`], F3-H2CE), turns after the GL `main`
-//!   ([`ClipTurn::AfterMain`]); read after the turn it would land on the
-//!   mirror row (`1 − v`). [`ClipTurn::InClip`] is kept for the tests'
-//!   control.
+//! - **Uniforms.** The `View` block is the header every stage of the preview
+//!   can read (`baboon_draw_*`). A register is in the `Material` block and in
+//!   the `Draw` block under one name, because which of them gives it depends
+//!   on the pass: one that only the shader and the clock set is written to
+//!   `Material`, one that changes with the draw to `Draw`. A component that is
+//!   not 0 in `Draw` counts, else `Material`'s does, so a value that can become
+//!   0 belongs into one of the two blocks alone. The rows only a draw knows
+//!   (its placement, nodes, light and fog) are in `Draw` alone. A stage
+//!   declares the blocks it reads, the vertex stage's members first: its text
+//!   does not depend on the pixel stage's registers.
+//! - **Inputs and outputs** have the fixed locations of their semantics. What
+//!   nobody reads is not declared: WebGPU has room for 16 of each.
+//! - **Clip space.** The vertex stage's `main` runs as it is, y up. The `main`
+//!   the linker adds turns y over after it, as every stage of the renderer
+//!   does. So a stage that reads the target at its own place computes it from
+//!   an unturned `gl_Position`, and finds the row it is about to write.
 //!
-//! - **PRT** (SW-H2b): the PRT stages' cluster and weights inputs are rows
-//!   of [`H2_ATTRIBUTES`] (`TEXCOORD1`, `TEXCOORD2`: the level's world
-//!   lightmap inputs' locations, which no object stage reads), fed by the
-//!   object mesh's PRT stream (`materials::h2_prt_stream`). The level path
-//!   (`level_pass_stages`) refuses them: the level vertex carries no PRT
-//!   stream.
-//! - **Self shadow** (SW-H2b, `dx9::shadow`): the caster's own clip write
-//!   (`gl_Position = u_shadow_matrix * …`, after the camera's) goes through
-//!   [`BABOON_SHADOW_CLIP`] (reversed depth, the y turn) into the shadow
-//!   map; the mask's read of the map is turned back into GL's depth
-//!   (`SHADOW_MASK_READ`), the map storing reversed depth.
-//! - **Gel mask** (`h2/shaders/gel_mask.frag`): its output `color` gets
-//!   location 0.
-//!
-//! Refused: a decorator's own vertex source and Halo CE's stages.
+//! The vertex text ends with that `main`; the stage's own is
+//! `baboon_stage_main`.
 
-
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::sync::Arc;
 
-use crate::hlsl::wgpu_layout::{Layout, attribute_location, uniform_block, varying_location};
-use crate::interface::{Attribute, ValueType, WgpuInterface};
-use crate::translate::wgpu_pixel_stage;
+use crate::engine_constants::{ConstantFamily, ConstantTable};
+use crate::hlsl::emit::LinkedPass;
+use crate::hlsl::wgpu_layout::{attribute_location, varying_location};
+use crate::interface::{Attribute, BlockLifetime, Interpolation, UNIFORM_GROUP, UniformBlock, UniformMember, ValueType, Varying, WgpuInterface};
+use crate::translate::Dx9Pixel;
 
+/// The bank of a kit's vertex stage, for
+/// [`write_register`](crate::uniform_writer::UniformWriter::write_register).
+/// The pixel stage's registers are the bank `c`.
+pub const VERTEX_BANK: &str = "vertex_c";
 
-/// Each `v_` varying's semantic: the vertex stage's `oD0`, `oD1`, `oT0`..`oT7`
-/// and fog, as `shader_translate::h2` names the pixel stage's inputs.
-pub const H2_VARYINGS: [(&str, &str); 11] = [
-    ("v_color0", "COLOR0"),
-    ("v_color1", "COLOR1"),
-    ("v_tc0", "TEXCOORD0"),
-    ("v_tc1", "TEXCOORD1"),
-    ("v_tc2", "TEXCOORD2"),
-    ("v_tc3", "TEXCOORD3"),
-    ("v_tc4", "TEXCOORD4"),
-    ("v_tc5", "TEXCOORD5"),
-    ("v_tc6", "TEXCOORD6"),
-    ("v_tc7", "TEXCOORD7"),
-    ("v_fog", "FOG0"),
-];
+/// How a vertex stage meets its pixel stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dx9LinkRules {
+    /// A kit's stage takes the view's matrix from its own registers `c0` to
+    /// `c3`, which the pass writes. Without this they are read from the View
+    /// row. Our own stages have no such registers.
+    pub kit_clip: bool,
+    /// The name of the vertex stage's registers, where they are not the pixel
+    /// stage's: Direct3D 9 counts each stage's from 0.
+    pub vertex_bank: Option<&'static str>,
+    /// Every vertex lands on the far plane, as a sky's does.
+    pub pin_far: bool,
+}
 
-/// The GL prelude's attributes (`renderer/shaders/model.vert`) by semantic:
-/// the preview's own vertex, which `blam_render::rasterizer::rasterizer_vertex_definitions::skinned_layout` lays out.
-/// The last three are the level's world lightmap stages' (LV-2,
-/// `h2::shader::level_resolve`): the lightmap UV, the incident radiosity and
-/// the bucket colour, which `structure::h2_level_layout` lays out.
-/// The last two are the PRT stages' cluster and weights (`dx9/stage/shaders/
-/// prt.glsl`, the GL preview's attributes 14 and 15, fed by `H2PrtStream`),
-/// at the level's lightmap UV and radiosity locations, which no object stage
-/// reads (SW-H2b; SW-H2 renamed them in `materials` instead).
-pub const H2_ATTRIBUTES: [(&str, &str); 12] = [
+/// Our vertex stages' inputs by semantic. A kit's are named by theirs. The
+/// lightmap's and the transfer's share places: no stage reads both.
+const ATTRIBUTES: [(&str, &str); 12] = [
     ("a_position", "POSITION0"),
     ("a_normal", "NORMAL0"),
     ("a_texcoord", "TEXCOORD0"),
@@ -98,553 +72,672 @@ pub const H2_ATTRIBUTES: [(&str, &str); 12] = [
     ("a_prt_weights", "TEXCOORD2"),
 ];
 
-/// The header the executor writes first in every block
-/// (blam-render `render::render`'s `HEADER_BYTES`, 96 bytes), as block
-/// members.
-pub const HEADER_MEMBERS: [(&str, ValueType); 3] =
-    [("baboon_draw_view_projection", ValueType::Mat4), ("baboon_draw_eye", ValueType::Vec4), ("baboon_draw_params", ValueType::Vec4)];
+/// What passes between the stages, by semantic: `oD0`, `oD1`, `oT0` to `oT7`
+/// and the fog.
+pub(crate) const VARYINGS: [(&str, &str); 11] = [
+    ("v_color0", "COLOR0"),
+    ("v_color1", "COLOR1"),
+    ("v_tc0", "TEXCOORD0"),
+    ("v_tc1", "TEXCOORD1"),
+    ("v_tc2", "TEXCOORD2"),
+    ("v_tc3", "TEXCOORD3"),
+    ("v_tc4", "TEXCOORD4"),
+    ("v_tc5", "TEXCOORD5"),
+    ("v_tc6", "TEXCOORD6"),
+    ("v_tc7", "TEXCOORD7"),
+    ("v_fog", "FOG0"),
+];
 
-/// The member that, above 0.5, puts the vertex on the far plane (reversed
-/// depth 0): what the `*_sky` vertex shaders do for a sky (LV-2). Objects
-/// leave it 0.
-pub const PIN_FAR_MEMBER: &str = "baboon_pin_far";
+/// Our stages' rows that the shader gives, and its animations.
+const SHADER_ROWS: [&str; 3] = ["u_texture_rows", "u_tint_facing", "u_tint_glancing"];
 
-/// The line that opens the linked block.
-pub const BLOCK_OPENING: &str = "layout(std140, set = 0, binding = 0) uniform hlsl_Params {";
+/// The registers of a stage, in either.
+const BANK: &str = "c";
 
-/// What replaces `clip_position` (see the module doc). Placed just before
-/// the vertex stage's `main`, after the prelude's `clip_position`.
-pub const BABOON_CLIP: &str = "\
-vec4 baboon_clip(vec3 p) {
-    vec4 clip;
-    if (baboon_draw_params.x > 0.5) {
-        clip = clip_position(p);
-        clip.z = (clip.w - clip.z) * 0.5;
-    } else {
-        clip = baboon_draw_view_projection * vec4(p, 1.0);
-    }
-    if (baboon_pin_far > 0.5) {
-        clip.z = 0.0;
-    }
-    clip.y = -clip.y;
-    return clip;
+/// A register the draw gives, or else the material.
+const REGISTER: &str = "\
+vec4 baboon_register(vec4 base, vec4 drawn) {
+    return mix(base, drawn, notEqual(drawn, vec4(0.0)));
 }
 ";
 
-/// What the self-shadow caster's clip write goes through (SW-H2b): the GL
-/// preview's orthographic light clip (`dx9::shadow::shadow_matrix`, `w` 1)
-/// with GL's window depth `(z + 1) / 2` stored reversed, `(w − z) / 2`, so
-/// the caster's `LessOrEqual` (reversed `GreaterEqual`) over a map cleared
-/// to 0 keeps the nearest, and the renderer's y turn, so the map's rows lie
-/// as GL's (row 0 at the light's bottom, read at `v` 0).
-pub const BABOON_SHADOW_CLIP: &str = "\
-vec4 baboon_shadow_clip(vec4 clip) {
-    clip.z = (clip.w - clip.z) * 0.5;
-    clip.y = -clip.y;
-    return clip;
+/// The rows of the view's matrix, as registers `c0` to `c3` hold them.
+const VIEW_ROW: &str = "\
+vec4 baboon_view_row(int at) {
+    mat4 view = transpose(baboon_draw_view_projection);
+    return at == 0 ? view[0] : at == 1 ? view[1] : at == 2 ? view[2] : view[3];
 }
 ";
 
-/// Where a linked stage turns its clip position's y over.
-///
-/// SW-H2CE: the renderer's targets keep OpenGL's rows (the y turn,
-/// `camera/projection.rs`, finding 7: row 0 is the picture's bottom, as
-/// `gl_FragCoord` and a texture's `v` 0 are in both pictures). A stage that
-/// reads `gl_Position` after writing it (the texaccum and frame-copy reads:
-/// `LightmapTarget`, `Prt`, `Hologram`, the `*Target` lights, `ActiveCamo`,
-/// `Water`) must read GL's clip to sample its own pixel: read after the
-/// turn, `(y + w) / 2w` is `1 − v`, the mirror of its row. The object path
-/// turns after the stage's `main` (as Halo CE's `OBJECT_MAIN` does), and so
-/// does the level path (F3-H2CE: its stages are the same GL text, a world
-/// lightmap pass's from its dynamic twin's stage, so `lightmap_env`'s
-/// `LightmapTarget` reads the level's texaccum from `gl_Position` too).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClipTurn {
-    /// `baboon_clip` / `baboon_shadow_clip` turn y themselves: a stage
-    /// reading `gl_Position` reads the mirror row (the tests' control: no
-    /// path builds it since F3-H2CE).
-    InClip,
-    /// The stage's `main` becomes `h2_stage_main`, and [`TURN_AFTER_MAIN`]
-    /// turns y once it returns.
-    AfterMain,
+/// A loose uniform: one row, or `rows` of them.
+struct Uniform<'a> {
+    name: &'a str,
+    rows: Option<u32>,
 }
 
-/// [`BABOON_CLIP`] without the y turn, for [`ClipTurn::AfterMain`].
-pub const BABOON_CLIP_HELD: &str = "\
-vec4 baboon_clip(vec3 p) {
-    vec4 clip;
-    if (baboon_draw_params.x > 0.5) {
-        clip = clip_position(p);
-        clip.z = (clip.w - clip.z) * 0.5;
-    } else {
-        clip = baboon_draw_view_projection * vec4(p, 1.0);
-    }
-    if (baboon_pin_far > 0.5) {
-        clip.z = 0.0;
-    }
-    return clip;
-}
-";
-
-/// [`BABOON_SHADOW_CLIP`] without the y turn, for [`ClipTurn::AfterMain`].
-pub const BABOON_SHADOW_CLIP_HELD: &str = "\
-vec4 baboon_shadow_clip(vec4 clip) {
-    clip.z = (clip.w - clip.z) * 0.5;
-    return clip;
-}
-";
-
-/// The `main` a [`ClipTurn::AfterMain`] stage ends with: the GL stage's
-/// own, then the renderer's y turn.
-pub const TURN_AFTER_MAIN: &str = "void main() {
-    h2_stage_main();
-    gl_Position.y = -gl_Position.y;
-}
-";
-
-/// A pass's two stages as linked text, and the one interface they share.
-#[derive(Debug, Clone)]
-pub struct LinkedStages {
-    /// The vertex stage's GLSL.
-    pub vertex: String,
-    /// The pixel stage's GLSL.
-    pub fragment: String,
-    pub interface: Arc<WgpuInterface>,
+/// An input or output of a stage.
+struct Port<'a> {
+    name: &'a str,
+    ty: ValueType,
+    /// The type as the text spells it.
+    glsl: &'a str,
+    semantic: &'a str,
 }
 
-/// A GL vertex stage, its uniforms taken out.
-#[derive(Debug, Default)]
-struct VertexParts {
-    /// The text after the `#version` line, rewritten (no block yet).
+/// A stage's text taken apart: what it declares, and the rest.
+struct Parts<'a> {
+    uniforms: Vec<Uniform<'a>>,
+    inputs: Vec<Port<'a>>,
+    outputs: Vec<Port<'a>>,
     body: String,
-    members: Vec<(String, Layout)>,
-    attributes: Vec<Attribute>,
 }
 
-fn value_type(ty: &str) -> Option<ValueType> {
-    Some(match ty {
-        "float" => ValueType::Float,
-        "vec2" => ValueType::Vec2,
-        "vec3" => ValueType::Vec3,
-        "vec4" => ValueType::Vec4,
-        "mat4" => ValueType::Mat4,
-        _ => return None,
-    })
-}
-
-fn glsl_type(ty: ValueType) -> Result<&'static str, String> {
-    Ok(match ty {
-        ValueType::Float => "float",
-        ValueType::Vec2 => "vec2",
-        ValueType::Vec3 => "vec3",
-        ValueType::Vec4 => "vec4",
-        ValueType::Mat4 => "mat4",
-        other => return Err(format!("a block member of {other:?}")),
-    })
-}
-
-/// `uniform <ty> <name>;` or `uniform <ty> <name>[N];` as a member.
-fn uniform_member(rest: &str) -> Result<(String, Layout), String> {
-    let (ty, name) = rest.trim_end_matches(';').trim().split_once(' ').ok_or_else(|| format!("unreadable uniform: {rest}"))?;
-    let value = value_type(ty).ok_or_else(|| format!("a uniform of {ty}: {rest}"))?;
-    match name.split_once('[') {
-        Some((name, count)) => {
-            let count: u32 = count.trim_end_matches(']').parse().map_err(|_| format!("unreadable uniform array: {rest}"))?;
-            if value != ValueType::Vec4 {
-                return Err(format!("a uniform array of {ty}: {rest}"));
-            }
-            Ok((name.to_owned(), Layout::Array(Box::new(Layout::Value(value)), count)))
-        }
-        None => Ok((name.trim().to_owned(), Layout::Value(value))),
-    }
-}
-
-/// The GL vertex text's parts (see the module doc).
-fn vertex_parts(gl: &str, turn: ClipTurn) -> Result<VertexParts, String> {
-    let mut parts = VertexParts::default();
-    let mut lines = gl.lines();
-    lines.next().filter(|line| line.starts_with("#version")).ok_or("the vertex stage has no #version line")?;
-    let (mut clips, mut mains) = (0, 0);
-    for line in lines {
-        let code = line.trim();
-        if let Some(rest) = code.strip_prefix("uniform ") {
-            parts.members.push(uniform_member(rest)?);
-            continue;
-        }
-        if let Some(rest) = code.strip_prefix("in ") {
-            let (ty, name) = rest.trim_end_matches(';').split_once(' ').ok_or_else(|| format!("unreadable input: {line}"))?;
-            let semantic = H2_ATTRIBUTES
-                .iter()
-                .find(|(known, _)| *known == name)
-                .map(|(_, semantic)| *semantic)
-                .ok_or_else(|| format!("no vertex stream feeds {name}"))?;
-            let location = attribute_location(semantic).ok_or_else(|| format!("no location for {semantic}"))?;
-            let value = value_type(ty).filter(|value| *value != ValueType::Mat4).ok_or_else(|| format!("an input of {ty}"))?;
-            let _ = writeln!(parts.body, "layout(location = {location}) {code}");
-            parts.attributes.push(Attribute { semantic: semantic.to_owned(), location, ty: value });
-            continue;
-        }
-        if let Some(rest) = code.strip_prefix("out ") {
-            let (ty, name) = rest.trim_end_matches(';').split_once(' ').ok_or_else(|| format!("unreadable output: {line}"))?;
-            match H2_VARYINGS.iter().find(|(known, _)| *known == name) {
-                Some((_, semantic)) => {
-                    let location = varying_location(semantic).ok_or_else(|| format!("no location for {semantic}"))?;
-                    let _ = writeln!(parts.body, "layout(location = {location}) {code}");
-                }
-                // The prelude's own outputs: written by no stage's `main`.
-                None => {
-                    let _ = writeln!(parts.body, "{ty} {name};");
-                }
-            }
-            continue;
-        }
-        if code.starts_with("void main()") {
-            let held = turn == ClipTurn::AfterMain;
-            parts.body.push_str(if held { BABOON_CLIP_HELD } else { BABOON_CLIP });
-            if gl.contains("baboon_shadow_clip(") {
-                parts.body.push_str(if held { BABOON_SHADOW_CLIP_HELD } else { BABOON_SHADOW_CLIP });
-            }
-            mains += 1;
-            if held {
-                parts.body.push_str(&line.replacen("void main()", "void h2_stage_main()", 1));
-                parts.body.push('\n');
-                continue;
-            }
-        }
-        if line.contains("gl_Position = clip_position(") {
-            parts.body.push_str(&line.replace("gl_Position = clip_position(", "gl_Position = baboon_clip("));
-            parts.body.push('\n');
-            clips += 1;
-            continue;
-        }
-        parts.body.push_str(line);
-        parts.body.push('\n');
-    }
-    if mains != 1 {
-        return Err(format!("the vertex stage has {mains} mains"));
-    }
-    if clips != 1 {
-        return Err(format!("the vertex stage writes its clip position {clips} times through clip_position"));
-    }
-    if turn == ClipTurn::AfterMain {
-        parts.body.push_str(TURN_AFTER_MAIN);
-    }
-    Ok(parts)
-}
-
-/// The pixel stage's members, as its interface reports them.
-fn pixel_members(interface: &WgpuInterface) -> Vec<(String, Layout)> {
-    interface
-        .block
-        .iter()
-        .flat_map(|block| &block.members)
-        .map(|member| {
-            let layout = if member.count > 1 {
-                Layout::Array(Box::new(Layout::Value(member.ty)), member.count)
+impl<'a> Parts<'a> {
+    fn of(text: &'a str) -> Result<Self, String> {
+        let mut parts = Self { uniforms: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), body: String::with_capacity(text.len()) };
+        for line in text.lines() {
+            let declared = |keyword: &str| line.trim().strip_prefix(keyword)?.strip_suffix(';');
+            if let Some(uniform) = declared("uniform ") {
+                parts.uniforms.push(Uniform::of(uniform)?);
+            } else if let Some(input) = declared("in ") {
+                parts.inputs.push(Port::of(input)?);
+            } else if let Some(output) = declared("out ") {
+                parts.outputs.push(Port::of(output)?);
             } else {
-                Layout::Value(member.ty)
-            };
-            (member.name.clone(), layout)
-        })
-        .collect()
+                parts.body.push_str(line);
+                parts.body.push('\n');
+            }
+        }
+        Ok(parts)
+    }
+
+    fn reads(&self, name: &str) -> bool {
+        next_word(&self.body, name, 0).is_some()
+    }
+
+    /// Whether the text names a member of the View row.
+    fn reads_view(&self, view: &UniformBlock) -> bool {
+        view.members.iter().any(|member| self.reads(&member.name))
+    }
 }
 
-/// The block holding `members`, as both stages declare it.
-fn block_text(members: &[(String, Layout)]) -> Result<String, String> {
-    let mut text = format!("{BLOCK_OPENING}\n");
-    for (name, layout) in members {
-        match layout {
-            Layout::Value(ty) => {
-                let _ = writeln!(text, "    {} {name};", glsl_type(*ty)?);
+impl<'a> Uniform<'a> {
+    fn of(declared: &'a str) -> Result<Self, String> {
+        let unreadable = || format!("a uniform that is no row of four: {declared}");
+        let name = declared.strip_prefix("vec4 ").ok_or_else(unreadable)?.trim();
+        match name.split_once('[') {
+            Some((name, rows)) => {
+                let rows = rows.trim_end().trim_end_matches(']').trim().parse().map_err(|_| unreadable())?;
+                Ok(Self { name: name.trim_end(), rows: Some(rows) })
             }
-            Layout::Array(element, count) => match **element {
-                Layout::Value(ty) => {
-                    let _ = writeln!(text, "    {} {name}[{count}];", glsl_type(ty)?);
-                }
-                _ => return Err(format!("member {name}: an array of arrays")),
-            },
-            _ => return Err(format!("member {name}: not a value or an array of values")),
+            None => Ok(Self { name, rows: None }),
         }
+    }
+}
+
+impl<'a> Port<'a> {
+    fn of(declared: &'a str) -> Result<Self, String> {
+        let (glsl, name) = declared.trim().split_once(' ').ok_or_else(|| format!("an input or output without a name: {declared}"))?;
+        let ty = match glsl {
+            "float" => ValueType::Float,
+            "vec2" => ValueType::Vec2,
+            "vec3" => ValueType::Vec3,
+            "vec4" => ValueType::Vec4,
+            _ => return Err(format!("an input or output of {glsl}: {declared}")),
+        };
+        let name = name.trim();
+        let ours = ATTRIBUTES.iter().chain(&VARYINGS).find(|(known, _)| *known == name).map(|(_, semantic)| *semantic);
+        let semantic = ours
+            .or_else(|| name.strip_prefix("a_"))
+            .or_else(|| name.strip_prefix("v_"))
+            .ok_or_else(|| format!("{name} says nothing about its semantic"))?;
+        Ok(Self { name, ty, glsl, semantic })
+    }
+
+    fn attribute(&self) -> Result<Attribute, String> {
+        let location = attribute_location(self.semantic).ok_or_else(|| format!("no vertex has a {}", self.semantic))?;
+        Ok(Attribute { semantic: self.semantic.to_owned(), location, ty: self.ty })
+    }
+
+    fn varying(&self) -> Result<Varying, String> {
+        let location = varying_location(self.semantic).ok_or_else(|| format!("no place for a {} between the stages", self.semantic))?;
+        Ok(Varying { semantic: self.semantic.to_owned(), location, ty: self.ty, interpolation: Interpolation::Smooth })
+    }
+}
+
+/// A member of the pass's own blocks.
+struct Member {
+    /// As the interface has it.
+    name: String,
+    rows: Option<u32>,
+    /// In `Material` too: see the module's doc.
+    register: bool,
+}
+
+impl Member {
+    fn is_in(&self, lifetime: BlockLifetime) -> bool {
+        match lifetime {
+            BlockLifetime::Material => self.register,
+            BlockLifetime::Draw => true,
+            BlockLifetime::View | BlockLifetime::Object => false,
+        }
+    }
+
+    /// The blocks have no instance names, so what is in two of them needs two
+    /// names in the text.
+    fn glsl(&self, lifetime: BlockLifetime) -> String {
+        if lifetime == BlockLifetime::Material {
+            format!("material_{}", self.name)
+        } else if self.register {
+            format!("draw_{}", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+
+    /// The register, or row `at` of the bank, wherever it was given.
+    fn read(&self, at: Option<&str>) -> String {
+        let [material, draw] = [BlockLifetime::Material, BlockLifetime::Draw].map(|lifetime| self.glsl(lifetime));
+        match at {
+            Some(at) => format!("baboon_register({material}[{at}], {draw}[{at}])"),
+            None => format!("baboon_register({material}, {draw})"),
+        }
+    }
+
+    /// The function that reads a bank by a computed row.
+    fn row_reader(&self) -> String {
+        format!("baboon_row_{}", self.name)
+    }
+}
+
+/// The blocks a stage of these members declares.
+fn blocks_text(members: &[Member]) -> String {
+    let mut text = String::new();
+    for lifetime in [BlockLifetime::Material, BlockLifetime::Draw] {
+        let mut inside = members.iter().filter(|member| member.is_in(lifetime)).peekable();
+        if inside.peek().is_none() {
+            continue;
+        }
+        open_block(&mut text, lifetime);
+        for member in inside {
+            let name = member.glsl(lifetime);
+            let _ = match member.rows {
+                Some(rows) => writeln!(text, "    vec4 {name}[{rows}];"),
+                None => writeln!(text, "    vec4 {name};"),
+            };
+        }
+        text.push_str("};\n");
+    }
+    text
+}
+
+/// The View row as a block.
+fn view_text(view: &UniformBlock) -> Result<String, String> {
+    let mut text = String::new();
+    open_block(&mut text, BlockLifetime::View);
+    for member in &view.members {
+        let ty = match member.ty {
+            ValueType::Mat4 => "mat4",
+            ValueType::Vec4 => "vec4",
+            other => return Err(format!("{} of the View row is a {other:?}", member.name)),
+        };
+        let _ = writeln!(text, "    {ty} {};", member.name);
     }
     text.push_str("};\n");
     Ok(text)
 }
 
-/// `pixel` (the wgpu pixel stage) with its block replaced by `block`, or
-/// `block` put after its `#version` line where it has none.
-fn with_block(pixel: &str, block: &str) -> Result<String, String> {
-    match pixel.find(BLOCK_OPENING) {
-        Some(start) => {
-            let close = pixel[start..].find("};\n").ok_or("the pixel stage's block never closes")? + start + 3;
-            Ok(format!("{}{block}{}", &pixel[..start], &pixel[close..]))
-        }
-        None => {
-            let line = pixel.find('\n').ok_or("an empty pixel stage")? + 1;
-            Ok(format!("{}{block}{}", &pixel[..line], &pixel[line..]))
-        }
+fn open_block(text: &mut String, lifetime: BlockLifetime) {
+    let _ = writeln!(text, "layout(std140, set = {UNIFORM_GROUP}, binding = {}) uniform baboon_{lifetime:?} {{", lifetime.binding());
+}
+
+/// The block as the interface reports it. All members are rows of four, so
+/// they follow each other without gaps.
+fn block(members: &[Member], lifetime: BlockLifetime) -> Option<UniformBlock> {
+    let mut block = UniformBlock::default();
+    for member in members.iter().filter(|member| member.is_in(lifetime)) {
+        let count = member.rows.unwrap_or(1);
+        let stride = if member.rows.is_some() { 16 } else { 0 };
+        block.members.push(UniformMember { name: member.name.clone(), ty: ValueType::Vec4, offset: block.size, stride, count });
+        block.size += 16 * count;
     }
+    (!block.members.is_empty()).then_some(block)
 }
 
-/// Link a GL vertex stage and a GL pixel stage of `shader_translate::h2`'s
-/// shape into one wgpu pass (see the module doc), the y turned after its
-/// `main` ([`ClipTurn::AfterMain`], F3-H2CE: a level stage that reads
-/// `gl_Position`, `LightmapTarget`'s texaccum read, reads GL's row).
-pub fn link(gl_vertex: &str, gl_pixel: &str) -> Result<LinkedStages, String> {
-    link_parts(vertex_parts(gl_vertex, ClipTurn::AfterMain)?, gl_pixel)
-}
+/// A pass's two stages as one, by `rules`.
+pub fn link_dx9(vertex: &str, pixel: &Dx9Pixel, rules: &Dx9LinkRules) -> Result<LinkedPass, String> {
+    let vertex = Parts::of(vertex).map_err(|why| format!("the vertex stage: {why}"))?;
+    let pixel_parts = Parts::of(&pixel.text).map_err(|why| format!("the pixel stage: {why}"))?;
+    let view = ConstantTable::of(ConstantFamily::Dx9).block(BlockLifetime::View);
 
-/// A GL vertex stage turned as `turn` says linked with a GL pixel stage
-/// (what [`link`] does turned after its `main`).
-pub fn link_turned(gl_vertex: &str, turn: ClipTurn, gl_pixel: &str) -> Result<LinkedStages, String> {
-    link_parts(vertex_parts(gl_vertex, turn)?, gl_pixel)
-}
+    let mut members = Vec::new();
+    let vertex_body = vertex_reads(&vertex, rules, &mut members)?;
+    let kit_bank = vertex.uniforms.iter().any(|uniform| uniform.name == BANK);
+    let (vertex_text, attributes) = vertex_text(&vertex, &vertex_body, &pixel_parts, &view, &members, rules)?;
 
-/// The semantics the level vertex (`level::h2_level_layout`) feeds a
-/// translated stage as the kit's HLSL names them: the object vertex and
-/// `TEXCOORD1` (`secondary texcoord`), `COLOR0` (`color`). The level
-/// vertex's `TEXCOORD2` holds the incident radiosity, which the HLSL calls
-/// `COLOR1` (location 29, past WebGPU's 16): a stage reading `COLOR1` or
-/// `TEXCOORD2` (`isq select`) gets D3D's unfed default.
-pub const TRANSLATED_FED: [&str; 11] =
-    ["POSITION0", "NORMAL0", "TEXCOORD0", "TANGENT0", "BINORMAL0", "BLENDINDICES0", "BLENDWEIGHT0", "TEXCOORD1", "COLOR0", "TEXCOORD4", "TEXCOORD5"];
-
-/// What replaces a translated stage's `gl_Position = …`: the HLSL computes
-/// its clip position from the engine bank (`c[0..3]`, which the level
-/// material fills with the view's own reversed-depth view-projection rows),
-/// so only the far pin and the renderer's y turn follow.
-pub const BABOON_TRANSLATED_CLIP: &str = "\
-vec4 baboon_translated_clip(vec4 clip) {
-    if (baboon_pin_far > 0.5) {
-        clip.z = 0.0;
+    let own = members.len();
+    // A member `c1` would also take the vertex stage's register of that number
+    // (`UniformWriter::write_register`), so two banks are two arrays.
+    let pixel_body = pixel_reads(&pixel_parts, kit_bank || rules.vertex_bank.is_some(), &mut members)?;
+    if members[own..].iter().any(|member| members[..own].iter().any(|known| known.name == member.name)) {
+        return Err("both stages have registers of their own: the vertex stage's need another name".to_owned());
     }
-    clip.y = -clip.y;
-    return clip;
-}
-";
+    let (pixel_text, varyings) = pixel_text(&pixel_parts, &pixel_body, &vertex, &view, &members, members.len() > own)?;
 
-/// D3D's value for an input no stream feeds: `(0, 0, 0, 1)`.
-fn unfed_default(ty: &str) -> &'static str {
-    match ty {
-        "vec4" => "vec4(0.0, 0.0, 0.0, 1.0)",
-        "vec3" => "vec3(0.0)",
-        "vec2" => "vec2(0.0)",
-        _ => "0.0",
-    }
-}
-
-/// A stage translated from a vertex shader tag's HLSL (`core::hlsl` GL
-/// text, a decorator's classification, `h2::shader::decorator_stage`)
-/// linked with a GL pixel stage (LV-2): its loose uniforms (the engine bank
-/// `vec4 c[208]`) join the one block; its `a_<SEMANTIC>` inputs sit at
-/// their semantics' locations where the level vertex feeds them
-/// ([`TRANSLATED_FED`]), else become globals holding D3D's default; its
-/// outputs at [`H2_VARYINGS`]' locations; its clip position through
-/// [`BABOON_TRANSLATED_CLIP`].
-pub fn link_translated(translated_vertex: &str, gl_pixel: &str) -> Result<LinkedStages, String> {
-    link_parts(translated_parts(translated_vertex, BABOON_TRANSLATED_CLIP)?, gl_pixel)
-}
-
-/// [`BABOON_TRANSLATED_CLIP`] without the y turn: for a stage whose bank
-/// rows `c[0..3]` already hold the turned view-projection
-/// (`turn_bank_clip`).
-pub const BABOON_TRANSLATED_CLIP_TURNED_IN_BANK: &str = "\
-vec4 baboon_translated_clip(vec4 clip) {
-    if (baboon_pin_far > 0.5) {
-        clip.z = 0.0;
-    }
-    return clip;
-}
-";
-
-/// [`link_translated`] for a stage that projects screen texcoords from its
-/// clip position (the water's `oT1`/`oT2`: `((x + w), (w − y)) / 2w` through
-/// c21, or `−r10.y·½ + ½w` written out): D3D's texture row 0 is the top of
-/// the screen, but the renderer's targets keep GL's rows (the top of the
-/// view at the last row), so read from the unturned clip that formula lands
-/// on the mirror row `1 − v` and the reflection and refraction show the
-/// scene upside down. Here the turn moves into the bank (the caller turns
-/// `c[1]` with `turn_bank_clip`): the clip the HLSL computes is the turned
-/// one, the formulas give the target's own row, and the position the
-/// rasterizer gets is the same as [`link_translated`]'s.
-pub fn link_translated_turned_in_bank(translated_vertex: &str, gl_pixel: &str) -> Result<LinkedStages, String> {
-    link_parts(translated_parts(translated_vertex, BABOON_TRANSLATED_CLIP_TURNED_IN_BANK)?, gl_pixel)
-}
-
-fn translated_parts(text: &str, clip: &str) -> Result<VertexParts, String> {
-    let mut parts = VertexParts::default();
-    let mut lines = text.lines();
-    lines.next().filter(|line| line.starts_with("#version")).ok_or("the translated stage has no #version line")?;
-    parts.body.push_str("invariant gl_Position;\n");
-    let (mut positions, mut mains) = (0, 0);
-    for line in lines {
-        let code = line.trim();
-        if code == "invariant gl_Position;" {
-            continue;
-        }
-        if let Some(rest) = code.strip_prefix("uniform ") {
-            parts.members.push(uniform_member(rest)?);
-            continue;
-        }
-        if let Some(rest) = code.strip_prefix("in ") {
-            let (ty, name) = rest.trim_end_matches(';').split_once(' ').ok_or_else(|| format!("unreadable input: {line}"))?;
-            let semantic = name.strip_prefix("a_").ok_or_else(|| format!("an input not named by its semantic: {line}"))?;
-            if TRANSLATED_FED.contains(&semantic) {
-                let location = attribute_location(semantic).ok_or_else(|| format!("no location for {semantic}"))?;
-                let value = value_type(ty).filter(|value| *value != ValueType::Mat4).ok_or_else(|| format!("an input of {ty}"))?;
-                let _ = writeln!(parts.body, "layout(location = {location}) {code}");
-                parts.attributes.push(Attribute { semantic: semantic.to_owned(), location, ty: value });
-            } else {
-                let _ = writeln!(parts.body, "{ty} {name} = {};", unfed_default(ty));
-            }
-            continue;
-        }
-        if let Some(rest) = code.strip_prefix("out ") {
-            let (ty, name) = rest.trim_end_matches(';').split_once(' ').ok_or_else(|| format!("unreadable output: {line}"))?;
-            match H2_VARYINGS.iter().find(|(known, _)| *known == name) {
-                Some((_, semantic)) => {
-                    let location = varying_location(semantic).ok_or_else(|| format!("no location for {semantic}"))?;
-                    let _ = writeln!(parts.body, "layout(location = {location}) {code}");
-                }
-                None => {
-                    let _ = writeln!(parts.body, "{ty} {name};");
-                }
-            }
-            continue;
-        }
-        if code.starts_with("void main()") {
-            parts.body.push_str(clip);
-            mains += 1;
-        }
-        if let Some(expression) = code.strip_prefix("gl_Position = ").and_then(|rest| rest.strip_suffix(';')) {
-            let _ = writeln!(parts.body, "    gl_Position = baboon_translated_clip({expression});");
-            positions += 1;
-            continue;
-        }
-        parts.body.push_str(line);
-        parts.body.push('\n');
-    }
-    if mains != 1 {
-        return Err(format!("the translated stage has {mains} mains"));
-    }
-    if positions != 1 {
-        return Err(format!("the translated stage writes its clip position {positions} times"));
-    }
-    Ok(parts)
-}
-
-fn link_parts(vertex: VertexParts, gl_pixel: &str) -> Result<LinkedStages, String> {
-    let (pixel, pixel_interface) = wgpu_pixel_stage(gl_pixel, &H2_VARYINGS)?;
-    let mut members: Vec<(String, Layout)> = HEADER_MEMBERS.iter().map(|(name, ty)| ((*name).to_owned(), Layout::Value(*ty))).collect();
-    members.push((PIN_FAR_MEMBER.to_owned(), Layout::Value(ValueType::Float)));
-    for (name, layout) in vertex.members.into_iter().chain(pixel_members(&pixel_interface)) {
-        match members.iter().find(|(known, _)| *known == name) {
-            Some((_, known)) if *known == layout => {}
-            Some(_) => return Err(format!("the two stages declare {name} differently")),
-            None => members.push((name, layout)),
-        }
-    }
-    let block = block_text(&members)?;
-    let vertex_text = format!("#version 450 core\n{block}{}", vertex.body);
-    let pixel_text = with_block(&pixel, &block)?;
-    let interface = WgpuInterface {
-        block: Some(uniform_block(&members)),
-        textures: pixel_interface.textures,
-        samplers: pixel_interface.samplers,
-        buffers: Vec::new(),
-        attributes: vertex.attributes,
-        varyings: pixel_interface.varyings,
+    let mut interface = WgpuInterface {
+        textures: pixel.interface.textures.clone(),
+        samplers: pixel.interface.samplers.clone(),
+        attributes,
+        varyings,
+        ..WgpuInterface::default()
     };
-    Ok(LinkedStages { vertex: vertex_text, fragment: pixel_text, interface: Arc::new(interface) })
+    interface.blocks[BlockLifetime::Material as usize] = block(&members, BlockLifetime::Material);
+    interface.blocks[BlockLifetime::Draw as usize] = block(&members, BlockLifetime::Draw);
+    if declares_view(&vertex_text) || declares_view(&pixel_text) {
+        interface.blocks[BlockLifetime::View as usize] = Some(view);
+    }
+    Ok(LinkedPass { vertex: vertex_text.into(), pixel: Some(pixel_text.into()), interface })
+}
+
+fn declares_view(text: &str) -> bool {
+    text.contains(" uniform baboon_View {")
+}
+
+/// The vertex stage's body with its registers read from the blocks, `members`
+/// filled with those it reads, and the functions it needs in front.
+fn vertex_reads(vertex: &Parts<'_>, rules: &Dx9LinkRules, members: &mut Vec<Member>) -> Result<String, String> {
+    let mut body = vertex.body.clone();
+    let mut functions = String::new();
+    for uniform in vertex.uniforms.iter().filter(|uniform| vertex.reads(uniform.name)) {
+        let bank = uniform.name == BANK;
+        let name = if bank { rules.vertex_bank.unwrap_or(BANK) } else { uniform.name };
+        let member = Member { name: name.to_owned(), rows: uniform.rows, register: bank || SHADER_ROWS.contains(&uniform.name) };
+        if member.register {
+            let of_view = bank && !rules.kit_clip;
+            let mut computed = false;
+            body = replace_reads(&body, uniform.name, uniform.rows.is_some(), &mut |at| match at {
+                Some(at) => match at.parse::<u32>() {
+                    Ok(row) if of_view && row < 4 => format!("baboon_view_row({row})"),
+                    Ok(_) => member.read(Some(at)),
+                    Err(_) => {
+                        computed = true;
+                        format!("{}(int({at}))", member.row_reader())
+                    }
+                },
+                None => member.read(None),
+            })?;
+            if computed {
+                let early = if of_view { "    if (at < 4) {\n        return baboon_view_row(at);\n    }\n" } else { "" };
+                let _ = write!(functions, "vec4 {}(int at) {{\n{early}    return {};\n}}\n", member.row_reader(), member.read(Some("at")));
+            }
+        }
+        members.push(member);
+    }
+    Ok(with_functions(&functions, &body))
+}
+
+/// The pixel stage's body with its registers read from the blocks, and
+/// `members` with them added: each by its number, or all as one array where
+/// that is wanted, or needed for a computed row.
+fn pixel_reads(pixel: &Parts<'_>, array: bool, members: &mut Vec<Member>) -> Result<String, String> {
+    let Some(uniform) = pixel.uniforms.iter().find(|uniform| pixel.reads(uniform.name)) else {
+        return Ok(pixel.body.clone());
+    };
+    let (true, Some(rows)) = (uniform.name == BANK && pixel.uniforms.len() == 1, uniform.rows) else {
+        return Err(format!("the pixel stage: {} is no bank of registers", uniform.name));
+    };
+    let mut read = BTreeSet::new();
+    let mut computed = false;
+    replace_reads(&pixel.body, BANK, true, &mut |at| {
+        match at.and_then(|at| at.parse::<u32>().ok()) {
+            Some(row) => {
+                read.insert(row);
+            }
+            None => computed = true,
+        }
+        String::new()
+    })?;
+    if let Some(row) = read.iter().find(|row| **row >= rows) {
+        return Err(format!("the pixel stage reads c{row} of {rows}"));
+    }
+    if !array && !computed {
+        members.extend(read.iter().map(|row| Member { name: format!("{BANK}{row}"), rows: None, register: true }));
+        let body = replace_reads(&pixel.body, BANK, true, &mut |at| {
+            Member { name: format!("{BANK}{}", at.unwrap_or("0")), rows: None, register: true }.read(None)
+        })?;
+        return Ok(with_functions("", &body));
+    }
+    let rows = if computed { rows } else { read.last().map_or(rows, |last| last + 1) };
+    let bank = Member { name: BANK.to_owned(), rows: Some(rows), register: true };
+    let body = replace_reads(&pixel.body, BANK, true, &mut |at| match at {
+        Some(at) if at.parse::<u32>().is_err() => format!("{}(int({at}))", bank.row_reader()),
+        at => bank.read(at),
+    })?;
+    let reader = if computed {
+        format!("vec4 {}(int at) {{\n    return {};\n}}\n", bank.row_reader(), bank.read(Some("at")))
+    } else {
+        String::new()
+    };
+    members.push(bank);
+    Ok(with_functions(&reader, &body))
+}
+
+/// `body` with the functions it reads registers by in front.
+fn with_functions(functions: &str, body: &str) -> String {
+    let mut text = String::with_capacity(functions.len() + body.len() + VIEW_ROW.len() + REGISTER.len());
+    for (name, function) in [("baboon_view_row", VIEW_ROW), ("baboon_register", REGISTER)] {
+        if word_count(functions, name) + word_count(body, name) > 0 {
+            text.push_str(function);
+        }
+    }
+    text.push_str(functions);
+    text.push_str(body);
+    text
+}
+
+/// The vertex stage, and the attributes it reads.
+fn vertex_text(
+    vertex: &Parts<'_>,
+    body: &str,
+    pixel: &Parts<'_>,
+    view: &UniformBlock,
+    members: &[Member],
+    rules: &Dx9LinkRules,
+) -> Result<(String, Vec<Attribute>), String> {
+    const MAIN: &str = "void main()";
+    if body.matches(MAIN).count() != 1 || word_count(body, "gl_Position") == 0 {
+        return Err("the vertex stage: one main has to write gl_Position".to_owned());
+    }
+    // Passes that test depth equal against another's need the same positions
+    // bit for bit.
+    let mut text = String::from("#version 450 core\ninvariant gl_Position;\n");
+    if vertex.reads_view(view) || word_count(body, "baboon_view_row") > 0 {
+        text.push_str(&view_text(view)?);
+    }
+    text.push_str(&blocks_text(members));
+    let mut attributes: Vec<Attribute> = Vec::new();
+    for input in vertex.inputs.iter().filter(|input| vertex.reads(input.name)) {
+        let attribute = input.attribute().map_err(|why| format!("the vertex stage: {why}"))?;
+        if let Some(other) = attributes.iter().find(|other| other.location == attribute.location) {
+            return Err(format!("the vertex stage: {} and {} share a place", other.semantic, attribute.semantic));
+        }
+        let _ = writeln!(text, "layout(location = {}) in {} {};", attribute.location, input.glsl, input.name);
+        attributes.push(attribute);
+    }
+    for output in &vertex.outputs {
+        if pixel.inputs.iter().any(|input| input.semantic == output.semantic && pixel.reads(input.name)) {
+            let location = output.varying()?.location;
+            let _ = writeln!(text, "layout(location = {location}) out {} {};", output.glsl, output.name);
+        } else {
+            let _ = writeln!(text, "{} {};", output.glsl, output.name);
+        }
+    }
+    text.push_str(&body.replacen(MAIN, "void baboon_stage_main()", 1));
+    text.push_str("void main() {\n    baboon_stage_main();\n");
+    if rules.pin_far {
+        // Depth is reversed: the far plane is at 0.
+        text.push_str("    gl_Position.z = 0.0;\n");
+    }
+    text.push_str("    gl_Position.y = -gl_Position.y;\n}\n");
+    Ok((text, attributes))
+}
+
+/// The pixel stage, and what it takes from the vertex stage.
+fn pixel_text(
+    pixel: &Parts<'_>,
+    body: &str,
+    vertex: &Parts<'_>,
+    view: &UniformBlock,
+    members: &[Member],
+    reads_registers: bool,
+) -> Result<(String, Vec<Varying>), String> {
+    let mut text = String::from("#version 450 core\n");
+    if pixel.reads_view(view) {
+        text.push_str(&view_text(view)?);
+    }
+    if reads_registers {
+        text.push_str(&blocks_text(members));
+    }
+    let mut varyings = Vec::new();
+    for input in pixel.inputs.iter().filter(|input| pixel.reads(input.name)) {
+        match vertex.outputs.iter().find(|output| output.semantic == input.semantic) {
+            Some(output) if output.ty != input.ty => {
+                return Err(format!("{} is a {} in the vertex stage and a {} in the pixel stage", input.semantic, output.glsl, input.glsl));
+            }
+            Some(_) => {
+                let varying = input.varying()?;
+                let _ = writeln!(text, "layout(location = {}) in {} {};", varying.location, input.glsl, input.name);
+                varyings.push(varying);
+            }
+            // Direct3D leaves what no vertex stage writes undefined; its
+            // drivers read an unwritten register as 0.
+            None => {
+                let _ = writeln!(text, "{0} {1} = {0}(0.0);", input.glsl, input.name);
+            }
+        }
+    }
+    text.push_str(body);
+    Ok((text, varyings))
+}
+
+/// `text` with each read of the uniform `name` as `read` writes it, which is
+/// given the row of an array.
+pub(crate) fn replace_reads(text: &str, name: &str, array: bool, read: &mut dyn FnMut(Option<&str>) -> String) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    while let Some(at) = next_word(text, name, done) {
+        out.push_str(&text[done..at]);
+        done = at + name.len();
+        if !array {
+            out.push_str(&read(None));
+            continue;
+        }
+        let rest = &text[done..];
+        let open = done + rest.len() - rest.trim_start().len();
+        let close = open + closing_bracket(&text[open..]).ok_or_else(|| format!("{name} is read without a row"))?;
+        // A row can be computed from another register.
+        let row = replace_reads(&text[open + 1..close], name, true, &mut *read)?;
+        out.push_str(&read(Some(row.trim())));
+        done = close + 1;
+    }
+    out.push_str(&text[done..]);
+    Ok(out)
+}
+
+/// Where the bracket `text` opens with closes.
+fn closing_bracket(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where `name` next stands in `text` as a word that is no member (`o.name`).
+fn next_word(text: &str, name: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let in_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut from = from;
+    while let Some(at) = text[from..].find(name).map(|offset| from + offset) {
+        let end = at + name.len();
+        let before = at.checked_sub(1).map(|at| bytes[at]);
+        let after = bytes.get(end).copied();
+        if !before.is_some_and(|byte| in_word(byte) || byte == b'.') && !after.is_some_and(in_word) {
+            return Some(at);
+        }
+        from = end;
+    }
+    None
+}
+
+/// How often `name` stands in `text` as a word.
+pub(crate) fn word_count(text: &str, name: &str) -> usize {
+    let mut count = 0;
+    let mut from = 0;
+    while let Some(at) = next_word(text, name, from) {
+        count += 1;
+        from = at + name.len();
+    }
+    count
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hlsl::emit::Stage;
+    use crate::hlsl::naga_check::naga_check;
 
-    const VERTEX: &str = "#version 330\nin vec3 a_position;\nin vec2 a_texcoord;\nuniform vec3 u_center;\nuniform vec4 u_bones[6];\nout vec2 v_uv;\nvec4 clip_position(vec3 p) { return vec4(p - u_center, 1.0); }\ninvariant gl_Position;\nout vec4 v_tc0;\nout float v_fog;\nuniform vec4 u_texture_rows[10];\nvoid main() {\n    vec3 position = a_position;\n    gl_Position = clip_position(position);\n    v_tc0 = vec4(a_texcoord, 0.0, 1.0) * u_texture_rows[0];\n    v_fog = 1.0;\n}\n";
+    const OURS: Dx9LinkRules = Dx9LinkRules { kit_clip: false, vertex_bank: None, pin_far: false };
+    const KIT: Dx9LinkRules = Dx9LinkRules { kit_clip: true, vertex_bank: Some(VERTEX_BANK), pin_far: false };
 
-    const PIXEL: &str = "#version 330\nin vec4 v_color0;\nin vec4 v_tc0;\nin float v_fog;\nout vec4 out_color;\nuniform vec4 c1;\nuniform sampler2D s0;\nvec4 pixel_main() {\n    return texture(s0, v_tc0.xy) * c1;\n}\nvoid main() { out_color = pixel_main(); }\n";
+    const VERTEX: &str = "\
+in vec3 a_position;
+in vec2 a_texcoord;
+in vec4 a_node_weights;
+out vec4 v_tc0;
+out vec4 v_tc1;
+out float v_fog;
+uniform vec4 u_texture_rows[10];
+uniform vec4 u_object[3];
+uniform vec4 u_unread;
+float row(int index, vec3 point) {
+    return dot(u_texture_rows[index].xyz, point) + u_texture_rows[index].w;
+}
+void main() {
+    vec3 position = a_position + vec3(u_object[0].w, u_object[1].w, u_object[2].w);
+    gl_Position = baboon_draw_view_projection * vec4(position, 1.0);
+    v_tc0 = vec4(row(0, vec3(a_texcoord, 0.0)), row(1, vec3(a_texcoord, 0.0)), 0.0, 1.0);
+    v_tc1 = vec4((gl_Position.xy + gl_Position.w) * 0.5, gl_Position.ww);
+    v_fog = 1.0;
+}
+";
 
-    /// One block in both stages: the header first, then the far pin, the
-    /// vertex stage's uniforms and the pixel stage's; inputs and outputs at
-    /// their semantics' locations; the prelude's own output a private
-    /// global; the clip write through `baboon_clip`, placed before `main`.
+    const KIT_VERTEX: &str = "\
+uniform vec4 c[208];
+in vec4 a_POSITION0;
+in vec2 a_BLENDINDICES0;
+out vec4 v_TEXCOORD0;
+void main() {
+    vec4 p = a_POSITION0;
+    int node = int(a_BLENDINDICES0.x);
+    v_TEXCOORD0 = p * c[18] + c[29 + node * 3];
+    gl_Position = vec4(dot(p, c[0]), dot(p, c[1]), dot(p, c[2]), dot(p, c[3]));
+}
+";
+
+    fn pixel(text: &str) -> Dx9Pixel {
+        Dx9Pixel { text: text.to_owned(), interface: WgpuInterface::default(), registers: Box::default(), samplers: Box::default() }
+    }
+
+    fn one_input(body: &str) -> Dx9Pixel {
+        pixel(&format!(
+            "uniform vec4 c[32];\nin vec4 v_tc0;\nin vec4 v_tc7;\nlayout(location = 0) out vec4 out_color;\nvoid main() {{\n    out_color = {body};\n}}\n"
+        ))
+    }
+
+    /// Both stages, each of them valid, with every member of its blocks where
+    /// the interface has it.
+    fn checked(linked: &LinkedPass) -> (&str, &str) {
+        let pixel = linked.pixel.as_deref().expect("a pixel stage");
+        for (text, stage) in [(&*linked.vertex, Stage::Vertex), (pixel, Stage::Pixel)] {
+            let module = naga_check(text, stage).unwrap_or_else(|why| panic!("{why}\n{text}"));
+            for (_, global) in module.global_variables.iter().filter(|(_, global)| global.space == naga::AddressSpace::Uniform) {
+                let binding = global.binding.as_ref().expect("a binding");
+                assert_eq!(binding.group, UNIFORM_GROUP);
+                let block = linked.interface.blocks[binding.binding as usize].as_ref().expect("a block of the interface");
+                let naga::TypeInner::Struct { members, .. } = &module.types[global.ty].inner else { panic!("{text}") };
+                for member in members {
+                    let name = member.name.as_deref().unwrap_or_default();
+                    let name = name.strip_prefix("material_").or_else(|| name.strip_prefix("draw_")).unwrap_or(name);
+                    let known = block.members.iter().find(|known| known.name == name);
+                    assert_eq!(known.map(|known| known.offset), Some(member.offset), "{name}\n{text}");
+                }
+            }
+        }
+        (&linked.vertex, pixel)
+    }
+
+    fn names(block: Option<&UniformBlock>) -> Vec<(&str, u32, u32)> {
+        block.map_or_else(Vec::new, |block| block.members.iter().map(|member| (member.name.as_str(), member.offset, member.count)).collect())
+    }
+
+    /// Registers are in both blocks at the same places, the draw's own rows in
+    /// one, and what neither stage reads in none.
     #[test]
-    fn a_pass_links_into_one_block_and_fixed_locations() {
-        let linked = link(VERTEX, PIXEL).unwrap();
-        let (vertex, pixel) = (&linked.vertex, &linked.fragment);
-        let block_of = |text: &str| {
-            let start = text.find(BLOCK_OPENING).expect("a block");
-            text[start..start + text[start..].find("};\n").unwrap()].to_owned()
-        };
-        assert_eq!(block_of(vertex), block_of(pixel), "both stages declare the same block");
-        assert_eq!(pixel.matches(BLOCK_OPENING).count(), 1);
-        let block = linked.interface.block.as_ref().unwrap();
-        let names: Vec<&str> = block.members.iter().map(|m| m.name.as_str()).collect();
+    fn a_pass_has_its_registers_by_lifetime() {
+        let linked = link_dx9(VERTEX, &one_input("v_tc0 * c[1] + c[16]"), &OURS).unwrap();
+        let (vertex, pixel) = checked(&linked);
+        let interface = &linked.interface;
+        assert_eq!(interface.block(BlockLifetime::View).map(|view| view.size), Some(96));
+        assert_eq!(names(interface.block(BlockLifetime::Material)), [("u_texture_rows", 0, 10), ("c1", 160, 1), ("c16", 176, 1)]);
         assert_eq!(
-            names,
-            ["baboon_draw_view_projection", "baboon_draw_eye", "baboon_draw_params", PIN_FAR_MEMBER, "u_center", "u_bones", "u_texture_rows", "c1"]
+            names(interface.block(BlockLifetime::Draw)),
+            [("u_texture_rows", 0, 10), ("u_object", 160, 3), ("c1", 208, 1), ("c16", 224, 1)]
         );
-        assert_eq!(block.members[3].offset as usize, 64 + 16 + 16, "the far pin right after the header");
-        let bones = &block.members[5];
-        assert_eq!((bones.count, bones.stride), (6, 16));
-        assert!(vertex.contains("layout(location = 0) in vec3 a_position;"), "{vertex}");
-        assert!(vertex.contains("layout(location = 2) in vec2 a_texcoord;"));
-        assert!(vertex.contains("layout(location = 0) out vec4 v_tc0;"), "TEXCOORD0 is varying 0");
-        assert!(vertex.contains("layout(location = 15) out float v_fog;"));
-        assert!(vertex.contains("\nvec2 v_uv;\n"), "the prelude's output is a global");
-        assert!(vertex.contains("gl_Position = baboon_clip(position);"));
-        assert!(vertex.find("vec4 baboon_clip(").unwrap() < vertex.find("void main()").unwrap());
-        assert!(vertex.find("vec4 clip_position(").unwrap() < vertex.find("vec4 baboon_clip(").unwrap());
-        assert!(!vertex.contains("uniform vec3") && !vertex.contains("#version 330"));
-        assert_eq!(linked.interface.textures.len(), 1);
-        assert_eq!(linked.interface.attributes.len(), 2);
+        assert!(interface.block(BlockLifetime::Object).is_none());
+        assert!(!vertex.contains("c16") && pixel.contains("draw_c16"), "{vertex}\n{pixel}");
+        let semantics: Vec<&str> = interface.attributes.iter().map(|attribute| attribute.semantic.as_str()).collect();
+        assert_eq!(semantics, ["POSITION0", "TEXCOORD0"]);
+        assert_eq!(interface.varyings.len(), 1, "only tc0 is read");
+        assert!(vertex.contains("\nvec4 v_tc1;\n"), "an output nobody reads is no output: {vertex}");
     }
 
-    /// The controls: an attribute no stream feeds, a stage that never goes
-    /// through `clip_position`, and a uniform the two stages declare with
-    /// two types are refused.
+    /// The stage's own `main` sees the position as OpenGL has it; the turn is
+    /// the last thing that happens.
     #[test]
-    fn what_cannot_link_is_refused() {
-        assert!(link(&VERTEX.replace("a_texcoord", "a_bucket_weights"), PIXEL).is_err());
-        assert!(link(&VERTEX.replace("gl_Position = clip_position(position);", "gl_Position = vec4(position, 1.0);"), PIXEL).is_err());
-        assert!(link(&VERTEX.replace("uniform vec3 u_center;", "uniform vec3 u_center;\nuniform vec3 c1;"), PIXEL).is_err());
+    fn y_is_turned_after_the_stage() {
+        let linked = link_dx9(VERTEX, &one_input("v_tc0"), &OURS).unwrap();
+        assert!(linked.vertex.ends_with("void main() {\n    baboon_stage_main();\n    gl_Position.y = -gl_Position.y;\n}\n"));
+        let sky = link_dx9(VERTEX, &one_input("v_tc0"), &Dx9LinkRules { pin_far: true, ..OURS }).unwrap();
+        checked(&sky);
+        assert!(sky.vertex.contains("    baboon_stage_main();\n    gl_Position.z = 0.0;\n"));
     }
 
-    /// A translated stage links: the engine bank joins the block, fed
-    /// inputs sit at their locations, unfed ones become D3D's default, the
-    /// clip write goes through the translated fix-up, and it validates in
-    /// naga; the controls: two clip writes, or none, are refused.
+    /// Each stage of the kit counts its registers from 0.
     #[test]
-    fn translated_stages_link_with_their_bank() {
-        use crate::hlsl::emit::Stage;
-        use crate::hlsl::naga_check::naga_check;
-        const TRANSLATED: &str = "#version 410 core\nuniform vec4 c[208];\nin vec4 a_POSITION0;\nin vec4 a_TEXCOORD0;\nin vec4 a_COLOR1;\nout vec4 v_tc0;\nout vec4 v_color0;\nvoid main() {\n    vec4 p = a_POSITION0;\n    v_tc0 = a_TEXCOORD0 * c[18] + a_COLOR1;\n    v_color0 = vec4(1.0);\n    gl_Position = vec4(dot(p, c[0]), dot(p, c[1]), dot(p, c[2]), dot(p, c[3]));\n}\n";
-        let linked = link_translated(TRANSLATED, PIXEL).unwrap();
-        let vertex = &linked.vertex;
-        assert!(vertex.contains("    vec4 c[208];"), "{vertex}");
-        assert!(vertex.contains("layout(location = 0) in vec4 a_POSITION0;"));
-        assert!(vertex.contains("vec4 a_COLOR1 = vec4(0.0, 0.0, 0.0, 1.0);"), "COLOR1 is not fed: {vertex}");
-        assert!(vertex.contains("gl_Position = baboon_translated_clip(vec4(dot(p, c[0])"));
-        assert_eq!(linked.interface.attributes.len(), 2);
-        let bank = linked.interface.block.as_ref().unwrap().members.iter().find(|m| m.name == "c").expect("the bank");
-        assert_eq!(bank.count, 208);
-        naga_check(vertex, Stage::Vertex).unwrap();
-        let twice = TRANSLATED.replace("    gl_Position = ", "    gl_Position = vec4(0.0);\n    gl_Position = ");
-        assert!(link_translated(&twice, PIXEL).is_err());
-        let none = TRANSLATED.replace("    gl_Position = ", "    vec4 unused = ");
-        assert!(link_translated(&none, PIXEL).is_err());
+    fn a_kits_vertex_registers_are_apart() {
+        let linked = link_dx9(KIT_VERTEX, &one_input("v_tc0 * c[1]"), &KIT).unwrap();
+        checked(&linked);
+        let draw = linked.interface.block(BlockLifetime::Draw);
+        assert_eq!(names(draw), [(VERTEX_BANK, 0, 208), ("c", 3328, 2)]);
+        assert!(linked.interface.block(BlockLifetime::View).is_none());
+        // The same name for both would write one stage's values to the other.
+        assert!(link_dx9(KIT_VERTEX, &one_input("v_tc0 * c[1]"), &Dx9LinkRules { vertex_bank: None, ..KIT }).is_err());
+        let viewed = link_dx9(KIT_VERTEX, &one_input("v_tc0"), &Dx9LinkRules { kit_clip: false, ..KIT }).unwrap();
+        let (vertex, _) = checked(&viewed);
+        assert!(vertex.contains("dot(p, baboon_view_row(3))") && vertex.contains("if (at < 4) {"), "{vertex}");
+        assert!(viewed.interface.block(BlockLifetime::View).is_some());
     }
 
-    /// The fix-up: under `GlFixup` near (z = -w) lands on 1 and far on 0.
+    /// A computed row keeps the whole bank, and can come from a register.
     #[test]
-    fn the_clip_fixup_reverses_depth() {
-        let fix = |z: f32, w: f32| (w - z) * 0.5 / w;
-        assert_eq!(fix(-2.0, 2.0), 1.0);
-        assert_eq!(fix(2.0, 2.0), 0.0);
-        let gl_window = |z: f32, w: f32| (z / w + 1.0) * 0.5;
-        assert!((fix(0.5, 2.0) - (1.0 - gl_window(0.5, 2.0))).abs() < 1e-6, "wgpu depth is one minus GL's");
-        assert!(BABOON_CLIP.contains("clip.z = (clip.w - clip.z) * 0.5;") && BABOON_CLIP.contains("clip.y = -clip.y;"));
+    fn a_computed_row_reads_the_bank() {
+        let linked = link_dx9(VERTEX, &one_input("v_tc0 * c[int(c[19].x)]"), &OURS).unwrap();
+        checked(&linked);
+        assert!(names(linked.interface.block(BlockLifetime::Material)).contains(&("c", 160, 32)));
     }
 
+    /// What the vertex stage does not write is 0. Another type, an attribute no
+    /// vertex has and a stage without a position are mistakes.
+    #[test]
+    fn what_does_not_fit_is_told() {
+        let linked = link_dx9(VERTEX, &one_input("v_tc0 + v_tc7"), &OURS).unwrap();
+        let (_, text) = checked(&linked);
+        assert!(text.contains("vec4 v_tc7 = vec4(0.0);"), "{text}");
+        let float = pixel("in vec4 v_fog;\nlayout(location = 0) out vec4 out_color;\nvoid main() {\n    out_color = v_fog;\n}\n");
+        assert!(link_dx9(VERTEX, &float, &OURS).is_err());
+        assert!(link_dx9(&VERTEX.replace("a_texcoord", "a_bucket"), &one_input("v_tc0"), &OURS).is_err());
+        assert!(link_dx9(&VERTEX.replace("gl_Position", "place"), &one_input("v_tc0"), &OURS).is_err());
+        assert!(link_dx9(VERTEX, &one_input("v_tc0 * c[32]"), &OURS).is_err());
+    }
 }

@@ -1,52 +1,173 @@
-//! The transparent generic and chicago shaders' passes, with their stages, fades and maps.
+//! The transparent shaders: which of them draw when, and the generic and
+//! chicago shaders' passes with their stages, fades and maps.
 
-use blam_sim::render::pass_animation_dx9::PassVisibility;
-use blam_sim::render::pass_animation_halo1::CeColorAnimation;
-use blam_sim::render::pass_animation_halo1::CeMapAnimation;
-use blam_sim::render::pass_animation_halo1::CeModelAnimation;
-use blam_sim::render::pass_animation_halo1::color_channel;
-use blam_sim::render::pass_animation_halo1::function_source;
-use blam_sim::render::pass_animation_halo1::identity_map_rows;
-use blam_sim::render::pass_animation_halo1::nonzero;
-use blam_sim::render::pass_animation_halo1::read_map_animation;
-use crate::render_methods::render_method_submit_halo1::base::ALPHA_REFERENCE;
-use crate::render_methods::render_method_submit_halo1::base::CHICAGO_FILE;
-use crate::render_methods::render_method_submit_halo1::base::CeShaderSource;
-use crate::render_methods::render_method_submit_halo1::base::CeTranslated;
-use crate::render_methods::render_method_submit_halo1::base::GENERIC_FILE;
-use blam_sim::render::render_method_resolve_halo1::ShaderFlags;
-use crate::render_methods::render_method_submit_halo1::base::flat;
-use crate::render_methods::render_method_submit_halo1::base::shader_directory;
-use crate::render_methods::render_method_submit_halo1::base::source_error;
-use crate::render_methods::render_method_submit_halo1::base::texture;
-use blam_sim::render_methods::render_method_options_halo1::ChicagoFunction;
-use blam_sim::render_methods::render_method_options_halo1::FirstMapType;
-use blam_sim::tag_files::tag_options_halo1::CeOption;
-use blam_sim::tag_files::tag_options_halo1::FadeMode;
-use blam_sim::tag_files::tag_options_halo1::PeriodicFunction;
-use crate::render_methods::render_method_submit_halo1::glass::decal_bias;
-use crate::render_methods::render_method_submit_halo1::glass::glass_passes;
-use crate::render_methods::render_method_submit_halo1::model::layer_extension;
-use crate::render_methods::render_method_submit_halo1::special::meter_pass;
-use crate::render_methods::render_method_submit_halo1::special::plasma_pass;
-use crate::render_methods::render_method_submit_halo1::special::water_passes;
-use blam_sim::render::pass_animation_halo1::CeNumeric;
-use crate::render_methods::render_method_submit_halo1::Dx9Compare;
-use crate::render_methods::render_method_submit_halo1::Dx9Cull;
-use crate::render_methods::render_method_submit_halo1::Dx9Depth;
-use crate::render_methods::render_method_submit_halo1::Dx9DrawPass;
-use crate::render_methods::render_method_submit_halo1::Dx9DrawTexture;
-use crate::render_methods::render_method_submit_halo1::Dx9VertexStage;
+use crate::render_methods::dx9_material::Dx9Place;
+use crate::render_methods::render_method_submit::EntryName;
+use crate::render_methods::render_method_submit_dx9::{Dx9DrawPass, Dx9DrawTexture, Dx9TextureSource};
+use crate::render_methods::render_method_submit_halo1::base::{
+    ALPHA_REFERENCE, FIRST_LIGHT_DIRECTION, NO_COLOR, RGB, SEEN_THROUGH, SOLID, UNFILTERED, cull, kit_vertex, map, request, truth,
+};
+use crate::render_methods::render_method_submit_halo1::{
+    DECAL, IMMEDIATE, MIRROR_GLASS, SELF_OCCLUSION, TRANSPARENT, TRANSPARENT_WATER, glass, special,
+};
+use blam_shade::interface::TextureKind;
+use blam_shade::shader_library::Halo1Vertex;
+use blam_sim::render::parameter_animation::PassVisibility;
+use blam_sim::render::pass_animation_halo1::{CeNumeric, identity_map_rows};
 use blam_sim::render::render_blend_halo1::FramebufferBlend;
-use blam_sim::bitmaps::bitmap_images::Image;
-use blam_tags::bitmap::SamplerKind;
-use crate::render_methods::render_method_submit_halo1::TagLoader;
-use blam_sim::tag_files::tag_fields::argb;
-use blam_sim::tag_files::tag_fields::has_flag;
-use blam_sim::tag_files::tag_fields as fields;
-use blam_tags::{TagBlock, TagFieldData, TagStruct};
-use std::collections::HashSet;
+use blam_sim::render::render_layers_dx9::Dx9Layer;
+use blam_sim::render_methods::halo1_shader::{
+    Halo1ChicagoShader, Halo1GenericShader, Halo1Shader, Halo1TransparentShader,
+};
+use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
+use blam_sim::render_methods::render_method_options_halo1::{ChicagoFunction, FirstMapType};
+use blam_sim::render_methods::render_state_dx9::Dx9DepthBias;
+use blam_sim::tag_files::tag_options_halo1::FadeMode;
 use std::sync::Arc;
+
+/// `cf_TransparentDecalZBiasValue` and its slope (0x9F8F28 and 0x9F8F24), as
+/// `rasterizer_transparent_geometry_group_draw` sets them for a shader with
+/// the `decal` flag (0x7545B7).
+const TRANSPARENT_DECAL_DEPTH_BIAS: Dx9DepthBias = Dx9DepthBias { offset: -5e-5, slope_scale: -0.05 };
+
+/// The bias of a transparent shader by its `decal` flag.
+pub(super) fn decal_bias(decal: bool) -> Dx9DepthBias {
+    if decal { TRANSPARENT_DECAL_DEPTH_BIAS } else { Dx9DepthBias::default() }
+}
+
+/// Every pass of a transparent `shader` at `place`, each under the entry that
+/// says when it draws.
+pub(super) fn transparent_passes(shader: &Halo1Shader, image: u32, place: Dx9Place) -> Vec<Dx9DrawPass> {
+    let mut passes = group_passes(shader, image, place);
+    let entry = entry_of(shader, place);
+    for pass in &mut passes {
+        pass.entry = entry;
+    }
+    match place {
+        Dx9Place::Structure => {
+            // Water with `draw before fog` stays in the queue after its first
+            // draw (0x84E4C0), so it comes round again with the other waters.
+            if let Halo1Shader::Water(water) = shader
+                && water.draw_before_fog
+            {
+                passes.push(special::late_water_depth());
+            }
+        }
+        Dx9Place::Object => {
+            if let Halo1Shader::Plasma(plasma) = shader {
+                passes.iter_mut().for_each(|pass| special::draw_as_hologram(pass, plasma));
+            } else if occludes_itself(shader) {
+                let depths: Vec<Dx9DrawPass> = passes.iter().cloned().map(occlusion_pass).collect();
+                passes.extend(depths);
+            }
+        }
+        Dx9Place::Sky | Dx9Place::Decal | Dx9Place::Effect | Dx9Place::Hud => {}
+    }
+    passes
+}
+
+/// A shader's extra layers, each by its own group, then the shader itself
+/// (0x753E10). Several passes of one group draw one after another, so they
+/// are all under the entry of the shader the surface names.
+fn group_passes(shader: &Halo1Shader, image: u32, place: Dx9Place) -> Vec<Dx9DrawPass> {
+    let layered = |transparent: &Halo1TransparentShader, own: Dx9DrawPass| -> Vec<Dx9DrawPass> {
+        let layers = transparent.extra_layers.iter().flat_map(|layer| group_passes(layer, image, place));
+        layers.chain(digits(transparent, own, image)).collect()
+    };
+    match shader {
+        Halo1Shader::TransparentGeneric(shader) => layered(&shader.transparent, generic_pass(shader, image)),
+        Halo1Shader::TransparentChicago(shader) | Halo1Shader::TransparentChicagoExtended(shader) => {
+            layered(&shader.transparent, chicago_pass(shader, image))
+        }
+        Halo1Shader::Water(shader) => special::water_passes(shader, image, place),
+        Halo1Shader::Glass(shader) => glass::glass_passes(shader, image, place),
+        Halo1Shader::Meter(shader) => vec![special::meter_pass(shader, image)],
+        Halo1Shader::Plasma(shader) => vec![special::plasma_pass(shader, image)],
+        // No layer is one: `Halo1Shader` keeps only the groups that draw as
+        // one, and the others do not come here.
+        Halo1Shader::Environment(_) | Halo1Shader::Model(_) => Vec::new(),
+    }
+}
+
+/// What the generic, chicago and extended shaders share, for one of them.
+fn shared(shader: &Halo1Shader) -> Option<&Halo1TransparentShader> {
+    match shader {
+        Halo1Shader::TransparentGeneric(shader) => Some(&shader.transparent),
+        Halo1Shader::TransparentChicago(shader) | Halo1Shader::TransparentChicagoExtended(shader) => Some(&shader.transparent),
+        Halo1Shader::Environment(_)
+        | Halo1Shader::Model(_)
+        | Halo1Shader::Water(_)
+        | Halo1Shader::Glass(_)
+        | Halo1Shader::Meter(_)
+        | Halo1Shader::Plasma(_) => None,
+    }
+}
+
+/// When a transparent surface draws. An object draws its decals at once, with
+/// its solid parts (0x620890), and the rest is sorted.
+fn entry_of(shader: &Halo1Shader, place: Dx9Place) -> EntryName {
+    match place {
+        Dx9Place::Structure => structure_entry(shader),
+        Dx9Place::Object | Dx9Place::Sky | Dx9Place::Decal | Dx9Place::Effect | Dx9Place::Hud => {
+            if shader.decal() { DECAL } else { TRANSPARENT }
+        }
+    }
+}
+
+/// On a level a decal, and water with `draw before fog`, draws as it is
+/// submitted; what is flagged `draw before water` and the other waters after
+/// the fog; the rest sorted by distance, and with it the glass that shows a
+/// mirror, in a frame that has the mirror's picture.
+fn structure_entry(shader: &Halo1Shader) -> EntryName {
+    if shader.mirror() {
+        return MIRROR_GLASS;
+    }
+    if shader.decal() {
+        return IMMEDIATE;
+    }
+    if let Halo1Shader::Water(water) = shader {
+        return if water.draw_before_fog { IMMEDIATE } else { TRANSPARENT_WATER };
+    }
+    if shared(shader).is_some_and(|transparent| transparent.draw_before_water) { TRANSPARENT_WATER } else { TRANSPARENT }
+}
+
+/// Whether a part of an object with `transparent self-occlusion` lays its
+/// depth before the first of the object's transparent parts draws: all that
+/// are sorted, but for the shaders flagged `ignore effect` (0x753E10).
+fn occludes_itself(shader: &Halo1Shader) -> bool {
+    !shader.decal() && !shared(shader).is_some_and(|transparent| transparent.ignore_effect)
+}
+
+/// `pass` as it lays that depth: no color and no blending, the depth written.
+fn occlusion_pass(mut pass: Dx9DrawPass) -> Dx9DrawPass {
+    pass.entry = SELF_OCCLUSION;
+    pass.blend = None;
+    pass.channels = NO_COLOR;
+    pass.depth = SOLID;
+    pass
+}
+
+/// A `numeric` shader draws one digit of a number: a pass for each image its
+/// first map holds, of which one shows. The surface's permutation says which
+/// place of the number it is.
+fn digits(shader: &Halo1TransparentShader, pass: Dx9DrawPass, place: u32) -> Vec<Dx9DrawPass> {
+    let Some(numeric) = &shader.numeric else {
+        return vec![pass];
+    };
+    (0..numeric.count)
+        .map(|digit| {
+            let mut pass = pass.clone();
+            for texture in pass.textures.iter_mut().filter(|texture| texture.slot == 0) {
+                if let Dx9TextureSource::Bitmap { image, .. } = &mut texture.source {
+                    *image = digit as u32;
+                }
+            }
+            let numeric = CeNumeric { digit, place: place as usize, ..numeric.clone() };
+            pass.numeric = Some(Arc::new(numeric) as Arc<dyn PassVisibility>);
+            pass
+        })
+        .collect()
+}
 
 /// A table of `N` zeros with `pairs` (index, value) laid into it.
 fn table<const N: usize>(pairs: &[(usize, f32)]) -> [f32; N] {
@@ -57,9 +178,8 @@ fn table<const N: usize>(pairs: &[(usize, f32)]) -> [f32; N] {
     table
 }
 
-/// `sub_859960` in MCC's tag_test: a stage's color function as the kit's
-/// chicago shader reads it.
-pub fn chicago_color_table(function: ChicagoFunction) -> [f32; 12] {
+/// A stage's color function as the kit's chicago shader reads it (0x859960).
+fn chicago_color_table(function: ChicagoFunction) -> [f32; 12] {
     use ChicagoFunction::*;
     table(match function {
         Current => &[(3, 1.0), (10, 1.0)],
@@ -98,8 +218,8 @@ pub fn chicago_color_table(function: ChicagoFunction) -> [f32; 12] {
     })
 }
 
-/// `sub_8597B0`: the same for a stage's alpha function.
-pub fn chicago_alpha_table(function: ChicagoFunction) -> [f32; 10] {
+/// The same for a stage's alpha function (0x8597B0).
+fn chicago_alpha_table(function: ChicagoFunction) -> [f32; 10] {
     use ChicagoFunction::*;
     table(match function {
         Current => &[(2, 1.0), (8, 1.0)],
@@ -119,7 +239,7 @@ pub fn chicago_alpha_table(function: ChicagoFunction) -> [f32; 10] {
 }
 
 /// The stage arguments of `S#_CONFIGURATION`, which a stage's enums fill in
-/// the tag's order, as `sub_71B7B0` copies them.
+/// the tag's order (0x71B7B0).
 fn generic_stage_macro(
     index: usize,
     color_mux: bool,
@@ -143,9 +263,9 @@ fn generic_stage_macro(
     )
 }
 
-/// The stage `sub_71B7B0` adds for a blend function's fade. Vertex inputs by
+/// The stage the game adds for a blend function's fade (0x71B7B0). Vertex inputs by
 /// fade mode: its color input, then its alpha one.
-pub fn generic_fade_stage(blend: FramebufferBlend, fade: FadeMode, index: usize) -> String {
+fn generic_fade_stage(blend: FramebufferBlend, fade: FadeMode, index: usize) -> String {
     const SCRATCH: i32 = 11;
     let (color_input, alpha_input) = match fade {
         FadeMode::WhenPerpendicular => (20, 10),
@@ -184,312 +304,117 @@ pub fn generic_fade_stage(blend: FramebufferBlend, fade: FadeMode, index: usize)
     generic_stage_macro(index, false, false, &values, true)
 }
 
-/// A shader's enum values in tag order, with a name to start after.
-fn enum_values(stage: TagStruct<'_>, after: &str) -> Vec<i32> {
-    let mut started = false;
-    stage
-        .fields()
-        .filter_map(|field| {
-            let value = match field.value()? {
-                TagFieldData::CharEnum { value, .. } => value as i32,
-                TagFieldData::ShortEnum { value, .. } => value as i32,
-                TagFieldData::LongEnum { value, .. } => value,
-                _ => return None,
+/// Which vertex stage draws the maps. The lit form is one of the game's by
+/// itself, whatever the first map is (0x601C80).
+fn vertex_stage(shader: &Halo1TransparentShader) -> Halo1Vertex {
+    if shader.lit {
+        return Halo1Vertex::TransparentLit;
+    }
+    match shader.first_map {
+        FirstMapType::ReflectionCube => Halo1Vertex::TransparentCube,
+        FirstMapType::ObjectCenteredCube => kit_vertex("transparent_generic_object_centered.vsh"),
+        FirstMapType::ViewerCenteredCube => kit_vertex("transparent_generic_viewer_centered.vsh"),
+        FirstMapType::Map2D if shader.first_map_in_screenspace => kit_vertex("transparent_generic_screenspace.vsh"),
+        FirstMapType::Map2D => Halo1Vertex::Transparent,
+    }
+}
+
+/// The four maps a stage can read. An empty one is opaque black, so it adds
+/// nothing where the surface adds; one past the shader's last reads 0.
+fn stage_textures(shader: &Halo1TransparentShader, image: u32) -> Vec<Dx9DrawTexture> {
+    const PAST_THE_LAST: BitmapUse = BitmapUse::Empty(DefaultImage::Black);
+    (0..4)
+        .map(|slot| {
+            let cube = slot == 0 && shader.first_map.is_cube();
+            let kind = if cube { TextureKind::Cube } else { TextureKind::D2 };
+            let Some(stage) = shader.maps.get(slot) else {
+                return map(slot as u32, kind, &PAST_THE_LAST, 0);
             };
-            let keep = started;
-            started |= field.clean_name() == after;
-            keep.then_some(value)
+            let mut texture = map(slot as u32, kind, &stage.bitmap, image);
+            texture.address = Some(stage.address);
+            if stage.unfiltered {
+                texture.filter = UNFILTERED;
+            }
+            texture
         })
         .collect()
 }
 
-/// Which vertex stage draws the first map.
-fn transparent_stage(first_map: FirstMapType, screenspace: bool) -> Dx9VertexStage {
-    match first_map {
-        FirstMapType::ReflectionCube => Dx9VertexStage::CeTransparentReflection,
-        FirstMapType::ObjectCenteredCube => Dx9VertexStage::CeTransparentObject,
-        FirstMapType::ViewerCenteredCube => Dx9VertexStage::CeTransparentViewer,
-        FirstMapType::Map2D if screenspace => Dx9VertexStage::CeTransparentScreen,
-        FirstMapType::Map2D => Dx9VertexStage::CeTransparent,
-    }
-}
-
-pub use blam_sim::render::render_method_resolve_halo1::map_scale;
-
-/// Read a transparent shader's maps into textures and animations.
-fn read_transparent_maps(
-    maps: Option<&TagBlock<'_>>,
-    cube_first: bool,
-    bitmap: &mut impl FnMut(&str, SamplerKind) -> Option<Arc<Image>>,
-) -> (Vec<Dx9DrawTexture>, Vec<CeMapAnimation>) {
-    let mut textures = Vec::new();
-    let mut animations = Vec::new();
-    for slot in 0..4usize {
-        let cube = slot == 0 && cube_first;
-        let element = maps.and_then(|maps| maps.element(slot));
-        let kind = if cube {
-            SamplerKind::Cube
-        } else {
-            SamplerKind::Texture2D
-        };
-        let Some(element) = element else {
-            textures.push(texture(slot as u32, kind, (!cube).then(|| flat(0))));
-            continue;
-        };
-        let image = fields::ref_path(element, "map").and_then(|path| bitmap(&path, kind));
-        let has = |flag: &str| has_flag(element, "flags", flag);
-        let image = match image.as_deref() {
-            Some(Image::Flat(flat)) if has("u-clamped") || has("v-clamped") => {
-                let mut clamped = flat.clone();
-                clamped.repeat_x = !has("u-clamped");
-                clamped.repeat_y = !has("v-clamped");
-                Some(Arc::new(Image::Flat(clamped)))
-            }
-            _ => image,
-        };
-        textures.push(texture(slot as u32, kind, image));
-        if !cube {
-            let scale = map_scale(
-                element.read_real("map u-scale").unwrap_or(0.0),
-                element.read_real("map v-scale").unwrap_or(0.0),
-            );
-            let offset = [
-                element.read_real("map u-offset").unwrap_or(0.0),
-                element.read_real("map v-offset").unwrap_or(0.0),
-            ];
-            let rotation = element.read_real("map rotation").unwrap_or(0.0);
-            animations.push(read_map_animation(
-                element,
-                slot * 2,
-                scale,
-                offset,
-                rotation,
-            ));
-        }
-    }
-    (textures, animations)
-}
-
-/// A `numeric` shader's digits, before they are split across passes.
-fn first_map_digits(root: TagStruct<'_>) -> Option<CeNumeric> {
-    let block = ["maps", "4 stage maps"]
-        .into_iter()
-        .find_map(|name| root.field(name).and_then(|field| field.as_block()))?;
-    Some(CeNumeric {
-        map: block
-            .element(0)
-            .and_then(|element| fields::ref_path(element, "map"))?,
-        count: 0,
-        limit: i32::try_from(root.read_int_any("numeric counter limit").unwrap_or(0)).unwrap_or(0),
-        digit: 0,
-        place: 0,
-        timer: has_flag(root, "extra flags", "numeric countdown timer"),
-    })
-}
-
-/// `cf_DecalZBiasValue`, as `rasterizer_model_draw_model_shader_pp` sets it.
-pub const MODEL_DECAL_DEPTH_BIAS: f32 = -5.5e-5;
-
-/// `cf_TransparentDecalZBiasValue`, as `rasterizer_transparent_geometry_group_draw`
-/// sets it. Neither has a slope term.
-pub const TRANSPARENT_DECAL_DEPTH_BIAS: f32 = -5e-6;
-
 /// A transparent pass's state, whichever group fills its constants.
-fn transparent_pass(
-    root: TagStruct<'_>,
-    first_map: FirstMapType,
-    flags: &ShaderFlags<'_>,
-    fragment: String,
-    textures: Vec<Dx9DrawTexture>,
-    constants: Vec<(u32, [f32; 4])>,
-    animation: CeModelAnimation,
-) -> Dx9DrawPass {
-    let has = |flag: &str| flags.has(flag);
-    let depth = Dx9Depth {
-        compare: Some(Dx9Compare::LessOrEqual),
-        write: false,
-    };
-    let stage = transparent_stage(first_map, has("first map is in screenspace"));
-    let mut pass = Dx9DrawPass::new(stage, fragment, depth);
-    pass.channels = [true, true, true, false];
-    pass.blend = Some(FramebufferBlend::read(root).gl());
-    pass.cull = if has("two-sided") {
-        Dx9Cull::None
-    } else {
-        Dx9Cull::Back
-    };
-    pass.hidden_by_camo = !has("don't fade active-camouflage");
-    pass.depth_bias = decal_bias(flags.has("decal"));
-    pass.numeric = has("numeric")
-        .then(|| first_map_digits(root))
-        .flatten()
-        .map(|numeric| Arc::new(numeric) as Arc<dyn PassVisibility>);
-    pass.textures = textures;
-    pass.constants = constants;
+fn transparent_pass(shader: &Halo1TransparentShader, file: &str, function: &str, image: u32) -> Dx9DrawPass {
+    let reference = if shader.alpha_tested { ALPHA_REFERENCE } else { 0.0 };
+    let request = request(vertex_stage(shader), file, function, reference);
+    let mut pass = Dx9DrawPass::new(TRANSPARENT, Dx9Layer::Transparent, request, SEEN_THROUGH);
+    pass.channels = RGB;
+    pass.blend = Some(shader.blend.gl());
+    pass.cull = cull(shader.two_sided);
+    pass.hidden_by_camo = !shader.stays_in_camouflage;
+    pass.depth_bias = decal_bias(shader.decal);
+    pass.textures = stage_textures(shader, image);
     pass.texture_rows = identity_map_rows();
-    let fade_source = function_source(root, "framebuffer fade source");
-    pass.own_animation = Some(Arc::new(CeModelAnimation {
-        fade_source,
-        ..animation
-    }));
+    pass.first_map_by_distance = shader.scale_first_map_with_distance;
+    pass.light_direct = FIRST_LIGHT_DIRECTION;
+    pass.own_animation = Some(Arc::new(shader.animation.clone()));
+    pass
+}
+
+/// `shader_transparent_generic`: its stages are defines of the kit's shader,
+/// written before the name of its function.
+fn generic_pass(shader: &Halo1GenericShader, image: u32) -> Dx9DrawPass {
+    let transparent = &shader.transparent;
+    let mut stages: Vec<String> = Vec::new();
+    // Each stage's two colors take a register in each half of the 16.
+    let mut constants: Vec<(u32, [f32; 4])> = (0..16).map(|register| (register, [0.0; 4])).collect();
+    if shader.stages.is_empty() {
+        let mut values = [0; 26];
+        (values[0], values[2], values[8]) = (5, 1, 1);
+        (values[14], values[16], values[22]) = (5, 1, 1);
+        stages.push(generic_stage_macro(0, false, false, &values, false));
+    }
+    for (index, stage) in shader.stages.iter().enumerate().take(MAXIMUM_GENERIC_STAGES) {
+        stages.push(generic_stage_macro(index, stage.color_mux, stage.alpha_mux, &stage.combiners, false));
+        constants[index].1 = stage.color0;
+        constants[index + 8].1 = stage.color1;
+    }
+    stages.push(generic_fade_stage(transparent.blend, transparent.fade, stages.len()));
+    // Fog on and not planar: the last stage fades rather than fogs.
+    constants.push((16, [1.0, 0.0, 0.0, 0.0]));
+
+    let mut function = String::new();
+    for (index, stage) in stages.iter().enumerate() {
+        function += &format!("#define S{index}_CONFIGURATION {stage}\n");
+    }
+    if transparent.first_map.is_cube() {
+        function += "#define FIRST_MAP_IS_CUBE 1\n";
+    }
+    function += "main";
+    let mut pass = transparent_pass(transparent, "transparent_generic_shader.psh", &function, image);
+    pass.constants = constants;
     pass
 }
 
 /// `shader_transparent_generic`'s stage limit.
 const MAXIMUM_GENERIC_STAGES: usize = 7;
 
-/// Why a pass was not made: the kit's shader source, which the footer words
-/// as a source problem, or the tag itself, which no shaders folder fixes.
-enum PassError {
-    Source(String),
-    Tag(String),
-}
-
-impl From<String> for PassError {
-    fn from(error: String) -> Self {
-        Self::Source(error)
-    }
-}
-
-impl PassError {
-    fn message(self, directory: &std::path::Path) -> String {
-        match self {
-            Self::Source(error) => source_error(directory, &error),
-            Self::Tag(error) => error,
-        }
-    }
-}
-
-fn generic_pass(
-    source: &mut CeShaderSource<'_>,
-    root: TagStruct<'_>,
-    flags: &ShaderFlags<'_>,
-    bitmap: &mut impl FnMut(&str, SamplerKind) -> Option<Arc<Image>>,
-) -> Result<Dx9DrawPass, PassError> {
-    let first_map = FirstMapType::read_any(root);
-    let maps = root.field("maps").and_then(|field| field.as_block());
-    let (textures, maps) = read_transparent_maps(maps.as_ref(), first_map.is_cube(), bitmap);
-
-    let mut macros: Vec<(String, String)> = Vec::new();
-    let mut constants: Vec<(u32, [f32; 4])> =
-        (0..16).map(|register| (register, [0.0; 4])).collect();
-    let mut colors = Vec::new();
-    let stages = root.field("stages").and_then(|field| field.as_block());
-    // Each stage's colors take a register in each half of the 16, so a tag
-    // edited past the definition's 7 stages draws its first 7.
-    let count = stages
-        .as_ref()
-        .map_or(0, |stages| stages.len())
-        .min(MAXIMUM_GENERIC_STAGES);
-    if count == 0 {
-        let mut values = [0; 26];
-        (values[0], values[2], values[8]) = (5, 1, 1);
-        (values[14], values[16], values[22]) = (5, 1, 1);
-        macros.push((
-            "S0_CONFIGURATION".to_owned(),
-            generic_stage_macro(0, false, false, &values, false),
-        ));
-    }
-    for index in 0..count {
-        let Some(stage) = stages.as_ref().and_then(|stages| stages.element(index)) else {
-            continue;
-        };
-        let enums = enum_values(stage, "color0 animation function");
-        let values: [i32; 26] = enums
-            .try_into()
-            .map_err(|_| PassError::Tag("A stage has the wrong number of options.".to_owned()))?;
-        let has = |flag: &str| has_flag(stage, "flags", flag);
-        macros.push((
-            format!("S{index}_CONFIGURATION"),
-            generic_stage_macro(index, has("color mux"), has("alpha mux"), &values, false),
-        ));
-        let lower = argb(stage, "color0 animation lower bound");
-        let upper = argb(stage, "color0 animation upper bound");
-        let period = nonzero(stage.read_real("color0 animation period"), 1.0);
-        let function =
-            PeriodicFunction::read(stage, "color0 animation function").unwrap_or_default();
-        let channel = color_channel(stage, "color0 source");
-        constants[index].1 = lower;
-        constants[index + 8].1 = argb(stage, "color1");
-        colors.push(CeColorAnimation {
-            register: index as u32,
-            function,
-            period,
-            lower,
-            upper,
-            animates_alpha: true,
-            channel,
-            follows_output: has("A-out controls color0 animation"),
-        });
-    }
-    let blend = FramebufferBlend::read(root);
-    let fade = FadeMode::read(root, "framebuffer fade mode").unwrap_or_default();
-    let last = count.max(1);
-    macros.push((
-        format!("S{last}_CONFIGURATION"),
-        generic_fade_stage(blend, fade, last),
-    ));
-    // Fog on and not planar: the last stage fades rather than fogs.
-    constants.push((16, [1.0, 0.0, 0.0, 0.0]));
-
-    let mut defines: Vec<(&str, &str)> = macros
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    if first_map.is_cube() {
-        defines.push(("FIRST_MAP_IS_CUBE", "1"));
-    }
-    let shader = source.translate(GENERIC_FILE, &defines)?;
-    let reference = flags.has("alpha-tested").then_some(ALPHA_REFERENCE);
-    let fragment = shader.entry_tested("pixel_main(i)", reference);
-    let animation = CeModelAnimation {
-        maps,
-        colors,
-        ..Default::default()
-    };
-    Ok(transparent_pass(
-        root, first_map, flags, fragment, textures, constants, animation,
-    ))
-}
-
-fn chicago_pass(
-    source: &mut CeShaderSource<'_>,
-    root: TagStruct<'_>,
-    flags: &ShaderFlags<'_>,
-    field: &str,
-    bitmap: &mut impl FnMut(&str, SamplerKind) -> Option<Arc<Image>>,
-) -> Result<Dx9DrawPass, String> {
-    let first_map = FirstMapType::read_any(root);
-    let maps = root.field(field).and_then(|field| field.as_block());
-    let (textures, animations) = read_transparent_maps(maps.as_ref(), first_map.is_cube(), bitmap);
-
+/// `shader_transparent_chicago` and `_extended`: one shader of the kit, its
+/// stages in constants.
+fn chicago_pass(shader: &Halo1ChicagoShader, image: u32) -> Dx9DrawPass {
+    let transparent = &shader.transparent;
     let mut replicate = [0.0; 3];
     let mut functions = [(ChicagoFunction::Current, ChicagoFunction::Current); 3];
-    let count = maps.as_ref().map_or(0, |maps| maps.len());
-    for (index, slot) in functions
-        .iter_mut()
-        .enumerate()
-        .take(count.saturating_sub(1))
-    {
-        let Some(map) = maps.as_ref().and_then(|maps| maps.element(index)) else {
-            continue;
-        };
-        *slot = (
-            ChicagoFunction::read(map, "color function").unwrap_or_default(),
-            ChicagoFunction::read(map, "alpha function").unwrap_or_default(),
-        );
-        replicate[index] = f32::from(u8::from(has_flag(map, "flags", "alpha replicate")));
+    // The last map joins nothing.
+    let joining = &transparent.maps[..transparent.maps.len().saturating_sub(1)];
+    for (index, stage) in joining.iter().enumerate().take(functions.len()) {
+        functions[index] = (stage.color_function, stage.alpha_function);
+        replicate[index] = truth(stage.alpha_replicate);
     }
-    let blend = match FramebufferBlend::read(root) {
+    let blend = match transparent.blend {
         FramebufferBlend::AlphaBlend => 0,
         FramebufferBlend::Multiply | FramebufferBlend::ComponentMin => 1,
         FramebufferBlend::DoubleMultiply => 2,
-        FramebufferBlend::AlphaMultiplyAdd => 4,
         FramebufferBlend::Add | FramebufferBlend::Subtract | FramebufferBlend::ComponentMax => 3,
+        FramebufferBlend::AlphaMultiplyAdd => 4,
     };
-    let fade = FadeMode::read(root, "framebuffer fade mode").unwrap_or_default();
-    let custom = flags.has("custom edition blending");
-    let truth = |on: bool| f32::from(u8::from(on));
 
     let mut constants = vec![(0, [0.0; 4])];
     for (stage, (color, alpha)) in functions.into_iter().enumerate() {
@@ -498,277 +423,142 @@ fn chicago_pass(
         for row in 0..3 {
             let at = row as usize * 4;
             constants.push((first + row, std::array::from_fn(|index| color[at + index])));
-            constants.push((
-                first + 3 + row,
-                std::array::from_fn(|index| alpha.get(at + index).copied().unwrap_or(0.0)),
-            ));
+            constants.push((first + 3 + row, std::array::from_fn(|index| alpha.get(at + index).copied().unwrap_or(0.0))));
         }
     }
-    constants.push((
-        19,
-        [replicate[0], replicate[1], replicate[2], truth(custom)],
-    ));
-    constants.push((
-        20,
-        [
-            truth(fade == FadeMode::None),
-            truth(fade == FadeMode::WhenPerpendicular),
-            truth(fade == FadeMode::WhenParallel),
-            0.0,
-        ],
-    ));
-    constants.push((
-        21,
-        [
-            truth(blend == 0),
-            truth(blend == 1),
-            truth(blend == 2),
-            truth(blend == 3),
-        ],
-    ));
+    constants.push((19, [replicate[0], replicate[1], replicate[2], truth(shader.custom_edition_blending)]));
+    let fades = |mode| truth(transparent.fade == mode);
+    constants.push((20, [fades(FadeMode::None), fades(FadeMode::WhenPerpendicular), fades(FadeMode::WhenParallel), 0.0]));
+    constants.push((21, [truth(blend == 0), truth(blend == 1), truth(blend == 2), truth(blend == 3)]));
 
-    let cube = if first_map.is_cube() { "1" } else { "0" };
-    let shader = source.translate(CHICAGO_FILE, &[("USE_CUBE", cube)])?;
-    let reference = flags.has("alpha-tested").then_some(ALPHA_REFERENCE);
-    let fragment = shader.entry_tested("pixel_main(i)", reference);
-    let animation = CeModelAnimation {
-        maps: animations,
-        ..Default::default()
-    };
-    Ok(transparent_pass(
-        root, first_map, flags, fragment, textures, constants, animation,
-    ))
-}
-
-/// A transparent shader's passes: its extra layers, then itself. Empty for
-/// any other group, or outside a loose kit; why, when its own shader could
-/// not be translated. An extra layer that cannot be is left out, and why is
-/// added to `layer_errors`, for the footer to say.
-pub fn ce_transparent_passes(
-    reader: &TagLoader,
-    root: TagStruct<'_>,
-    group: [u8; 4],
-    bitmap: &mut impl FnMut(&str, SamplerKind) -> Option<Arc<Image>>,
-    translated: &mut CeTranslated,
-    layer_errors: &mut Vec<String>,
-) -> Result<Vec<Dx9DrawPass>, String> {
-    let Some(directory) = shader_directory(reader) else {
-        return Ok(Vec::new());
-    };
-    let mut source = CeShaderSource {
-        directory: &directory,
-        translated,
-    };
-    let mut walk = LayerWalk::default();
-    let passes = ce_transparent_passes_walking(reader, root, group, bitmap, &mut source, &mut walk);
-    layer_errors.append(&mut walk.errors);
-    passes
-}
-
-/// Which extra layers are already on the way here, and how deep that way is.
-///
-/// A layer is a tag reference, so a shader can name itself, or two can name each
-/// other, and the recursion used to follow that until the stack gave out. A stack
-/// overflow aborts the process: the `catch_unwind` the preview wraps a resolve in
-/// does not see it, so this is the only place the cycle can be stopped.
-///
-/// Entries are released on the way back out, which is what makes this a cycle
-/// guard rather than a visit-once rule: a layer shared by two branches of the same
-/// shader (a diamond) is still drawn under each of them.
-#[derive(Default)]
-struct LayerWalk {
-    seen: HashSet<(String, &'static str)>,
-    depth: usize,
-    /// Why each extra layer left out was.
-    errors: Vec<String>,
-}
-
-impl LayerWalk {
-    /// How deep a layer chain goes before it stops being a chain. Nothing shipped
-    /// stacks more than a handful; the cap is here so that a long *acyclic* chain
-    /// cannot run the stack out either.
-    const LIMIT: usize = 32;
-
-    /// Whether the layer `path` may be walked into from here.
-    fn enter(&mut self, path: &str, extension: &'static str) -> bool {
-        if self.depth + 1 > Self::LIMIT {
-            return false;
-        }
-        if !self.seen.insert((path.to_owned(), extension)) {
-            return false;
-        }
-        self.depth += 1;
-        true
-    }
-
-    fn leave(&mut self, path: &str, extension: &'static str) {
-        self.seen.remove(&(path.to_owned(), extension));
-        self.depth -= 1;
-    }
-}
-
-fn ce_transparent_passes_walking(
-    reader: &TagLoader,
-    root: TagStruct<'_>,
-    group: [u8; 4],
-    bitmap: &mut impl FnMut(&str, SamplerKind) -> Option<Arc<Image>>,
-    source: &mut CeShaderSource<'_>,
-    walk: &mut LayerWalk,
-) -> Result<Vec<Dx9DrawPass>, String> {
-    let directory = source.directory;
-    let single = match &group {
-        b"sgla" => Some(glass_passes(
-            source,
-            root,
-            &ShaderFlags::of(root),
-            bitmap,
-        )),
-        b"smet" => {
-            let flags = ShaderFlags::of(root);
-            Some(
-                meter_pass(source, root, &flags, bitmap).map(|mut pass| {
-                    pass.depth_bias = decal_bias(flags.has("decal"));
-                    vec![pass]
-                }),
-            )
-        }
-        b"swat" => Some(water_passes(
-            source,
-            root,
-            &ShaderFlags::of(root),
-            bitmap,
-        )),
-        b"spla" => Some(plasma_pass(source, root, bitmap).map(|pass| vec![pass])),
-        _ => None,
-    };
-    if let Some(passes) = single {
-        return passes.map_err(|error| source_error(directory, &error));
-    }
-    if !matches!(&group, b"sotr" | b"schi" | b"scex") {
-        return Ok(Vec::new());
-    }
-    let mut passes = Vec::new();
-    let layers = root
-        .field("extra layers")
-        .and_then(|field| field.as_block());
-    for index in 0..layers.as_ref().map_or(0, |layers| layers.len()) {
-        let Some((kind, path)) = layers
-            .as_ref()
-            .and_then(|layers| layers.element(index))
-            .and_then(|layer| layer.read_tag_ref_with_group("shader"))
-            .filter(|(_, path)| !path.is_empty())
-        else {
-            continue;
-        };
-        // The game draws a layer by the tag its reference names, of any
-        // shader type (`rasterizer_dx9_transparent_chicago_draw`, HCEX
-        // 0x8382E838, through `rasterizer_transparent_geometry_group_draw`),
-        // so the layer loads by its own group, never by trying others.
-        let layer_group = kind.to_be_bytes();
-        let Some(extension) = layer_extension(layer_group) else {
-            walk.errors.push(format!(
-                "{path}: a '{}' layer, which the preview does not draw",
-                String::from_utf8_lossy(&layer_group),
-            ));
-            continue;
-        };
-        if !walk.enter(&path, extension) {
-            walk.errors.push(format!(
-                "{path}: extra layers deeper than {} or back to themselves",
-                LayerWalk::LIMIT,
-            ));
-            continue;
-        }
-        match reader.load(&path, extension, layer_group) {
-            Ok(tag) => {
-                match ce_transparent_passes_walking(reader, tag.root(), layer_group, bitmap, source, walk) {
-                    Ok(layer) => passes.extend(layer),
-                    Err(error) => walk.errors.push(format!("{path}: {error}")),
-                }
-            }
-            Err(_) => walk.errors.push(format!("{path}.{extension}: not found")),
-        }
-        walk.leave(&path, extension);
-    }
-    let flags = ShaderFlags::of(root);
-    let pass = match &group {
-        b"sotr" => generic_pass(source, root, &flags, bitmap),
-        b"schi" => chicago_pass(source, root, &flags, "maps", bitmap).map_err(PassError::Source),
-        _ => chicago_pass(source, root, &flags, "4 stage maps", bitmap)
-            .map_err(PassError::Source),
-    };
-    passes.push(pass.map_err(|error| error.message(directory))?);
-    Ok(passes)
+    let function = if transparent.first_map.is_cube() { "#define USE_CUBE 1\nmain" } else { "#define USE_CUBE 0\nmain" };
+    let mut pass = transparent_pass(transparent, "chicago_shader.psh", function, image);
+    pass.constants = constants;
+    pass
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::render_methods::render_method_submit_halo1::transparent::LayerWalk;
-    use crate::render_methods::render_method_submit_halo1::model::layer_extension;
-    use blam_sim::render::render_method_resolve_halo1::map_scale;
+    use super::*;
+    use blam_shade::shader_library::PassRequest;
+    use blam_sim::render::pass_animation_halo1::CeModelAnimation;
+    use blam_sim::render_methods::halo1_shader::Halo1StageMap;
+    use blam_sim::render_methods::render_state_dx9::Dx9Address;
 
-    /// The postprocess's map scales: a 0 takes the other axis's, both 0 are
-    /// 1, and set scales are kept (the control).
-    #[test]
-    fn a_zero_map_scale_takes_the_other_axis() {
-        assert_eq!(map_scale(0.0, 18.0), [18.0, 18.0], "b30's waves detail map");
-        assert_eq!(map_scale(2.0, 0.0), [2.0, 2.0]);
-        assert_eq!(map_scale(0.0, 0.0), [1.0, 1.0]);
-        assert_eq!(map_scale(3.0, 4.0), [3.0, 4.0], "control: both set");
-    }
-
-    /// An extra layer loads by the group its reference names: every
-    /// transparent kind, glass, meter, water and plasma among them.
-    #[test]
-    fn an_extra_layer_loads_by_the_group_it_names() {
-        assert_eq!(layer_extension(*b"sgla"), Some("shader_transparent_glass"));
-        assert_eq!(layer_extension(*b"spla"), Some("shader_transparent_plasma"));
-        assert_eq!(layer_extension(*b"scex"), Some("shader_transparent_chicago_extended"));
-        assert_eq!(layer_extension(*b"soso"), None, "a model shader is no layer it draws");
-    }
-
-    /// A shader's `extra layers` are tag references, so the set they form is not
-    /// guaranteed to be a tree: a layer can name the shader above it, or two can
-    /// name each other. The recursion into them used to follow that until the
-    /// stack gave out, which aborts the process rather than failing the resolve.
-    #[test]
-    fn an_extra_layer_chain_that_cycles_is_walked_once_and_released() {
-        let mut walk = LayerWalk::default();
-        assert!(walk.enter(r"shaders\glass", "rmgl"), "the first layer refused");
-        assert!(
-            !walk.enter(r"shaders\glass", "rmgl"),
-            "a shader naming itself was walked into twice",
-        );
-        assert!(walk.enter(r"shaders\water", "rmw "), "a second layer refused");
-        assert!(
-            !walk.enter(r"shaders\glass", "rmgl"),
-            "a two-shader cycle was followed",
-        );
-        walk.leave(r"shaders\water", "rmw ");
-        walk.leave(r"shaders\glass", "rmgl");
-
-        // Releasing on the way back out is what makes this a cycle guard rather
-        // than a visit-once rule: a layer shared by two branches is drawn under
-        // each of them, exactly as it was before.
-        assert!(walk.enter(r"shaders\shared", "rmsh"));
-        walk.leave(r"shaders\shared", "rmsh");
-        assert!(walk.enter(r"shaders\shared", "rmsh"), "a shared layer was lost");
-        walk.leave(r"shaders\shared", "rmsh");
-    }
-
-    /// A chain with no cycle in it still stops at the cap, because the cap is what
-    /// keeps the stack from running out on a long one.
-    #[test]
-    fn a_layer_chain_deeper_than_any_real_one_is_stopped() {
-        let mut walk = LayerWalk::default();
-        let mut entered = 0;
-        for index in 0..LayerWalk::LIMIT * 2 {
-            let name = format!("shaders\\layer{index}");
-            if !walk.enter(&name, "rmsh") {
-                break;
-            }
-            entered += 1;
+    fn plain() -> Halo1TransparentShader {
+        Halo1TransparentShader {
+            lit: false,
+            alpha_tested: false,
+            decal: false,
+            two_sided: false,
+            first_map_in_screenspace: false,
+            draw_before_water: false,
+            ignore_effect: false,
+            scale_first_map_with_distance: false,
+            numeric: None,
+            stays_in_camouflage: false,
+            first_map: FirstMapType::Map2D,
+            blend: FramebufferBlend::Add,
+            fade: FadeMode::None,
+            extra_layers: Box::default(),
+            maps: Box::default(),
+            animation: CeModelAnimation::default(),
+            missing: Box::default(),
         }
-        assert_eq!(entered, LayerWalk::LIMIT, "the depth cap did not bite");
+    }
+
+    fn chicago(transparent: Halo1TransparentShader) -> Halo1Shader {
+        Halo1Shader::TransparentChicago(Halo1ChicagoShader { transparent, custom_edition_blending: false })
+    }
+
+    fn entries(shader: &Halo1Shader, place: Dx9Place) -> Vec<EntryName> {
+        transparent_passes(shader, 0, place).iter().map(|pass| pass.entry).collect()
+    }
+
+    /// 0x7545B7's offset and slope, and what draws unsorted.
+    #[test]
+    fn a_transparent_decal_draws_at_once_and_a_little_nearer() {
+        let decal = chicago(Halo1TransparentShader { decal: true, ..plain() });
+        assert_eq!(entries(&decal, Dx9Place::Object), [DECAL], "and lays no depth of its own");
+        assert_eq!(entries(&decal, Dx9Place::Structure), [IMMEDIATE]);
+        let [pass]: [Dx9DrawPass; 1] = transparent_passes(&decal, 0, Dx9Place::Object).try_into().unwrap();
+        assert_eq!(pass.depth_bias, Dx9DepthBias { offset: -5e-5, slope_scale: -0.05 });
+
+        let sorted = chicago(plain());
+        assert_eq!(entries(&sorted, Dx9Place::Structure), [TRANSPARENT]);
+        assert_eq!(transparent_passes(&sorted, 0, Dx9Place::Structure)[0].depth_bias, Dx9DepthBias::default());
+    }
+
+    #[test]
+    fn a_self_occluding_part_lays_depth_unless_it_ignores_the_effect() {
+        let [own, depth]: [Dx9DrawPass; 2] = transparent_passes(&chicago(plain()), 0, Dx9Place::Object).try_into().unwrap();
+        assert_eq!((own.entry, own.depth), (TRANSPARENT, SEEN_THROUGH));
+        assert_eq!((depth.entry, depth.depth, depth.channels), (SELF_OCCLUSION, SOLID, NO_COLOR));
+        assert!(own.blend.is_some() && depth.blend.is_none());
+
+        let ignoring = chicago(Halo1TransparentShader { ignore_effect: true, ..plain() });
+        assert_eq!(entries(&ignoring, Dx9Place::Object), [TRANSPARENT]);
+    }
+
+    #[test]
+    fn transparent_passes_select_the_vertex_stream_at_the_material_entry() {
+        let shader = chicago(Halo1TransparentShader { lit: true, ..plain() });
+        let first = |place| crate::render_methods::render_method_submit_halo1::halo1_passes(&shader, 0, place).remove(0).request;
+        assert!(matches!(first(Dx9Place::Structure), PassRequest::Halo1 {
+            vertex: Halo1Vertex::Kit(file), ..
+        } if file == "transparent_generic_lit.vsh"));
+        assert!(matches!(first(Dx9Place::Object), PassRequest::Halo1 { vertex: Halo1Vertex::TransparentLit, .. }));
+    }
+
+    /// The layers come first, each in full, under the surface's own entry.
+    #[test]
+    fn an_extra_layer_draws_under_its_shader() {
+        let layer = chicago(Halo1TransparentShader { blend: FramebufferBlend::Multiply, ..plain() });
+        let shader = chicago(Halo1TransparentShader { extra_layers: [layer].into(), draw_before_water: true, ..plain() });
+        let [under, own]: [Dx9DrawPass; 2] = transparent_passes(&shader, 0, Dx9Place::Structure).try_into().unwrap();
+        assert_eq!((under.blend, own.blend), (Some(FramebufferBlend::Multiply.gl()), Some(FramebufferBlend::Add.gl())));
+        assert_eq!((under.entry, own.entry), (TRANSPARENT_WATER, TRANSPARENT_WATER));
+    }
+
+    #[test]
+    fn a_numeric_shader_draws_one_of_its_digits() {
+        let numeric = CeNumeric { count: 10, limit: 60, digit: 0, place: 0, timer: false };
+        let stage = Halo1StageMap {
+            bitmap: BitmapUse::Empty(DefaultImage::OpaqueBlack),
+            unfiltered: false,
+            address: [Dx9Address::Wrap; 3],
+            alpha_replicate: false,
+            color_function: ChicagoFunction::Current,
+            alpha_function: ChicagoFunction::Current,
+        };
+        let shader = chicago(Halo1TransparentShader { numeric: Some(numeric), maps: [stage].into(), ..plain() });
+        let passes = transparent_passes(&shader, 1, Dx9Place::Effect);
+        let shown: Vec<u32> = passes
+            .iter()
+            .filter(|pass| pass.numeric.as_ref().is_some_and(|numeric| numeric.shows(&[0.5, 0.0, 0.0, 0.0])))
+            .map(|pass| {
+                let Dx9TextureSource::Bitmap { image, .. } = &pass.textures[0].source else {
+                    panic!("a bitmap's image");
+                };
+                *image
+            })
+            .collect();
+        // Half of 60 is 30, and permutation 1 is its tens.
+        assert_eq!((passes.len(), shown), (10, vec![3]));
+    }
+
+    /// The defines come before the function's name, a stage each and the
+    /// fade's last.
+    #[test]
+    fn a_generic_shader_without_stages_still_has_two() {
+        let shader = Halo1GenericShader { transparent: plain(), stages: Box::default() };
+        let PassRequest::Halo1 { entry, .. } = generic_pass(&shader, 0).request else {
+            panic!("a Halo CE request");
+        };
+        let lines: Vec<&str> = entry.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("#define S0_CONFIGURATION 0,5,0,1,"));
+        assert!(lines[1].starts_with("#define S1_CONFIGURATION 1,"));
+        assert_eq!(lines[2], "main");
     }
 }

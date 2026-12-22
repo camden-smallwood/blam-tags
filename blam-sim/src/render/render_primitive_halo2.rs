@@ -3,16 +3,15 @@
 //! sort, and the transparent sort (MCC `halo2_tag_test.exe`,
 //! `render\render_submit.cpp`, `render\render_primitive.cpp`,
 //! `rasterizer\rasterizer_transparent_geometry.cpp`). No Ares counterpart.
-//! Package H2-E.
 //!
 //! - A part draws when its `type` is neither 0 (not drawn) nor 5 (lightmap
 //!   only) (M `0x5DA040`). Its shader is `sbsp.materials[part.material]`.
 //! - `render_submit_visible_section_part` (M `0x6BD5D0`): the shader's
-//!   template, level of detail 0, gives the render layers of its passes
-//!   (the tag's `layer` enum → render layer by `shader_template_layer_to_
-//!   render_layer` M `0x6C4020`, 2-h2 §12); any layer other than 15 puts one
-//!   primitive on list 0 with all its layers; layer 15 makes a sorted
-//!   transparent node instead.
+//!   template gives the render layers of its passes
+//!   ([`Halo2Shader::available_layers`]; the tag's `layer` enum → render
+//!   layer by `shader_template_layer_to_render_layer` M `0x6C4020`, 2-h2
+//!   §12); any layer other than 15 puts one primitive on list 0 with all its
+//!   layers; layer 15 makes a sorted transparent node instead.
 //! - `render_layer_draw` (M `0x6CF780`, comparator `rendered_geometry_compare`
 //!   M `0x6CFEC0`): one entry per primitive and pass of the layer, sorted by
 //!   pass implementation, shader, geometry kind, vertex classification;
@@ -21,12 +20,12 @@
 //!   with lightmaps, every cluster 0 (per-pixel), an instance 0 for its
 //!   per-pixel policies, 1 for per-vertex with a bucket; everything else, and
 //!   everything without lightmaps, 3 (default lighting). Layer 3's
-//!   implementation is the mode.
+//!   implementation is the mode ([`H2LightmapMode::layer`]).
 //! - Transparent nodes (M `0x934300`, comparator M `0x9336F0`; MCC Sapien
 //!   `0xA70520`, `0xA6F910`): sort layer from the shader's flags (`water` +
-//!   `sort first` 0, `water` 1, `sort first` 2, else 3); `z = −dot(centre −
+//!   `sort first` 0, `water` 1, `sort first` 2, else 3); `z = −dot(center −
 //!   camera, forward)` less an object part's `sort order` offset (Sapien
-//!   `0x82C500`: part `position` for clusters, the instance's world centre
+//!   `0x82C500`: part `position` for clusters, the instance's world center
 //!   for instances, a skinning matrix's origin for objects); an optional
 //!   plane from `sbsp.transparent planes` by (cluster or instance
 //!   definition, part × 2 + is instance), an instance's placed by it;
@@ -36,19 +35,20 @@
 //! implementation_index` not read) is 0.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use blam_tags::math::RealPlane3d;
-use blam_tags::render_model::GeometryPartType;
-use blam_tags::{TagFile, TagStruct};
-
-use crate::render::pass_animation_dx9::animation_function;
-use crate::render::render_layers_dx9::Dx9Layer;
-use crate::scenario::scenario_lightmap::LightmapRecordKind;
-use crate::scenario::scenario_zone_state::LoadedBsp;
-use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
-use crate::tag_files::tag_fields::has_flag;
+use blam_tags::render_model::{GeometryPartType, RenderMeshPart};
+use blam_tags::{TagReferenceAt, TagStruct};
 use blam_tags_definitions::runtime::TagReference;
+
+use crate::render::render_layers_dx9::Dx9Layer;
+use crate::render_methods::render_method_definitions_halo2::Halo2Shader;
+use crate::render_methods::surface_shader::{SurfaceShader, surface_shader};
+use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapRecordKind};
+use crate::scenario::scenario_zone_state::LoadedBsp;
+use crate::structures::structures::StructureBspModel;
+use crate::tag_files::Tags;
 
 /// The number of render layers (`k_number_of_render_layers`).
 pub const RENDER_LAYERS: usize = 25;
@@ -92,108 +92,21 @@ pub fn render_layer_of(tag_layer: &str) -> Option<u8> {
     })
 }
 
-/// A shader as the draw list reads it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Halo2ShaderInfo {
+/// A shader the structure draws: what its material names, and the finished
+/// shader, which is the engine's `shaders\invalid` where that one is not there.
+#[derive(Debug, Clone)]
+pub struct Halo2LevelShader {
     pub tag: TagReference,
-    pub template: Option<TagReference>,
-    /// Template level of detail 0's passes: `(render layer, pass)`.
-    pub passes: Vec<(u8, Option<TagReference>)>,
-    /// Bit `n` set for each render layer a pass draws in.
-    pub available_layers: u32,
+    pub shader: Arc<Halo2Shader>,
 }
 
 /// The transparent sort layer a shader's flags give its parts (M `0x6BD3F0`).
 pub fn shader_sort_layer(shader: TagStruct<'_>) -> u8 {
-    match (has_flag(shader, "flags", "water"), has_flag(shader, "flags", "sort first")) {
+    match (shader.has_flag("flags", "water"), shader.has_flag("flags", "sort first")) {
         (true, true) => 0,
         (true, false) => 1,
         (false, true) => 2,
         (false, false) => LAST_SORT_LAYER,
-    }
-}
-
-impl Halo2ShaderInfo {
-    /// Whether it goes on list 0 (any layer but transparent).
-    pub fn opaque_layers(&self) -> bool {
-        self.available_layers & !(1 << LAYER_TRANSPARENT) != 0
-    }
-
-    pub fn transparent(&self) -> bool {
-        self.available_layers & (1 << LAYER_TRANSPARENT) != 0
-    }
-}
-
-/// The template's level-of-detail 0 passes.
-pub fn template_passes(root: &TagStruct<'_>) -> Vec<(u8, Option<TagReference>)> {
-    let Some(lod) = root.field("LODs").and_then(|f| f.as_block()).and_then(|b| b.element(0)) else { return Vec::new() };
-    lod.field("pass")
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().filter_map(|p| Some((render_layer_of(&p.read_enum_name("layer")?)?, tag_ref_field(&p, "pass")))).collect())
-        .unwrap_or_default()
-}
-
-/// Each shader and template read once.
-#[derive(Debug, Default)]
-pub struct Halo2ShaderCache {
-    pub shaders: Vec<Halo2ShaderInfo>,
-    by_path: HashMap<String, Option<u32>>,
-    templates: HashMap<String, Vec<(u8, Option<TagReference>)>>,
-    pub warnings: Vec<String>,
-}
-
-impl Halo2ShaderCache {
-    /// The index of `shader` in [`Self::shaders`], reading it (and its
-    /// template) on first use; `None` when it will not read.
-    pub fn get(&mut self, p: &BackendTags, shader: &TagReference) -> Option<u32> {
-        let key = shader.path.to_ascii_lowercase();
-        if let Some(&i) = self.by_path.get(&key) {
-            return i;
-        }
-        let i = match p.read_reference_shared(shader) {
-            Ok(t) => {
-                let info = self.read(p, shader, &t);
-                self.shaders.push(info);
-                Some(self.shaders.len() as u32 - 1)
-            }
-            Err(e) => {
-                self.warnings.push(format!("shader {}: {e}", shader.path));
-                None
-            }
-        };
-        self.by_path.insert(key, i);
-        i
-    }
-
-    fn read(&mut self, p: &BackendTags, r: &TagReference, t: &TagFile) -> Halo2ShaderInfo {
-        let root = t.root();
-        let template = tag_ref_field(&root, "template");
-        let passes = match &template {
-            Some(tr) => {
-                let key = tr.path.to_ascii_lowercase();
-                if let Some(v) = self.templates.get(&key) {
-                    v.clone()
-                } else {
-                    let v = match p.read_reference_shared(tr) {
-                        Ok(tt) => template_passes(&tt.root()),
-                        Err(e) => {
-                            self.warnings.push(format!("shader template {}: {e}", tr.path));
-                            Vec::new()
-                        }
-                    };
-                    self.templates.insert(key, v.clone());
-                    v
-                }
-            }
-            None => Vec::new(),
-        };
-        let available_layers = passes.iter().fold(0u32, |m, (l, _)| m | (1 << l));
-        Halo2ShaderInfo {
-            tag: r.clone(),
-            template,
-            passes,
-            available_layers,
-        }
     }
 }
 
@@ -208,11 +121,13 @@ pub enum SectionKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SectionPartDraw {
     pub kind: SectionKind,
-    /// The mesh in [`LoadedBsp::geometry`] and its part.
+    /// The mesh in [`LoadedBsp::geometry`], and which of its one piece's
+    /// parts.
     pub mesh: u16,
     pub part: u16,
     pub material: u16,
-    /// An index into [`Halo2ShaderCache::shaders`].
+    /// An index into the list [`section_part_draws`] adds to; `None` for a part
+    /// whose shader could not be made, which draws nothing.
     pub shader: Option<u32>,
     /// 0 per-pixel, 1 per-vertex, 3 default lighting.
     pub lightmap_mode: u8,
@@ -223,7 +138,7 @@ pub struct SectionPartDraw {
     pub bucket: Option<(u16, u16)>,
     /// 0 world (clusters), 1 rigid (instances).
     pub classification: u8,
-    /// The transparent sort centre, in the mesh's space (a cluster's is the
+    /// The transparent sort center, in the mesh's space (a cluster's is the
     /// world's; an instance places its own, MCC Sapien `0x5C4710`).
     pub center: [f32; 3],
     /// The `transparent planes` plane, in the mesh's space.
@@ -243,64 +158,104 @@ pub fn read_transparent_planes(root: &TagStruct<'_>) -> HashMap<(i16, i16), Real
 }
 
 /// Every drawable part of one BSP, clusters first then instances, each in
-/// part order.
-pub fn section_part_draws(p: &BackendTags, bsp: &LoadedBsp, shaders: &mut Halo2ShaderCache, planes: &HashMap<(i16, i16), RealPlane3d>) -> Vec<SectionPartDraw> {
+/// part order. A shader is made once and goes to the end of `shaders`; one
+/// that an earlier BSP of the level put there is taken again.
+pub fn section_part_draws(tags: &Tags, bsp: &LoadedBsp, shaders: &mut Vec<Halo2LevelShader>, planes: &HashMap<(i16, i16), RealPlane3d>) -> Vec<SectionPartDraw> {
+    let mut by_material: HashMap<u16, Option<u32>> = HashMap::new();
+    let mut shader = |material: u16| {
+        *by_material.entry(material).or_insert_with(|| {
+            let tag = bsp.structure.materials.get(usize::from(material)).filter(|tag| !tag.path.is_empty())?;
+            level_shader(tags, tag, shaders)
+        })
+    };
+    let parts = |mesh: u16| {
+        let piece = bsp.geometry.mesh(usize::from(mesh))?.pieces.first()?;
+        Some((&*piece.parts, &*piece.part_numbers))
+    };
+    part_draws(&bsp.structure, bsp.lightmap.as_deref(), planes, parts, &mut shader)
+}
+
+/// The place of the shader `tag` in `shaders`, where it is put on first use.
+/// What could not be made is noted by [`surface_shader`].
+fn level_shader(tags: &Tags, tag: &TagReference, shaders: &mut Vec<Halo2LevelShader>) -> Option<u32> {
+    if let Some(at) = shaders.iter().position(|known| known.tag.path.eq_ignore_ascii_case(&tag.path)) {
+        return Some(at as u32);
+    }
+    match surface_shader(tags, Some(TagReferenceAt { group: tag.group?, name: &tag.path })) {
+        SurfaceShader::Halo2(shader) => {
+            shaders.push(Halo2LevelShader { tag: tag.clone(), shader });
+            Some(shaders.len() as u32 - 1)
+        }
+        SurfaceShader::Method(_) | SurfaceShader::Material(_) | SurfaceShader::Halo1(_) | SurfaceShader::Failed { .. } => None,
+    }
+}
+
+/// [`section_part_draws`] over what it reads of the tags: `parts` gives a
+/// mesh's drawn parts and their numbers in the tag, `shader` a material's place
+/// in the level's list.
+fn part_draws<'a>(
+    structure: &StructureBspModel,
+    lightmap: Option<&LightmapBsp>,
+    planes: &HashMap<(i16, i16), RealPlane3d>,
+    parts: impl Fn(u16) -> Option<(&'a [RenderMeshPart], &'a [u16])>,
+    shader: &mut dyn FnMut(u16) -> Option<u32>,
+) -> Vec<SectionPartDraw> {
     let mut out = Vec::new();
-    let lightmap = bsp.lightmap.as_ref();
-    let image = |v: Option<i16>| v.and_then(|i| u16::try_from(i).ok());
-    // `definition`: an instance's, with its bounding sphere's centre.
-    let mut add = |p: &BackendTags, kind: SectionKind, mesh_index: u16, mode: u8, lightmap_image: Option<u16>, bucket: Option<(u16, u16)>, definition: Option<(u16, [f32; 3])>, out: &mut Vec<SectionPartDraw>| {
-        let Some(mesh) = bsp.geometry.meshes.get(usize::from(mesh_index)) else { return };
+    let image = |index: Option<i16>| index.and_then(|index| u16::try_from(index).ok());
+    // `definition`: an instance's, with its bounding sphere's center.
+    let mut add = |kind: SectionKind, mesh: u16, lightmap_mode: u8, lightmap_image: Option<u16>, bucket: Option<(u16, u16)>, definition: Option<(u16, [f32; 3])>| {
+        let Some((parts, numbers)) = parts(mesh) else { return };
         let section = match kind {
             SectionKind::Cluster(cluster) => cluster,
             SectionKind::Instance(instance) => definition.map_or(instance, |(index, _)| index),
         };
-        for (pi, part) in mesh.parts.iter().enumerate() {
+        for (at, (part, number)) in parts.iter().zip(numbers).enumerate() {
             if matches!(part.part_type, GeometryPartType::OpaqueNotDrawn | GeometryPartType::LightmapOnly) {
                 continue;
             }
-            let shader = bsp.structure.materials.get(usize::from(part.material_index)).filter(|r| !r.path.is_empty()).and_then(|r| shaders.get(p, r));
-            // Every part of an instance sorts from the instance's centre.
+            // Every part of an instance sorts from the instance's center.
             let center = match definition {
                 Some((_, center)) => center,
                 None => part.sort_position.as_ref().map_or([0.0; 3], |s| [s.position.x, s.position.y, s.position.z]),
             };
+            let plane = i16::try_from(*number).ok().and_then(|number| number.checked_mul(2)).map(|part| (section as i16, part | i16::from(definition.is_some())));
             out.push(SectionPartDraw {
                 kind,
-                mesh: mesh_index,
-                part: pi as u16,
+                mesh,
+                part: at as u16,
                 material: part.material_index,
-                shader,
-                lightmap_mode: mode,
+                shader: shader(part.material_index),
+                lightmap_mode,
                 lightmap_image,
                 bucket,
                 classification: u8::from(matches!(kind, SectionKind::Instance(_))),
                 center,
-                transparent_plane: planes.get(&(section as i16, pi as i16 * 2 + i16::from(definition.is_some()))).copied(),
+                transparent_plane: plane.and_then(|plane| planes.get(&plane)).copied(),
             });
         }
     };
-    for (ci, c) in bsp.structure.clusters.iter().enumerate() {
-        let Some(mesh) = c.mesh else { continue };
-        let record = lightmap.and_then(|l| l.clusters.get(ci));
-        let available = record.is_some_and(|r| r.kind == LightmapRecordKind::PerPixel);
-        let mode = if available { 0 } else { 3 };
-        let img = if available { image(record.and_then(|r| r.bitmap_index)) } else { None };
-        add(p, SectionKind::Cluster(ci as u16), mesh, mode, img, None, None, &mut out);
+    for (at, cluster) in structure.clusters.iter().enumerate() {
+        let Some(mesh) = cluster.mesh else { continue };
+        let record = lightmap.and_then(|lightmap| lightmap.clusters.get(at)).filter(|record| record.kind == LightmapRecordKind::PerPixel);
+        let (mode, page) = match record {
+            Some(record) => (0, image(record.bitmap_index)),
+            None => (3, None),
+        };
+        add(SectionKind::Cluster(at as u16), mesh, mode, page, None, None);
     }
-    for (ii, inst) in bsp.structure.instances.iter().enumerate() {
-        let Some((index, definition)) = inst.definition.and_then(|d| Some((d, bsp.structure.definitions.get(usize::from(d))?))) else { continue };
+    for (at, instance) in structure.instances.iter().enumerate() {
+        let Some((index, definition)) = instance.definition.and_then(|index| Some((index, structure.definitions.get(usize::from(index))?))) else { continue };
         let Some(mesh) = definition.mesh else { continue };
-        let record = lightmap.and_then(|l| l.instances.get(ii));
-        let (mode, img, bucket) = match record.map(|r| r.kind) {
-            Some(LightmapRecordKind::PerPixel) => (0, image(record.and_then(|r| r.bitmap_index)), None),
-            Some(LightmapRecordKind::PerVertex) => (1, None, record.and_then(|r| r.bucket)),
+        let record = lightmap.and_then(|lightmap| lightmap.instances.get(at));
+        let (mode, page, bucket) = match record.map(|record| record.kind) {
+            Some(LightmapRecordKind::PerPixel) => (0, image(record.and_then(|record| record.bitmap_index)), None),
+            Some(LightmapRecordKind::PerVertex) => (1, None, record.and_then(|record| record.bucket)),
             _ => (3, None, None),
         };
-        // The instance's centre (+60) is its definition's bounding sphere
-        // centre through its transform.
+        // The instance's center (+60) is its definition's bounding sphere
+        // center through its transform.
         let center = definition.bounding_sphere_center;
-        add(p, SectionKind::Instance(ii as u16), mesh, mode, img, bucket, Some((index, [center.x, center.y, center.z])), &mut out);
+        add(SectionKind::Instance(at as u16), mesh, mode, page, bucket, Some((index, [center.x, center.y, center.z])));
     }
     out
 }
@@ -311,8 +266,10 @@ pub fn implementation(draw: &SectionPartDraw, layer: u8) -> u8 {
     if layer == LAYER_LIGHTMAP { draw.lightmap_mode } else { 0 }
 }
 
-/// One entry of a layer's sorted list: a draw and its pass within the
-/// shader's passes.
+/// One entry of a layer's sorted list: a draw and its pass's place in the
+/// template ([`Dx9Pass::place`]).
+///
+/// [`Dx9Pass::place`]: crate::render_methods::render_method_definitions_halo2::Dx9Pass::place
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerEntry {
     pub draw: u32,
@@ -323,28 +280,32 @@ pub struct LayerEntry {
 /// (opaque primitives only: transparent nodes draw in
 /// [`transparent_order`]), sorted by pass and implementation, shader,
 /// geometry kind (cluster before instance), classification; ties keep
-/// submission order.
-pub fn layer_list(draws: &[SectionPartDraw], shaders: &[Halo2ShaderInfo], layer: u8, visible: &dyn Fn(&SectionPartDraw) -> bool) -> Vec<LayerEntry> {
+/// submission order. At the highest detail.
+pub fn layer_list(draws: &[SectionPartDraw], shaders: &[Halo2LevelShader], layer: u8, visible: &dyn Fn(&SectionPartDraw) -> bool) -> Vec<LayerEntry> {
     let mut entries: Vec<(LayerEntry, String, u8, u32, u8, u8)> = Vec::new();
-    for (di, d) in draws.iter().enumerate() {
-        if !visible(d) {
+    for (at, draw) in draws.iter().enumerate() {
+        if !visible(draw) {
             continue;
         }
-        let Some(s) = d.shader.and_then(|s| shaders.get(s as usize)) else { continue };
-        if !s.opaque_layers() {
+        let Some((index, shader)) = draw.shader.and_then(|index| Some((index, &shaders.get(index as usize)?.shader))) else { continue };
+        if !shader.opaque_layers() {
             continue;
         }
-        for (pi, (l, pass)) in s.passes.iter().enumerate() {
-            if *l != layer {
-                continue;
-            }
-            let pass_key = pass.as_ref().map(|r| r.path.to_ascii_lowercase()).unwrap_or_default();
-            let kind = u8::from(matches!(d.kind, SectionKind::Instance(_)));
-            entries.push((LayerEntry { draw: di as u32, pass: pi as u16 }, pass_key, implementation(d, layer), d.shader.unwrap_or(u32::MAX), kind, d.classification));
+        // Layer 3 is one of four here, by the draw's lightmap mode.
+        let drawn = if layer == LAYER_LIGHTMAP {
+            Some(H2LightmapMode::from_mode(draw.lightmap_mode).layer())
+        } else {
+            Dx9Layer::ALL.into_iter().find(|drawn| render_layer_of(drawn.tag_name()) == Some(layer))
+        };
+        let Some((drawn, level)) = drawn.zip(shader.levels.first()) else { continue };
+        for pass in &level.layers[drawn as usize] {
+            let kind = u8::from(matches!(draw.kind, SectionKind::Instance(_)));
+            let entry = LayerEntry { draw: at as u32, pass: pass.place };
+            entries.push((entry, pass.path.to_ascii_lowercase(), implementation(draw, layer), index, kind, draw.classification));
         }
     }
     entries.sort_by(|a, b| (&a.1, a.2, a.3, a.4, a.5).cmp(&(&b.1, b.2, b.3, b.4, b.5)));
-    entries.into_iter().map(|e| e.0).collect()
+    entries.into_iter().map(|entry| entry.0).collect()
 }
 
 /// A node of the transparent list, as its sort reads it: one part, its
@@ -353,7 +314,7 @@ pub fn layer_list(draws: &[SectionPartDraw], shaders: &[Halo2ShaderInfo], layer:
 pub struct TransparentNode {
     /// [`shader_sort_layer`], or [`LAST_SORT_LAYER`].
     pub layer: u8,
-    /// `−dot(centre − camera, forward)` less the part's offset: smaller is
+    /// `−dot(center − camera, forward)` less the part's offset: smaller is
     /// farther.
     pub z: f32,
     /// World space, as the plane is.
@@ -437,11 +398,6 @@ pub fn transparent_order(nodes: &[TransparentNode], camera: [f32; 3]) -> Vec<usi
     order
 }
 
-// A level shader's resolve as the structure draw asks it (from Baboon's
-// h2/shader/level_resolve): which layers a use draws, layer 3's
-// implementation by lightmap mode, the template's shadow layers, a
-// parameter's tiling and which world lightmap stage a pass names.
-
 /// A part's lightmap mode: render layer 3's implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum H2LightmapMode {
@@ -473,30 +429,41 @@ impl H2LightmapMode {
             Self::Default => 3,
         }
     }
+
+    /// The layer of a [`Halo2Shader`] that holds that implementation.
+    pub fn layer(self) -> Dx9Layer {
+        match self {
+            Self::PerPixel => Dx9Layer::LightmapPerPixel,
+            Self::PerVertex => Dx9Layer::LightmapPerVertex,
+            Self::Dynamic => Dx9Layer::ObjectLightmap,
+            Self::Default => Dx9Layer::Lightmap,
+        }
+    }
 }
 
 /// What a resolve is for: which layers it reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum H2LevelUse {
-    /// A cluster's or an instance's part: the opaque layers with the
-    /// lightmap layer at `Dx9Layer::Lightmap`, and the transparent layer.
+    /// A cluster's or an instance's part: the opaque layers and the
+    /// transparent one. [`Dx9Layer::Lightmap`] stands for the lightmap layer
+    /// of the part's own mode ([`H2LightmapMode::layer`]).
     Structure,
     /// An object: the lightmap layer at `Dx9Layer::ObjectLightmap`.
     Object,
     /// A sky's part: render layer 15 alone (1-h2-level §4.3).
     Sky,
     /// A model's `hologram shader` laid over every section of an object in
-    /// a hologram group (H2-HOLO): its template layer `hologram` alone,
+    /// a hologram group: its template layer `hologram` alone,
     /// which only `render_hologram_group` draws (render layer 21).
     Hologram,
-    /// A part a dynamic light reaches (W9d, `rasterizer_render_light` M
+    /// A part a dynamic light reaches (`rasterizer_render_light` M
     /// `0x6B9840`): render layer 12 (`lightaccum diffuse`, template layer
     /// `diffuse`) of the light's `diffuse contrast` (0 default, 1 high, 2
     /// low, 3 very low), at a sphere light's implementation. Layer 13
     /// (specular) is never drawn for a sphere outside a cinematic
-    /// (`rasterizer_light_begin` M `0x947870` zeroes its colour). Layer 14
+    /// (`rasterizer_light_begin` M `0x947870` zeroes its color). Layer 14
     /// (`lightaccum albedo`, template layer `light albedo`, into the
-    /// texaccum target) comes first (G-H2).
+    /// texaccum target) comes first.
     Light { contrast: u8 },
 }
 
@@ -517,7 +484,7 @@ impl H2LevelUse {
             // `sh prt` (render layer 5) after the lightmap: a model with
             // `PRT info` draws its PRT template layer there
             // (`rasterizer_visible_section_render` M `0x949950` →
-            // `prt_setup_draw` M `0x6CC030`; F16 H2-MAT).
+            // `prt_setup_draw` M `0x6CC030`).
             Self::Object => &[
                 Dx9Layer::Texaccum,
                 Dx9Layer::LightAlbedo,
@@ -542,89 +509,6 @@ impl H2LevelUse {
     }
 }
 
-/// Which of the lightmap shadows' layers a shader's template draws
-/// (G-H2b): template layer `shadow generate` (render layer 10, through
-/// `shadow_generate`) and `shadow apply` (render layer 11, through
-/// `shadow_apply_combined`). Read off the template's `LODs[0]` pass list;
-/// the level draws their passes through its own stages
-/// (`next::games::halo2::shadows`), so no pass is resolved here.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct H2ShadowLayers {
-    pub generate: bool,
-    pub apply: bool,
-}
-
-/// Each parameter's tiling: the shader's animation over the template's
-/// default (`h2_bitmap_scale`'s rule in `resolve.rs`).
-pub struct BitmapScales {
-    /// The shader's own per-axis values, by parameter name.
-    pub authored: HashMap<String, [Option<f32>; 2]>,
-    /// The template's `bitmap scale`, by parameter name.
-    pub defaults: HashMap<String, f32>,
-}
-
-impl BitmapScales {
-    pub fn read(shader: TagStruct<'_>, template: Option<TagStruct<'_>>) -> Self {
-        let mut authored = HashMap::new();
-        if let Some(block) = shader.field("parameters").and_then(|f| f.as_block()) {
-            for parameter in block.iter() {
-                let Some(name) = parameter.read_string_id("name") else { continue };
-                if authored.contains_key(&name) {
-                    continue;
-                }
-                // Only what the template's parameter lets the compiler
-                // apply (`passes::template_takes_animation`); without a
-                // template, everything the shader authors.
-                let takes = |property: &str| template.is_none_or(|t| crate::render_methods::render_method_definitions_halo2::passes::template_takes_animation(crate::render_methods::render_method_definitions_halo2::passes::template_parameter(t, &name), property));
-                if let Some(axes) = scale_animation(&parameter, takes) {
-                    authored.insert(name, axes);
-                }
-            }
-        }
-        let mut defaults = HashMap::new();
-        if let Some(categories) = template.and_then(|t| t.field("categories")).and_then(|f| f.as_block()) {
-            for category in categories.iter() {
-                let Some(block) = category.field("parameters").and_then(|f| f.as_block()) else { continue };
-                for parameter in block.iter() {
-                    if let Some(name) = parameter.read_string_id("name") {
-                        defaults.entry(name).or_insert_with(|| parameter.read_real("bitmap scale").unwrap_or(0.0));
-                    }
-                }
-            }
-        }
-        Self { authored, defaults }
-    }
-
-    pub fn scale(&self, name: &str) -> [f32; 2] {
-        let positive = |scale: f32| (scale.is_finite() && scale > 0.0).then_some(scale);
-        let inherited = self.defaults.get(name).copied().and_then(positive).unwrap_or(1.0);
-        match self.authored.get(name) {
-            Some([x, y]) => [x.and_then(positive).unwrap_or(inherited), y.and_then(positive).unwrap_or(inherited)],
-            None => [inherited, inherited],
-        }
-    }
-}
-
-/// A parameter's own tiling per axis from its animation properties, each
-/// function at rest (`h2_scale_animation`'s rule), of the property types
-/// `takes` lets through.
-pub fn scale_animation(parameter: &TagStruct<'_>, takes: impl Fn(&str) -> bool) -> Option<[Option<f32>; 2]> {
-    let block = parameter.field("animation properties")?.as_block()?;
-    let value_of = |kind: &str| {
-        if !takes(kind) {
-            return None;
-        }
-        (0..block.len())
-            .filter_map(|index| block.element(index))
-            .find(|property| property.read_enum_option("type").as_deref() == Some(kind))
-            .and_then(|property| Some(animation_function(&property)?.evaluate(0.0, 0.0)))
-            .filter(|value| value.is_finite())
-    };
-    let uniform = value_of("bitmap scale uniform");
-    let axes = [value_of("bitmap scale x").or(uniform), value_of("bitmap scale y").or(uniform)];
-    axes.iter().any(Option::is_some).then_some(axes)
-}
-
 /// Whether `vertex_shader` (a pass's reference) is a world lightmap stage,
 /// and which: per-vertex or per-pixel.
 pub fn world_lightmap_kind(vertex_shader: &str) -> Option<(bool, String)> {
@@ -638,6 +522,8 @@ pub fn world_lightmap_kind(vertex_shader: &str) -> Option<(bool, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render_methods::render_method_definitions_halo2::{Dx9Pass, H2ShaderLighting, Halo2ShaderLevel};
+    use blam_tags::{StoreId, TagFile, TagKey, TagName};
 
     fn draw(kind: SectionKind, shader: u32, center: [f32; 3]) -> SectionPartDraw {
         SectionPartDraw {
@@ -655,12 +541,26 @@ mod tests {
         }
     }
 
-    fn shader(layers: &[u8], pass: &str) -> Halo2ShaderInfo {
-        Halo2ShaderInfo {
-            passes: layers.iter().map(|&l| (l, Some(TagReference { group: Some(u32::from_be_bytes(*b"spas")), path: pass.into() }))).collect(),
-            available_layers: layers.iter().fold(0, |m, &l| m | (1 << l)),
-            ..Halo2ShaderInfo::default()
+    /// A shader whose template draws `pass` in each of `layers`, in that order.
+    fn shader(layers: &[(&str, Dx9Layer)], pass: &str) -> Halo2LevelShader {
+        let mut level = Halo2ShaderLevel { max_pixels: f32::INFINITY, layers: std::array::from_fn(|_| Box::default()) };
+        let mut available_layers = 0;
+        for (place, (name, layer)) in layers.iter().enumerate() {
+            available_layers |= 1 << render_layer_of(name).unwrap();
+            level.layers[*layer as usize] = [Dx9Pass { path: pass.to_owned(), place: place as u16, ..Dx9Pass::default() }].into();
         }
+        let store = StoreId::of(std::path::Path::new("test"), None, None);
+        let shader = Halo2Shader {
+            template: TagKey { store, group: u32::from_be_bytes(*b"stem"), name: TagName::new("template") },
+            lighting: H2ShaderLighting { specular_brightness: 1.0, ambient_bias: 0.0 },
+            levels: [level].into(),
+            flags: 0,
+            group: u32::from_be_bytes(*b"shad"),
+            sort_layer: LAST_SORT_LAYER,
+            available_layers,
+            missing: Box::default(),
+        };
+        Halo2LevelShader { tag: TagReference::default(), shader: Arc::new(shader) }
     }
 
     #[test]
@@ -674,7 +574,10 @@ mod tests {
 
     #[test]
     fn layer_list_sorts_by_pass_then_shader_then_kind() {
-        let shaders = vec![shader(&[1, 3], "b"), shader(&[3], "a"), shader(&[15], "t")];
+        let texaccum = ("texaccum", Dx9Layer::Texaccum);
+        let lightmap = ("lightmap (indirect)", Dx9Layer::LightmapPerPixel);
+        let transparent = ("transparent", Dx9Layer::Transparent);
+        let shaders = [shader(&[texaccum, lightmap], "b"), shader(&[lightmap], "a"), shader(&[transparent], "t")];
         let draws = vec![
             draw(SectionKind::Instance(0), 0, [0.0; 3]),
             draw(SectionKind::Cluster(0), 0, [0.0; 3]),
@@ -687,6 +590,19 @@ mod tests {
         assert_eq!(l3.iter().map(|e| e.draw).collect::<Vec<_>>(), vec![2, 1, 0]);
         let l1 = layer_list(&draws, &shaders, 1, &|_| true);
         assert_eq!(l1.iter().map(|e| e.draw).collect::<Vec<_>>(), vec![1, 0]);
+        assert_eq!((l3[1].pass, l1[0].pass), (1, 0), "the pass's place in the template");
+        // Without lightmaps the same parts draw the fourth implementation,
+        // which these shaders don't have.
+        let unlit: Vec<_> = draws.iter().map(|draw| SectionPartDraw { lightmap_mode: 3, ..*draw }).collect();
+        assert!(layer_list(&unlit, &shaders, 3, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn a_lightmap_mode_picks_its_implementations_layer() {
+        for mode in [H2LightmapMode::PerPixel, H2LightmapMode::PerVertex, H2LightmapMode::Dynamic, H2LightmapMode::Default] {
+            assert_eq!(mode.layer().implementation(), mode.implementation(), "{mode:?}");
+            assert_eq!(render_layer_of(mode.layer().tag_name()), Some(LAYER_LIGHTMAP), "{mode:?}");
+        }
     }
 
     /// A node `x` ahead of a camera at the origin looking along x.
@@ -720,11 +636,11 @@ mod tests {
     }
 
     /// A pane's plane orders it against what lies on either side, whatever
-    /// the centres' depths say.
+    /// the centers' depths say.
     #[test]
     fn a_transparent_nodes_plane_decides_before_its_depth() {
         let layer = LAST_SORT_LAYER;
-        // A wide pane at x = 10 whose centre lies deeper than the node
+        // A wide pane at x = 10 whose center lies deeper than the node
         // behind it.
         let pane = TransparentNode { z: -30.0, center: [10.0, 28.0, 0.0], ..node(layer, 10.0, at_x(10.0)) };
         let (behind, before) = (node(layer, 20.0, None), node(layer, 5.0, None));
@@ -774,21 +690,20 @@ mod tests {
     }
 
     /// `transparent planes` names an instance's by its definition, and every
-    /// part of an instance sorts from the instance's centre; a cluster's
-    /// parts have centres of their own.
+    /// part of an instance sorts from the instance's center; a cluster's
+    /// parts have centers of their own.
     #[test]
     fn section_parts_take_their_planes_and_centers() {
-        use crate::geometry::geometry_definitions::{LevelGeometry, LevelMesh};
-        use crate::structures::structures::{InstanceDefinitionInfo, InstanceInfo, StructureClusterInfo, structure_bsp_read};
+        use crate::structures::structures::{InstanceDefinitionInfo, InstanceInfo, StructureClusterInfo};
         use blam_tags::game::GameId;
         use blam_tags::math::RealPoint3d;
-        use blam_tags::render_model::{RenderMesh, RenderMeshPart, SortingPosition};
+        use blam_tags::render_model::SortingPosition;
 
-        let part = |x: f32| RenderMeshPart {
+        let part = |x: f32, part_type| RenderMeshPart {
             material_index: 0,
             index_start: 0,
             index_count: 3,
-            part_type: GeometryPartType::OpaqueNonShadowing,
+            part_type,
             sort_position: Some(SortingPosition {
                 plane: RealPlane3d::default(),
                 position: RealPoint3d { x, y: 0.0, z: 0.0 },
@@ -798,34 +713,32 @@ mod tests {
             }),
             flags: Default::default(),
         };
-        let mesh = |parts| LevelMesh { mesh: RenderMesh { parts, ..RenderMesh::default() }, ..LevelMesh::default() };
-        let tag = TagFile::new(blam_tags::test_kits::definitions_root().join("halo3_mcc/scenario_structure_bsp.json")).unwrap();
-        let mut structure = structure_bsp_read(&tag, GameId::Halo3).unwrap();
+        let drawn = GeometryPartType::OpaqueNonShadowing;
+        let tag = TagFile::new(blam_tags::test_kits::definition("halo3_mcc/scenario_structure_bsp.json")).unwrap();
+        let mut structure = StructureBspModel::read(&tag, GameId::Halo3).unwrap();
         structure.clusters = vec![StructureClusterInfo { mesh: Some(0), ..Default::default() }];
         structure.definitions = vec![
             InstanceDefinitionInfo::default(),
             InstanceDefinitionInfo { mesh: Some(1), bounding_sphere_center: RealPoint3d { x: 0.0, y: 7.0, z: 0.0 }, ..Default::default() },
         ];
         structure.instances = vec![InstanceInfo { definition: Some(1), ..Default::default() }];
-        let bsp = LoadedBsp {
-            index: 0,
-            structure,
-            geometry: LevelGeometry { meshes: vec![mesh(vec![part(1.0), part(2.0)]), mesh(vec![part(3.0), part(4.0)])], ..Default::default() },
-            lightmap: None,
-            prefabs: None,
-            instance_groups: None,
-        };
+        let meshes = [
+            vec![part(1.0, drawn), part(9.0, GeometryPartType::LightmapOnly), part(2.0, drawn)],
+            vec![part(3.0, drawn), part(4.0, drawn)],
+        ];
+        let numbers: [u16; 3] = [0, 1, 2];
+        let parts = |mesh: u16| Some((meshes.get(usize::from(mesh))?.as_slice(), numbers.as_slice()));
         let plane = |d: f32| RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d };
-        // Cluster 0's part 1, then definition 1's part 0; the last names
+        // Cluster 0's part 2, then definition 1's part 0; the last names
         // definition 0, not instance 0.
-        let planes = HashMap::from([((0, 2), plane(20.0)), ((1, 1), plane(11.0)), ((0, 1), plane(99.0))]);
-        let draws = section_part_draws(&BackendTags::documents_only(GameId::Halo2), &bsp, &mut Halo2ShaderCache::default(), &planes);
-        let sorts: Vec<_> = draws.iter().map(|draw| (draw.center, draw.transparent_plane.map(|plane| plane.d))).collect();
+        let planes = HashMap::from([((0, 4), plane(20.0)), ((1, 1), plane(11.0)), ((0, 1), plane(99.0))]);
+        let draws = part_draws(&structure, None, &planes, parts, &mut |_| None);
+        let sorts: Vec<_> = draws.iter().map(|draw| (draw.part, draw.center, draw.transparent_plane.map(|plane| plane.d))).collect();
         assert_eq!(sorts, [
-            ([1.0, 0.0, 0.0], None),
-            ([2.0, 0.0, 0.0], Some(20.0)),
-            ([0.0, 7.0, 0.0], Some(11.0)),
-            ([0.0, 7.0, 0.0], None),
+            (0, [1.0, 0.0, 0.0], None),
+            (2, [2.0, 0.0, 0.0], Some(20.0)),
+            (0, [0.0, 7.0, 0.0], Some(11.0)),
+            (1, [0.0, 7.0, 0.0], None),
         ]);
     }
 }

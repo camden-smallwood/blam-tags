@@ -7,9 +7,19 @@
 use crate::render::chocolate_mountain_definitions::MountainData;
 use blam_tags::math::color_math::luma_601;
 
+/// The `chocolate_mountain_new` group's load step (Sapien `0x140B32550`): the
+/// distant contrast becomes what it differs from the near one by, so that the
+/// draw's `near + t x distant` ends at the stored value. A distant contrast of
+/// 0 or less is the near one, and without a near one there is none.
+pub fn chocolate_mountain_postprocess(stored: MountainData) -> MountainData {
+    let near = stored.max_contrast;
+    let distant = if stored.max_contrast_distant > 0.0 { stored.max_contrast_distant } else { near };
+    MountainData { max_contrast_distant: if near > 0.000_1 { distant - near } else { 0.0 }, ..stored }
+}
+
 /// What Reach's object draw makes of its record under the chocolate
-/// mountain: the dual vMF (fill moved), the bounce colour, and the scale
-/// the vMF colours and bounce take.
+/// mountain: the dual vMF (fill moved), the bounce color, and the scale
+/// the vMF colors and bounce take.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReachMountainLight {
     pub dual_vmf: [[f32; 4]; 4],
@@ -20,8 +30,9 @@ pub struct ReachMountainLight {
 /// Reach's per-type adjustment (haloreach.dll `0x1802A2148`), on the
 /// object draw's copy of its record (`dual_vmf` with `[0].w = 1` and
 /// `[2].w` the analytical light's share, as the pass reads it), `analytical`
-/// the record's analytical light colour, `bounce` its bounce colour,
-/// `distance` the object's LOD distance and `render_exposure` the view's:
+/// the record's analytical light color, `bounce` its bounce color,
+/// `distance` the object's LOD distance and `render_exposure` the view's.
+/// `data` is past [`chocolate_mountain_postprocess`]:
 ///
 /// 1. `t = clamp(d/22 − 3/22, 0, 1)`, contrast `c = max contrast + t · max
 ///    contrast distant`; `min /= E` when above 0.
@@ -68,7 +79,7 @@ pub fn reach_mountain(data: MountainData, distance: f32, render_exposure: f32, d
 }
 
 /// The dual vMF a Reach pass reads after the scale (`0x180292274`): the two
-/// lobes' colours (`[1].rgb`, `[3].rgb`) × `scale`, directions and w kept.
+/// lobes' colors (`[1].rgb`, `[3].rgb`) × `scale`, directions and w kept.
 #[allow(clippy::needless_range_loop, reason = "the index reads parallel arrays")]
 pub fn reach_scaled_vmf(v: [[f32; 4]; 4], scale: f32) -> [[f32; 4]; 4] {
     let mut out = v;
@@ -79,7 +90,6 @@ pub fn reach_scaled_vmf(v: [[f32; 4]; 4], scale: f32) -> [[f32; 4]; 4] {
     }
     out
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -108,14 +118,26 @@ mod tests {
         // The contrast clamp: a strong dominant lobe over a weak fill moves
         // light into the fill until the ratio is the contrast.
         let contrasty = [[0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 1.0, 0.0], [0.1, 0.1, 0.1, 0.0]];
-        let clamp = MountainData { min_luminance: -1.0, max_contrast: 2.0, max_contrast_distant: 1.0, bounce_to_ambient: 0.0, bounce_scale: 1.0 };
+        let stored = MountainData { min_luminance: -1.0, max_contrast: 2.0, max_contrast_distant: 1.0, bounce_to_ambient: 0.0, bounce_scale: 1.0 };
+        let clamp = chocolate_mountain_postprocess(stored);
         let near = reach_mountain(clamp, 0.0, 1.0, contrasty, [0.0; 3], [0.0; 3]);
         // v = 1 / 0.1 = 10 > 2: k = (1 − 0.2)/2 = 0.4; fill 0.1 + 0.4.
         assert!((near.dual_vmf[3][0] - 0.5).abs() < 1e-5, "{near:?}");
         let far = reach_mountain(clamp, 25.0, 1.0, contrasty, [0.0; 3], [0.0; 3]);
-        // At 25 the distant term is whole: c = 3, k = (1 − 0.3)/3.
-        assert!((far.dual_vmf[3][0] - (0.1 + 0.7 / 3.0)).abs() < 1e-5, "{far:?}");
+        // At 25 the contrast is the distant one: c = 1, k = (1 − 0.1)/1.
+        assert!((far.dual_vmf[3][0] - 1.0).abs() < 1e-5, "{far:?}");
         assert_eq!(reach_scaled_vmf(contrasty, 2.0)[1], [2.0, 2.0, 2.0, 1.0]);
         assert_eq!(reach_scaled_vmf(contrasty, 2.0)[0], contrasty[0], "directions are not scaled");
+    }
+
+    #[test]
+    fn the_distant_contrast_is_kept_as_a_difference() {
+        let distant = |near: f32, distant: f32| {
+            let stored = MountainData { max_contrast: near, max_contrast_distant: distant, ..MountainData::REACH_NONE };
+            chocolate_mountain_postprocess(stored).max_contrast_distant
+        };
+        assert_eq!(distant(2.0, 1.0), -1.0);
+        assert_eq!(distant(2.0, 0.0), 0.0, "no distant contrast is the near one");
+        assert_eq!(distant(0.0, 1.0), 0.0, "no near contrast, no clamp at all");
     }
 }

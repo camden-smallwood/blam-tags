@@ -14,7 +14,7 @@ mod submit;
 
 pub use bake::{bake, postprocess_flags, BakedBool, BakedFunction, BakedMaterial, BakedTexture, BitmapLookup, LayerBlendMode};
 pub use submit::{
-    bitmap_index, evaluate_function_output, update_constants, FunctionContext, PIXEL_REGISTERS,
+    bitmap_index, evaluate_function_output, FunctionContext, FunctionInput, FunctionInputs, PIXEL_REGISTERS,
     TEXTURE_TRANSFORM_REGISTERS, VERTEX_REGISTERS,
 };
 
@@ -124,6 +124,19 @@ pub struct MaterialFunctionParameter {
     pub function: Option<TagFunction>,
 }
 
+/// Functions are equal when their stored bytes are.
+impl PartialEq for MaterialFunctionParameter {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.input_name == other.input_name
+            && self.range_name == other.range_name
+            && self.output_modifier == other.output_modifier
+            && self.output_modifier_input == other.output_modifier_input
+            && self.time_period == other.time_period
+            && self.function.as_ref().map(TagFunction::to_bytes) == other.function.as_ref().map(TagFunction::to_bytes)
+    }
+}
+
 impl MaterialFunctionParameter {
     fn from_struct(s: &TagStruct<'_>) -> Option<Self> {
         Some(Self {
@@ -150,7 +163,7 @@ impl MaterialFunctionParameter {
 }
 
 /// One `material parameters` element, of a material or its shader.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MaterialParameter {
     /// The element's index in its `material parameters` block. An element
     /// whose `parameter type` can't be read is left out, so this is not
@@ -285,8 +298,10 @@ pub mod shader_flags {
     pub const IS_LIGHTABLE_TRANSPARENT: u32 = 1 << 13;
 }
 
-/// A `material_shader`'s parameters and which vertex shaders it compiled.
-#[derive(Debug, Clone, Default)]
+/// A `material_shader`'s parameters and which vertex shaders it compiled. The
+/// source files embedded in the tag are left out: they are nearly all of its
+/// size, and only a translation reads them.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MaterialShader {
     pub flags: u32,
     pub parameters: Vec<MaterialParameter>,
@@ -360,7 +375,7 @@ pub enum TransparentShadowPolicy {
 }
 
 /// A `material`: its shader and its overrides.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Material {
     pub shader: String,
     pub parameters: Vec<MaterialParameter>,

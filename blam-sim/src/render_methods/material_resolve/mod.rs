@@ -1,10 +1,7 @@
-//! A model's materials resolved to the textures a slot-drawn material
-//! samples, across every game: the slots, the textures and their detail
-//! composition, and binding a slot to its bitmap. Each game's own shader
-//! resolution, and the passes compiled from it, are not here.
+//! The bitmaps of a surface by role, across every game, for a picture without
+//! the game's shaders and for the light sampler's albedo
+//! ([`SurfaceShader::slots`](crate::render_methods::surface_shader::SurfaceShader::slots)).
 
 pub mod binding;
-pub mod resolve;
-pub mod resolve_halo2;
 pub mod slots;
 pub mod textures;

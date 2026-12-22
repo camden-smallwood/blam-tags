@@ -7,7 +7,8 @@
 //! turns off, and every map on them turns by a radian.
 //!
 //! Each step falls through to the next, as the game's switch does. Only the
-//! `shader` group has the update; no other render method class runs one.
+//! `shader` group has this update. Water, terrain and mux have one short step
+//! of their own, for tags of version 0.
 
 #![allow(clippy::indexing_slicing, reason = "every parameter index here comes from find or find_or_add on the same list, and every category index from a position() on the definition, a line or two above")]
 
@@ -17,7 +18,7 @@ use crate::tag_function::{BlobFunction, ColorGraphType, FunctionType, TagFunctio
 use crate::typed_enums::Enum;
 
 use super::types::{
-    RenderMethod, RenderMethodAnimatedParameter, RenderMethodAnimatedParameterType,
+    RenderMethod, RenderMethodAnimatedParameter, RenderMethodAnimatedParameterType, RenderMethodClass,
     RenderMethodDefinition, RenderMethodParameter, RenderMethodParameterType,
 };
 
@@ -166,7 +167,7 @@ impl RenderMethod {
     /// [`SHADER_VERSION`] as the game does on load; `definition` is its
     /// render method definition. Nothing happens to one already current.
     pub fn version_update(&mut self, definition: &RenderMethodDefinition) {
-        use RenderMethodParameterType::{Bitmap, Real};
+        use RenderMethodParameterType::Real;
         let mut version = self.version;
         if version == 0 {
             // `material_model` 7, as category 4 held it.
@@ -239,13 +240,7 @@ impl RenderMethod {
             version = 5;
         }
         if version == 5 {
-            // `sub_141188D40`: a bitmap's sharpen mode, under flag 0x20, moves
-            // up past the eight modes inserted ahead of it.
-            for parameter in &mut self.parameters {
-                if parameter.parameter_type.map(|t| t.get()) == Some(Bitmap) && parameter.bitmap_flags & super::bitmap_flags::COMPARISON_OR_SHARPEN != 0 {
-                    parameter.bitmap_sharpen_mode += 8;
-                }
-            }
+            self.move_sharpen_modes_up();
             version = 6;
         }
         if version == 6 || version == 7 {
@@ -422,11 +417,149 @@ impl RenderMethod {
     }
 }
 
+/// `0x140B337F0`: the specular power a roughness stands for, the inverse of
+/// [`RenderMethod::version_update`]'s step from version 1.
+fn specular_power(roughness: f32) -> f32 {
+    0.272_91 * roughness.max(0.01).powf(-1.3973)
+}
+
+/// `0x140B335B0`: the factor between the two bases of the water fog formula.
+const WATER_MURKINESS_SCALE: f32 = 1.442_695;
+
 impl RenderMethod {
-    /// `sub_140B33B60(method, 1)`, which Reach's render method postprocess
-    /// (`sub_140B32C00`, MCC Reach Sapien) runs on every method it loads,
-    /// after [`Self::version_update`] and the reference merge: the
-    /// direction-1 inverse of `specular_color_by_angle`'s gathering. The
+    /// What Reach's `shader` step (`0x140B32C00`, MCC Reach Sapien) works out
+    /// after [`Self::version_update`] and the merge with the reference
+    /// ([`Self::apply_reference_shader`]): numbers the pixel shaders read and
+    /// no tag holds. Before the merge a shader that takes its material model
+    /// from the reference would be missed. In order: the tints from
+    /// `specular_color_by_angle`, the powers from the roughnesses, and
+    /// `approximate_specular_type`.
+    ///
+    /// `analytical_roughness` is the default of the chosen options, for a
+    /// shader that has none of its own; `None` when no option declares it.
+    ///
+    /// `shader_terrain`, `_mux`, `_decal` and `_water` have steps of their
+    /// own, and a method inside an effect tag has none: they are left alone.
+    pub fn specular_step(&mut self, definition: &RenderMethodDefinition, analytical_roughness: Option<f32>) {
+        match self.class {
+            RenderMethodClass::Shader
+            | RenderMethodClass::Halogram
+            | RenderMethodClass::Cortana
+            | RenderMethodClass::Custom
+            | RenderMethodClass::Foliage
+            | RenderMethodClass::Skin
+            | RenderMethodClass::Screen
+            | RenderMethodClass::Black
+            | RenderMethodClass::Glass
+            | RenderMethodClass::Fur
+            | RenderMethodClass::FurStencil => {}
+            RenderMethodClass::Base
+            | RenderMethodClass::Terrain
+            | RenderMethodClass::Water
+            | RenderMethodClass::Decal
+            | RenderMethodClass::Beam
+            | RenderMethodClass::LightVolume
+            | RenderMethodClass::Particle
+            | RenderMethodClass::Contrail
+            | RenderMethodClass::Mux
+            | RenderMethodClass::MuxMaterial
+            | RenderMethodClass::Waterfall
+            | RenderMethodClass::Other(_) => return,
+        }
+        self.specular_color_by_angle_to_components(definition);
+        self.roughness_to_powers(definition);
+        self.approximate_specular_type(analytical_roughness);
+    }
+
+    /// `0x140B33890(method, 1)`: the three powers of `two_lobe_phong` from
+    /// its roughnesses, each written as a constant (created when missing).
+    fn roughness_to_powers(&mut self, definition: &RenderMethodDefinition) {
+        if !self.has_option(definition, "material_model", "two_lobe_phong") {
+            return;
+        }
+        let pairs = [
+            ("roughness", "normal_specular_power"),
+            ("glancing_roughness", "glancing_specular_power"),
+            ("analytical_roughness", "analytical_power"),
+        ];
+        for (roughness, power) in pairs {
+            if let Some(at) = self.find(roughness, RenderMethodParameterType::Real) {
+                self.set_real(power, specular_power(self.parameter_value(at)));
+            }
+        }
+    }
+
+    /// `0x140B35050`: how wide the highlight of a screen-space light is, from
+    /// the analytical power: 0.66 up to 12, 0.33 up to 30, else 0
+    /// (`0x140B350FB`-`0x140B35125`).
+    fn approximate_specular_type(&mut self, default_roughness: Option<f32>) {
+        let own = self.find("analytical_roughness", RenderMethodParameterType::Real).map(|at| self.parameter_value(at));
+        let Some(roughness) = own.or(default_roughness) else {
+            return;
+        };
+        let power = specular_power(roughness);
+        let kind = if power <= 12.0 {
+            0.66
+        } else if power <= 30.0 {
+            0.33
+        } else {
+            0.0
+        };
+        self.set_real("approximate_specular_type", kind);
+    }
+
+    /// Write a real parameter as a constant, created when missing.
+    fn set_real(&mut self, name: &str, value: f32) {
+        let at = self.find_or_add(name, RenderMethodParameterType::Real);
+        self.parameters[at].real_parameter = value;
+        self.parameters[at].animated_parameters =
+            vec![animated(RenderMethodAnimatedParameterType::Value, Some(constant(value)))];
+    }
+
+    /// `sub_141188D40`: a bitmap's sharpen mode, under flag 0x20, moves up
+    /// past the eight modes inserted ahead of it.
+    fn move_sharpen_modes_up(&mut self) {
+        for parameter in &mut self.parameters {
+            let is_bitmap = parameter.parameter_type.map(|kind| kind.get()) == Some(RenderMethodParameterType::Bitmap);
+            if is_bitmap && parameter.bitmap_flags & super::bitmap_flags::COMPARISON_OR_SHARPEN != 0 {
+                parameter.bitmap_sharpen_mode = parameter.bitmap_sharpen_mode.wrapping_add(8);
+            }
+        }
+    }
+
+    /// Reach's `shader_terrain` and `shader_mux` step (`0x140B32F20`,
+    /// `0x140B33160`): the sharpen modes of a tag of version 0 are numbered as
+    /// before the eight new ones. Nothing happens to a later version or
+    /// another group.
+    pub fn terrain_version_update(&mut self) {
+        if !matches!(self.class, RenderMethodClass::Terrain | RenderMethodClass::Mux) || self.version != 0 {
+            return;
+        }
+        self.move_sharpen_modes_up();
+        self.version = 1;
+    }
+
+    /// Reach's `shader_water` step (`0x140B335B0`): the fog formula changed
+    /// its base after version 0, so `water_murkiness` of such a tag is scaled
+    /// once. Nothing happens to a later version or another group.
+    pub fn water_version_update(&mut self) {
+        if self.class != RenderMethodClass::Water || self.version != 0 {
+            return;
+        }
+        self.version = 1;
+        let Some(at) = self.find("water_murkiness", RenderMethodParameterType::Real) else {
+            return;
+        };
+        let parameter = &mut self.parameters[at];
+        parameter.real_parameter *= WATER_MURKINESS_SCALE;
+        if let Some(function) = parameter.animated_parameters.first_mut().and_then(|a| a.function.as_mut())
+            && let Some(scaled) = rescaled(function, WATER_MURKINESS_SCALE) {
+                *function = scaled;
+            }
+    }
+
+    /// `sub_140B33B60(method, 1)`, the first part of [`Self::specular_step`]:
+    /// the direction-1 inverse of `specular_color_by_angle`'s gathering. The
     /// shaders hold only `specular_color_by_angle`, a two-color exponent
     /// (bottom color the normal direction, top the glancing one); the pixel
     /// shaders read the parts:
@@ -444,7 +577,7 @@ impl RenderMethod {
     /// identity function, and a function of another type is first made an
     /// exponent, as the game does.
     pub fn specular_color_by_angle_to_components(&mut self, definition: &RenderMethodDefinition) {
-        use RenderMethodParameterType::{Color, Real};
+        use RenderMethodParameterType::Color;
         let names = if self.has_option(definition, "material_model", "two_lobe_phong") {
             ["normal_specular_tint", "glancing_specular_tint"]
         } else if self.has_option(definition, "material_model", "cook_torrance")
@@ -483,9 +616,7 @@ impl RenderMethod {
             self.parameters[at].animated_parameters =
                 vec![animated(RenderMethodAnimatedParameterType::Color, Some(BlobFunction::new_constant_color(argb).into()))];
         }
-        let at = self.find_or_add("fresnel_curve_steepness", Real);
-        self.parameters[at].real_parameter = exponent;
-        self.parameters[at].animated_parameters = vec![animated(RenderMethodAnimatedParameterType::Value, Some(constant(exponent)))];
+        self.set_real("fresnel_curve_steepness", exponent);
     }
 }
 
@@ -565,6 +696,17 @@ mod tests {
         shader.version_update(&RenderMethodDefinition::default());
         assert_eq!(shader.parameters[0].bitmap_sharpen_mode, 10);
         assert_eq!(shader.parameters[1].bitmap_sharpen_mode, 2);
+        // A terrain has the same step from version 0, once; a decal has none.
+        let mut terrain = at_version(0, &[], vec![bitmap(0x20), bitmap(0)]);
+        terrain.class = RenderMethodClass::Terrain;
+        terrain.terrain_version_update();
+        terrain.terrain_version_update();
+        assert_eq!((terrain.parameters[0].bitmap_sharpen_mode, terrain.parameters[1].bitmap_sharpen_mode), (10, 2));
+        assert_eq!(terrain.version, 1);
+        let mut decal = at_version(0, &[], vec![bitmap(0x20)]);
+        decal.class = RenderMethodClass::Decal;
+        decal.terrain_version_update();
+        assert_eq!((decal.parameters[0].bitmap_sharpen_mode, decal.version), (2, 0));
     }
 
     /// Step 4 to 5: `area_specular_contribution` is divided by pi, and its
@@ -591,5 +733,80 @@ mod tests {
             let function = parameter.animated_parameters[0].function.as_ref().unwrap();
             assert!((evaluate(function) - value).abs() < 1e-6, "{}", parameter.parameter_name);
         }
+    }
+    /// A `shader` whose material model is `model`, with these reals.
+    fn lit(model: &str, parameters: Vec<RenderMethodParameter>) -> (RenderMethod, RenderMethodDefinition) {
+        use crate::render_method::fixtures::category;
+        let definition =
+            RenderMethodDefinition { categories: vec![category("material_model", &[model])], ..Default::default() };
+        let shader = RenderMethod { class: RenderMethodClass::Shader, ..at_version(9, &[0], parameters) };
+        (shader, definition)
+    }
+
+    fn value(shader: &RenderMethod, name: &str) -> Option<f32> {
+        shader.find(name, RenderMethodParameterType::Real).map(|at| shader.parameter_value(at))
+    }
+
+    /// `0x140B33890`: `two_lobe_phong` gets its three powers from its
+    /// roughnesses; another material model gets none.
+    #[test]
+    fn two_lobe_phong_takes_its_powers_from_the_roughnesses() {
+        let reals = || vec![real("roughness", 0.25), real("glancing_roughness", 0.0), real("analytical_roughness", 0.5)];
+        let (mut shader, definition) = lit("two_lobe_phong", reals());
+        shader.specular_step(&definition, None);
+        assert!((value(&shader, "normal_specular_power").unwrap() - 0.27291 * 0.25f32.powf(-1.3973)).abs() < 1e-4);
+        let sharpest = value(&shader, "glancing_specular_power").unwrap();
+        assert!((sharpest - 0.27291 * 0.01f32.powf(-1.3973)).abs() < 1e-2, "a roughness under 0.01 counts as 0.01");
+        assert!(value(&shader, "analytical_power").is_some());
+
+        let (mut other, definition) = lit("cook_torrance", reals());
+        other.specular_step(&definition, None);
+        assert_eq!(value(&other, "normal_specular_power"), None);
+    }
+
+    /// `0x140B35050`: every material model gets the type, from the option's
+    /// default where the shader has no roughness of its own.
+    #[test]
+    fn the_specular_type_follows_the_analytical_power() {
+        // Powers 0.72, 6.8 and 170; and 21 at a roughness of 0.045.
+        for (roughness, kind) in [(0.5, 0.66), (0.1, 0.66), (0.045, 0.33), (0.01, 0.0)] {
+            let (mut shader, definition) = lit("cook_torrance", vec![real("analytical_roughness", roughness)]);
+            shader.specular_step(&definition, Some(0.01));
+            assert_eq!(value(&shader, "approximate_specular_type"), Some(kind), "roughness {roughness}");
+        }
+        let (mut shader, definition) = lit("cook_torrance", Vec::new());
+        shader.specular_step(&definition, Some(0.5));
+        assert_eq!(value(&shader, "approximate_specular_type"), Some(0.66));
+        let (mut shader, definition) = lit("cook_torrance", Vec::new());
+        shader.specular_step(&definition, None);
+        assert_eq!(value(&shader, "approximate_specular_type"), None);
+    }
+
+    /// `0x140B32C00` is no step of terrain, mux, decal or water.
+    #[test]
+    fn terrain_has_no_specular_step() {
+        let (mut shader, definition) = lit("two_lobe_phong", vec![real("analytical_roughness", 0.5)]);
+        shader.class = RenderMethodClass::Terrain;
+        shader.specular_step(&definition, Some(0.5));
+        assert_eq!(shader.parameters.len(), 1);
+    }
+
+    /// `0x140B335B0`: only version 0, only once, only water.
+    #[test]
+    fn old_water_gets_murkier_once() {
+        let water = |version| RenderMethod {
+            class: RenderMethodClass::Water,
+            ..at_version(version, &[], vec![real("water_murkiness", 10.0)])
+        };
+        let mut old = water(0);
+        old.water_version_update();
+        old.water_version_update();
+        assert!((value(&old, "water_murkiness").unwrap() - 14.42695).abs() < 1e-4);
+        let mut current = water(1);
+        current.water_version_update();
+        assert_eq!(value(&current, "water_murkiness"), Some(10.0));
+        let mut shader = RenderMethod { class: RenderMethodClass::Shader, ..water(0) };
+        shader.water_version_update();
+        assert_eq!(value(&shader, "water_murkiness"), Some(10.0));
     }
 }

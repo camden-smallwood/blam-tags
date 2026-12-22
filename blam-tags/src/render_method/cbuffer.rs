@@ -45,7 +45,7 @@ use crate::tag_function::TagFunction;
 
 use super::types::{
     RenderMethod, RenderMethodAnimatedParameterType, RenderMethodOptionParameter,
-    RenderMethodParameter, RenderMethodParameterType, RenderMethodTemplate, TagBlockRange,
+    RenderMethodParameter, RenderMethodParameterType, RenderMethodTemplate,
 };
 use crate::math::ArgbColor;
 
@@ -64,9 +64,7 @@ pub struct CbufferSlot {
     /// parameter in the rmsh/rmop chain. Drives WGSL field naming
     /// (`<source_name>_xform` vs just `<source_name>`).
     pub is_xform: bool,
-    /// Byte offset within the cbuffer: `i * 16` from
-    /// `resolve_pixel_user_cbuffer_at_time`, the routed register `* 16`
-    /// from the routing packers.
+    /// Byte offset within the cbuffer: the slot's place `* 16`.
     pub byte_offset: u32,
     /// Resolved value as 4 f32s.
     pub value: [f32; 4],
@@ -74,9 +72,6 @@ pub struct CbufferSlot {
 
 /// The rmt2-aligned cbuffer for one material: slot table + pre-packed
 /// upload bytes. Each slot's bytes sit at its [`CbufferSlot::byte_offset`].
-/// Only `resolve_pixel_user_cbuffer_at_time` lays slots out 1:1 with
-/// registers; the routing packers push one slot per routing entry, in
-/// routing order, so slots can skip, reorder or repeat registers.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedCbuffer {
     pub slots: Vec<CbufferSlot>,
@@ -180,40 +175,6 @@ pub fn rebuild_cbuffer_bytes_at_time(
     ctx: &dyn RenderMethodEvalContext,
 ) -> Vec<u8> {
     resolve_pixel_user_cbuffer_at_time(rmsh, rmt2, rmop_params, ctx).bytes
-}
-
-/// Time-aware re-resolve that handles both load-time paths:
-/// - `Some(rmt2)` → walks `rmt2.float_constants[i]` order (the engine's
-///   cache-built path, same as `resolve_pixel_user_cbuffer_at_time`).
-/// - `None` → walks `rmop_params[i]` order (author-format tags with
-///   empty `rmsh.postprocess_definition` — e.g. vahalla_waterfall).
-///
-/// Caller must use the SAME path here that was used at load time so
-/// the produced bytes match the layout that `CbufferLayout` was built
-/// against: pass the same `rmt2` (or `None`) the load-time build used.
-pub fn rebuild_cbuffer_bytes_with_optional_rmt2(
-    rmsh: &RenderMethod,
-    rmt2: Option<&RenderMethodTemplate>,
-    rmop_params: &[RenderMethodOptionParameter],
-    ctx: &dyn RenderMethodEvalContext,
-) -> Vec<u8> {
-    match rmt2 {
-        Some(rmt2) => resolve_pixel_user_cbuffer_at_time(rmsh, rmt2, rmop_params, ctx).bytes,
-        None => {
-            // The rmop fallback for a tag with no baked template: walks
-            // rmop_params source order, evaluating each animated function
-            // via the supplied context.
-            // At least one register, as the other builders: wgpu refuses a
-            // uniform buffer under 16 bytes.
-            let mut bytes = vec![0u8; (rmop_params.len() * 16).max(16)];
-            for (i, op) in rmop_params.iter().enumerate() {
-                let (value, _is_xform) = compile_real_constant_at_time(op, find_rmsh_override(rmsh, op), ctx);
-                let off = i * 16;
-                write_register(&mut bytes, off, value);
-            }
-            bytes
-        }
-    }
 }
 
 /// Canonical per-slot merge — mirror of
@@ -544,220 +505,6 @@ fn eval_color_at(
     let c = f.evaluate_color(input, range);
     Some([c.red, c.green, c.blue])
 }
-
-// =============================================================================
-// Cbuffer animation detection (P6.2)
-// =============================================================================
-
-/// Returns `true` if any of the rmsh's `animated_parameters` carries a
-/// non-constant TagFunction — i.e., the cbuffer has a slot whose value
-/// changes over the input domain.
-///
-/// Engine equivalent: `c_render_method::has_animated_parameters` (not
-/// directly named in dllcache; engine drives per-frame
-/// `update_constants @ 0x180685300` calls only for materials that
-/// declared `m_overlays` non-empty). The engine walks the overlays at
-/// tag-build time, dropping constant entries — so a non-empty
-/// `animated_parameters` with at least one non-constant function is the
-/// authoritative "this material animates" signal.
-///
-/// Previously this used an empirical `t=0` vs `t=1` byte comparison,
-/// which silently false-negatived periodic TagFunctions where both
-/// endpoints happen to evaluate equal (e.g. `sin(2πt)` at integer t).
-/// The structural check below catches those.
-///
-/// Only `rmsh.animated_parameters` is consulted. If a future audit shows
-/// the engine also pulls overlays from rmt2-side state, the template
-/// becomes an input here.
-///
-/// O(N) in animated_parameters count (small — typically 0..10); meant to
-/// be called once at material load and cached by the caller.
-pub fn is_cbuffer_animated(rmsh: &RenderMethod) -> bool {
-    rmsh.parameters.iter().any(|p| {
-        p.animated_parameters.iter().any(|anim| match &anim.function {
-            Some(f) => !f.is_constant(),
-            None => false,
-        })
-    })
-}
-
-// =============================================================================
-// Engine-faithful cb13 packer (P6.1)
-//
-// Mirrors `submit_static_ps_parameters @ 0x180685860` (dllcache,
-// audit-verified 2026-05-13). Differs from
-// `resolve_pixel_user_cbuffer_at_time` in two ways:
-//   1. Bytes are keyed by `destination_index & 0xFF` (the
-//      offline-DXBC-allocated register), NOT by source-index order.
-//   2. Buffer size comes from `pass.pixel_parameters_size * 16`
-//      (the engine's total cb13 size, not the source-name count).
-//
-// Engine cbuffer pool slots:
-//   0x6E (110) = _ParametersVS  (cb13 vertex)
-//   0x6F (111) = _ParametersPS  (cb13 pixel)
-//
-// Both ports below assert `(destination_index >> 8) == expected_pool_slot`
-// to catch schema-version drift and corrupted routing tables.
-// =============================================================================
-
-const PARAMETERS_PS_POOL: u8 = 0x6F;
-const PARAMETERS_VS_POOL: u8 = 0x6E;
-
-/// Engine-faithful pixel cb13 packer. Walks the entry-point's pass's
-/// `pixel_real_constants` routing range and lays out each source value
-/// at the byte offset its `destination_index` decodes to.
-///
-/// `entry_point` indexes the template's entry points (`e_entry_point`;
-/// [`EntryPoint`](crate::render_method::EntryPoint) names Halo 3's). Returns `None` if the rmt2 doesn't
-/// support the requested entry point (the engine path equivalent is a
-/// no-op submit).
-pub fn pack_pixel_cbuffer_at_time(
-    rmsh: &RenderMethod,
-    rmt2: &RenderMethodTemplate,
-    rmop_params: &[RenderMethodOptionParameter],
-    entry_point: usize,
-    ctx: &dyn RenderMethodEvalContext,
-) -> Option<ResolvedCbuffer> {
-    pack_cbuffer_at_time(
-        rmsh,
-        rmt2,
-        rmop_params,
-        entry_point,
-        ctx,
-        Stage::Pixel,
-    )
-}
-
-/// Engine-faithful vertex cb13 packer. Same shape as
-/// [`pack_pixel_cbuffer_at_time`] but routes the
-/// `vertex_real_constants` slot and asserts cbuffer pool 0x6E
-/// (_ParametersVS).
-pub fn pack_vertex_cbuffer_at_time(
-    rmsh: &RenderMethod,
-    rmt2: &RenderMethodTemplate,
-    rmop_params: &[RenderMethodOptionParameter],
-    entry_point: usize,
-    ctx: &dyn RenderMethodEvalContext,
-) -> Option<ResolvedCbuffer> {
-    pack_cbuffer_at_time(
-        rmsh,
-        rmt2,
-        rmop_params,
-        entry_point,
-        ctx,
-        Stage::Vertex,
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    Pixel,
-    Vertex,
-}
-
-fn pack_cbuffer_at_time(
-    rmsh: &RenderMethod,
-    rmt2: &RenderMethodTemplate,
-    rmop_params: &[RenderMethodOptionParameter],
-    entry_point: usize,
-    ctx: &dyn RenderMethodEvalContext,
-    stage: Stage,
-) -> Option<ResolvedCbuffer> {
-    // Look up the entry_point → pass mapping. `entry_points[ep]` is a
-    // TagBlockRange; `.start()` is the pass index. `.count() == 0` means
-    // the entry point isn't supported by this rmt2.
-    let entry_block = rmt2.entry_points.get(entry_point)?;
-    if entry_block.count() == 0 {
-        return None;
-    }
-    let pass = rmt2.passes.get(entry_block.start() as usize)?;
-
-    let (routing_block, parameters_size, expected_pool): (TagBlockRange, u16, u8) = match stage {
-        Stage::Pixel => (
-            pass.pixel_real_constants,
-            pass.pixel_parameters_size,
-            PARAMETERS_PS_POOL,
-        ),
-        Stage::Vertex => (
-            pass.vertex_real_constants,
-            pass.vertex_parameters_size,
-            PARAMETERS_VS_POOL,
-        ),
-    };
-
-    let routing_range = routing_block.range();
-    let routing_entries = rmt2
-        .routing_info
-        .get(routing_range)
-        .unwrap_or(&[]);
-
-    // Halo 4 and H2A passes have no parameters-size fields (they read as 0),
-    // so there the buffer is sized to the highest register this pool routes
-    // rather than cutting every entry past register 0.
-    let parameters_size = if parameters_size == 0 {
-        routing_entries
-            .iter()
-            .filter(|e| (e.destination_index >> 8) as u8 == expected_pool)
-            .map(|e| (e.destination_index & 0xFF) + 1)
-            .max()
-            .unwrap_or(0)
-    } else {
-        parameters_size
-    };
-
-    // wgpu requires uniform buffers ≥ 16 bytes — clamp empty cbuffers.
-    let total_bytes = (u32::from(parameters_size) * 16).max(16);
-    let mut bytes = vec![0u8; total_bytes as usize];
-    let mut slots = Vec::new();
-
-    for entry in routing_entries {
-        // The high byte names the constant pool the entry writes; one aimed
-        // at another pool (schema drift or damaged routing in the tag) has
-        // no slot in this cbuffer, so it is skipped rather than asserted on.
-        let dest_high = (entry.destination_index >> 8) as u8;
-        if dest_high != expected_pool {
-            continue;
-        }
-
-        let entry_idx = (entry.destination_index & 0xFF) as u32;
-        let byte_offset = entry_idx * 16;
-        if byte_offset as usize + 16 > bytes.len() {
-            // Routing entry exceeds the declared parameters_size — this
-            // is malformed cache data; skip silently rather than
-            // out-of-bounds write. Engine would assert here.
-            continue;
-        }
-
-        let source_index = entry.source_index as usize;
-        let name = match rmt2.float_constants.get(source_index) {
-            Some(n) => n.clone(),
-            None => continue,
-        };
-        let op_param = rmop_params.iter().find(|p| p.parameter_name == name);
-
-        let (value, is_xform) = match op_param {
-            Some(op) => compile_real_constant_at_time(op, find_rmsh_override(rmsh, op), ctx),
-            None => (default_for_unknown(&name), name_is_xform(&name)),
-        };
-
-        let off = byte_offset as usize;
-        write_register(&mut bytes, off, value);
-
-        slots.push(CbufferSlot {
-            source_name: name,
-            is_xform,
-            byte_offset,
-            value,
-        });
-    }
-
-    Some(ResolvedCbuffer {
-        slots,
-        total_bytes,
-        bytes,
-    })
-}
-
 
 /// Write one 16-byte register of four little-endian floats at `offset`; a
 /// register past the end of `bytes` is left unwritten.

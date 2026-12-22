@@ -1,24 +1,21 @@
-//! Reading a Halo 2 shader template's passes: their externs, parameter levels, blend, depth and alpha test.
+//! Halo 2's `shader_pass` tag: its parameters with what they are when nobody
+//! sets them, and its implementations, each with the pipeline states, texture
+//! stages and vertex constants no shader can change. With a shader's and its
+//! template's parameters an implementation becomes a [`Dx9Pass`].
+//!
+//! The kit has 168. A pass is read once and shared by every template and
+//! shader that draws with it.
 
-use crate::tag_files::tag_fields::path_elements;
-use crate::tag_files::tag_fields::rgb;
-use crate::render::pass_animation_dx9::Dx9Animation;
-use crate::render::pass_animation_dx9::Dx9AnimationKind;
-use crate::render::render_blend_dx9::Dx9Blend;
-use crate::render::render_blend_dx9::Dx9BlendEquation;
-use crate::render::render_blend_dx9::Dx9BlendFactor;
-use crate::render_methods::render_state_dx9::{Dx9Compare, Dx9Cull, Dx9Depth, Dx9DepthBias};
-use crate::render::pass_animation_dx9::animation_function;
 use super::{
-    ChannelMask, ComponentMask, Dx9ParameterValue, Dx9Pass, Dx9PassTexture, Dx9VertexConstant,
-    ParameterKind, RegisterBank,
+    ChannelMask, ComponentMask, Dx9ParameterValue, Dx9Pass, Dx9PassTexture, Dx9VertexConstant, ParameterKind, RegisterBank,
 };
-use crate::objects::object_functions::object_input;
-use crate::tag_files::tag_fields::has_flag;
+use crate::render::parameter_animation::Dx9Animation;
+use crate::render::render_blend_dx9::{Dx9Blend, Dx9BlendEquation, Dx9BlendFactor};
+use crate::render_methods::render_state_dx9::{Dx9Address, Dx9Compare, Dx9Cull, Dx9Depth, Dx9DepthBias};
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use blam_tags::render_method::{AlphaCompare, AlphaTest};
-use blam_tags::{TagFieldData, TagFile, TagStruct};
+use blam_tags::{TagFieldData, TagLoadError, TagStruct};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// The object function that shows a player's emblem.
 pub const EMBLEM_INPUT: &str = "emblem_active";
@@ -40,8 +37,8 @@ pub fn reads_frame_copy(name: &str) -> bool {
 pub const CAMERA_FEEDS: [&str; 2] = ["GLOBAL texture camera", "FIRST-PERSON scope"];
 
 /// The bump of the shader the global one replaced: the shader's own bump map,
-/// by another name. It reaches a pass as its `bump_map`, from
-/// `prepare_h2_camo_passes`.
+/// by another name. A pass has it as its `bump_map`, put there when the
+/// shader is read ([`Halo2Shader`](super::Halo2Shader)).
 pub const ACTIVE_CAMO_BUMP: &str = "SHADER active camo bump";
 
 pub const LIGHT_FALLOFF: &str = "LIGHT falloff";
@@ -55,242 +52,278 @@ pub const VECTOR_NORMALIZATION: &str = "GLOBAL vector-normalization";
 
 const NO_EXTERN: &str = "none";
 
-/// The animations of a parameter. The game reads these and never the
-/// parameter's constant, so an input a preview has no value for still counts.
-fn read_animations(parameter: TagStruct<'_>) -> Vec<Dx9Animation> {
-    path_elements(parameter, "animation properties")
-        .filter_map(|property| {
-            let held_input = property
-                .read_string_id("input name")
-                .filter(|name| !name.is_empty())
-                .map(|name| {
-                    let rest = object_input(&name);
-                    (name, rest)
-                });
-            let range_input = property
-                .read_string_id("range name")
-                .filter(|name| !name.is_empty())
-                .map(|name| {
-                    let rest = object_input(&name);
-                    (name, rest)
-                });
-            let kind = match property.read_enum_option("type")?.as_str() {
-                "bitmap scale uniform" => Dx9AnimationKind::ScaleUniform,
-                "bitmap scale x" => Dx9AnimationKind::ScaleX,
-                "bitmap scale y" => Dx9AnimationKind::ScaleY,
-                "bitmap scale z" => Dx9AnimationKind::ScaleZ,
-                "bitmap translation x" => Dx9AnimationKind::TranslationX,
-                "bitmap translation y" => Dx9AnimationKind::TranslationY,
-                "bitmap translation z" => Dx9AnimationKind::TranslationZ,
-                "bitmap rotation angle" => Dx9AnimationKind::Rotation,
-                "value" => Dx9AnimationKind::Value,
-                "color" => Dx9AnimationKind::Color,
-                _ => return None,
-            };
-            Some(Dx9Animation {
-                kind,
-                period: property.read_real("time period").unwrap_or(0.0),
-                held_input,
-                range_input,
-                function: Arc::new(animation_function(&property)?),
-                moves: Default::default(),
-            })
-        })
-        .collect()
-}
+/// What a stage asks for whose `min filter` is `anisotropic`: the game's
+/// sampler for it (0xA8EEB0) takes its maximum from 0xF903EC, which is 8.
+const ANISOTROPY: u16 = 8;
 
-/// One level's view of a parameter. The three levels name their fields
-/// differently, so each is read into this first.
+/// One parameter of a pass, as one of the three that may set it has it: the
+/// shader, its template, or the pass itself.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ParameterLevel {
-    /// None for a `type` with no name.
+    /// `None` for a `type` with no name.
     pub kind: Option<ParameterKind>,
+    /// Empty for a reference to no bitmap.
     pub bitmap: String,
     pub value: f32,
     pub color: [f32; 3],
-    /// A shader's own: `shader_setup_get_shader_parameters` is all the game reads.
+    /// A shader's own; a template and a pass have none.
     pub animations: Vec<Dx9Animation>,
 }
 
 pub type Parameters = HashMap<String, ParameterLevel>;
 
-/// The game's lookup: the first level holding the name, except that a bitmap
-/// with no tag falls through to the next level. A level only answers for its
-/// own kind of parameter.
-pub fn resolve_parameter(
-    levels: [&Parameters; 3],
+impl ParameterLevel {
+    fn answer(&self, kind: ParameterKind) -> Dx9ParameterValue {
+        match kind {
+            ParameterKind::Bitmap if self.bitmap.is_empty() => Dx9ParameterValue::Missing,
+            ParameterKind::Bitmap => Dx9ParameterValue::Bitmap(self.bitmap.clone()),
+            ParameterKind::Value => Dx9ParameterValue::Value(self.value),
+            ParameterKind::Color => Dx9ParameterValue::Color(self.color),
+            ParameterKind::Switch => Dx9ParameterValue::Missing,
+        }
+    }
+}
+
+/// The game's lookup: the shader's parameter, else the template's, else the
+/// pass's own, each answering for its own kind only. A shader that has a bitmap
+/// parameter decides it, empty or not (0x83CF80: an empty one is
+/// `rasterizer\default_2d`, not the template's map); a template that names no
+/// bitmap leaves it to the pass.
+pub(super) fn resolve_parameter(
+    shader: &Parameters,
+    template: &Parameters,
+    pass: &Parameters,
     name: &str,
     kind: Option<ParameterKind>,
 ) -> Dx9ParameterValue {
-    let Some(kind) = kind else {
-        return Dx9ParameterValue::Missing;
-    };
-    for level in levels {
-        let Some(found) = level.get(name).filter(|found| found.kind == Some(kind)) else {
-            continue;
-        };
-        match kind {
-            ParameterKind::Bitmap if found.bitmap.is_empty() => continue,
-            ParameterKind::Bitmap => return Dx9ParameterValue::Bitmap(found.bitmap.clone()),
-            ParameterKind::Value => return Dx9ParameterValue::Value(found.value),
-            ParameterKind::Color => return Dx9ParameterValue::Color(found.color),
-            ParameterKind::Switch => break,
-        }
-    }
-    Dx9ParameterValue::Missing
+    let Some(kind) = kind else { return Dx9ParameterValue::Missing };
+    let of = |level: &Parameters| level.get(name).filter(|found| found.kind == Some(kind)).map(|found| found.answer(kind));
+    of(shader)
+        .or_else(|| of(template).filter(|value| *value != Dx9ParameterValue::Missing))
+        .or_else(|| of(pass))
+        .unwrap_or(Dx9ParameterValue::Missing)
 }
 
-fn insert_level(
-    into: &mut Parameters,
-    parameter: TagStruct<'_>,
-    bitmap: &str,
-    value: &str,
-    color: &str,
-) {
-    let Some(name) = parameter.read_string_id("name") else {
-        return;
-    };
-    into.entry(name).or_insert_with(|| ParameterLevel {
-        animations: Vec::new(),
-        kind: parameter
-            .read_enum_option("type")
-            .as_deref()
-            .and_then(ParameterKind::named),
-        bitmap: parameter.read_tag_ref_path(bitmap).unwrap_or_default(),
-        value: parameter.read_real(value).unwrap_or(0.0),
-        color: rgb(parameter, color),
+/// A `shader_pass` tag before a shader and a template are known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H2ShaderPass {
+    pub parameters: Parameters,
+    /// By parameter: the option name of its `source extern`, where it has one.
+    pub externs: HashMap<String, String>,
+    pub implementations: Box<[H2PassImplementation]>,
+}
+
+/// What no shader can change of a pass; the names are [`Dx9Pass`]'s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H2PassImplementation {
+    pub vertex_shader: String,
+    /// `None` draws without blending.
+    pub blend: Option<Dx9Blend>,
+    pub depth: Dx9Depth,
+    pub depth_bias: Dx9DepthBias,
+    pub cull: Dx9Cull,
+    pub channels: ChannelMask,
+    pub custom_channels: Option<[bool; 4]>,
+    pub alpha_test: Option<AlphaTest>,
+    /// One per texture stage, in stage order.
+    pub textures: Box<[H2PassTexture]>,
+    pub vertex_constants: Box<[Dx9VertexConstant]>,
+}
+
+/// A texture stage before its texture is known; the names are
+/// [`Dx9PassTexture`]'s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct H2PassTexture {
+    pub parameter: String,
+    pub mode: String,
+    /// The option name of the stage's `source extern`, where it has one: the
+    /// engine's texture, whatever [`Self::parameter`] says.
+    pub source_extern: Option<String>,
+    pub address: Option<[Dx9Address; 3]>,
+    /// 1 without a filter state.
+    pub anisotropy: u16,
+}
+
+/// An enum option that names an extern; `None` for `none`.
+fn extern_option(holder: TagStruct<'_>) -> Option<String> {
+    Some(holder.option("source extern").into_owned()).filter(|source| !source.is_empty() && source != NO_EXTERN)
+}
+
+fn reference_path(holder: TagStruct<'_>, name: &str) -> String {
+    holder.reference(name).map(|reference| reference.name.to_owned()).unwrap_or_default()
+}
+
+fn read_texture(texture: TagStruct<'_>) -> H2PassTexture {
+    let address = texture.descend("address state[0]").and_then(|state| {
+        let mode = |name: &str| Dx9Address::from_name(&state.option(name));
+        Some([mode("U address mode")?, mode("V address mode")?, mode("W address mode")?])
     });
+    let anisotropic = texture.descend("filter state[0]").is_some_and(|state| state.option("min filter") == "anisotropic");
+    H2PassTexture {
+        parameter: texture.string_id("source parameter").to_owned(),
+        mode: texture.option("mode").into_owned(),
+        source_extern: extern_option(texture),
+        address,
+        anisotropy: if anisotropic { ANISOTROPY } else { 1 },
+    }
 }
 
-pub fn shader_parameters(shader: TagStruct<'_>) -> Parameters {
-    let mut parameters = Parameters::new();
-    let mut hidden = false;
-    for parameter in path_elements(shader, "parameters") {
-        insert_level(
-            &mut parameters,
-            parameter,
-            "bitmap",
-            "const value",
-            "const color",
-        );
-        // Only a player has an emblem, which a preview's object is not.
-        if path_elements(parameter, "animation properties").any(|animation| {
-            animation.read_string_id("input name").as_deref() == Some(EMBLEM_INPUT)
-        }) && let Some(level) = parameter
-            .read_string_id("name")
-            .and_then(|name| parameters.get_mut(&name))
-        {
-            level.value = 0.0;
-            hidden = true;
+fn read_implementation(implementation: TagStruct<'_>) -> H2PassImplementation {
+    H2PassImplementation {
+        vertex_shader: reference_path(implementation, "vertex shader"),
+        blend: read_blend(implementation),
+        depth: read_depth(implementation),
+        depth_bias: read_depth_bias(implementation),
+        cull: read_cull(implementation),
+        channels: ChannelMask::named(&implementation.option("channels")),
+        custom_channels: read_custom_channels(implementation),
+        alpha_test: read_alpha_test(implementation),
+        textures: implementation.elements("textures").into_iter().map(read_texture).collect(),
+        vertex_constants: implementation
+            .elements("vs constants")
+            .into_iter()
+            .map(|constant| Dx9VertexConstant {
+                parameter: constant.string_id("source parameter").to_owned(),
+                bank: RegisterBank::named(&constant.option("register bank")),
+                register: i32::try_from(constant.int("register index")).unwrap_or(0),
+                components: ComponentMask::named(&constant.option("component mask")),
+            })
+            .collect(),
+    }
+}
+
+/// A `custom` pass's own mask. None set, as on `z_prepass`, writes depth
+/// alone.
+fn read_custom_channels(implementation: TagStruct<'_>) -> Option<[bool; 4]> {
+    if implementation.option("channels") != "custom" {
+        return None;
+    }
+    let state = implementation.descend("channel state[0]");
+    Some(["R", "G", "B", "A"].map(|channel| state.is_some_and(|state| state.has_flag("flags", channel))))
+}
+
+impl H2ShaderPass {
+    pub(super) fn read(root: TagStruct<'_>) -> Self {
+        let mut parameters = Parameters::new();
+        let mut externs = HashMap::new();
+        for parameter in root.elements("parameters") {
+            let name = parameter.string_id("name");
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(source) = extern_option(parameter) {
+                externs.insert(name.to_owned(), source);
+            }
+            parameters.entry(name.to_owned()).or_insert_with(|| ParameterLevel {
+                kind: ParameterKind::named(&parameter.option("type")),
+                bitmap: super::template::bitmap_reference(parameter, "default bitmap").map(|bitmap| bitmap.name.to_owned()).unwrap_or_default(),
+                value: parameter.real("default const value"),
+                color: parameter.rgb("default const color"),
+                animations: Vec::new(),
+            });
         }
-        if let Some(level) = parameter
-            .read_string_id("name")
-            .and_then(|name| parameters.get_mut(&name))
-            && level.animations.is_empty()
-        {
-            level.animations = read_animations(parameter);
-        }
+        let implementations = root.elements("implementations").into_iter().map(read_implementation).collect();
+        Self { parameters, externs, implementations }
     }
-    if hidden {
-        parameters
-            .values_mut()
-            .for_each(|level| level.animations.clear());
+
+    /// Implementation `index` of this pass, whose tag is `path`, drawn by a
+    /// shader with the parameters `shader` under a template with `template`.
+    /// `None` for an implementation the pass doesn't have.
+    pub(super) fn with_parameters(&self, path: &str, index: usize, shader: &Parameters, template: &Parameters) -> Option<Dx9Pass> {
+        let implementation = self.implementations.get(index)?;
+        let resolve = |name: &str, kind| resolve_parameter(shader, template, &self.parameters, name, kind);
+        let mut parameters: Vec<_> = self
+            .parameters
+            .iter()
+            .map(|(name, level)| {
+                let value = match self.externs.get(name) {
+                    Some(source) => Dx9ParameterValue::Extern(source.clone()),
+                    None => resolve(name, level.kind),
+                };
+                (name.clone(), value)
+            })
+            .collect();
+        parameters.sort_by(|a, b| a.0.cmp(&b.0));
+        let animations = self
+            .parameters
+            .iter()
+            .filter(|(name, _)| !self.externs.contains_key(*name))
+            .filter_map(|(name, default)| {
+                let level = shader.get(name).filter(|level| level.kind == default.kind && !level.animations.is_empty())?;
+                Some((name.clone(), level.animations.clone()))
+            })
+            .collect();
+        let textures = implementation
+            .textures
+            .iter()
+            .map(|texture| Dx9PassTexture {
+                parameter: texture.parameter.clone(),
+                mode: texture.mode.clone(),
+                value: match &texture.source_extern {
+                    Some(source) => Dx9ParameterValue::Extern(source.clone()),
+                    None => resolve(&texture.parameter, Some(ParameterKind::Bitmap)),
+                },
+                address: texture.address,
+                anisotropy: texture.anisotropy,
+            })
+            .collect();
+        Some(Dx9Pass {
+            path: path.to_owned(),
+            implementation: index,
+            vertex_shader: implementation.vertex_shader.clone(),
+            blend: implementation.blend,
+            depth: implementation.depth,
+            depth_bias: implementation.depth_bias,
+            cull: implementation.cull,
+            channels: implementation.channels,
+            custom_channels: implementation.custom_channels,
+            alpha_test: implementation.alpha_test,
+            textures,
+            parameters,
+            animations,
+            vertex_constants: implementation.vertex_constants.to_vec(),
+            ..Dx9Pass::default()
+        })
     }
-    parameters
-}
 
-fn template_parameters(template: TagStruct<'_>) -> Parameters {
-    let mut parameters = Parameters::new();
-    for category in path_elements(template, "categories") {
-        for parameter in path_elements(category, "parameters") {
-            insert_level(
-                &mut parameters,
-                parameter,
-                "default bitmap",
-                "default const value",
-                "default const color",
-            );
-        }
-    }
-    parameters
-}
-
-/// The template's parameter `name` (any category's), the first so named.
-pub fn template_parameter<'a>(template: TagStruct<'a>, name: &str) -> Option<TagStruct<'a>> {
-    path_elements(template, "categories")
-        .flat_map(|category| path_elements(category, "parameters"))
-        .find(|parameter| parameter.read_string_id("name").as_deref() == Some(name))
-}
-
-/// The `bitmap animation flags` option a template's bitmap parameter must
-/// set for the shader compiler to apply a shader's animation property of
-/// type `property` (its `type` option): the compiler's table at
-/// `0x102E4E0` (`halo2_mcc_tool.exe`), scale uniform 1, scale x/y/z 2,
-/// translation 4, rotation angle 8, bitmap index 16, the rotation axes,
-/// `value` and `color` 0 (never on a bitmap).
-fn bitmap_animation_flag(property: &str) -> Option<&'static str> {
-    Some(match property {
-        "bitmap scale uniform" => "scale uniform",
-        "bitmap scale x" | "bitmap scale y" | "bitmap scale z" => "scale",
-        "bitmap translation x" | "bitmap translation y" | "bitmap translation z" => "translation",
-        "bitmap rotation angle" => "rotation",
-        "bitmap index" => "index",
-        _ => return None,
-    })
-}
-
-/// [`Dx9AnimationKind`]'s `type` option.
-fn animation_kind_option(kind: Dx9AnimationKind) -> &'static str {
-    match kind {
-        Dx9AnimationKind::ScaleUniform => "bitmap scale uniform",
-        Dx9AnimationKind::ScaleX => "bitmap scale x",
-        Dx9AnimationKind::ScaleY => "bitmap scale y",
-        Dx9AnimationKind::ScaleZ => "bitmap scale z",
-        Dx9AnimationKind::TranslationX => "bitmap translation x",
-        Dx9AnimationKind::TranslationY => "bitmap translation y",
-        Dx9AnimationKind::TranslationZ => "bitmap translation z",
-        Dx9AnimationKind::Rotation => "bitmap rotation angle",
-        Dx9AnimationKind::Value => "value",
-        Dx9AnimationKind::Color => "color",
-    }
-}
-
-/// Whether the shader compiler applies a shader parameter's animation
-/// property of type `property` (its `type` option) under the template's
-/// parameter of the same name (`halo2_mcc_tool.exe` `sub_8C3220`,
-/// `shader_compiler.cpp` 3331, called per property by `sub_8C4D40`): a
-/// `bitmap` parameter takes it only where its `bitmap animation flags` set
-/// the property's option, a `value` or `color` parameter always; with no
-/// template parameter of that name `sub_8C4D40` applies none. A property
-/// it refuses leaves the template's `bitmap scale` (0 read as 1) in its
-/// place: `zanzibar_ground_beach`'s `base_map` carries `bitmap scale x/y`
-/// 0.04 that `tex_bump_detail_blend` (no flags on `base_map`) never
-/// applies, so the beach's macro map spans its UVs once (F16 H2-ZANZ).
-pub fn template_takes_animation(template_parameter: Option<TagStruct<'_>>, property: &str) -> bool {
-    let Some(parameter) = template_parameter else { return false };
-    match parameter.read_enum_option("type").as_deref() {
-        Some("bitmap") => bitmap_animation_flag(property).is_some_and(|option| {
-            parameter.field("bitmap animation flags").and_then(|field| field.flag(option)).is_some_and(|flag| flag.is_set())
-        }),
-        Some("value" | "color") => true,
-        _ => false,
+    /// Implementation `index` as the engine draws the pass by itself, with no
+    /// shader and no template: every parameter is the pass's own. The planar
+    /// fog is drawn so (`shaders\shader_passes\fog\fog_planar`: 0 with the
+    /// atmospheric fog, 1 that alone, 2 the planar fog alone).
+    pub fn without_shader(&self, path: &str, index: usize) -> Option<Dx9Pass> {
+        self.with_parameters(path, index, &Parameters::new(), &Parameters::new())
     }
 }
 
-/// `levels` (a shader's) keeping only the animations `template` lets the
-/// compiler apply ([`template_takes_animation`]).
-fn template_applied(mut levels: Parameters, template: TagStruct<'_>) -> Parameters {
-    for (name, level) in &mut levels {
-        let parameter = template_parameter(template, name);
-        level.animations.retain(|animation| template_takes_animation(parameter, animation_kind_option(animation.kind)));
+impl RuntimeTag for H2ShaderPass {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        Ok(Self::read(cx.own()?.root()))
     }
-    levels
+
+    fn heap_bytes(&self) -> usize {
+        let parameters = self.parameters.iter().map(|(name, level)| size_of::<(String, ParameterLevel)>() + name.len() + level.bitmap.len());
+        let externs = self.externs.iter().map(|(name, source)| size_of::<(String, String)>() + name.len() + source.len());
+        let implementations = self.implementations.iter().map(|implementation| {
+            let textures = implementation.textures.iter().map(|texture| {
+                size_of::<H2PassTexture>() + texture.parameter.len() + texture.mode.len() + texture.source_extern.as_ref().map_or(0, String::len)
+            });
+            let constants = implementation.vertex_constants.iter().map(|constant| size_of::<Dx9VertexConstant>() + constant.parameter.len());
+            size_of::<H2PassImplementation>() + implementation.vertex_shader.len() + textures.sum::<usize>() + constants.sum::<usize>()
+        });
+        parameters.sum::<usize>() + externs.sum::<usize>() + implementations.sum::<usize>()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
 }
 
 fn read_alpha_test(implementation: TagStruct<'_>) -> Option<AlphaTest> {
     let state = implementation.descend("alpha-test state[0]")?;
-    let enabled = has_flag(state, "flags", "alpha-test enabled");
-    if !enabled {
+    if !state.has_flag("flags", "alpha-test enabled") {
         return None;
     }
     let compare = match state.read_enum_option("alpha compare function")?.as_str() {
@@ -409,7 +442,7 @@ fn read_depth(implementation: TagStruct<'_>) -> Dx9Depth {
             .descend("depth state[0]")
             .and_then(|state| {
                 let function = state.read_enum_option("depth compare function")?;
-                let write = has_flag(state, "flags", "depth write");
+                let write = state.has_flag("flags", "depth write");
                 Some(test(compare(&function)?, write))
             })
             .unwrap_or(OFF),
@@ -419,26 +452,17 @@ fn read_depth(implementation: TagStruct<'_>) -> Dx9Depth {
 
 /// The bias a pass implementation compiles in: its `depth state`'s, which only
 /// a `custom` depth reads (halo2_tag_test 0x6DB880).
-pub fn read_depth_bias(implementation: TagStruct<'_>) -> Dx9DepthBias {
+fn read_depth_bias(implementation: TagStruct<'_>) -> Dx9DepthBias {
     if implementation.read_enum_option("depth").as_deref() != Some("custom") {
         return Dx9DepthBias::default();
     }
     implementation
         .descend("depth state[0]")
         .map(|state| Dx9DepthBias {
-            offset: state.read_real("depth bias").unwrap_or(0.0),
-            slope_scale: state.read_real("depth bias slope scale").unwrap_or(0.0),
+            offset: state.real("depth bias"),
+            slope_scale: state.real("depth bias slope scale"),
         })
         .unwrap_or_default()
-}
-
-/// What a shader adds to the bias of every pass it draws, whichever layer the
-/// pass is of (Halo 2 MCC Sapien 0xA7D860).
-pub fn shader_depth_bias(shader: TagStruct<'_>) -> Dx9DepthBias {
-    Dx9DepthBias {
-        offset: shader.read_real("Added depth bias offset").unwrap_or(0.0),
-        slope_scale: shader.read_real("Added depth bias slope scale").unwrap_or(0.0),
-    }
 }
 
 /// A pass's `cull state` `mode` (`None` for an empty block) as the faces it
@@ -463,131 +487,11 @@ pub fn cull_from_mode(mode: Option<&str>) -> Dx9Cull {
 
 /// The faces a pass implementation draws, by its `cull state`
 /// ([`cull_from_mode`]).
-pub fn read_cull(implementation: TagStruct<'_>) -> Dx9Cull {
+fn read_cull(implementation: TagStruct<'_>) -> Dx9Cull {
     let mode = implementation
         .descend("cull state[0]")
         .and_then(|state| state.read_enum_option("mode"));
     cull_from_mode(mode.as_deref())
-}
-
-pub fn read_pass(
-    path: &str,
-    pass: TagStruct<'_>,
-    index: usize,
-    shader: &Parameters,
-    template: &Parameters,
-) -> Result<Dx9Pass, String> {
-    let implementation = pass
-        .descend(&format!("implementations[{index}]"))
-        .ok_or_else(|| format!("{path} has no implementation {index}"))?;
-
-    let mut own = Parameters::new();
-    let mut externs: HashMap<String, String> = HashMap::new();
-    for parameter in path_elements(pass, "parameters") {
-        insert_level(
-            &mut own,
-            parameter,
-            "default bitmap",
-            "default const value",
-            "default const color",
-        );
-        if let (Some(name), Some(source)) = (
-            parameter.read_string_id("name"),
-            parameter.read_enum_option("source extern"),
-        ) && source != NO_EXTERN
-        {
-            externs.insert(name, source);
-        }
-    }
-    let levels = [shader, template, &own];
-
-    let mut parameters: Vec<_> = own
-        .iter()
-        .map(|(name, level)| {
-            let value = match externs.get(name) {
-                Some(source) => Dx9ParameterValue::Extern(source.clone()),
-                None => resolve_parameter(levels, name, level.kind),
-            };
-            (name.clone(), value)
-        })
-        .collect();
-    parameters.sort_by(|a, b| a.0.cmp(&b.0));
-    let animations = own
-        .keys()
-        .filter(|name| !externs.contains_key(*name))
-        .filter_map(|name| {
-            let level = shader
-                .get(name)
-                .filter(|level| !level.animations.is_empty())?;
-            Some((name.clone(), level.animations.clone()))
-        })
-        .collect();
-
-    let textures = path_elements(implementation, "textures")
-        .map(|texture| {
-            let parameter = texture
-                .read_string_id("source parameter")
-                .unwrap_or_default();
-            let source = texture
-                .read_enum_option("source extern")
-                .unwrap_or_default();
-            let value = if !source.is_empty() && source != NO_EXTERN {
-                Dx9ParameterValue::Extern(source)
-            } else {
-                resolve_parameter(levels, &parameter, Some(ParameterKind::Bitmap))
-            };
-            let address = texture.descend("address state[0]").and_then(|state| {
-                let mode = |name: &str| state.read_enum_option(name).as_deref().and_then(crate::render_methods::render_state_dx9::Dx9Address::from_name);
-                Some([mode("U address mode")?, mode("V address mode")?, mode("W address mode")?])
-            });
-            Dx9PassTexture {
-                parameter,
-                mode: texture.read_enum_option("mode").unwrap_or_default(),
-                value,
-                address,
-            }
-        })
-        .collect();
-
-    Ok(Dx9Pass {
-        path: path.to_owned(),
-        implementation: index,
-        vertex_shader: implementation
-            .read_tag_ref_path("vertex shader")
-            .unwrap_or_default(),
-        blend: read_blend(implementation),
-        depth: read_depth(implementation),
-        depth_bias: read_depth_bias(implementation),
-        cull: read_cull(implementation),
-        channels: ChannelMask::named(
-            &implementation
-                .read_enum_option("channels")
-                .unwrap_or_default(),
-        ),
-        custom_channels: read_custom_channels(implementation),
-        alpha_test: read_alpha_test(implementation),
-        textures,
-        parameters,
-        animations,
-        vertex_constants: path_elements(implementation, "vs constants")
-            .map(|constant| Dx9VertexConstant {
-                parameter: constant
-                    .read_string_id("source parameter")
-                    .unwrap_or_default(),
-                bank: RegisterBank::named(
-                    &constant
-                        .read_enum_option("register bank")
-                        .unwrap_or_default(),
-                ),
-                register: constant.read_int_any("register index").unwrap_or(0) as i32,
-                components: ComponentMask::named(
-                    &constant
-                        .read_enum_option("component mask")
-                        .unwrap_or_default(),
-                ),
-            })
-            .collect(),
-    })
 }
 
 /// Frame textures a pass needs that a preview has no way to produce. The
@@ -606,191 +510,4 @@ pub fn h2_pass_needs_frame_texture(pass: &Dx9Pass, has_texaccum: bool) -> bool {
                     && !(has_texaccum && name == TEXACCUM_TARGET)
         )
     })
-}
-
-/// Which channel a pass parameter's extern reads, if it is a change color.
-pub fn change_color_channel(source: &str) -> Option<usize> {
-    match source {
-        "OBJECT change color primary" => Some(0),
-        "OBJECT change color secondary" => Some(1),
-        "OBJECT change color tertiary" => Some(2),
-        "OBJECT change color quaternary" => Some(3),
-        _ => None,
-    }
-}
-
-/// The passes of one layer of `shader`, in template order, each with the
-/// shader's depth bias ([`shader_depth_bias`]) added to its own. `load` reads a tag
-/// by path, extension and group; a shader with no template has no passes.
-pub fn resolve_h2_layer_passes<T: std::borrow::Borrow<TagFile>>(
-    shader: &TagFile,
-    mut load: impl FnMut(&str, &str, &[u8; 4]) -> Option<T>,
-    layer: &str,
-    implementation: usize,
-) -> Result<Vec<Dx9Pass>, String> {
-    let root = shader.root();
-    let Some(template_path) = root
-        .read_tag_ref_path("template")
-        .filter(|path| !path.is_empty())
-    else {
-        return Ok(Vec::new());
-    };
-    let template = load(&template_path, "shader_template", b"stem")
-        .ok_or_else(|| format!("Cannot read {template_path}"))?;
-    let template_root = template.borrow().root();
-    let shader_levels = template_applied(shader_parameters(root), template_root);
-    let template_levels = template_parameters(template_root);
-    let added_bias = shader_depth_bias(root);
-
-    let mut passes = Vec::new();
-    for entry in path_elements(template_root, "LODs[0]/pass") {
-        if entry.read_enum_option("layer").as_deref() != Some(layer) {
-            continue;
-        }
-        let path = entry.read_tag_ref_path("pass").unwrap_or_default();
-        let pass =
-            load(&path, "shader_pass", b"spas").ok_or_else(|| format!("Cannot read {path}"))?;
-        let mut pass = read_pass(
-            &path,
-            pass.borrow().root(),
-            implementation,
-            &shader_levels,
-            &template_levels,
-        )?;
-        pass.depth_bias = pass.depth_bias + added_bias;
-        passes.push(pass);
-    }
-    Ok(passes)
-}
-
-/// A `custom` pass's own mask. None set, as on `z_prepass`, writes depth alone.
-pub fn read_custom_channels(implementation: TagStruct<'_>) -> Option<[bool; 4]> {
-    if implementation.read_enum_option("channels").as_deref() != Some("custom") {
-        return None;
-    }
-    let state = implementation.descend("channels state[0]");
-    Some(
-        ["R", "G", "B", "A"]
-            .map(|channel| state.is_some_and(|state| has_flag(state, "flags", channel))),
-    )
-}
-
-/// A `source extern`'s value where nothing at runtime gives it one: the
-/// default light's lightmap terms (the specular colour scaled by the shader's
-/// `lightmap specular brightness`), white for a change colour, a full camo
-/// amount, else black with an opaque alpha.
-pub fn extern_value(name: &str, specular_brightness: f32) -> [f32; 4] {
-    use crate::render::render_globals_dx9::{
-        DEFAULT_AMBIENT, DEFAULT_DIRECT_COLOR, DEFAULT_DIRECT_VECTOR, DEFAULT_INDIRECT_COLOR, DEFAULT_INDIRECT_VECTOR,
-    };
-    let [r, g, b, a] = DEFAULT_DIRECT_COLOR;
-    match name {
-        // The luminance of ambient plus direct; see `rasterizer_get_value_extern`.
-        "LIGHTMAP object env brightness" => {
-            let [ambient, ..] = DEFAULT_AMBIENT;
-            let luminance = 0.299 * (r + ambient) + 0.587 * (g + ambient) + 0.114 * (b + ambient);
-            [luminance.clamp(0.0, 1.0); 4]
-        }
-        "LIGHTMAP object specular color" => [
-            r * specular_brightness,
-            g * specular_brightness,
-            b * specular_brightness,
-            a,
-        ],
-        "LIGHTMAP object specular color times one half" => {
-            let half = specular_brightness * 0.5;
-            [r * half, g * half, b * half, a]
-        }
-        "LIGHTMAP object ambient color" => DEFAULT_AMBIENT,
-        "LIGHTMAP object direct color" => DEFAULT_DIRECT_COLOR,
-        "LIGHTMAP object direct vector" => DEFAULT_DIRECT_VECTOR,
-        "LIGHTMAP object indirect color" => DEFAULT_INDIRECT_COLOR,
-        "LIGHTMAP object indirect vector" => DEFAULT_INDIRECT_VECTOR,
-        // White is the game's own answer when an object allows no colors.
-        _ if name.starts_with("OBJECT change color") => [1.0; 4],
-        // A pass's own value for it comes from the frame; see `camo_amounts`.
-        ACTIVE_CAMO_AMOUNT => [1.0; 4],
-        _ => [0.0, 0.0, 0.0, 1.0],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{cull_from_mode, resolve_h2_layer_passes};
-    use crate::render_methods::render_state_dx9::{Dx9Cull, Dx9DepthBias};
-    use blam_tags::{TagFieldData, TagFile, TagReferenceData};
-
-    fn set(tag: &mut TagFile, path: &str, value: TagFieldData) {
-        let mut root = tag.root_mut();
-        root.field_path_mut(path).unwrap_or_else(|| panic!("no {path}")).set(value).unwrap();
-    }
-
-    fn set_option(tag: &mut TagFile, path: &str, option: &str) {
-        let index = tag.root().field_path(path).and_then(|field| field.option_index(option));
-        let value = index.unwrap_or_else(|| panic!("no {option} in {path}")) as i16;
-        set(tag, path, TagFieldData::ShortEnum { value, name: None });
-    }
-
-    fn add(tag: &mut TagFile, path: &str) {
-        let mut root = tag.root_mut();
-        root.field_path_mut(path).unwrap_or_else(|| panic!("no {path}")).as_block_mut().unwrap().add_element();
-    }
-
-    fn reference(group: [u8; 4], path: &str) -> TagFieldData {
-        TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(group), path.to_owned())) })
-    }
-
-    /// Every pass draws at its own bias and its shader's, added; a pass whose
-    /// depth is not `custom` has none of its own, whatever its state holds.
-    #[test]
-    fn a_shaders_depth_bias_adds_to_each_passes_own() {
-        let new = |group: &str| TagFile::new(blam_tags::test_kits::definitions_root().join("halo2_mcc").join(format!("{group}.json"))).unwrap();
-        let pass = |depth: &str| {
-            let mut tag = new("shader_pass");
-            add(&mut tag, "implementations");
-            add(&mut tag, "implementations[0]/depth state");
-            set_option(&mut tag, "implementations[0]/depth", depth);
-            set(&mut tag, "implementations[0]/depth state[0]/depth bias", TagFieldData::Real(-0.5));
-            set(&mut tag, "implementations[0]/depth state[0]/depth bias slope scale", TagFieldData::Real(2.0));
-            tag
-        };
-        let (custom, opaque) = (pass("custom"), pass("default opaque"));
-        let mut template = new("shader_template");
-        add(&mut template, "LODs");
-        for (at, path) in ["custom", "opaque"].into_iter().enumerate() {
-            add(&mut template, "LODs[0]/pass");
-            set_option(&mut template, &format!("LODs[0]/pass[{at}]/layer"), "overlay");
-            set(&mut template, &format!("LODs[0]/pass[{at}]/pass"), reference(*b"spas", path));
-        }
-        let mut shader = new("shader");
-        set(&mut shader, "template", reference(*b"stem", "template"));
-        let biases = |shader: &TagFile| -> Vec<Dx9DepthBias> {
-            let load = |path: &str, _: &str, _: &[u8; 4]| match path {
-                "template" => Some(&template),
-                "custom" => Some(&custom),
-                "opaque" => Some(&opaque),
-                _ => None,
-            };
-            resolve_h2_layer_passes(shader, load, "overlay", 0).unwrap().iter().map(|pass| pass.depth_bias).collect()
-        };
-        let bias = |offset, slope_scale| Dx9DepthBias { offset, slope_scale };
-        assert_eq!(biases(&shader), [bias(-0.5, 2.0), bias(0.0, 0.0)]);
-        set(&mut shader, "Added depth bias offset", TagFieldData::Real(0.25));
-        set(&mut shader, "Added depth bias slope scale", TagFieldData::Real(-10.0));
-        assert_eq!(biases(&shader), [bias(-0.25, -8.0), bias(0.25, -10.0)]);
-    }
-
-    /// The old rule culled every pass as the frame does; `none` draws both
-    /// sides and `CCW` the side `CW` culls (the control: the old rule is
-    /// right for `CW` and an empty block, wrong for the other two).
-    #[test]
-    fn the_cull_state_picks_the_faces() {
-        let old_rule = |_: Option<&str>| Dx9Cull::Frame;
-        assert_eq!(cull_from_mode(Some("none")), Dx9Cull::None);
-        assert_ne!(old_rule(Some("none")), cull_from_mode(Some("none")));
-        assert_eq!(cull_from_mode(Some("CCW")), Dx9Cull::Front);
-        assert_ne!(old_rule(Some("CCW")), cull_from_mode(Some("CCW")));
-        assert_eq!(cull_from_mode(Some("CW")), Dx9Cull::Frame);
-        assert_eq!(cull_from_mode(None), Dx9Cull::Frame, "an empty block is the compiler's CW");
-    }
 }

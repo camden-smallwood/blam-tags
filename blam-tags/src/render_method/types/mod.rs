@@ -109,7 +109,7 @@ impl TagBlockRange {
 /// schema), byte 3 is always 0 for real-constant routing. (Earlier docs
 /// in this file labelled byte 2 as "overlay" — that was wrong; the engine
 /// reads byte 2 as the source index.)
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderMethodRoutingInfo {
     /// D3D constant index (or sampler index for textures).
     /// Byte offset 0..1 in the routing entry.
@@ -132,7 +132,7 @@ pub struct RenderMethodRoutingInfo {
 /// (6 bytes). Three `TagBlockRange` slices into bitmaps, vertex real
 /// constants, and pixel real constants — postprocess only ever needs
 /// these three (other constant types are pre-baked).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderMethodPostprocessPass {
     pub bitmaps: TagBlockRange,
     pub vertex_real_constants: TagBlockRange,
@@ -146,7 +146,7 @@ pub struct RenderMethodPostprocessPass {
 ///
 /// One slot per parameter-usage dimension; the runtime dispatches to a
 /// different submit function per slot.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RenderMethodTemplatePass {
     pub bitmaps:                       TagBlockRange,
     pub vertex_real_constants:         TagBlockRange,
@@ -178,7 +178,7 @@ pub struct RenderMethodTemplatePass {
 /// The `address_mode` byte at offset 0x12 in Ares is two 4-bit nibbles
 /// (`address_mode_x : 4` low, `address_mode_y : 4` high). It is split
 /// into the two enum fields here for direct use.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderMethodPostprocessTexture {
     /// Path to the bound `bitmap` tag (empty when the slot uses an
     /// extern texture instead).
@@ -217,7 +217,7 @@ pub struct RenderMethodLockedParameter {
 /// `_field_short_enum`, but the underlying values index the same enums
 /// the rmop declares — they are stored as the strong enum type here so
 /// downstream code can pattern-match without re-converting from i16.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RenderMethodParameter {
     pub parameter_name: String,
     pub parameter_type: Option<Enum<RenderMethodParameterType, i32>>,
@@ -276,7 +276,7 @@ impl RenderMethodBitmapExternMode {
 /// One entry in [`RenderMethodOption::parameters`] — a definition-time
 /// parameter declared by the rmop with full default values. Mirrors
 /// `s_render_method_option_parameter` (76 bytes in MCC schema).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RenderMethodOptionParameter {
     pub parameter_name: String,
     pub parameter_type: Option<Enum<RenderMethodParameterType, i32>>,
@@ -320,6 +320,17 @@ pub struct RenderMethodAnimatedParameter {
     pub function: Option<TagFunction>,
 }
 
+/// Equal when every field is, the function by its stored bytes.
+impl PartialEq for RenderMethodAnimatedParameter {
+    fn eq(&self, other: &Self) -> bool {
+        self.parameter_type == other.parameter_type
+            && self.input_name == other.input_name
+            && self.range_name == other.range_name
+            && self.time_period_in_seconds == other.time_period_in_seconds
+            && self.function.as_ref().map(TagFunction::to_bytes) == other.function.as_ref().map(TagFunction::to_bytes)
+    }
+}
+
 // =============================================================================
 // Postprocess definition (the fast-path resolved cbuffer layout)
 // =============================================================================
@@ -330,7 +341,7 @@ pub struct RenderMethodAnimatedParameter {
 /// When this is non-empty, the runtime hot path uses it directly to
 /// push constants — only animated params force a re-walk through
 /// [`RenderMethod::parameters`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RenderMethodPostprocessDefinition {
     /// Path to the `rmt2` tag this postprocess was baked against.
     pub template_path: String,
@@ -364,7 +375,7 @@ pub struct RenderMethodPostprocessDefinition {
 /// In the MCC schema the top-level fields are the "current platform"
 /// data (vs. the Ares C++ which exposes them via `m_current_platform`
 /// nested).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RenderMethodTemplate {
     pub vertex_shader_path: String,
     pub pixel_shader_path: String,
@@ -389,7 +400,7 @@ pub struct RenderMethodTemplate {
 
 /// One option's parameter declarations + defaults. Mirrors
 /// `c_render_method_option` (12 bytes — single block of parameters).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RenderMethodOption {
     pub parameters: Vec<RenderMethodOptionParameter>,
     /// This game's names for the bitmap filter modes, in schema order. The
@@ -409,7 +420,7 @@ pub struct RenderMethodOption {
 /// One row of the rmdf categories block. Names a category (e.g.,
 /// "albedo") and lists the option choices available for it; each
 /// option links to an `rmop`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderMethodDefinitionCategory {
     pub category_name: String,
     pub vertex_function: String,
@@ -417,7 +428,7 @@ pub struct RenderMethodDefinitionCategory {
     pub options: Vec<RenderMethodDefinitionCategoryOption>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderMethodDefinitionCategoryOption {
     pub option_name: String,
     /// Path to the `rmop` tag declaring this option's parameters.
@@ -434,7 +445,7 @@ pub struct RenderMethodDefinitionCategoryOption {
 /// source file, `use automatic macros`, the entry points, Reach's shared-stage
 /// rules and the pixel shaders' vertex type), which `from_struct` leaves
 /// empty.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderMethodDefinition {
     pub global_options_path: String,
     pub categories: Vec<RenderMethodDefinitionCategory>,
@@ -447,7 +458,7 @@ pub struct RenderMethodDefinition {
     /// The tag path it was read from: what tells two definitions of one
     /// file name in different folders apart.
     pub path: String,
-    pub dialect: super::dialect::RenderMethodDialect,
+    pub dialect: super::dialect::Gen3Dialect,
     /// The file it compiles, as an `#include` names it: Halo 3's `shader.fx`,
     /// Reach's `templated\shader.fx`.
     pub source_file: String,
@@ -485,7 +496,7 @@ pub struct RenderMethodSharedStages {
 /// Subclasses (rmsh, rmtr, rmw, etc.) prepend their own struct on the
 /// outside; the `c_render_method` portion is parsed from the inner
 /// `render_method` struct field. This loader takes either form.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RenderMethod {
     pub definition_path: String,
     /// The tag's `version`: Reach's `shader` group runs

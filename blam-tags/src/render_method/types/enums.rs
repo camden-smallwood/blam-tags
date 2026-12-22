@@ -432,7 +432,7 @@ impl BitmapComparisonFunction {
 /// The strum names match the `blend_mode` render-method category's
 /// option names exactly, but the engine reads an authored choice by
 /// prefix through a per-game table, so resolve one with
-/// [`RenderMethodChoices::blend_mode`](crate::render_method::RenderMethodChoices::blend_mode) or [`RenderMethodDialect`](crate::render_method::dialect::RenderMethodDialect)
+/// [`RenderMethodChoices::blend_mode`](crate::render_method::RenderMethodChoices::blend_mode) or [`Gen3Dialect`](crate::render_method::dialect::Gen3Dialect)
 /// rather than by exact name; [`Self::from_index`] decodes Halo 3's baked `i32`.
 ///
 /// Value order cross-checked against the dllcache packed-state words:

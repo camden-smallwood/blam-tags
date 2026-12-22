@@ -12,6 +12,10 @@ pub enum Dx9Layer {
     Lightmap,
     /// The object path in a level with lightmaps; see `H2_OBJECT_LIGHTMAP_IMPLEMENTATION`.
     ObjectLightmap,
+    /// A level surface whose light is in a lightmap image.
+    LightmapPerPixel,
+    /// A level surface whose light is in its vertices.
+    LightmapPerVertex,
     /// Precomputed radiance transfer, for the shaders with no lightmap pass.
     Prt,
     Environment,
@@ -35,6 +39,8 @@ pub enum Dx9Layer {
     Hologram,
     /// Takes over from every other opaque layer while camo is on.
     ActiveCamo,
+    /// The shore, whose alpha the water that is drawn next blends by.
+    WaterEdgeBlend,
     Transparent,
     /// A model's `shield damaged shader`, over all of it.
     ShieldDamaged,
@@ -45,14 +51,15 @@ pub enum Dx9Layer {
     HologramBloom,
     /// A mask written to the frame's alpha, for the glow drawn from it.
     Bloom,
-    /// Not the game's: see `dx9_shadow_passes`.
+    /// What a surface draws into a shadow's map.
     ShadowCaster,
+    /// Not the game's: see `dx9_shadow_passes`.
     ShadowMask,
-    /// Halo 3's `shadow_apply`, darkening what the lit pass drew.
+    /// Darkens what the lit pass drew by a shadow's map.
     ShadowApply,
 }
 
-pub const DX9_LAYER_COUNT: usize = 26;
+pub const DX9_LAYER_COUNT: usize = 29;
 
 impl Dx9Layer {
     pub const ALL: [Self; DX9_LAYER_COUNT] = [
@@ -60,6 +67,8 @@ impl Dx9Layer {
         Self::LightAlbedo,
         Self::Lightmap,
         Self::ObjectLightmap,
+        Self::LightmapPerPixel,
+        Self::LightmapPerVertex,
         Self::Prt,
         Self::Environment,
         Self::SelfIllumination,
@@ -74,6 +83,7 @@ impl Dx9Layer {
         Self::LightSpecular,
         Self::Hologram,
         Self::ActiveCamo,
+        Self::WaterEdgeBlend,
         Self::Transparent,
         Self::ShieldDamaged,
         Self::Overshield,

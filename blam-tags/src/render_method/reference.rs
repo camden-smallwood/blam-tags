@@ -31,7 +31,10 @@ use super::bitmap_flags::{
 impl RenderMethod {
     /// The reference shader's options and parameters laid under this one's,
     /// as Reach's tool does before baking it. `reference` is the tag
-    /// [`Self::reference`] names, loaded by the caller, or `None` without one.
+    /// [`Self::reference`] names, or `None` without one. The game loads a tag
+    /// after the ones it names, so the reference comes finished: brought up
+    /// to date and split with **its own** definition, never this shader's.
+    /// [`Self::specular_step`] of this shader comes after.
     ///
     /// The reference counts only when it is a template of the same
     /// definition, and this shader is not a template itself; the caller must

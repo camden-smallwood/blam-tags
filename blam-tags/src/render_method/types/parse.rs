@@ -215,7 +215,6 @@ impl RenderMethodDefinitionCategoryOption {
 
 // ---- RenderMethodOption ----
 
-/// Every option name of the enum field `field`, in schema order.
 /// A stored filter mode, resolved by its option name in this game's schema
 /// (as the rmop default is), since later games reuse Halo 3's positions 3,
 /// 5, 8 and 9 for other modes. A field the schema does not name falls back to
@@ -227,6 +226,7 @@ fn read_filter_mode(s: &TagStruct<'_>, field: &str) -> BitmapFilterMode {
     s.read_int_any(field).and_then(BitmapFilterMode::from_index).unwrap_or_default()
 }
 
+/// Every option name of the enum field `field`, in schema order.
 fn enum_option_names(s: &TagStruct<'_>, field: &str) -> Vec<String> {
     match s.field(field).and_then(|f| f.options()) {
         Some(crate::TagOptions::Enum { names, .. }) => names.into_iter().map(str::to_owned).collect(),

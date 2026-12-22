@@ -1,224 +1,225 @@
-//! The glass shader's passes: tint, reflection and diffuse.
+//! `shader_transparent_glass`: its tint, reflection and diffuse passes
+//! (`rasterizer_glass_draw_tint`, `_reflection` and `_diffuse`), in that
+//! order.
 
+use crate::render_methods::dx9_material::Dx9Place;
+use crate::render_methods::render_method_submit_dx9::{Dx9DrawPass, Dx9DrawTexture};
+use crate::render_methods::render_method_submit_halo1::TRANSPARENT;
+use crate::render_methods::render_method_submit_halo1::base::{
+    FIRST_LIGHT_DIRECTION, RGB, Rows, SEEN_THROUGH, bends, blend, cull, kit_vertex, lightmap_page, map, mirror_picture, named,
+    normalization, put_default_lights, request, truth,
+};
+use crate::render_methods::render_method_submit_halo1::transparent::decal_bias;
+use blam_shade::interface::TextureKind;
+use blam_shade::shader_library::Halo1Vertex;
 use blam_sim::render::pass_animation_halo1::CeModelAnimation;
-use blam_sim::render::pass_animation_halo1::nonzero;
-use crate::render_methods::render_method_submit_halo1::base::AMBIENT;
-use crate::render_methods::render_method_submit_halo1::base::FIRST_LIGHT_COLOR;
-use crate::render_methods::render_method_submit_halo1::base::GLASS_BUMPED_FILE;
-use crate::render_methods::render_method_submit_halo1::base::GLASS_DIFFUSE_FILE;
-use crate::render_methods::render_method_submit_halo1::base::GLASS_FLAT_FILE;
-use crate::render_methods::render_method_submit_halo1::base::GLASS_TINT_FILE;
-use crate::render_methods::render_method_submit_halo1::base::GREY;
-use crate::render_methods::render_method_submit_halo1::base::SECOND_LIGHT_COLOR;
-use crate::render_methods::render_method_submit_halo1::base::SECOND_LIGHT_DIRECTION;
-use blam_sim::render::render_method_resolve_halo1::ShaderFlags;
-use crate::render_methods::render_method_submit_halo1::base::SimplePass;
-use crate::render_methods::render_method_submit_halo1::base::WHITE;
-use crate::render_methods::render_method_submit_halo1::base::flat;
-use crate::render_methods::render_method_submit_halo1::base::flat_normal;
-use crate::render_methods::render_method_submit_halo1::base::normalization;
-use crate::render_methods::render_method_submit_halo1::base::plain_blend;
-use crate::render_methods::render_method_submit_halo1::base::CeShaderSource;
-use crate::render_methods::render_method_submit_halo1::base::texture;
-use blam_sim::render_methods::render_method_options_halo1::GlassReflection;
-use crate::render_methods::render_method_submit_halo1::special::unseen_pass;
-use blam_sim::tag_files::tag_options_halo1::CeOption;
-use crate::render_methods::render_method_submit_halo1::transparent::TRANSPARENT_DECAL_DEPTH_BIAS;
-use blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS;
 use blam_sim::render::render_blend_dx9::Dx9BlendFactor;
-use crate::render_methods::render_method_submit_halo1::Dx9DrawPass;
-use crate::render_methods::render_method_submit_halo1::Dx9VertexStage;
-use blam_sim::bitmaps::bitmap_images::Image;
-use blam_tags::bitmap::SamplerKind;
-use blam_sim::tag_files::tag_fields as fields;
-use blam_tags::TagStruct;
+use blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS;
+use blam_sim::render::render_layers_dx9::Dx9Layer;
+use blam_sim::render_methods::halo1_shader::Halo1GlassShader;
+use blam_sim::render_methods::render_method_options_halo1::GlassReflection;
 use std::sync::Arc;
 
-fn lit_rows(scale: [f32; 4]) -> [[f32; 4]; DX9_TEXTURE_ROWS] {
-    let vector = |[x, y, z]: [f32; 3]| [x, y, z, 0.0];
+/// The passes of `shader`; none where it has neither a tint, a reflection nor
+/// a diffuse map.
+pub(super) fn glass_passes(shader: &Halo1GlassShader, image: u32, place: Dx9Place) -> Vec<Dx9DrawPass> {
+    let mut passes = Vec::new();
+    passes.extend(tint_pass(shader, image));
+    passes.extend(reflection_pass(shader, image, place));
+    passes.extend(diffuse_passes(shader, image, place));
+    for pass in &mut passes {
+        pass.channels = RGB;
+        pass.cull = cull(shader.two_sided);
+        pass.hidden_by_camo = true;
+        pass.depth_bias = decal_bias(shader.decal);
+        pass.light_direct = FIRST_LIGHT_DIRECTION;
+    }
+    passes
+}
+
+/// The rows of the lit vertex stage: two maps by scale, and the light.
+fn lit_rows(scale: [f32; 4]) -> Rows {
     let mut rows = [[0.0; 4]; DX9_TEXTURE_ROWS];
     rows[2] = scale;
-    rows[4] = vector(AMBIENT);
-    rows[5] = vector(FIRST_LIGHT_COLOR);
-    rows[6] = vector(SECOND_LIGHT_DIRECTION);
-    rows[7] = vector(SECOND_LIGHT_COLOR);
+    put_default_lights(&mut rows);
     rows
 }
 
-/// `Dx9VertexStage::Bumped`'s rows for one map at `scale`.
-pub fn bumped_rows(scale: f32) -> [[f32; 4]; DX9_TEXTURE_ROWS] {
+/// The rows of the vertex stage with a bump map's frame, for one map at
+/// `scale`.
+pub(super) fn bumped_rows(scale: f32) -> Rows {
     let mut rows = [[0.0; 4]; DX9_TEXTURE_ROWS];
     rows[0] = [1.0, 1.0, 0.0, 0.0];
     rows[2] = [scale, scale, 0.0, 0.0];
     rows
 }
 
-/// `rasterizer_glass_draw_tint`, `_reflection` and `_diffuse`, in that order.
-pub fn glass_passes(
-    source: &mut CeShaderSource<'_>,
-    root: TagStruct<'_>,
-    flags: &ShaderFlags<'_>,
-    bitmap: &mut impl FnMut(&str, SamplerKind) -> Option<Arc<Image>>,
-) -> Result<Vec<Dx9DrawPass>, String> {
-    let has = |flag: &str| flags.has(flag);
-    let two_sided = has("two-sided");
-    let mut map = |name: &str, kind| fields::ref_path(root, name).and_then(|path| bitmap(&path, kind));
-    let rgb = |name: &str| fields::rgb(root, name);
-    let real = |name: &str| fields::real_or(root, name, 0.0);
-    let scale = |name: &str| nonzero(root.read_real(name), 1.0);
-    let mut passes = Vec::new();
-
-    let tint = rgb("background tint color");
-    let tint_map = map("background tint map", SamplerKind::Texture2D);
-    if tint_map.is_some() || tint != [0.0; 3] {
-        let shader = source.translate(GLASS_TINT_FILE, &[])?;
-        let register = shader.register("c_tint_and_intensity").unwrap_or(0);
-        let size = scale("background tint map scale");
-        passes.push(
-            SimplePass {
-                stage: Dx9VertexStage::CeGlassLit,
-                fragment: shader.entry("pixel_main(i)"),
-                blend: plain_blend(Dx9BlendFactor::Zero, Dx9BlendFactor::SrcColor),
-                two_sided,
-                write_depth: false,
-                channels: [true, true, true, false],
-                textures: vec![texture(
-                    0,
-                    SamplerKind::Texture2D,
-                    tint_map.or_else(|| Some(flat(WHITE))),
-                )],
-                constants: vec![(register, [tint[0], tint[1], tint[2], 1.0])],
-                rows: lit_rows([size, size, 0.0, 0.0]),
-            }
-            .build(),
-        );
+/// What is behind times the tint. With neither a map nor a color it would
+/// change nothing.
+fn tint_pass(shader: &Halo1GlassShader, image: u32) -> Option<Dx9DrawPass> {
+    let [red, green, blue] = shader.background_tint;
+    if !named(&shader.background_tint_map.bitmap) && [red, green, blue] == [1.0; 3] {
+        return None;
     }
-
-    let perpendicular = real("perpendicular brightness");
-    let parallel = real("parallel brightness");
-    let reflection = map("reflection map", SamplerKind::Cube);
-    let reflection_type = GlassReflection::read(root, "reflection type").unwrap_or_default();
-    if (perpendicular > 0.0 || parallel > 0.0)
-        && reflection.is_some()
-        && reflection_type != GlassReflection::DynamicMirror
-    {
-        let bump = map("bump map", SamplerKind::Texture2D);
-        let specular_mask = has("bump map is specular mask");
-        let flat_surface =
-            reflection_type != GlassReflection::BumpedCubeMap || specular_mask || bump.is_none();
-        let file = if flat_surface {
-            GLASS_FLAT_FILE
-        } else {
-            GLASS_BUMPED_FILE
-        };
-        let shader = source.translate(file, &[])?;
-        let mut constants = Vec::new();
-        let mut constant = |name: &str, value: [f32; 4]| {
-            if let Some(register) = shader.register(name) {
-                constants.push((register, value));
-            }
-        };
-        let [red, green, blue] = rgb("perpendicular tint color");
-        constant(
-            "c_view_perpendicular_color",
-            [red, green, blue, perpendicular],
-        );
-        let [red, green, blue] = rgb("parallel tint color");
-        constant("c_view_parallel_color", [red, green, blue, parallel]);
-        let truth = |on: bool| f32::from(u8::from(on));
-        constant(
-            "params",
-            [1.0, truth(bump.is_none()), truth(specular_mask), 0.0],
-        );
-        constant("c_eye_forward", [0.0; 4]);
-        let size = real("bump map scale");
-        let size = if size == 0.0 { 1.0 } else { size };
-        let mut draw = SimplePass {
-            stage: if flat_surface {
-                Dx9VertexStage::CeGlassFlat
-            } else {
-                Dx9VertexStage::Bumped
-            },
-            fragment: shader.entry("pixel_main(i)"),
-            blend: plain_blend(Dx9BlendFactor::SrcAlpha, Dx9BlendFactor::One),
-            two_sided,
-            write_depth: false,
-            channels: [true, true, true, false],
-            textures: vec![
-                texture(
-                    0,
-                    SamplerKind::Texture2D,
-                    bump.or_else(|| Some(flat_normal())),
-                ),
-                normalization(1),
-                normalization(2),
-                texture(3, SamplerKind::Cube, reflection),
-            ],
-            constants,
-            rows: if flat_surface {
-                lit_rows([size, size, 0.0, 0.0])
-            } else {
-                bumped_rows(size)
-            },
-        }
-        .build();
-        draw.own_animation = Some(Arc::new(CeModelAnimation {
-            eye_register: shader.register("c_eye_forward"),
-            ..Default::default()
-        }));
-        passes.push(draw);
-    }
-
-    let diffuse = map("diffuse map", SamplerKind::Texture2D);
-    let detail = map("diffuse detail map", SamplerKind::Texture2D);
-    if diffuse.is_some() || detail.is_some() {
-        let shader = source.translate(GLASS_DIFFUSE_FILE, &[])?;
-        let (base, fine) = (
-            scale("diffuse map scale"),
-            scale("diffuse detail map scale"),
-        );
-        passes.push(
-            SimplePass {
-                stage: Dx9VertexStage::CeGlassLit,
-                fragment: shader.entry("main_T0_P0(i)"),
-                blend: plain_blend(Dx9BlendFactor::SrcAlpha, Dx9BlendFactor::OneMinusSrcAlpha),
-                two_sided,
-                write_depth: false,
-                channels: [true, true, true, false],
-                textures: vec![
-                    texture(
-                        0,
-                        SamplerKind::Texture2D,
-                        diffuse.or_else(|| Some(flat(WHITE))),
-                    ),
-                    texture(
-                        1,
-                        SamplerKind::Texture2D,
-                        detail.or_else(|| Some(flat(GREY))),
-                    ),
-                ],
-                constants: Vec::new(),
-                rows: lit_rows([base, base, fine, fine]),
-            }
-            .build(),
-        );
-    }
-    // A dynamic mirror alone: there is nothing here for it to reflect.
-    if passes.is_empty() {
-        passes.push(unseen_pass());
-    }
-    for pass in &mut passes {
-        pass.hidden_by_camo = true;
-        pass.depth_bias = decal_bias(flags.has("decal"));
-    }
-    Ok(passes)
+    let request = request(kit_vertex("transparent_glass_tint.vsh"), "transparent_glass_tint.psh", "main", 0.0);
+    let mut pass = Dx9DrawPass::new(TRANSPARENT, Dx9Layer::Transparent, request, SEEN_THROUGH);
+    pass.blend = blend(Dx9BlendFactor::Zero, Dx9BlendFactor::SrcColor);
+    pass.textures = vec![map(0, TextureKind::D2, &shader.background_tint_map.bitmap, image)];
+    pass.constants = vec![(0, [red, green, blue, 1.0])];
+    let scale = shader.background_tint_map.scale;
+    pass.texture_rows = lit_rows([scale, scale, 0.0, 0.0]);
+    Some(pass)
 }
 
-/// The depth bias of a transparent shader by its `decal` flag.
-pub fn decal_bias(decal: bool) -> f32 {
-    if decal {
-        TRANSPARENT_DECAL_DEPTH_BIAS
-    } else {
-        0.0
+/// The reflection of a cube map, or on a level of the mirror's picture. An
+/// object of the `dynamic mirror` type has nothing to reflect.
+fn reflection_pass(shader: &Halo1GlassShader, image: u32, place: Dx9Place) -> Option<Dx9DrawPass> {
+    let [.., perpendicular] = shader.perpendicular;
+    let [.., parallel] = shader.parallel;
+    if perpendicular <= 0.0 && parallel <= 0.0 {
+        return None;
+    }
+    let bump = &shader.bump_map;
+    let has_bump = bends(&bump.bitmap);
+    let mut rows = lit_rows([bump.scale, bump.scale, 0.0, 0.0]);
+    let (vertex, file, reflected): (Halo1Vertex, &str, Dx9DrawTexture) = match shader.reflection {
+        GlassReflection::DynamicMirror => {
+            if place != Dx9Place::Structure {
+                return None;
+            }
+            // The kit's own stage: c10 the bump map's scale, c12.y a one.
+            rows = [[0.0; 4]; DX9_TEXTURE_ROWS];
+            rows[0] = [bump.scale, bump.scale, 0.0, 0.0];
+            rows[1] = [1.0, 0.0, 0.0, 0.0];
+            rows[2] = [0.0, 1.0, 0.0, 0.0];
+            (kit_vertex("transparent_glass_reflection_mirror.vsh"), "transparent_glass_reflection_mirror.psh", mirror_picture())
+        }
+        GlassReflection::BumpedCubeMap | GlassReflection::FlatCubeMap => {
+            if !named(&shader.reflection_map) {
+                return None;
+            }
+            let bumped = shader.reflection == GlassReflection::BumpedCubeMap && !shader.bump_map_is_specular_mask && has_bump;
+            let cube = map(3, TextureKind::Cube, &shader.reflection_map, image);
+            if bumped {
+                rows = bumped_rows(bump.scale);
+                (Halo1Vertex::ModelReflection, "transparent_glass_reflection_bumped.psh", cube)
+            } else {
+                (kit_vertex("transparent_glass_reflection_flat.vsh"), "transparent_glass_reflection_flat.psh", cube)
+            }
+        }
+    };
+    let mut pass = Dx9DrawPass::new(TRANSPARENT, Dx9Layer::Transparent, request(vertex, file, "main", 0.0), SEEN_THROUGH);
+    pass.blend = blend(Dx9BlendFactor::SrcAlpha, Dx9BlendFactor::One);
+    pass.textures = vec![map(0, TextureKind::D2, &bump.bitmap, image), normalization(1), normalization(2), reflected];
+    pass.constants = vec![
+        // The way back along the view, which the animation puts in.
+        (EYE_FORWARD, [0.0, 0.0, 0.0, 1.0]),
+        (1, shader.perpendicular),
+        (2, shader.parallel),
+        (3, [1.0, truth(!has_bump), truth(shader.bump_map_is_specular_mask), 0.0]),
+    ];
+    pass.texture_rows = rows;
+    pass.own_animation = Some(Arc::new(CeModelAnimation { eye_register: Some(EYE_FORWARD), ..CeModelAnimation::default() }));
+    Some(pass)
+}
+
+/// `c_eye_forward` of the glass reflections.
+const EYE_FORWARD: u32 = 0;
+
+/// The glass's own color under the light on it. On a level a surface with a
+/// lightmap page takes its light from the page (0x753E10, case 9), by the
+/// file's second function.
+fn diffuse_passes(shader: &Halo1GlassShader, image: u32, place: Dx9Place) -> Vec<Dx9DrawPass> {
+    let (diffuse, detail) = (&shader.diffuse_map, &shader.diffuse_detail_map);
+    if !named(&diffuse.bitmap) && !named(&detail.bitmap) {
+        return Vec::new();
+    }
+    let pass = |vertex, function: &str| {
+        let request = request(vertex, "transparent_glass_diffuse.psh", function, 0.0);
+        let mut pass = Dx9DrawPass::new(TRANSPARENT, Dx9Layer::Transparent, request, SEEN_THROUGH);
+        pass.blend = blend(Dx9BlendFactor::SrcAlpha, Dx9BlendFactor::OneMinusSrcAlpha);
+        pass.textures =
+            vec![map(0, TextureKind::D2, &diffuse.bitmap, image), map(1, TextureKind::D2, &detail.bitmap, image)];
+        pass.texture_rows = lit_rows([diffuse.scale, diffuse.scale, detail.scale, detail.scale]);
+        pass
+    };
+    let mut without_page = pass(kit_vertex("transparent_glass_diffuse_light.vsh"), "main_T0_P0");
+    match place {
+        Dx9Place::Structure => {
+            without_page.lightmap = Some(false);
+            let mut with_page = pass(Halo1Vertex::GlassDiffuseLight, "main_T0_P1");
+            with_page.lightmap = Some(true);
+            with_page.textures.push(lightmap_page(2));
+            vec![with_page, without_page]
+        }
+        Dx9Place::Object | Dx9Place::Sky | Dx9Place::Decal | Dx9Place::Effect | Dx9Place::Hud => vec![without_page],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rasterizer::Filter;
+    use crate::render_methods::render_method_submit_dx9::{Dx9Address, Dx9TextureSource};
+    use blam_shade::shader_library::PassRequest;
+    use blam_sim::render_methods::halo1_shader::Halo1ScaledMap;
+    use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage, ExternTexture};
+
+    /// Glass with a diffuse map, whose picture the engine gives here: any
+    /// map that is not empty does.
+    fn glass() -> Halo1GlassShader {
+        let empty = |image| Halo1ScaledMap { bitmap: BitmapUse::Empty(image), scale: 1.0 };
+        Halo1GlassShader {
+            alpha_tested: false,
+            decal: false,
+            two_sided: false,
+            bump_map_is_specular_mask: false,
+            background_tint: [1.0; 3],
+            background_tint_map: empty(DefaultImage::White),
+            reflection: GlassReflection::BumpedCubeMap,
+            perpendicular: [1.0; 4],
+            parallel: [1.0; 4],
+            reflection_map: BitmapUse::Empty(DefaultImage::Black),
+            bump_map: empty(DefaultImage::FlatNormal),
+            diffuse_map: Halo1ScaledMap { bitmap: BitmapUse::Extern(ExternTexture::SceneCopy), scale: 2.0 },
+            diffuse_detail_map: empty(DefaultImage::Gray),
+            missing: Box::default(),
+        }
+    }
+
+    fn functions(passes: &[Dx9DrawPass]) -> Vec<(String, Option<bool>)> {
+        let function = |pass: &Dx9DrawPass| {
+            let PassRequest::Halo1 { entry, .. } = &pass.request else {
+                panic!("a Halo CE request");
+            };
+            (entry.clone(), pass.lightmap)
+        };
+        passes.iter().map(function).collect()
+    }
+
+    /// Glass floors take the light of their lightmap page; without a page, and
+    /// on an object, the light on the object.
+    #[test]
+    fn glass_on_a_level_is_lit_by_its_lightmap() {
+        let level = glass_passes(&glass(), 0, Dx9Place::Structure);
+        assert_eq!(functions(&level), [("main_T0_P1".to_owned(), Some(true)), ("main_T0_P0".to_owned(), Some(false))]);
+        let page = level[0].textures.iter().find(|texture| texture.slot == 2).unwrap();
+        assert!(
+            matches!(&page.source, Dx9TextureSource::Bitmap { bitmap: BitmapUse::Extern(ExternTexture::LightmapIntensity), .. })
+        );
+        assert_eq!(page.address, Some([Dx9Address::Clamp; 3]));
+        assert_eq!(page.filter, Filter::Bilinear);
+        assert!(matches!(&level[0].request, PassRequest::Halo1 { vertex: Halo1Vertex::GlassDiffuseLight, .. }));
+
+        let object = glass_passes(&glass(), 0, Dx9Place::Object);
+        assert_eq!(functions(&object), [("main_T0_P0".to_owned(), None)], "control: an object has no page");
+    }
+
+    /// The mirror's picture is a level's only.
+    #[test]
+    fn mirror_glass_reflects_on_a_level_alone() {
+        let mirror = Halo1GlassShader { reflection: GlassReflection::DynamicMirror, ..glass() };
+        assert_eq!(glass_passes(&mirror, 0, Dx9Place::Structure).len(), 3);
+        assert_eq!(glass_passes(&mirror, 0, Dx9Place::Object).len(), 1);
     }
 }

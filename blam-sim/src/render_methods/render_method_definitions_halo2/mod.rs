@@ -1,21 +1,28 @@
-//! Halo 2's shader templates as descriptions (Ares
-//! `render_methods/render_method_definitions.h` is Halo 3's counterpart):
-//! what a model's material draws as beside its shader, and what a template's
-//! pass reads as — its stages, state, textures, parameters, vertex constants
-//! and animations ([`passes`] reads them) — before a renderer compiles it.
+//! Halo 2's shaders as the game has them once they are loaded (Ares
+//! `render_methods/render_method_definitions.h` is Halo 3's counterpart).
+//!
+//! - [`template`]: the `shader_template` tag, which parameters there are and
+//!   which passes draw at which size.
+//! - [`passes`]: the `shader_pass` tag, a pass's states, stages and constants.
+//! - [`shader`]: the `shader` tag brought together with both, every pass with
+//!   its values ([`Dx9Pass`]). Nothing that draws reads any of the three tags.
+//! - [`externs`]: the values a pass gets when it draws.
 
 use crate::decorators::decorators_halo2::DecoratorSlot;
-use crate::render::pass_animation_dx9::Dx9Animation;
+use crate::render::parameter_animation::Dx9Animation;
 use crate::render::render_blend_dx9::Dx9Blend;
 use crate::render::render_layers_dx9::Dx9Layer;
-use crate::render_methods::render_state_dx9::{Dx9Cull, Dx9Depth, Dx9DepthBias};
+use crate::render_methods::render_state_dx9::{Dx9Address, Dx9Cull, Dx9Depth, Dx9DepthBias};
 use blam_tags::render_method::AlphaTest;
+use std::collections::BTreeMap;
 
 pub mod externs;
 pub mod passes;
+pub mod shader;
 pub mod template;
 
-pub use passes::extern_value;
+pub use externs::*;
+pub use shader::*;
 pub use template::*;
 
 #[cfg(test)]
@@ -35,12 +42,19 @@ pub struct H2MaterialLook {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Dx9ParameterValue {
+    /// A path, as the tag that names it spells it. Whether that bitmap is there
+    /// and has the shape the stage reads is for whoever binds it: a missing one
+    /// draws another picture than an empty reference does.
     Bitmap(String),
     Value(f32),
     Color([f32; 3]),
     /// Filled at runtime, by this option name of the pass's `source extern`.
     Extern(String),
-    /// Nothing in the shader, template or pass supplies it.
+    /// Nothing in the shader, template or pass supplies it, or the shader has
+    /// the bitmap parameter and leaves it empty: `rasterizer\default_2d`,
+    /// `_3d` or `_cube_map`, image 0, black ([`EmptyMap`]).
+    ///
+    /// [`EmptyMap`]: crate::render_methods::material_rules::EmptyMap
     Missing,
 }
 /// A vertex constant's `component mask`, by option name: what of the
@@ -126,7 +140,7 @@ pub enum ChannelMask {
     All,
     ColorOnly,
     AlphaOnly,
-    /// `custom`: the pass's `channels state` says.
+    /// `custom`: the pass's `channel state` says.
     Custom,
 }
 
@@ -182,19 +196,35 @@ pub struct Dx9PassTexture {
     /// `AddressU/V/W` from it for every stage of the pass
     /// (`rasterizer_dx11_shader_submit_new.cpp`, halo2_mcc_tool
     /// `sub_B1AB70` → `sub_B23320(stage, 1..3, …)`).
-    pub address: Option<[crate::render_methods::render_state_dx9::Dx9Address; 3]>,
+    pub address: Option<[Dx9Address; 3]>,
+    /// 8 where the stage's `min filter` is `anisotropic` (Sapien 0x83C3C0),
+    /// else 1.
+    pub anisotropy: u16,
 }
 
+/// The shader's own choices that its passes' pixel shaders switch on: the
+/// places of the options, as `switch` externs 37 and 51 hand them over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct H2ShaderSwitches {
+    /// `specular type`: none, default, dull, shiny.
+    pub specular_type: i32,
+    /// `lightmap type`: diffuse, default specular, dull specular, shiny
+    /// specular.
+    pub lightmap_type: i32,
+}
+
+/// One implementation of a `shader_pass` with the values one shader gives it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Dx9Pass {
     pub path: String,
+    /// Its place among the passes of its template's level.
+    pub place: u16,
     pub implementation: usize,
     pub vertex_shader: String,
     /// `None` draws without blending.
     pub blend: Option<Dx9Blend>,
     pub depth: Dx9Depth,
-    /// Its own bias and its shader's, added
-    /// ([`resolve_h2_layer_passes`](passes::resolve_h2_layer_passes)).
+    /// Its own bias and its shader's, added.
     pub depth_bias: Dx9DepthBias,
     /// The faces it draws: its `cull state` (`passes::cull_from_mode`).
     pub cull: Dx9Cull,
@@ -203,12 +233,32 @@ pub struct Dx9Pass {
     pub alpha_test: Option<AlphaTest>,
     /// One per texture stage, in stage order.
     pub textures: Vec<Dx9PassTexture>,
+    /// By name. The numbers are the tags': only the translated pixel shader
+    /// says which of them are its constants, which the game keeps in bytes
+    /// ([`ConstantPrecision::Unorm8`]).
+    ///
+    /// [`ConstantPrecision::Unorm8`]: crate::render_methods::material_rules::ConstantPrecision::Unorm8
     pub parameters: Vec<(String, Dx9ParameterValue)>,
     pub vertex_constants: Vec<Dx9VertexConstant>,
     /// What the shader animates of `parameters`, by parameter.
-    pub animations: std::collections::BTreeMap<String, Vec<Dx9Animation>>,
+    pub animations: BTreeMap<String, Vec<Dx9Animation>>,
+    /// The `bitmap index` animation of a bitmap parameter, by parameter:
+    /// [`Dx9Animation::scalar`] picks the image. It steps and never blends
+    /// (Sapien 0xA7F050): image 0 below 1, else the whole part of the value
+    /// modulo the number of images.
+    pub image_animations: BTreeMap<String, Dx9Animation>,
+    /// How often a bitmap parameter's map repeats, by parameter, where that is
+    /// not once; see [`Self::scale`].
+    pub scales: BTreeMap<String, [f32; 2]>,
+    pub switches: H2ShaderSwitches,
 }
 impl Dx9Pass {
+    /// How often the map of the bitmap parameter `name` repeats along u and v
+    /// before anything animates it.
+    pub fn scale(&self, name: &str) -> [f32; 2] {
+        self.scales.get(name).copied().unwrap_or([1.0; 2])
+    }
+
     /// The kit's generated source for this pass's implementation.
     pub fn pixel_shader_file(&self) -> String {
         format!(

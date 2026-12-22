@@ -4,12 +4,12 @@
 use crate::render::render_layers_dx9::Dx9Layer;
 
 impl Dx9Layer {
-    /// The tag's `layer` option.
+    /// The tag's `layer` option; empty for a layer no template names.
     pub fn tag_name(self) -> &'static str {
         match self {
             Self::Texaccum => TEXACCUM_LAYER,
             Self::LightAlbedo => "light albedo",
-            Self::Lightmap | Self::ObjectLightmap => LIGHTMAP_LAYER,
+            Self::Lightmap | Self::ObjectLightmap | Self::LightmapPerPixel | Self::LightmapPerVertex => LIGHTMAP_LAYER,
             Self::Prt => "sh prt",
             Self::Environment => "environment map",
             Self::SelfIllumination => "self-illumination",
@@ -23,14 +23,11 @@ impl Dx9Layer {
             Self::LightSpecular => "specular",
             Self::Hologram => "hologram",
             Self::ActiveCamo => "active camo",
+            Self::WaterEdgeBlend => "water edge blend",
             Self::Bloom => "bloom",
-            Self::GelMask
-            | Self::ShadowCaster
-            | Self::ShadowMask
-            | Self::ShadowApply
-            | Self::ShieldDamaged
-            | Self::Overshield
-            | Self::HologramBloom => "",
+            Self::ShadowCaster => "shadow generate",
+            Self::ShadowApply => "shadow apply",
+            Self::GelMask | Self::ShadowMask | Self::ShieldDamaged | Self::Overshield | Self::HologramBloom => "",
             Self::Transparent => TRANSPARENT_LAYER,
         }
     }
@@ -54,12 +51,15 @@ impl Dx9Layer {
             _ => 0,
         }
     }
-    /// An object's implementation on this layer. Only the lightmap layer has
-    /// a choice to make; see `rasterizer_shader_get_implementation_index`.
+    /// The implementation of its pass that this layer draws. The lightmap
+    /// pass's four are layers of their own here; see
+    /// `rasterizer_shader_get_implementation_index`.
     pub fn implementation(self) -> usize {
         match self {
             Self::Lightmap => H2_FALLBACK_LIGHTMAP_IMPLEMENTATION,
             Self::ObjectLightmap => H2_OBJECT_LIGHTMAP_IMPLEMENTATION,
+            Self::LightmapPerPixel => H2_PER_PIXEL_LIGHTMAP_IMPLEMENTATION,
+            Self::LightmapPerVertex => H2_PER_VERTEX_LIGHTMAP_IMPLEMENTATION,
             Self::LightDiffuse
             | Self::LightDiffuseHigh
             | Self::LightDiffuseLow
@@ -74,6 +74,11 @@ impl Dx9Layer {
 const TRANSPARENT_LAYER: &str = "transparent";
 const LIGHTMAP_LAYER: &str = "lightmap (indirect)";
 const TEXACCUM_LAYER: &str = "texaccum";
+/// What `render_visible_section_get_lightmap_mode` picks for a cluster or an
+/// instance with a lightmap image.
+const H2_PER_PIXEL_LIGHTMAP_IMPLEMENTATION: usize = 0;
+/// For an instance whose light is stored in its vertices.
+const H2_PER_VERTEX_LIGHTMAP_IMPLEMENTATION: usize = 1;
 /// What `render_visible_section_get_lightmap_mode` picks when the level has
 /// no lightmaps: fixed lighting, with the default lights doing the rest.
 const H2_FALLBACK_LIGHTMAP_IMPLEMENTATION: usize = 3;

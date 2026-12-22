@@ -8,9 +8,10 @@
 //! This file ports each phase, in the order `update_postprocess` runs them;
 //! each function names the tool.exe routine it mirrors.
 
-use std::collections::HashMap;
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet};
 
-use super::dialect::RenderMethodDialect;
+use super::dialect::Gen3Dialect;
 
 use crate::typed_enums::Enum;
 
@@ -148,35 +149,79 @@ const CATEGORY_MARKER: i16 = 0xABCDu16 as i16;
 /// the shader macros clamp instead. A category `rm.options` has no entry for
 /// takes its first option. Lookups take the first match, so a name a global
 /// option declares shadows any later one.
-pub(super) fn build_rmop_chain(
-    rm: &RenderMethod,
-    rmdf: &RenderMethodDefinition,
-    mut load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
-) -> Vec<RenderMethodOptionParameter> {
-    let mut chain: Vec<RenderMethodOptionParameter> = Vec::new();
-    let mut add = |chain: &mut Vec<RenderMethodOptionParameter>, path: &str| {
-        if path.is_empty() {
-            return;
-        }
-        if let Some(rmop) = load_rmop(path) {
-            chain.extend(rmop.parameters.into_iter().filter(|p| !p.parameter_name.is_empty()));
-        }
-    };
+///
+/// `O` is the option itself or a shared handle on it: a kit's shaders use the
+/// same few hundred options, so the chain borrows from them and copies none.
+#[derive(Debug, Clone)]
+pub struct OptionChain<O> {
+    links: Vec<OptionLink<O>>,
+}
 
-    add(&mut chain, &rmdf.global_options_path);
-    for (index, category) in rmdf.categories.iter().enumerate() {
-        let chosen = rm.options.get(index).copied().unwrap_or(0);
-        if let Some(option) = usize::try_from(chosen).ok().and_then(|at| category.options.get(at)) {
-            add(&mut chain, &option.option_path);
-        }
-        if rmdf.flags & DEFINITION_AUTOMATIC_MACROS != 0 {
-            chain.push(category_marker(category, RenderMethodParameterType::Real, chosen));
-            if category.options.len() <= 2 {
-                chain.push(category_marker(category, RenderMethodParameterType::Bool, chosen));
+#[derive(Debug, Clone)]
+enum OptionLink<O> {
+    Option(O),
+    /// A category's marker parameters under automatic macros.
+    Markers(Vec<RenderMethodOptionParameter>),
+}
+
+impl<O: Borrow<RenderMethodOption>> OptionChain<O> {
+    /// The options `rm` has chosen, each loaded by path through `load`; one
+    /// that does not load declares nothing.
+    pub fn load(rm: &RenderMethod, rmdf: &RenderMethodDefinition, mut load: impl FnMut(&str) -> Option<O>) -> Self {
+        let mut links = Vec::with_capacity(rmdf.categories.len() + 1);
+        let mut add = |links: &mut Vec<OptionLink<O>>, path: &str| {
+            if !path.is_empty()
+                && let Some(option) = load(path) {
+                    links.push(OptionLink::Option(option));
+                }
+        };
+
+        add(&mut links, &rmdf.global_options_path);
+        for (index, category) in rmdf.categories.iter().enumerate() {
+            let chosen = rm.options.get(index).copied().unwrap_or(0);
+            if let Some(option) = usize::try_from(chosen).ok().and_then(|at| category.options.get(at)) {
+                add(&mut links, &option.option_path);
+            }
+            if rmdf.flags & DEFINITION_AUTOMATIC_MACROS != 0 {
+                let mut markers = vec![category_marker(category, RenderMethodParameterType::Real, chosen)];
+                if category.options.len() <= 2 {
+                    markers.push(category_marker(category, RenderMethodParameterType::Bool, chosen));
+                }
+                links.push(OptionLink::Markers(markers));
             }
         }
+        Self { links }
     }
-    chain
+
+    /// Every declaration in order, repeated names included.
+    pub fn parameters(&self) -> impl Iterator<Item = &RenderMethodOptionParameter> {
+        self.links
+            .iter()
+            .flat_map(|link| match link {
+                OptionLink::Option(option) => {
+                    let option: &RenderMethodOption = option.borrow();
+                    option.parameters.as_slice()
+                }
+                OptionLink::Markers(markers) => markers.as_slice(),
+            })
+            .filter(|parameter| !parameter.parameter_name.is_empty())
+    }
+
+    /// The declaration that counts for each name, in order: the first, as the
+    /// engine's linear scan finds it.
+    pub fn declared(&self) -> Vec<&RenderMethodOptionParameter> {
+        let mut seen = HashSet::new();
+        self.parameters().filter(|parameter| seen.insert(parameter.parameter_name.as_str())).collect()
+    }
+}
+
+/// [`OptionChain::parameters`] as the bake's lookup tables want it.
+fn build_rmop_chain(
+    rm: &RenderMethod,
+    rmdf: &RenderMethodDefinition,
+    load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
+) -> Vec<RenderMethodOptionParameter> {
+    OptionChain::load(rm, rmdf, load_rmop).parameters().cloned().collect()
 }
 
 /// One of the parameters that hand a category's option to `category_<name>`.
@@ -546,14 +591,16 @@ pub const REACH_BLEND_MODES: [&str; 18] = [
 /// a `strncmp` loop), Reach against its longer [`REACH_BLEND_MODES`]; Reach
 /// also gives `shader_glass` alpha blend when its definition has no
 /// `blend_mode` category (ManagedBlam Reach `c_render_method::postprocess`,
-/// sub_1807F2490).
-impl RenderMethodDialect {
+/// sub_1807F2490). Halo 4 has no such option: its blend mode is a field of
+/// the material, so it answers `opaque` to both.
+impl Gen3Dialect {
     /// The option name's index into this dialect's table: the first entry
     /// the name starts with, or 0 (`opaque`) when none does.
     pub fn mode_index(self, option_name: &str) -> usize {
         let table: &[&str] = match self {
             Self::Halo3 => &BLEND_MODES,
             Self::Reach => &REACH_BLEND_MODES,
+            Self::Halo4 => &[],
         };
         table.iter().position(|mode| option_name.starts_with(mode)).unwrap_or(0)
     }
@@ -563,6 +610,7 @@ impl RenderMethodDialect {
         match self {
             Self::Halo3 => resolve_blend_mode(rmsh, rmdf),
             Self::Reach => resolve_reach_blend_mode(rmsh, rmdf),
+            Self::Halo4 => 0,
         }
     }
 }
@@ -581,7 +629,7 @@ pub fn resolve_reach_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefiniti
     let Some(option) = usize::try_from(option).ok().and_then(|o| rmdf.categories.get(at)?.options.get(o)) else {
         return 0;
     };
-    RenderMethodDialect::Reach.mode_index(&option.option_name) as i32
+    Gen3Dialect::Reach.mode_index(&option.option_name) as i32
 }
 
 /// The chosen `blend_mode` option as an index into [`BLEND_MODES`], which is
@@ -595,7 +643,7 @@ pub fn resolve_blend_mode(rmsh: &RenderMethod, rmdf: &RenderMethodDefinition) ->
     let Some(option) = usize::try_from(option).ok().and_then(|o| rmdf.categories.get(at)?.options.get(o)) else {
         return 0;
     };
-    RenderMethodDialect::Halo3.mode_index(&option.option_name) as i32
+    Gen3Dialect::Halo3.mode_index(&option.option_name) as i32
 }
 
 // =============================================================================
@@ -826,7 +874,7 @@ impl RenderMethod {
         rmdf: &RenderMethodDefinition,
         rmt2: &RenderMethodTemplate,
         load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
-        dialect: RenderMethodDialect,
+        dialect: Gen3Dialect,
         eval_time: f32,
     ) -> Result<(), BakeError> {
         self.bake_with_ctx(rmdf, rmt2, load_rmop, dialect, &DefaultEvalContext { eval_time })
@@ -842,7 +890,7 @@ impl RenderMethod {
         rmdf: &RenderMethodDefinition,
         rmt2: &RenderMethodTemplate,
         load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
-        dialect: RenderMethodDialect,
+        dialect: Gen3Dialect,
         ctx: &dyn RenderMethodEvalContext,
     ) -> Result<(), BakeError> {
         // Idempotency: bail if the rmsh already carries baked data. Skips
@@ -1012,9 +1060,9 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_option_chain_still_builds_one_register_of_cbuffer() {
+    fn a_template_without_constants_still_builds_one_register_of_cbuffer() {
         let ctx = super::super::cbuffer::DefaultEvalContext { eval_time: 0.0 };
-        let bytes = super::super::cbuffer::rebuild_cbuffer_bytes_with_optional_rmt2(&method(&[]), None, &[], &ctx);
+        let bytes = super::super::cbuffer::rebuild_cbuffer_bytes_at_time(&method(&[]), &empty_template(), &[], &ctx);
         assert_eq!(bytes.len(), 16);
     }
 
@@ -1037,8 +1085,9 @@ mod tests {
             },
         ];
         let ops = [option_parameter("tint", RenderMethodParameterType::Real)];
+        let template = RenderMethodTemplate { float_constants: vec!["tint".to_owned()], ..empty_template() };
         let ctx = super::super::cbuffer::DefaultEvalContext { eval_time: 0.0 };
-        let bytes = super::super::cbuffer::rebuild_cbuffer_bytes_with_optional_rmt2(&rmsh, None, &ops, &ctx);
+        let bytes = super::super::cbuffer::rebuild_cbuffer_bytes_at_time(&rmsh, &template, &ops, &ctx);
         assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0.25);
     }
 
@@ -1126,6 +1175,28 @@ mod tests {
         assert_eq!(chain_names(&method(&[9, 0, 0]), &rmdf), ["c", "d"]);
     }
 
+    /// The first declaration of a name counts, and a shared option is read
+    /// through its handle.
+    #[test]
+    fn the_first_declaration_of_a_name_wins() {
+        let option = |value: f32| {
+            std::sync::Arc::new(RenderMethodOption {
+                parameters: vec![RenderMethodOptionParameter {
+                    default_real_value: value,
+                    ..option_parameter("tint", RenderMethodParameterType::Real)
+                }],
+                filter_mode_names: Vec::new(),
+                address_mode_names: Vec::new(),
+            })
+        };
+        let rmdf = definition(0, "", &[&["1"], &["2"]]);
+        let chain = OptionChain::load(&method(&[0, 0]), &rmdf, |path| path.parse().ok().map(option));
+        assert_eq!(chain.parameters().count(), 2);
+        let declared = chain.declared();
+        assert_eq!(declared.len(), 1);
+        assert_eq!(declared[0].default_real_value, 1.0);
+    }
+
     #[test]
     fn automatic_macros_add_the_category_and_its_bool_when_small() {
         let rmdf = definition(1, "", &[&["a", "b"], &["c", "d", "e"]]);
@@ -1154,8 +1225,18 @@ mod tests {
     /// capitalised option name matches nothing and bakes as `opaque`.
     #[test]
     fn halo3_matches_case_and_all() {
-        assert_eq!(RenderMethodDialect::Halo3.mode_index("Alpha_blend"), 0);
-        assert_eq!(RenderMethodDialect::Halo3.mode_index("alpha_blend"), 3);
+        assert_eq!(Gen3Dialect::Halo3.mode_index("Alpha_blend"), 0);
+        assert_eq!(Gen3Dialect::Halo3.mode_index("alpha_blend"), 3);
+    }
+
+    /// Halo 4's materials hold their blend mode in a field, so no option name
+    /// means one.
+    #[test]
+    fn halo4_has_no_blend_mode_option() {
+        assert_eq!(Gen3Dialect::Halo4.mode_index("alpha_blend"), 0);
+        let mut rmdf = definition(0, "", &[&["opaque", "additive"]]);
+        rmdf.categories[0].category_name = "blend_mode".to_owned();
+        assert_eq!(Gen3Dialect::Halo4.resolve(&method(&[1]), &rmdf), 0);
     }
 
     #[test]
@@ -1190,7 +1271,7 @@ mod tests {
         }
     }
 
-    fn baked_blend_mode(mut rmsh: RenderMethod, rmdf: &RenderMethodDefinition, dialect: RenderMethodDialect) -> i32 {
+    fn baked_blend_mode(mut rmsh: RenderMethod, rmdf: &RenderMethodDefinition, dialect: Gen3Dialect) -> i32 {
         rmsh.postprocess_definition = Some(RenderMethodPostprocessDefinition {
             template_path: r"shaders\shader_templates\_0".to_owned(),
             ..Default::default()
@@ -1206,16 +1287,16 @@ mod tests {
     fn a_reach_bake_uses_reachs_blend_table() {
         let mut rmdf = definition(0, "", &[&["minimum", "apply_shadow_into_shadow_mask"]]);
         rmdf.categories[0].category_name = "blend_mode".to_owned();
-        assert_eq!(baked_blend_mode(method(&[0]), &rmdf, RenderMethodDialect::Reach), 17);
-        assert_eq!(baked_blend_mode(method(&[1]), &rmdf, RenderMethodDialect::Reach), 13);
-        assert_eq!(baked_blend_mode(method(&[0]), &rmdf, RenderMethodDialect::Halo3), 0);
+        assert_eq!(baked_blend_mode(method(&[0]), &rmdf, Gen3Dialect::Reach), 17);
+        assert_eq!(baked_blend_mode(method(&[1]), &rmdf, Gen3Dialect::Reach), 13);
+        assert_eq!(baked_blend_mode(method(&[0]), &rmdf, Gen3Dialect::Halo3), 0);
 
         let plain = definition(0, "", &[&["a"]]);
         let mut glass = method(&[0]);
         glass.group_tag = u32::from_be_bytes(*b"rmgl");
         glass.class = RenderMethodClass::Glass;
-        assert_eq!(baked_blend_mode(glass.clone(), &plain, RenderMethodDialect::Reach), 3);
-        assert_eq!(baked_blend_mode(glass, &plain, RenderMethodDialect::Halo3), 0);
+        assert_eq!(baked_blend_mode(glass.clone(), &plain, Gen3Dialect::Reach), 3);
+        assert_eq!(baked_blend_mode(glass, &plain, Gen3Dialect::Halo3), 0);
     }
 
     #[test]

@@ -1,16 +1,25 @@
-//! A shader's per-frame animation, which the dx9 pass carries and evaluates at draw: maps, colours, meters, plasma, and their readers.
+//! What a Halo CE shader works out while it draws: its maps' transforms, its
+//! colors, meters, plasma and digits. The shader's own numbers come finished
+//! from [`Halo1Shader`](crate::render_methods::halo1_shader::Halo1Shader); an
+//! effect's second map is read here, since no load step touches it.
+//!
+//! Time is the world's, in seconds, as an `f64` that never wraps.
 
 pub use crate::render_methods::render_method_options_halo1::color_channel;
 pub use crate::render_methods::render_method_options_halo1::function_source;
-use crate::render_methods::render_method_options_halo1::CeDetailMask;
 use crate::math::periodic_functions_halo1::periodic_evaluate;
 use crate::tag_files::tag_options_halo1::CeOption;
 use crate::tag_files::tag_options_halo1::PeriodicFunction;
 use crate::render::render_globals_dx9::DX9_TEXTURE_ROWS;
-use crate::render::pass_animation_dx9::PassAnimation;
+use crate::render::parameter_animation::{PassAnimation, PassVisibility};
 use blam_tags::TagStruct;
 
-/// One axis of a `shader_texture_animation`. The tag's zeros mean a default.
+/// `function` at `time`, `phase` seconds ahead, over `period`.
+fn wave_at(function: PeriodicFunction, time: f64, phase: f32, period: f32) -> f32 {
+    periodic_evaluate(function, (f64::from(phase) + time) / f64::from(period))
+}
+
+/// One axis of a `shader_texture_animation`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextureWave {
     pub function: PeriodicFunction,
@@ -20,24 +29,21 @@ pub struct TextureWave {
 }
 
 impl TextureWave {
-    pub fn read(root: TagStruct<'_>, axis: &str, default_scale: f32) -> Self {
+    /// The `axis` as the tag holds it, its zeros too.
+    pub fn stored(root: TagStruct<'_>, axis: &str) -> Self {
         let name = |field: &str| format!("{axis}-animation {field}");
         Self {
             function: PeriodicFunction::read(root, &name("function")).unwrap_or_default(),
-            period: Some(root.read_real(&name("period")).unwrap_or(0.0))
-                .filter(|period| *period != 0.0)
-                .unwrap_or(1.0),
-            phase: root.read_real(&name("phase")).unwrap_or(0.0),
-            scale: Some(root.read_real(&name("scale")).unwrap_or(0.0))
-                .filter(|scale| *scale != 0.0)
-                .unwrap_or(default_scale),
+            period: root.real(&name("period")),
+            phase: root.real(&name("phase")),
+            scale: root.real(&name("scale")),
         }
     }
 
     /// With the object output a wave reads, or 1 with none.
-    pub fn value(&self, source: Option<usize>, time: f32, outputs: &[f32; 4]) -> f32 {
+    pub fn value(&self, source: Option<usize>, time: f64, outputs: &[f32; 4]) -> f32 {
         let input = source.map_or(1.0, |source| outputs[source]);
-        periodic_evaluate(self.function, (self.phase + time) / self.period) * self.scale * input
+        wave_at(self.function, time, self.phase, self.period) * self.scale * input
     }
 
     pub fn moves(&self) -> bool {
@@ -71,14 +77,14 @@ impl CeMapAnimation {
     pub fn apply(
         &self,
         rows: &mut [[f32; 4]; DX9_TEXTURE_ROWS],
-        time: f32,
+        time: f64,
         outputs: &[f32; 4],
     ) {
-        [rows[self.row], rows[self.row + 1]] = self.transform(time, outputs);
+        [rows[self.row], rows[self.row + 1]] = self.rows(time, outputs);
     }
 
-    /// The two rows of its transform at `time`, wherever they go.
-    pub fn transform(&self, time: f32, outputs: &[f32; 4]) -> [[f32; 4]; 2] {
+    /// The two rows of its transform at `time`, for an object's outputs.
+    pub fn rows(&self, time: f64, outputs: &[f32; 4]) -> [[f32; 4]; 2] {
         let [u, v, r] =
             std::array::from_fn(|axis| self.waves[axis].value(self.sources[axis], time, outputs));
         let (offset_u, offset_v) = (
@@ -108,6 +114,76 @@ impl CeMapAnimation {
     }
 }
 
+/// The base map's scroll along one axis of an environment shader
+/// (`shader_environment_get_base_map_animation`, 0x8753A0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CeScroll {
+    pub function: PeriodicFunction,
+    pub period: f32,
+    pub scale: f32,
+}
+
+impl CeScroll {
+    pub fn offset(&self, time: f64) -> f32 {
+        wave_at(self.function, time, 0.0, self.period) * self.scale
+    }
+
+    pub fn moves(&self) -> bool {
+        !self.function.is_constant()
+    }
+}
+
+/// One of an environment shader's three self-illumination colors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CeGlow {
+    pub on: [f32; 3],
+    pub off: [f32; 3],
+    pub function: PeriodicFunction,
+    pub period: f32,
+    pub phase: f32,
+}
+
+impl CeGlow {
+    /// How far it is on: what the plasma's threshold takes by itself.
+    pub fn value(&self, time: f64) -> f32 {
+        wave_at(self.function, time, self.phase, self.period)
+    }
+
+    pub fn color(&self, time: f64) -> [f32; 3] {
+        let on = self.value(time);
+        std::array::from_fn(|axis| self.off[axis] + (self.on[axis] - self.off[axis]) * on)
+    }
+
+    pub fn moves(&self) -> bool {
+        !self.function.is_constant()
+    }
+}
+
+/// The way a water's ripples run over it (0x623200): the map's scale and its
+/// scroll in a direction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CeWaterScroll {
+    pub scale: f32,
+    /// Radians.
+    pub angle: f32,
+    /// Repeats a second.
+    pub velocity: f32,
+}
+
+impl CeWaterScroll {
+    /// Rows 0 and 2 of the bumped vertex stage: the coordinates times the
+    /// scale, then the scroll.
+    pub fn apply(&self, rows: &mut [[f32; 4]; DX9_TEXTURE_ROWS], time: f64) {
+        let moved = f64::from(self.velocity) * time;
+        let (sin, cos) = f64::from(self.angle).sin_cos();
+        // Whole repeats of a wrapped map look the same, and without them the
+        // rest keeps its digits however long the world has run.
+        let part = |along: f64| (along * moved).rem_euclid(1.0) as f32;
+        rows[0] = [1.0, 1.0, 0.0, 0.0];
+        rows[2] = [self.scale, self.scale, part(cos), part(sin)];
+    }
+}
+
 /// A constant color a shader runs between two bounds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CeColorAnimation {
@@ -122,6 +198,10 @@ pub struct CeColorAnimation {
     pub channel: Option<usize>,
     /// `A-out controls color0 animation`: the object's output for the wave.
     pub follows_output: bool,
+    /// Each object runs it ahead of the clock by a part of a second of its own,
+    /// so a row of door lights does not pulse in step (0x61EEF0): the caller
+    /// adds that to the time. A model shader's color without `no random phase`.
+    pub random_phase: bool,
 }
 
 impl CeColorAnimation {
@@ -136,14 +216,14 @@ impl CeColorAnimation {
     pub fn apply(
         &self,
         value: &mut [f32; 4],
-        time: f32,
+        time: f64,
         change_colors: &[[f32; 3]; 4],
         outputs: &[f32; 4],
     ) {
         let wave = if self.follows_output {
             outputs[0]
         } else {
-            periodic_evaluate(self.function, time / self.period)
+            wave_at(self.function, time, 0.0, self.period)
         };
         let at = |axis: usize| self.lower[axis] + (self.upper[axis] - self.lower[axis]) * wave;
         for axis in 0..3 {
@@ -169,8 +249,8 @@ pub struct CeModelAnimation {
     pub fade_source: Option<usize>,
     pub meter: Option<CeMeter>,
     pub plasma: Option<CePlasma>,
-    /// Water's ripples: its reflection pass's scroll and ripple registers.
-    pub water: Option<crate::render::render_water_halo1::CeWaterRipples>,
+    /// The scroll of the ripple picture over a water's reflection.
+    pub water: Option<CeWaterScroll>,
 }
 
 /// One of plasma's two noise lookups.
@@ -201,18 +281,19 @@ impl CePlasma {
             .map_or(1.0, |source| outputs[source].powf(self.intensity_exponent))
     }
 
-    pub fn apply(&self, rows: &mut [[f32; 4]; DX9_TEXTURE_ROWS], time: f32, outputs: &[f32; 4]) {
+    pub fn apply(&self, rows: &mut [[f32; 4]; DX9_TEXTURE_ROWS], time: f64, outputs: &[f32; 4]) {
         const LEAST_OFFSET: f32 = 0.0005;
         let offset = self.offset_source.map_or(0.0, |source| {
             outputs[source].powf(self.offset_exponent) * self.offset_amount
         });
         let offset = if offset < LEAST_OFFSET { 0.0 } else { offset };
         for (first, noise) in [(0, &self.primary), (3, &self.secondary)] {
-            let moved = time / noise.period;
+            // A volume that wraps: whole repeats look the same.
+            let moved = time / f64::from(noise.period);
             for axis in 0..3 {
                 let mut row = [0.0; 4];
                 row[axis] = noise.scale;
-                row[3] = noise.direction[axis] * moved;
+                row[3] = (f64::from(noise.direction[axis]) * moved).rem_euclid(1.0) as f32;
                 rows[first + axis] = row;
             }
         }
@@ -333,7 +414,7 @@ impl PassAnimation for CeModelAnimation {
             || self.colors.iter().any(|color| color.follows_output)
     }
 
-    fn apply_rows(&self, rows: &mut [[f32; 4]; DX9_TEXTURE_ROWS], time: f32, outputs: &[f32; 4]) {
+    fn apply_rows(&self, rows: &mut [[f32; 4]; DX9_TEXTURE_ROWS], time: f64, outputs: &[f32; 4]) {
         self.maps
             .iter()
             .for_each(|map| map.apply(rows, time, outputs));
@@ -344,7 +425,7 @@ impl PassAnimation for CeModelAnimation {
             plasma.apply(rows, time, outputs);
         }
         if let Some(water) = &self.water {
-            water.apply_rows(rows, time);
+            water.apply(rows, time);
         }
     }
 
@@ -353,7 +434,7 @@ impl PassAnimation for CeModelAnimation {
         &self,
         register: u32,
         value: &mut [f32; 4],
-        time: f32,
+        time: f64,
         change_colors: &[[f32; 3]; 4],
         outputs: &[f32; 4],
     ) {
@@ -369,9 +450,6 @@ impl PassAnimation for CeModelAnimation {
         {
             *value = *constant;
         }
-        if let Some(constant) = self.water.as_ref().and_then(|water| water.constant(register, time)) {
-            *value = constant;
-        }
     }
 
     fn eye_register(&self) -> Option<u32> {
@@ -379,18 +457,18 @@ impl PassAnimation for CeModelAnimation {
     }
 }
 
-pub fn nonzero(value: Option<f32>, default: f32) -> f32 {
-    value.filter(|value| *value != 0.0).unwrap_or(default)
-}
-
-/// An effect shader's second map's animation, as the game reads it: no
-/// postprocess fills in its zeros, and it is scaled by one. One departure:
-/// a period of 0, which the game divides by, reads as 1 here, as
-/// [`TextureWave::read`] reads every period.
-pub fn read_effect_map_animation(
-    root: TagStruct<'_>,
-) -> CeMapAnimation {
+/// An effect shader's second map's animation. No load step fills in its
+/// zeros, so a scale of 0 stands still. One departure: a period of 0, which
+/// the game divides by, is 1.
+pub fn read_effect_map_animation(root: TagStruct<'_>) -> CeMapAnimation {
     let center = root.read_point2d("rotation-animation center");
+    let wave = |axis: &str| {
+        let mut wave = TextureWave::stored(root, axis);
+        if wave.period == 0.0 {
+            wave.period = 1.0;
+        }
+        wave
+    };
     CeMapAnimation {
         row: 0,
         sources: [
@@ -398,84 +476,11 @@ pub fn read_effect_map_animation(
             function_source(root, "v-animation source"),
             function_source(root, "rotation-animation source"),
         ],
-        waves: [
-            TextureWave::read(root, "u", 0.0),
-            TextureWave::read(root, "v", 0.0),
-            TextureWave::read(root, "rotation", 0.0),
-        ],
+        waves: [wave("u"), wave("v"), wave("rotation")],
         center: [center.x, center.y],
         scale: [1.0; 2],
         offset: [0.0; 2],
         rotation: 0.0,
-    }
-}
-
-impl CeMapAnimation {
-    /// The two rows of the transform at a time, for an object's outputs.
-    pub fn rows(
-        &self,
-        time: f32,
-        outputs: &[f32; 4],
-    ) -> [[f32; 4]; 2] {
-        self.transform(time, outputs)
-    }
-}
-
-pub fn read_map_animation(
-    root: TagStruct<'_>,
-    row: usize,
-    scale: [f32; 2],
-    offset: [f32; 2],
-    rotation: f32,
-) -> CeMapAnimation {
-    let center = root.read_point2d("rotation-animation center");
-    CeMapAnimation {
-        row,
-        sources: [
-            function_source(root, "u-animation source"),
-            function_source(root, "v-animation source"),
-            function_source(root, "rotation-animation source"),
-        ],
-        waves: [
-            TextureWave::read(root, "u", 1.0),
-            TextureWave::read(root, "v", 1.0),
-            TextureWave::read(root, "rotation", 360.0),
-        ],
-        center: [center.x, center.y],
-        scale,
-        offset,
-        rotation,
-    }
-}
-
-pub fn read_model_animation(
-    root: TagStruct<'_>,
-    scale: [f32; 2],
-    detail_mask: CeDetailMask,
-) -> CeModelAnimation {
-    let upper = root.read_rgb("animation color upper bound");
-    let lower = root.read_rgb("animation color lower bound");
-    CeModelAnimation {
-        maps: vec![read_map_animation(root, 0, scale, [0.0; 2], 0.0)],
-        // The game only sets this color with no detail mask.
-        eye_register: None,
-        fade_source: None,
-        meter: None,
-        plasma: None,
-        water: None,
-        colors: (detail_mask == CeDetailMask::None)
-            .then(|| CeColorAnimation {
-                register: 0,
-                function: PeriodicFunction::read(root, "animation function").unwrap_or_default(),
-                period: nonzero(root.read_real("animation period"), 1.0),
-                lower: [lower.red, lower.green, lower.blue, 0.0],
-                upper: [upper.red, upper.green, upper.blue, 0.0],
-                animates_alpha: false,
-                channel: color_channel(root, "color source"),
-                follows_output: false,
-            })
-            .into_iter()
-            .collect(),
     }
 }
 
@@ -495,9 +500,8 @@ pub fn identity_map_rows() -> [[f32; 4]; DX9_TEXTURE_ROWS] {
 /// from an object output, as `rasterizer_dx9_transparent_chicago_draw` has it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CeNumeric {
-    /// The first map, whose images are the digits.
-    pub map: String,
-    /// How many digits it holds, the base of the count.
+    /// How many images the first map holds: the digits, and the base of the
+    /// count.
     pub count: usize,
     /// `numeric counter limit`.
     pub limit: i32,
@@ -522,13 +526,13 @@ impl CeNumeric {
 
     /// The pass's numeric digits, if it is a numeric display's.
     pub fn of(
-        numeric: Option<&std::sync::Arc<dyn crate::render::pass_animation_dx9::PassVisibility>>,
+        numeric: Option<&std::sync::Arc<dyn PassVisibility>>,
     ) -> Option<&Self> {
         numeric?.as_any().downcast_ref()
     }
 }
 
-impl crate::render::pass_animation_dx9::PassVisibility for CeNumeric {
+impl PassVisibility for CeNumeric {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -552,9 +556,7 @@ mod tests {
 
     #[test]
     fn a_numeric_pass_shows_its_digit_of_its_place() {
-        use crate::render::pass_animation_dx9::PassVisibility as _;
         let digit = |digit, place| CeNumeric {
-            map: String::new(),
             count: 10,
             limit: 60,
             digit,

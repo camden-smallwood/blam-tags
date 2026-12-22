@@ -52,7 +52,7 @@ pub struct BakedTexture {
 
 /// A dynamic function, re-run per draw: `functions` plus its
 /// `function parameters` record.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BakedFunction {
     pub parameter: String,
     pub parameter_kind: MaterialParameterType,
@@ -63,6 +63,22 @@ pub struct BakedFunction {
     pub register_index: u8,
     pub register_offset: u8,
     pub vertex: bool,
+}
+
+impl BakedFunction {
+    /// Whether it writes a constant. A bitmap's frame-index function picks
+    /// which image is bound ([`bitmap_index`](super::bitmap_index)) and owns
+    /// no lane of its sampler's transform.
+    pub fn writes_constant(&self) -> bool {
+        self.parameter_kind != MaterialParameterType::Bitmap || self.function.kind != MaterialFunctionType::FrameIndex
+    }
+
+    /// Whether an entry point of `phase_mask` runs it
+    /// ([`entry_point_phase_mask`](super::entry_point_phase_mask)); 0 runs
+    /// every function.
+    pub fn runs_in(&self, phase_mask: u8) -> bool {
+        phase_mask == 0 || self.phase_mask & phase_mask != 0
+    }
 }
 
 /// One group of boolean constants.
@@ -83,7 +99,7 @@ pub enum LayerBlendMode {
 }
 
 /// What `c_material::postprocess` builds.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BakedMaterial {
     /// `user_parameter_160..183`.
     pub real_vectors: Vec<[f32; 4]>,

@@ -1,16 +1,30 @@
-//! What Halo 4 sets per draw on top of a material's bake: its dynamic
-//! functions re-run on the object's function values (blam-tags
-//! `material::update_constants`), and a hologram's light rig.
+//! What Halo 4 and Halo 2 Anniversary set at a draw on top of a material's
+//! bake: the registers its functions move, run again on the object's functions
+//! and the clock, a hologram's light rig, and which passes the material's own
+//! flags take it out of.
+//!
+//! [`H4Submit`] is a part of the finished material
+//! ([`FinishedMaterial::submit`](crate::render_methods::render_method_forms::FinishedMaterial::submit)).
+//! Function names are sorted out when it is made, and only the registers a
+//! function moves are listed, so a draw reads no name and works out nothing
+//! that stands still.
 
-use blam_tags::material::{
-    BakedMaterial, FunctionContext, PIXEL_REGISTERS, TEXTURE_TRANSFORM_REGISTERS, VERTEX_REGISTERS,
-    postprocess_flags, update_constants,
-};
-use blam_tags::render_method::AlphaBlendMode;
-
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::render_methods::render_method_types::{Gen3MaterialExtension, Gen3Texture, Gen3Value, Gen3Values};
+use blam_tags::material::{
+    BakedFunction, BakedMaterial, BakedTexture, FunctionContext, FunctionInput, FunctionInputs, MaterialOutputModifier,
+    PIXEL_REGISTERS, TEXTURE_TRANSFORM_REGISTERS, VERTEX_REGISTERS, evaluate_function_output, postprocess_flags,
+};
+use blam_tags::render_method::{AlphaBlendMode, GlobalSortLayer};
+use blam_tags::{TagKey, TagLoadError};
+
+use crate::objects::object_functions::names::FunctionName;
+use crate::render::parameter_animation::{AnimationOwner, MaterialContext};
+use crate::render_methods::material_halo4::{explicit_shader_path, h4_blend};
+use crate::render_methods::material_rules::MaterialRules;
+use crate::render_methods::render_method_forms::{FinishedMaterial, IDENTITY_TRANSFORM, MethodPlace};
+use crate::tag_files::Tags;
 
 /// `e_material_extern`s 35 to 41: a hologram's key, fill and rim light
 /// directions (odd) and the scalars beside them (even).
@@ -19,31 +33,6 @@ const HOLOGRAM_EXTERNS: std::ops::RangeInclusive<u8> = 35..=41;
 /// The two dynamic environment externs share the draw's BSP and image.
 /// The loose-tag bake emits the first for `bitmap_flags::DYNAMIC_CUBEMAP`.
 const DYNAMIC_CUBEMAP_EXTERNS: std::ops::RangeInclusive<u8> = 26..=27;
-
-/// A transform the bake left no constant for: no scale, no offset.
-const IDENTITY_TRANSFORM: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
-
-/// Which of a material's draws this is: it decides the phases its functions
-/// run for, a hologram's clip, and the blend state the game sets, which
-/// `ps_material_blend_constant` follows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum H4Draw {
-    Albedo,
-    /// The material's own pass, under its own blend mode.
-    #[default]
-    Lit,
-    /// `opaque_alpha_blend`'s transparent half: `single_pass_single_probe`
-    /// under `alpha_blend` (`material_submit_volatile_per_shader`, X360
-    /// 0x83B08008).
-    Fringe,
-    /// `handle_object_part`'s pass 0, blending off.
-    HologramOpaque,
-    /// Its pass 2, `alpha_blend_max`.
-    HologramBlend,
-    /// Its pass 3, "hologram postbloom": a layer-3 hologram under its own
-    /// baked blend mode, unclipped (`handle_object_part`, X360 0x83B2EB80).
-    HologramPostBloom,
-}
 
 /// `SetAlphaBlendShaderConstants` (X360 0x82BC890C) with no atmosphere:
 /// `(0, 1, z, w)`. z is 1 under `multiply`, `double_multiply` and
@@ -100,9 +89,9 @@ pub fn blend_constant_in_view(state_mode: AlphaBlendMode, atmosphere: bool) -> [
     [x, y, z, w]
 }
 
-/// `ps_material_object_parameters` for an object's change colours
+/// `ps_material_object_parameters` for an object's change colors
 /// (`MaterialSubmitData`, X360 0x82A886D0, MCC 0x1408CA2F0): the first
-/// `count` colours as packed to 8 bits (`real_rgb_color_to_pixel32` truncates,
+/// `count` colors as packed to 8 bits (`real_rgb_color_to_pixel32` truncates,
 /// `sub_14041AE10` divides by 255) with w = 1, then white with w = 0 (MCC
 /// leaves that w unwritten; the X360 build writes 0). Hologram bipeds take a
 /// node matrix here instead (`setup_object_shader_parameters`, X360
@@ -119,27 +108,48 @@ pub fn object_parameters(colors: [[f32; 3]; 4], count: u8) -> Vec<[f32; 4]> {
         .collect()
 }
 
-/// A Halo 4 material's per-draw state.
-#[derive(Debug)]
+/// A Halo 4 or Halo 2 Anniversary material's submit constants: what its bake
+/// left in the registers, and the functions that run over them.
+///
+/// A register goes by its number, which says its bank as well:
+/// `ps_material_shader_transforms[0..12]` by sampler, `user_parameter_160` to
+/// `_183`, `user_vertex_parameter_240` to `_247`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct H4Submit {
     baked: BakedMaterial,
-    /// `GetEntrypointRenderPhaseMask` of the albedo pass's entry and the lit
-    /// pass's.
-    albedo_phases: u8,
-    lit_phases: u8,
-    /// `alpha_blend_mode` as baked, the state its own pass draws under.
-    alpha_blend_mode: AlphaBlendMode,
-    /// For a hologram, which kind: the alpha its pass 0 clips below.
+    /// The names of the bake's functions, in the bake's order.
+    inputs: Box<[FunctionInputs<FunctionName>]>,
+    /// By register, each once.
+    moved: Box<[MovedRegister]>,
+    /// For a hologram, which kind.
     hologram: Option<HologramKind>,
-    /// For a hologram, the screen materials its picture goes through.
-    post: Option<Arc<H4HologramPost>>,
-    /// Samplers whose image a frame-index function picks, by uniform: the
-    /// function's queue index and the bitmap's image count.
-    frames: Vec<(String, usize, usize)>,
     /// The material's `sort offset`: how much farther its transparent parts
     /// sort (`GetMaterialTransparentSortOffset`, X360 0x82A7AA78, which
     /// `render_object_mesh_parts` hands `add_transparent_mesh_part`).
     sort_offset: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MovedRegister {
+    register: u8,
+    /// The places in the bake's functions of those that write a lane of it, in
+    /// their order: a later one writes over an earlier one.
+    functions: Box<[u16]>,
+}
+
+/// A register that a material's functions move, and what moves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovingRegister {
+    pub register: u16,
+    /// Follows a function of the drawn object, so two objects can differ.
+    pub follows_object: bool,
+    /// Follows `unique_id`, so two copies can differ.
+    pub follows_copy: bool,
+    /// Changes with the clock where an object stands behind the draw.
+    pub on_object: bool,
+    /// The same where none does: every name but an interpolator's is the clock
+    /// there.
+    pub on_level: bool,
 }
 
 /// Which hologram a material draws as (`shader_flags`' `IS_HOLOGRAM` and
@@ -152,84 +162,125 @@ pub enum HologramKind {
     Blended,
 }
 
-impl HologramKind {
-    /// The alpha `handle_object_part` has pass 0 clip below.
-    pub fn clip(self) -> f32 {
-        match self {
-            Self::Plain => 0.0,
-            Self::Blended => 1.0,
-        }
+/// One of `rasterizer_globals`' explicit shaders that is a `material`, which
+/// draws a screen pass.
+#[derive(Debug, Clone)]
+pub struct H4ScreenMaterial {
+    pub key: TagKey,
+    pub material: Arc<FinishedMaterial>,
+}
+
+impl H4ScreenMaterial {
+    /// Explicit shader `index`.
+    pub fn load(tags: &Tags, index: usize) -> Result<Self, String> {
+        let load = |path: &str| -> Result<Self, TagLoadError> {
+            let key = tags.key((b"mat ", path))?;
+            let material = tags.runtime::<FinishedMaterial>(&key, &MethodPlace::Tag)?;
+            Ok(Self { key, material })
+        };
+        load(&explicit_shader_path(tags, index, "explicit pixel shader")?).map_err(|error| error.to_string())
     }
 }
 
-/// One of `rasterizer_globals`' explicit shaders that is a `material`: its
-/// screen pass, its per-draw state, and its bitmaps.
-#[derive(Debug)]
-pub struct H4ScreenMaterial {
-    pub submit: H4Submit,
-    pub values: Gen3Values,
-    pub textures: Vec<Gen3Texture>,
-}
-
 /// What a hologram's picture goes through (`RenderHolograms`, X360
-/// 0x829B63C8; `docs/h4-preview-research/holograms.md`): explicit shader 22,
-/// `globals\materials\final_combine_hologram`, onto its own surface, then 24,
-/// `globals\materials\hologram_composite`, into the scene's light.
-#[derive(Debug)]
+/// 0x829B63C8): explicit shader 22, `globals\materials\final_combine_hologram`,
+/// onto its own surface, then 24, `globals\materials\hologram_composite`, into
+/// the scene's light.
+#[derive(Debug, Clone)]
 pub struct H4HologramPost {
     pub combine: H4ScreenMaterial,
     pub composite: H4ScreenMaterial,
 }
 
-/// The drawn object, as a material's functions read it.
-pub struct DrawnObject<'a> {
-    pub values: Option<&'a crate::objects::object_functions::FunctionValues>,
-    pub time: f32,
-    pub owner: u8,
+impl H4HologramPost {
+    pub fn load(tags: &Tags) -> Result<Self, String> {
+        const FINAL_COMBINE_HOLOGRAM: usize = 22;
+        const HOLOGRAM_COMPOSITE: usize = 24;
+        Ok(Self {
+            combine: H4ScreenMaterial::load(tags, FINAL_COMBINE_HOLOGRAM)?,
+            composite: H4ScreenMaterial::load(tags, HOLOGRAM_COMPOSITE)?,
+        })
+    }
 }
 
-impl FunctionContext for DrawnObject<'_> {
-    /// What the panel and the object's functions give the name; a name they
-    /// do not know reads as an idle object's.
-    fn object_function(&self, name: &str) -> f32 {
-        let known = self.values.and_then(|values| values.get(name)).copied();
-        known.unwrap_or_else(|| crate::objects::object_functions::object_input(name))
+/// The bank a register is in: its first register, how many it has, and the
+/// flag the bake sets when it queues a function for the bank
+/// (`SetMaterialVertexConstants`, `SetMaterialPixelConstants` and
+/// `SetMaterialTextureTransformConstants`, MCC 0x1408CA980, which run only
+/// under it).
+fn bank(register: u8) -> Option<(u8, u8, u16)> {
+    [
+        (TEXTURE_TRANSFORM_REGISTERS, postprocess_flags::TEXTURE_TRANSFORM_FUNCTIONS),
+        (PIXEL_REGISTERS, postprocess_flags::PIXEL_CONSTANT_FUNCTIONS),
+        (VERTEX_REGISTERS, postprocess_flags::VERTEX_CONSTANT_FUNCTIONS),
+    ]
+    .into_iter()
+    .find(|((first, count), _)| register.checked_sub(*first).is_some_and(|slot| slot < *count))
+    .map(|((first, count), flag)| (first, count, flag))
+}
+
+/// Reads nothing. Which lanes a function writes does not depend on its values.
+struct AtRest;
+
+impl FunctionContext for AtRest {
+    type Name = FunctionName;
+
+    fn object_function(&self, _: FunctionName) -> Option<f32> {
+        Some(0.0)
     }
 
-    fn time(&self) -> f32 {
-        self.time
+    fn interpolator(&self, _: FunctionName) -> f32 {
+        0.0
+    }
+
+    fn time(&self) -> f64 {
+        0.0
     }
 
     fn object_index(&self) -> u32 {
-        u32::from(self.owner)
+        0
     }
 }
 
-impl H4Submit {
-    /// `albedo_entry` and `lit_entry` are the entry points the passes were
-    /// taken from; `hologram` the kind of hologram it is, if one.
-    pub fn new(
-        baked: BakedMaterial,
-        albedo_entry: usize,
-        lit_entry: usize,
-        hologram: Option<HologramKind>,
-    ) -> Self {
-        Self {
-            alpha_blend_mode: baked.alpha_blend_mode,
-            baked,
-            albedo_phases: blam_tags::material::entry_point_phase_mask(albedo_entry),
-            lit_phases: blam_tags::material::entry_point_phase_mask(lit_entry),
-            hologram,
-            post: None,
-            frames: Vec::new(),
-            sort_offset: 0.0,
+/// The registers `MaterialSubmitUpdateConstants` (MCC 0x1408CAE80) writes. A
+/// function's lanes start at its `register offset` and may run on into the
+/// next register, though not past the bank.
+fn moved_registers(baked: &BakedMaterial, inputs: &[FunctionInputs<FunctionName>]) -> Box<[MovedRegister]> {
+    let mut moved: BTreeMap<u8, BTreeSet<u16>> = BTreeMap::new();
+    for ((place, function), inputs) in (0..=u16::MAX).zip(&baked.functions).zip(inputs) {
+        let Some((first, count, flag)) = bank(function.register_index) else { continue };
+        if !function.writes_constant() || baked.flags & flag == 0 {
+            continue;
         }
+        evaluate_function_output(&function.function, inputs, &AtRest, |lane, _| {
+            let row = (usize::from(function.register_offset) + lane) / 4;
+            let register = usize::from(function.register_index) + row;
+            if register < usize::from(first) + usize::from(count) {
+                moved.entry(register as u8).or_default().insert(place);
+            }
+        });
+    }
+    moved.into_iter().map(|(register, functions)| MovedRegister { register, functions: functions.into_iter().collect() }).collect()
+}
+
+impl H4Submit {
+    /// `hologram`: the kind of hologram it is, if one. `sort_offset`: the
+    /// material's own.
+    pub fn new(baked: BakedMaterial, hologram: Option<HologramKind>, sort_offset: f32) -> Self {
+        let inputs: Box<[_]> = baked.functions.iter().map(|function| FunctionInputs::of(&function.function, FunctionName::of)).collect();
+        Self { moved: moved_registers(&baked, &inputs), inputs, hologram, sort_offset, baked }
     }
 
-    /// With the material's `sort offset` ([`Self::sort_offset`]).
-    pub fn with_sort_offset(mut self, sort_offset: f32) -> Self {
-        self.sort_offset = sort_offset;
-        self
+    /// The mode the material blends with, as baked: the state its own pass
+    /// draws under.
+    pub fn alpha_blend_mode(&self) -> AlphaBlendMode {
+        self.baked.alpha_blend_mode
+    }
+
+    /// Pre-pass, normal or post-pass; only a screen material's may be
+    /// [`GlobalSortLayer::Invalid`].
+    pub fn sort_layer(&self) -> GlobalSortLayer {
+        self.baked.sort_layer
     }
 
     /// How much farther the material's transparent parts sort.
@@ -260,7 +311,7 @@ impl H4Submit {
     /// ([`Self::draws_opaque_among_transparents`]), a hologram to its own
     /// passes.
     pub fn draws_albedo_only(&self) -> bool {
-        matches!(self.alpha_blend_mode, AlphaBlendMode::Opaque | AlphaBlendMode::OpaqueAlphaBlend)
+        matches!(self.baked.alpha_blend_mode, AlphaBlendMode::Opaque | AlphaBlendMode::OpaqueAlphaBlend)
             && self.is_single_pass()
             && !self.disables_atmosphere_fog()
             && !self.is_hologram()
@@ -275,7 +326,7 @@ impl H4Submit {
     /// part (the ocean, opaque; the fake fog, island and city sheets,
     /// blended with flag 7).
     pub fn takes_atmosphere_fog(&self) -> bool {
-        self.alpha_blend_mode != AlphaBlendMode::Opaque && !self.disables_atmosphere_fog()
+        self.baked.alpha_blend_mode != AlphaBlendMode::Opaque && !self.disables_atmosphere_fog()
     }
 
     /// Whether an opaque part of the material draws among the transparents
@@ -286,12 +337,12 @@ impl H4Submit {
     /// after the screen fog, so the fog never reaches it (ca_zanzibar's sky
     /// background and sky ocean).
     pub fn draws_opaque_among_transparents(&self) -> bool {
-        matches!(self.alpha_blend_mode, AlphaBlendMode::Opaque | AlphaBlendMode::OpaqueAlphaBlend) && self.disables_atmosphere_fog()
+        matches!(self.baked.alpha_blend_mode, AlphaBlendMode::Opaque | AlphaBlendMode::OpaqueAlphaBlend) && self.disables_atmosphere_fog()
     }
 
     /// The material's bitmaps as the postprocess binds them (parameter,
     /// bitmap path, sampler state).
-    pub fn textures(&self) -> &[blam_tags::material::BakedTexture] {
+    pub fn textures(&self) -> &[BakedTexture] {
         &self.baked.textures
     }
 
@@ -310,31 +361,6 @@ impl H4Submit {
         })
     }
 
-    /// The sampler `uniform` shows the image a queued function picks, of
-    /// `image_count`.
-    pub fn add_frames(&mut self, uniform: String, function: usize, image_count: usize) {
-        self.frames.push((uniform, function, image_count));
-    }
-
-    /// Which image `uniform` shows this draw (`MaterialSubmitGetBitmapIndex`),
-    /// held to the bitmap's images; none for a sampler no function animates.
-    pub fn frame(&self, uniform: &str, object: &DrawnObject<'_>) -> Option<usize> {
-        let (_, function, count) = self.frames.iter().find(|(known, ..)| known == uniform)?;
-        let function = &self.baked.functions.get(*function)?.function;
-        let index = blam_tags::material::bitmap_index(function, object, *count);
-        Some(
-            usize::try_from(index)
-                .unwrap_or(0)
-                .min(count.saturating_sub(1)),
-        )
-    }
-
-    /// A hologram's, with the screen materials its picture goes through.
-    pub fn with_post(mut self, post: Option<Arc<H4HologramPost>>) -> Self {
-        self.post = post;
-        self
-    }
-
     /// Whether this draws through `RenderHolograms` rather than with the scene.
     pub fn is_hologram(&self) -> bool {
         self.hologram.is_some()
@@ -346,215 +372,176 @@ impl H4Submit {
         self.hologram == Some(HologramKind::Blended)
     }
 
+    /// The state the scene draws the material under: its own mode's
+    /// ([`h4_blend`]), but opaque for a hologram. Outside a cinematic
+    /// `GetHologramTransparentMode` (X360 0x83B2E7B8) returns
+    /// `g_disableHologramOrderIndependentTransparency`, which is 1, so
+    /// `handle_object_part` (0x83B2EB80) draws every hologram not on layer 3 in
+    /// pass 0 (opaque, depth written, back faces culled, blended ones clipped at
+    /// 1, through pass 16's entry, `single_pass_single_probe`), and draws the
+    /// blended ones whose own blend is not opaque again in pass 2
+    /// (`RenderHolograms`, 0x829B63C8, "hologram_blended"). Each of its passes
+    /// sets a state of its own ([`Self::hologram_blend`]).
+    pub fn scene_blend(&self) -> AlphaBlendMode {
+        if self.is_hologram() { AlphaBlendMode::Opaque } else { h4_blend(self.baked.alpha_blend_mode) }
+    }
+
     /// The blend a hologram's own baked `alpha_blend_mode` draws under in
     /// passes 1 to 3, or none for an opaque one, which `handle_object_part`
-    /// leaves out of them; the scene's blend is forced opaque for every
-    /// hologram, as passes 0 and 2 set their own states.
-    pub fn hologram_blend(&self) -> Option<blam_tags::render_method::AlphaBlendMode> {
-        (self.alpha_blend_mode != AlphaBlendMode::Opaque)
-            .then(|| crate::render_methods::material_halo4::h4_blend(self.alpha_blend_mode))
+    /// leaves out of them.
+    pub fn hologram_blend(&self) -> Option<AlphaBlendMode> {
+        (self.baked.alpha_blend_mode != AlphaBlendMode::Opaque).then(|| h4_blend(self.baked.alpha_blend_mode))
     }
 
-    pub fn post(&self) -> Option<&Arc<H4HologramPost>> {
-        self.post.as_ref()
+    /// `opaque_alpha_blend` also draws in the transparent pass, through a
+    /// single-pass entry under `alpha_blend` (`material_submit_volatile_per_shader`,
+    /// X360 0x83B08008), for the edges its opaque pass clipped away; not a
+    /// hologram's.
+    pub fn draws_fringe(&self) -> bool {
+        self.baked.alpha_blend_mode == AlphaBlendMode::OpaqueAlphaBlend && !self.is_hologram()
     }
 
-    /// Whether a function runs on the clock: one whose input has no name
-    /// (or is `unique_id`, which also runs on it when periodic), or a ranged
-    /// one whose range has none, over a curve that is not constant.
-    pub fn moves(&self) -> bool {
-        let clocked = |name: &str| name.is_empty() || name == "unique_id";
-        self.baked
-            .functions
+    /// Pixel switch `register`, 0 to 31; `None` for one the material does not
+    /// set.
+    pub fn switch(&self, register: u8) -> Option<bool> {
+        switch(self.baked.bools.used, self.baked.bools.values, register)
+    }
+
+    /// Vertex switch `register`, 40 to 47.
+    pub fn vertex_switch(&self, register: u8) -> Option<bool> {
+        switch(self.baked.vertex_bools.used, self.baked.vertex_bools.values, register.checked_sub(40)?)
+    }
+
+    /// A register as the bake left it: right for one that no function moves.
+    /// One the material does not set is 0, a transform identity.
+    pub fn register(&self, register: u16) -> [f32; 4] {
+        let Ok(register) = u8::try_from(register) else { return [0.0; 4] };
+        let held = |rows: &[[f32; 4]], first: u8, empty: [f32; 4]| {
+            let row = register.checked_sub(first).and_then(|slot| rows.get(usize::from(slot)));
+            row.copied().unwrap_or(empty)
+        };
+        if register < PIXEL_REGISTERS.0 {
+            held(&self.baked.texture_constants, TEXTURE_TRANSFORM_REGISTERS.0, IDENTITY_TRANSFORM)
+        } else if register < VERTEX_REGISTERS.0 {
+            held(&self.baked.real_vectors, PIXEL_REGISTERS.0, [0.0; 4])
+        } else {
+            held(&self.baked.real_vertex_vectors, VERTEX_REGISTERS.0, [0.0; 4])
+        }
+    }
+
+    /// The registers that functions of an entry point of `phases` move, by
+    /// number ([`entry_point_phase_mask`](blam_tags::material::entry_point_phase_mask);
+    /// 0: of every one). Each has to be written again with
+    /// [`Self::register_at`]; every other stands as [`Self::register`] has it.
+    pub fn moving(&self, phases: u8) -> Vec<MovingRegister> {
+        self.moved
             .iter()
-            .map(|function| &function.function)
-            .any(|function| {
-                let Some(curve) = function.function.as_ref() else {
-                    return false;
+            .filter_map(|moved| {
+                let mut found = MovingRegister {
+                    register: u16::from(moved.register),
+                    follows_object: false,
+                    follows_copy: false,
+                    on_object: false,
+                    on_level: false,
                 };
-                curve.as_constant().is_none()
-                    && (clocked(&function.input_name)
-                        || (curve.is_ranged() && clocked(&function.range_name)))
+                let mut runs = false;
+                for (function, inputs) in self.functions_of(moved, phases) {
+                    runs = true;
+                    for input in read_inputs(function, inputs) {
+                        match input {
+                            FunctionInput::Clock => {}
+                            FunctionInput::UniqueId => found.follows_copy = true,
+                            FunctionInput::Object(_) | FunctionInput::Interpolator(_) => found.follows_object = true,
+                        }
+                    }
+                    found.on_object |= inputs.moves(&function.function, true);
+                    found.on_level |= inputs.moves(&function.function, false);
+                }
+                runs.then_some(found)
             })
+            .collect()
     }
 
-    /// Every name the functions read, for the object to answer.
-    pub fn inputs(&self) -> impl Iterator<Item = &str> {
-        let functions = self
-            .baked
+    /// A register at `time`, the world's clock in seconds: the bake's value with
+    /// every function of `phases` run over it (`MaterialSubmitUpdateConstants`,
+    /// X360 0x83B06240).
+    pub fn register_at(&self, register: u16, phases: u8, time: f64, owner: AnimationOwner<'_>, rules: &MaterialRules) -> [f32; 4] {
+        self.evaluated(register, phases, &MaterialContext::new(time, owner, rules))
+    }
+
+    fn evaluated(&self, register: u16, phases: u8, context: &MaterialContext<'_>) -> [f32; 4] {
+        let mut value = self.register(register);
+        let Some(moved) = self.moved.iter().find(|moved| u16::from(moved.register) == register) else { return value };
+        for (function, inputs) in self.functions_of(moved, phases) {
+            let before = 4 * usize::from(moved.register - function.register_index);
+            evaluate_function_output(&function.function, inputs, context, |lane, written| {
+                let lane = (usize::from(function.register_offset) + lane).checked_sub(before);
+                if let Some(slot) = lane.and_then(|lane| value.get_mut(lane)) {
+                    *slot = written;
+                }
+            });
+        }
+        value
+    }
+
+    fn functions_of<'a>(
+        &'a self,
+        moved: &'a MovedRegister,
+        phases: u8,
+    ) -> impl Iterator<Item = (&'a BakedFunction, &'a FunctionInputs<FunctionName>)> {
+        moved
             .functions
             .iter()
-            .map(|function| &function.function);
-        let names = functions.flat_map(|function| {
-            [
-                &function.input_name,
-                &function.range_name,
-                &function.output_modifier_input,
-            ]
-        });
-        names
-            .map(String::as_str)
-            .filter(|name| !name.is_empty() && *name != "unique_id")
+            .filter_map(move |place| Some((self.baked.functions.get(usize::from(*place))?, self.inputs.get(usize::from(*place))?)))
+            .filter(move |(function, _)| function.runs_in(phases))
     }
 
-    /// The bake's constants under the names the translated source reads.
-    pub fn baked_values(&self) -> Gen3Values {
+    /// Whether anything of the material runs on the clock. `level`: no object
+    /// stands behind the draw.
+    pub fn moves(&self, level: bool) -> bool {
+        self.baked.functions.iter().zip(&self.inputs).any(|(function, inputs)| inputs.moves(&function.function, !level))
+    }
+
+    /// `ps_material_generic_parameters` for one of a hologram's passes
+    /// (`s_render_hologram_parts::handle_object_part`, X360 0x83B2EB80), which
+    /// runs every phase's functions for its lights. `node` is the skinning
+    /// matrix that turns them, `clip` the alpha the pass clips below: 1 in pass
+    /// 0 of a blended hologram, 0 in every other.
+    pub fn hologram_rows(&self, node: [[f32; 4]; 3], clip: f32, time: f64, owner: AnimationOwner<'_>, rules: &MaterialRules) -> [[f32; 4]; 4] {
+        let context = MaterialContext::new(time, owner, rules);
+        let pixel: [[f32; 4]; PIXEL_REGISTERS.1 as usize] =
+            std::array::from_fn(|slot| self.evaluated(u16::from(PIXEL_REGISTERS.0) + slot as u16, 0, &context));
+        hologram_rows(&self.baked.externs, &pixel, node, clip)
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
         let baked = &self.baked;
-        let mut values = Gen3Values::new();
-        insert_registers(
-            &mut values,
-            "user_parameter",
-            PIXEL_REGISTERS.0,
-            &baked.real_vectors,
-        );
-        insert_registers(
-            &mut values,
-            "user_vertex_parameter",
-            VERTEX_REGISTERS.0,
-            &baked.real_vertex_vectors,
-        );
-        values.insert(
-            "ps_material_shader_transforms".to_owned(),
-            Gen3Value::FloatArray(transforms(baked)),
-        );
-        for bit in 0..32 {
-            if baked.bools.used & (1 << bit) != 0 {
-                values.insert(
-                    format!("user_parameter_bool_{bit}"),
-                    Gen3Value::Integer(i32::from(baked.bools.values & (1 << bit) != 0)),
-                );
-            }
-        }
-        for bit in 0..8 {
-            if baked.vertex_bools.used & (1 << bit) != 0 {
-                let on = i32::from(baked.vertex_bools.values & (1 << bit) != 0);
-                values.insert(
-                    format!("user_parameter_vertex_bool_{}", 40 + bit),
-                    Gen3Value::Integer(on),
-                );
-            }
-        }
-        values
-    }
-
-    /// The phases `draw`'s functions run for and the blend state the game
-    /// sets for it.
-    fn phases_and_state(&self, draw: H4Draw) -> (u8, AlphaBlendMode) {
-        match draw {
-            H4Draw::Albedo => (self.albedo_phases, self.alpha_blend_mode),
-            H4Draw::Lit => (self.lit_phases, self.alpha_blend_mode),
-            H4Draw::Fringe => (
-                // `single_pass_single_probe`, the fringe's entry.
-                blam_tags::material::entry_point_phase_mask(crate::render_methods::material_halo4::ENTRY_SINGLE_PASS_SINGLE_PROBE),
-                AlphaBlendMode::AlphaBlend,
-            ),
-            H4Draw::HologramOpaque => (self.lit_phases, AlphaBlendMode::Opaque),
-            H4Draw::HologramBlend => (self.lit_phases, AlphaBlendMode::AlphaBlendMax),
-            H4Draw::HologramPostBloom => (self.lit_phases, self.alpha_blend_mode),
-        }
-    }
-
-    /// The blend state the game sets for `draw` (`set_alpha_blend_mode`'s
-    /// argument, [`blend_constant_in_view`]).
-    pub fn blend_state(&self, draw: H4Draw) -> AlphaBlendMode {
-        self.phases_and_state(draw).1
-    }
-
-    /// What this draw sets over the bake: `SetMaterialVertexConstants`,
-    /// `SetMaterialPixelConstants` and `SetMaterialTextureTransformConstants`
-    /// (MCC 0x1408CA980), each only when the bake queued functions of its
-    /// kind, and a hologram's rig. `node` is the hologram's node matrix (see
-    /// [`hologram_rows`]).
-    pub fn draw_values(
-        &self,
-        draw: H4Draw,
-        object: &DrawnObject<'_>,
-        node: [[f32; 4]; 3],
-    ) -> Gen3Values {
-        let baked = &self.baked;
-        let (phases, state) = self.phases_and_state(draw);
-        let mut values = Gen3Values::new();
-        // `set_alpha_blend_mode` writes the VS's constant and the PS's.
-        for name in ["ps_material_blend_constant", "vs_material_blend_constant"] {
-            values.insert(name.to_owned(), Gen3Value::Floats(blend_constant(state)));
-        }
-        let queued = |flag: u16| baked.flags & flag != 0;
-        if queued(postprocess_flags::VERTEX_CONSTANT_FUNCTIONS) {
-            let mut vertex = registers(&baked.real_vertex_vectors, VERTEX_REGISTERS.1);
-            update_constants(baked, phases, VERTEX_REGISTERS, &mut vertex, object);
-            insert_registers(
-                &mut values,
-                "user_vertex_parameter",
-                VERTEX_REGISTERS.0,
-                &vertex,
-            );
-        }
-        if queued(postprocess_flags::PIXEL_CONSTANT_FUNCTIONS) {
-            let mut pixel = registers(&baked.real_vectors, PIXEL_REGISTERS.1);
-            update_constants(baked, phases, PIXEL_REGISTERS, &mut pixel, object);
-            insert_registers(&mut values, "user_parameter", PIXEL_REGISTERS.0, &pixel);
-        }
-        if queued(postprocess_flags::TEXTURE_TRANSFORM_FUNCTIONS) {
-            let mut xforms = transforms(baked);
-            update_constants(
-                baked,
-                phases,
-                TEXTURE_TRANSFORM_REGISTERS,
-                &mut xforms,
-                object,
-            );
-            values.insert(
-                "ps_material_shader_transforms".to_owned(),
-                Gen3Value::FloatArray(xforms),
-            );
-        }
-        if let Some(clip) = self.hologram.map(HologramKind::clip) {
-            // `handle_object_part` sets the threshold in pass 0 alone.
-            let clip = if matches!(draw, H4Draw::HologramBlend | H4Draw::HologramPostBloom) {
-                0.0
-            } else {
-                clip
-            };
-            // `handle_object_part` runs every phase's functions for its rig.
-            let mut pixel = registers(&baked.real_vectors, PIXEL_REGISTERS.1);
-            if queued(postprocess_flags::PIXEL_CONSTANT_FUNCTIONS) {
-                update_constants(baked, 0, PIXEL_REGISTERS, &mut pixel, object);
-            }
-            let rows = hologram_rows(&baked.externs, &pixel, node, clip);
-            values.insert(
-                "ps_material_generic_parameters".to_owned(),
-                Gen3Value::FloatArray(rows.to_vec()),
-            );
-        }
-        values
+        let rows = baked.real_vectors.len() + baked.real_vertex_vectors.len() + baked.texture_constants.len();
+        rows * size_of::<[f32; 4]>()
+            + baked.textures.iter().map(|texture| size_of_val(texture) + texture.parameter.len() + texture.bitmap.len()).sum::<usize>()
+            + baked.functions.iter().map(|function| size_of_val(function) + function.parameter.len()).sum::<usize>()
+            + size_of_val(&*self.inputs)
+            + self.moved.iter().map(|moved| size_of_val(moved) + size_of_val(&*moved.functions)).sum::<usize>()
     }
 }
 
-/// The bake's registers, padded with zeros to the range's `count`.
-fn registers(baked: &[[f32; 4]], count: u8) -> Vec<[f32; 4]> {
-    let mut registers = baked.to_vec();
-    registers.resize(usize::from(count).max(baked.len()), [0.0; 4]);
-    registers
+fn switch(used: u32, values: u32, bit: u8) -> Option<bool> {
+    let bit = 1u32.checked_shl(u32::from(bit))?;
+    (used & bit != 0).then_some(values & bit != 0)
 }
 
-/// The texture transforms by sampler, those the bake left none for as
-/// identity.
-fn transforms(baked: &BakedMaterial) -> Vec<[f32; 4]> {
-    let mut transforms = baked.texture_constants.clone();
-    transforms.resize(
-        usize::from(TEXTURE_TRANSFORM_REGISTERS.1),
-        IDENTITY_TRANSFORM,
-    );
-    transforms
-}
-
-fn insert_registers(values: &mut Gen3Values, prefix: &str, start: u8, registers: &[[f32; 4]]) {
-    for (index, vector) in registers.iter().enumerate() {
-        values.insert(
-            format!("{prefix}_{}", usize::from(start) + index),
-            Gen3Value::Floats(*vector),
-        );
-    }
+/// The names `function` reads: its range only on a ranged curve, its modifier's
+/// only with a modifier.
+fn read_inputs(function: &BakedFunction, inputs: &FunctionInputs<FunctionName>) -> impl Iterator<Item = FunctionInput<FunctionName>> {
+    let curve = function.function.function.as_ref();
+    let modified = function.function.output_modifier != MaterialOutputModifier::None;
+    [
+        curve.is_some_and(|curve| !curve.is_constant()).then_some(inputs.input),
+        curve.is_some_and(|curve| !curve.is_constant() && curve.is_ranged()).then_some(inputs.range),
+        inputs.modifier.filter(|_| modified),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// `ps_material_generic_parameters` for a hologram's pass 0
@@ -564,7 +551,7 @@ fn insert_registers(values: &mut Gen3Values, prefix: &str, start: u8, registers:
 /// skinning matrix of the object's node 1, `min(1, count - 1)`) and
 /// normalized; an even one a scalar for the row's w. Row 3's x is the alpha
 /// the pass clips below (constant 203, set apart from the rig).
-pub fn hologram_rows(
+fn hologram_rows(
     externs: &[[u8; 4]],
     pixel: &[[f32; 4]],
     node: [[f32; 4]; 3],
@@ -604,99 +591,130 @@ pub fn hologram_rows(
     rows
 }
 
-impl Gen3MaterialExtension for H4Submit {
-    fn moves(&self) -> bool {
-        H4Submit::moves(self)
-    }
-
-    fn inputs(&self) -> Vec<&str> {
-        H4Submit::inputs(self).collect()
-    }
-
-    /// A hologram's screen materials read its object's functions too.
-    fn after_inputs(&self) -> Vec<&str> {
-        self.post()
-            .into_iter()
-            .flat_map(|post| {
-                post.combine
-                    .submit
-                    .inputs()
-                    .chain(post.composite.submit.inputs())
-            })
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use blam_tags::TagFunction;
+    use blam_tags::bitmap::BitmapHeader;
     use blam_tags::game::GameId;
+    use blam_tags::material::{MaterialFunctionParameter, MaterialFunctionType, MaterialParameterType};
+    use blam_tags::tag_function::{FunctionEncoding, FunctionType, H2Function};
 
-    /// `game`'s editing kit's `tags` folder from its `BLAM_TEST_*`
-    /// variable, or `None` (saying which to set) so the test skips.
-    fn kit_root(game: GameId) -> Option<std::path::PathBuf> {
-        let variable = match game {
-            GameId::Halo2Amp => "BLAM_TEST_H2AEK",
-            _ => "BLAM_TEST_H4EK",
-        };
-        let root = std::env::var_os(variable).filter(|value| !value.is_empty()).and_then(|_| blam_tags::test_kits::kit_tags(variable));
-        match root {
-            Some(root) if root.is_dir() => Some(root),
-            _ => {
-                eprintln!("kit skipped: set {variable} to a {game:?} editing kit's tags folder");
-                None
-            }
+    use super::*;
+    use crate::objects::object_functions::names::FunctionsAt;
+    use crate::render::parameter_animation::Gen3Animated;
+    use crate::render_methods::render_method_forms::BitmapUse;
+    use crate::tag_files::TagKit;
+    use crate::tag_files::test_kits::kit;
+
+    const IDENTITY: [[f32; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    const RULES: &MaterialRules = &MaterialRules::HALO4;
+
+    fn object<'a>(values: &'a [(FunctionName, f32)]) -> AnimationOwner<'a> {
+        AnimationOwner::Object { functions: FunctionsAt::fixed(values), number: 0.0 }
+    }
+
+    fn material(kit: &TagKit, path: &str) -> Arc<FinishedMaterial> {
+        kit.tags().runtime::<FinishedMaterial>((b"mat ", path), &MethodPlace::Tag).unwrap_or_else(|error| panic!("{path}: {error}"))
+    }
+
+    /// The bake of an unlit material without parameters.
+    fn plain(alpha_blend_mode: AlphaBlendMode, flags: u16, hologram: Option<HologramKind>) -> H4Submit {
+        H4Submit::new(BakedMaterial { alpha_blend_mode, flags, ..Default::default() }, hologram, 0.0)
+    }
+
+    /// Its output is its input.
+    fn identity() -> TagFunction {
+        let mut bytes = H2Function::new(FunctionType::Identity).to_bytes();
+        // The output runs from 0 (at 4) to 1 (at 8).
+        bytes[8..12].copy_from_slice(&1.0f32.to_le_bytes());
+        TagFunction::parse_encoded(FunctionEncoding::H2, &bytes).unwrap()
+    }
+
+    fn function(kind: MaterialFunctionType, input: &str, register_index: u8, register_offset: u8, phase_mask: u8) -> BakedFunction {
+        BakedFunction {
+            parameter: String::new(),
+            parameter_kind: if register_index < 12 { MaterialParameterType::Bitmap } else { MaterialParameterType::Real },
+            function: MaterialFunctionParameter {
+                kind,
+                input_name: input.to_owned(),
+                range_name: String::new(),
+                output_modifier: MaterialOutputModifier::None,
+                output_modifier_input: String::new(),
+                time_period: 1.0,
+                function: Some(identity()),
+            },
+            phase_mask,
+            register_index,
+            register_offset,
+            vertex: register_index >= 240,
         }
     }
 
-    /// The kit's material at `path` (under the tags folder `root`), baked
-    /// with its shader as the game bakes it, every bitmap read as 2D.
-    fn bake_kit_material(
-        root: &std::path::Path,
-        path: &str,
-    ) -> blam_tags::material::BakedMaterial {
-        let read = |path: &str| blam_tags::TagFile::read(root.join(path)).unwrap();
-        let material = blam_tags::material::Material::from_tag(&read(path));
-        let shader = blam_tags::material::MaterialShader::from_tag(&read(&format!(
-            "{}.material_shader",
-            material.shader.replace('\\', "/")
-        )));
-        blam_tags::material::bake(&material, &shader, &|_: &str| Some(false))
+    /// Each bank by its own numbers, only the lanes a function drives, only in
+    /// the phases it runs in; a register no function reaches is not listed.
+    #[test]
+    fn functions_move_their_own_registers() {
+        use postprocess_flags::{PIXEL_CONSTANT_FUNCTIONS, TEXTURE_FRAME_FUNCTIONS, TEXTURE_TRANSFORM_FUNCTIONS, VERTEX_CONSTANT_FUNCTIONS};
+        let baked = BakedMaterial {
+            real_vectors: vec![[1.0; 4], [2.0; 4]],
+            real_vertex_vectors: vec![[3.0; 4]],
+            texture_constants: vec![[4.0; 4]],
+            functions: vec![
+                function(MaterialFunctionType::Value, "a", 161, 2, 2),
+                function(MaterialFunctionType::Value, "a", 240, 0, 2),
+                function(MaterialFunctionType::OffsetU, "a", 0, 0, 2),
+                // Which image is bound is not a scale of its sampler's.
+                function(MaterialFunctionType::FrameIndex, "a", 1, 0, 2),
+                // Its second lane is in the next register.
+                function(MaterialFunctionType::ScaleUniform, "", 162, 3, 2),
+            ],
+            flags: PIXEL_CONSTANT_FUNCTIONS | VERTEX_CONSTANT_FUNCTIONS | TEXTURE_TRANSFORM_FUNCTIONS | TEXTURE_FRAME_FUNCTIONS,
+            ..Default::default()
+        };
+        let submit = H4Submit::new(baked.clone(), None, 0.0);
+        let moving = submit.moving(2);
+        assert_eq!(moving.iter().map(|moving| moving.register).collect::<Vec<_>>(), [0, 161, 162, 163, 240]);
+        assert!(submit.moving(1).is_empty(), "an entry point of another phase");
+        assert_eq!(submit.moving(0).len(), 5, "0 runs them all");
+        let named = MovingRegister { register: 161, follows_object: true, follows_copy: false, on_object: false, on_level: true };
+        assert_eq!(moving[1], named, "without an object a name is the clock");
+        assert!(!moving[2].follows_object && moving[2].on_object, "no name is the clock everywhere");
+
+        let values = [(FunctionName::of("a"), 0.75)];
+        let at = |register: u16, phases: u8| submit.register_at(register, phases, 0.25, object(&values), RULES);
+        assert_eq!(at(161, 2), [2.0, 2.0, 0.75, 2.0]);
+        assert_eq!(at(161, 1), [2.0; 4]);
+        assert_eq!(at(160, 2), [1.0; 4], "the control: nothing moves it");
+        assert_eq!(at(240, 2), [0.75, 3.0, 3.0, 3.0]);
+        assert_eq!(at(0, 2), [4.0, 4.0, 0.75, 4.0]);
+        assert_eq!(at(1, 2), IDENTITY_TRANSFORM);
+        assert_eq!((at(162, 2), at(163, 2)), ([0.0, 0.0, 0.0, 0.25], [0.25, 0.0, 0.0, 0.0]));
+
+        let unflagged = H4Submit::new(BakedMaterial { flags: VERTEX_CONSTANT_FUNCTIONS, ..baked }, None, 0.0);
+        assert_eq!(unflagged.moving(0).iter().map(|moving| moving.register).collect::<Vec<_>>(), [240]);
     }
 
-    const IDENTITY: [[f32; 4]; 3] = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-    ];
-
-    /// Pass 3 draws a hologram under its own baked blend, unclipped, and
-    /// leaves an opaque one out.
     #[test]
-    fn a_post_bloom_hologram_draws_by_its_own_blend() {
-        use blam_tags::render_method::AlphaBlendMode;
+    fn a_switch_nobody_sets_is_none() {
         let mut baked = BakedMaterial::default();
-        let opaque = H4Submit::new(baked.clone(), 1, 23, Some(HologramKind::Blended));
-        assert_eq!(opaque.hologram_blend(), None, "an opaque hologram skips passes 2 and 3");
-        baked.alpha_blend_mode = AlphaBlendMode::AlphaBlend;
-        let blended = H4Submit::new(baked, 1, 23, Some(HologramKind::Blended));
+        (baked.bools.used, baked.bools.values) = (0b110, 0b100);
+        (baked.vertex_bools.used, baked.vertex_bools.values) = (1, 1);
+        let submit = H4Submit::new(baked, None, 0.0);
+        assert_eq!([0, 1, 2, 32].map(|register| submit.switch(register)), [None, Some(false), Some(true), None]);
+        assert_eq!([0, 40, 41].map(|register| submit.vertex_switch(register)), [None, Some(true), None]);
+    }
+
+    /// The scene draws every hologram opaque; passes 2 and 3 draw it by its own
+    /// mode, and leave an opaque one out.
+    #[test]
+    fn a_hologram_blends_only_in_its_own_passes() {
+        let blended = plain(AlphaBlendMode::AlphaBlend, 0, Some(HologramKind::Blended));
         assert_eq!(blended.hologram_blend(), Some(AlphaBlendMode::AlphaBlend));
-        let object = DrawnObject {
-            values: None,
-            time: 0.0,
-            owner: 0,
-        };
-        let drawn = blended.draw_values(H4Draw::HologramPostBloom, &object, IDENTITY);
-        assert!(matches!(
-            drawn.get("ps_material_blend_constant"),
-            Some(Gen3Value::Floats(constant)) if *constant == blend_constant(AlphaBlendMode::AlphaBlend)
-        ));
-        let pass_zero = blended.draw_values(H4Draw::HologramOpaque, &object, IDENTITY);
-        assert_ne!(
-            format!("{:?}", drawn.get("ps_material_generic_parameters")),
-            format!("{:?}", pass_zero.get("ps_material_generic_parameters")),
-            "pass 0 clips a blended hologram, pass 3 does not"
-        );
+        assert_eq!(blended.scene_blend(), AlphaBlendMode::Opaque);
+        assert_eq!(plain(AlphaBlendMode::Opaque, 0, Some(HologramKind::Blended)).hologram_blend(), None);
+        assert_eq!(plain(AlphaBlendMode::AlphaBlend, 0, None).scene_blend(), AlphaBlendMode::AlphaBlend, "the control");
+        let edge = |hologram| plain(AlphaBlendMode::OpaqueAlphaBlend, 0, hologram).draws_fringe();
+        assert!(edge(None) && !edge(Some(HologramKind::Plain)));
     }
 
     /// The light vectors run across register boundaries, the even externs
@@ -739,76 +757,45 @@ mod tests {
         );
     }
 
-    /// With `BLAM_TEST_H4EK`: Cortana's body runs its lights' functions on
-    /// her biped's functions, so the key, fill and rim point three ways
-    /// where the bake, at input 0, left them all one way.
+    /// Cortana's body runs its lights' functions on her biped's, so the rig
+    /// turns with them.
     #[test]
     fn halo_4_cortanas_lights_follow_her_functions() {
-        let Some(root) = kit_root(GameId::Halo4) else {
-            return;
-        };
-        let root = std::path::Path::new(&root);
-        let read = |path: &str| blam_tags::TagFile::read(root.join(path)).unwrap();
-        let biped = read("objects/characters/storm_cortana/storm_cortana.biped");
-        let functions =
-            crate::objects::object_functions::read_object_functions(&biped, None).unwrap();
-        let baked = bake_kit_material(
-            root,
-            "objects/characters/storm_cortana/materials/storm_cortana_default/storm_cortana_default_body.material",
-        );
-        let submit = H4Submit::new(baked, 1, 23, Some(HologramKind::Plain));
-        let extra: Vec<String> = submit.inputs().map(str::to_owned).collect();
-        let values = functions.values(&Default::default(), 0, &extra, 0.0, 0);
-        for name in &extra {
-            eprintln!("NOTE input {name} = {:?}", values.get(name));
-        }
-        let object = DrawnObject {
-            values: Some(&values),
-            time: 0.0,
-            owner: 0,
-        };
-        let drawn = submit.draw_values(H4Draw::Lit, &object, IDENTITY);
-        for function in &submit.baked.functions {
-            let register = function.register_index;
-            let name = if function.vertex {
-                format!("user_vertex_parameter_{register}")
-            } else {
-                format!("user_parameter_{register}")
-            };
-            eprintln!(
-                "NOTE fn {} {:?} in {:?} range {:?} -> {name}.{} = {:?}",
-                function.parameter,
-                function.function.kind,
-                function.function.input_name,
-                function.function.range_name,
-                function.register_offset,
-                drawn.get(&name)
-            );
-        }
-        let Some(Gen3Value::FloatArray(rows)) = drawn.get("ps_material_generic_parameters") else {
-            panic!("no rig")
-        };
-        eprintln!("NOTE rig {rows:?}");
-        let same = |a: [f32; 4], b: [f32; 4]| (0..3).all(|axis| (a[axis] - b[axis]).abs() < 1e-3);
-        assert!(
-            !same(rows[0], rows[1]) && !same(rows[0], rows[2]),
-            "{rows:?}"
-        );
+        let Some(kit) = kit(GameId::Halo4) else { return };
+        let body = material(&kit, r"objects\characters\storm_cortana\materials\storm_cortana_default\storm_cortana_default_body");
+        assert!(body.submit.is_hologram());
+        let names: BTreeSet<&str> = body
+            .submit
+            .baked
+            .functions
+            .iter()
+            .zip(&body.submit.inputs)
+            .flat_map(|(function, inputs)| read_inputs(function, inputs))
+            .filter_map(|input| match input {
+                FunctionInput::Object(name) => Some(name.as_str()),
+                FunctionInput::Clock | FunctionInput::UniqueId | FunctionInput::Interpolator(_) => None,
+            })
+            .collect();
+        assert!(!names.is_empty());
+        let share = 1.0 / names.len() as f32;
+        let values: Vec<(FunctionName, f32)> =
+            names.iter().zip(1u8..).map(|(name, at)| (FunctionName::of(name), f32::from(at) * share)).collect();
+        let rig = |values: &[(FunctionName, f32)]| body.submit.hologram_rows(IDENTITY, 0.0, 0.0, object(values), RULES);
+        let (still, turned) = (rig(&[]), rig(&values));
+        assert!(turned.iter().take(3).any(|row| row[..3] != [0.0; 3]), "{turned:?}");
+        assert_ne!(still, turned);
     }
 
-    /// With `BLAM_TEST_H4EK`: the hologram composite's maps scroll on the
-    /// clock, so the preview keeps drawing; the Chief's helmet has nothing
-    /// that does.
+    /// The hologram composite's maps scroll on the clock, so the preview keeps
+    /// drawing; the Chief's helmet has nothing that does.
     #[test]
     fn halo_4_functions_with_no_input_keep_the_preview_drawing() {
-        let Some(root) = kit_root(GameId::Halo4) else {
-            return;
-        };
-        let root = std::path::Path::new(&root);
-        let submit = |path: &str| H4Submit::new(bake_kit_material(root, path), 1, 8, None);
-        assert!(submit("globals/materials/final_combine_hologram.material").moves());
-        let helmet = "objects/characters/storm_masterchief/materials/storm_masterchief_default/storm_masterchief_default_armor_helm.material";
-        assert!(!submit(helmet).moves());
+        let Some(kit) = kit(GameId::Halo4) else { return };
+        assert!(material(&kit, r"globals\materials\final_combine_hologram").submit.moves(false));
+        let helmet = r"objects\characters\storm_masterchief\materials\storm_masterchief_default\storm_masterchief_default_armor_helm";
+        assert!(!material(&kit, helmet).submit.moves(false));
+        let post = H4HologramPost::load(&kit.tags()).expect("the two screen materials");
+        assert_eq!(post.combine.key.name.as_str(), r"globals\materials\final_combine_hologram");
     }
 
     /// The hair's halves: its own `opaque_alpha_blend` state keeps w = 1
@@ -847,18 +834,14 @@ mod tests {
         }
     }
 
-    /// The draw writes the VS's blend constant beside the PS's (the
-    /// single-pass VS scales its inscatter by `vs_material_blend_constant.y`;
-    /// left unset it was 0 and the fogged falls only darkened). The control:
-    /// the PS's was already written.
-    /// ZAN-FOG: flag 7 (`disable atmosphere fog`) turns the fog off for a
-    /// blended material's draws and moves an opaque one's parts among the
+    /// Flag 7 (`disable atmosphere fog`) turns the fog off for a blended
+    /// material's draws and moves an opaque one's parts among the
     /// transparents; an opaque material never takes the fog. Controls: a
     /// blended material without the flag takes it, an opaque one without it
     /// stays in the deferred passes.
     #[test]
     fn disable_atmosphere_fog_moves_opaque_parts_and_turns_the_fog_off() {
-        let submit = |mode: AlphaBlendMode, flags: u16| H4Submit::new(BakedMaterial { alpha_blend_mode: mode, flags, ..Default::default() }, 1, 23, None);
+        let submit = |mode: AlphaBlendMode, flags: u16| plain(mode, flags, None);
         let no_fog = postprocess_flags::DISABLE_ATMOSPHERE_FOG;
         assert!(submit(AlphaBlendMode::AlphaBlend, 0).takes_atmosphere_fog(), "the control: a blended material takes the fog");
         assert!(!submit(AlphaBlendMode::AlphaBlend, no_fog).takes_atmosphere_fog());
@@ -868,7 +851,7 @@ mod tests {
         assert!(submit(AlphaBlendMode::Opaque, no_fog).draws_opaque_among_transparents());
         assert!(!submit(AlphaBlendMode::Opaque, 0).draws_opaque_among_transparents(), "the control: an opaque material keeps its deferred passes");
         assert!(!submit(AlphaBlendMode::AlphaBlend, no_fog).draws_opaque_among_transparents(), "a blended one is among them already");
-        assert_eq!(submit(AlphaBlendMode::Opaque, 0).with_sort_offset(10.0).sort_offset(), 10.0);
+        assert_eq!(H4Submit::new(BakedMaterial::default(), None, 10.0).sort_offset(), 10.0);
     }
 
     /// A single-pass material's opaque parts draw in the albedo pass alone.
@@ -886,39 +869,27 @@ mod tests {
             (AlphaBlendMode::Opaque, single | no_fog, None, false),
             (AlphaBlendMode::Opaque, single, Some(HologramKind::Plain), false),
         ] {
-            let submit = H4Submit::new(BakedMaterial { alpha_blend_mode: mode, flags, ..Default::default() }, 1, 23, hologram);
+            let submit = plain(mode, flags, hologram);
             assert_eq!(submit.is_single_pass(), flags & single != 0);
             assert_eq!(submit.draws_albedo_only(), albedo_only, "{mode:?} {flags:#x}");
         }
     }
 
-    #[test]
-    fn the_draw_writes_both_blend_constants() {
-        let baked = BakedMaterial { alpha_blend_mode: AlphaBlendMode::AlphaBlend, ..Default::default() };
-        let submit = H4Submit::new(baked, 1, 23, None);
-        let object = DrawnObject { values: None, time: 0.0, owner: 0 };
-        let drawn = submit.draw_values(H4Draw::Lit, &object, IDENTITY);
-        let expected = Gen3Value::Floats(blend_constant(AlphaBlendMode::AlphaBlend));
-        assert_eq!(drawn.get("ps_material_blend_constant"), Some(&expected));
-        assert_eq!(drawn.get("vs_material_blend_constant"), Some(&expected));
-        assert_eq!(submit.blend_state(H4Draw::Fringe), AlphaBlendMode::AlphaBlend);
-    }
-
-    /// F15 H2A-VEH: the scorpion chassis' `reflection_map` (bitmap flag
-    /// 0x40) takes the level's dynamic cubemap, its other samplers their
-    /// own bitmaps. The control: the warthog wheel's `reflection_map`
-    /// (flag 0, its own `ca_canyon_reactors_cubemap`) keeps its bitmap.
+    /// The scorpion chassis' `reflection_map` (bitmap flag 0x40) takes the
+    /// level's dynamic cubemap, its other samplers their own bitmaps. The
+    /// control: the warthog wheel's `reflection_map` (flag 0, its own
+    /// `ca_canyon_reactors_cubemap`) keeps its bitmap.
     #[test]
     fn h2amp_flagged_reflection_maps_take_the_dynamic_cubemap() {
-        let Some(root) = kit_root(GameId::Halo2Amp) else { return };
-        let submit = |path: &str| H4Submit::new(bake_kit_material(&root, path), 1, 23, None);
-        let chassis = submit("objects/vehicles/h2a_scorpion/materials/h2a_scorpion_chassis.material");
+        let Some(kit) = kit(GameId::Halo2Amp) else { return };
+        let submit = |path: &str| material(&kit, path).submit.clone();
+        let chassis = submit(r"objects\vehicles\h2a_scorpion\materials\h2a_scorpion_chassis");
         assert!(chassis.takes_dynamic_cubemap("reflection_mapTexture"), "the chassis' flagged reflection map");
-        assert!(!chassis.takes_dynamic_cubemap("color_mapTexture"), "its colour map keeps its bitmap");
-        let wheel = submit("objects/vehicles/h2a_warthog/materials/storm_warthog_default/h2a_warthog_wheel.material");
+        assert!(!chassis.takes_dynamic_cubemap("color_mapTexture"), "its color map keeps its bitmap");
+        let wheel = submit(r"objects\vehicles\h2a_warthog\materials\storm_warthog_default\h2a_warthog_wheel");
         assert!(wheel.textures().iter().any(|t| t.parameter == "reflection_map"), "the wheel binds a reflection map");
         assert!(!wheel.takes_dynamic_cubemap("reflection_mapTexture"), "control: flag 0 keeps its own cube");
-        let mut cliff = submit("levels/sway/ca_zanzibar/materials/ca_zan_rockwall_01.material");
+        let mut cliff = submit(r"levels\sway\ca_zanzibar\materials\ca_zan_rockwall_01");
         assert!(cliff.takes_dynamic_cubemap("reflection_mapTexture"));
         assert!(!cliff.takes_dynamic_cubemap("layer2_coMapTexture"));
         let external = cliff.baked.externs.iter_mut().find(|e| e[0] == *DYNAMIC_CUBEMAP_EXTERNS.start()).unwrap();
@@ -926,7 +897,7 @@ mod tests {
         assert!(cliff.takes_dynamic_cubemap("reflection_mapTexture"), "the second extern selects the same image");
     }
 
-    /// The colours the object has come through packed to bytes; the rest
+    /// The colors the object has come through packed to bytes; the rest
     /// read white with no weight.
     #[test]
     fn change_colors_pack_to_bytes_and_the_rest_are_white() {
@@ -943,58 +914,23 @@ mod tests {
         assert_eq!(object_parameters(colors, 0)[0], [1.0, 1.0, 1.0, 0.0]);
     }
 
-    /// With `BLAM_TEST_H4EK`: an animated screen's frame-index function runs
-    /// on the clock and walks its bitmap's images.
+    /// An animated screen's frame-index function runs on the clock and walks
+    /// its bitmap's images.
     #[test]
     fn halo_4_frame_index_walks_a_bitmaps_images() {
-        let Some(root) = kit_root(GameId::Halo4) else {
-            return;
-        };
-        let root = std::path::Path::new(&root);
-        let read = |path: &str| blam_tags::TagFile::read(root.join(path)).unwrap();
-        let baked = bake_kit_material(
-            root,
-            "environments/shared/materials/cinematics/screens/cin_unsc_screen_crest_anim_b.material",
-        );
-        let texture = baked
-            .textures
+        let Some(kit) = kit(GameId::Halo4) else { return };
+        let screen = material(&kit, r"environments\shared\materials\cinematics\screens\cin_unsc_screen_crest_anim_b");
+        let (parameter, frame) = screen
+            .parameters
             .iter()
-            .find(|texture| texture.frame_index_function.is_some())
+            .find_map(|parameter| Some((parameter, parameter.animations.iter().find(|animation| animation.writes == Gen3Animated::Frame)?)))
             .expect("a framed texture");
-        let function = texture.frame_index_function.unwrap();
-        let bitmap = read(&format!("{}.bitmap", texture.bitmap.replace('\\', "/")));
-        let count =
-            crate::tag_files::tag_fields::elements(bitmap.root(), "bitmaps*").len();
+        let Some(BitmapUse::Tag(bitmap)) = parameter.bitmap.as_ref().map(|bitmap| &bitmap.bitmap) else { panic!("its bitmap is there") };
+        let count = kit.tags().runtime::<BitmapHeader>(bitmap, &()).expect("the bitmap reads").images.len();
         assert!(count > 1, "{count}");
-        let mut submit = H4Submit::new(baked, 1, 8, None);
-        submit.add_frames("selfillum_mapTexture".to_owned(), function, count);
-        let at = |time: f32| {
-            submit
-                .frame(
-                    "selfillum_mapTexture",
-                    &DrawnObject {
-                        values: None,
-                        time,
-                        owner: 0,
-                    },
-                )
-                .unwrap()
-        };
-        let frames: std::collections::HashSet<usize> =
-            (0..40).map(|step| at(step as f32 * 0.05)).collect();
+        assert!(frame.moves(false, RULES));
+        let frames: BTreeSet<usize> = (0u8..40).map(|step| frame.frame(count, f64::from(step) * 0.05, object(&[]), RULES)).collect();
         assert!(frames.len() > 1, "{frames:?}");
         assert!(frames.iter().all(|frame| *frame < count));
-        assert!(
-            submit
-                .frame(
-                    "other",
-                    &DrawnObject {
-                        values: None,
-                        time: 0.0,
-                        owner: 0
-                    }
-                )
-                .is_none()
-        );
     }
 }

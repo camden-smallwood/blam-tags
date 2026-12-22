@@ -1,216 +1,145 @@
-//! What every Halo CE shader pass builds from: the kit's shader files, the default lights, flags, plain maps and simple passes.
+//! What every Halo CE shader pass is made of: a request for the kit's files,
+//! the depth, blend and channels a draw has, its textures, and the default
+//! lights.
 
-use crate::host::RenderLoader as _;
+use crate::rasterizer::Filter;
+use crate::render_methods::render_method_submit_dx9::{Dx9DrawTexture, Dx9TextureSource};
+use blam_shade::interface::TextureKind;
+use blam_shade::shader_library::{Halo1Vertex, PassRequest};
+use blam_sim::render::render_blend_dx9::{Dx9Blend, Dx9BlendEquation, Dx9BlendFactor};
 use blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS;
-use blam_sim::render::render_blend_dx9::Dx9Blend;
-use blam_sim::render::render_blend_dx9::Dx9BlendEquation;
-use blam_sim::render::render_blend_dx9::Dx9BlendFactor;
-use crate::render_methods::render_method_submit_halo1::Dx9Compare;
-use crate::render_methods::render_method_submit_halo1::Dx9Cull;
-use crate::render_methods::render_method_submit_halo1::Dx9Depth;
-use crate::render_methods::render_method_submit_halo1::Dx9DrawPass;
-use crate::render_methods::render_method_submit_halo1::Dx9DrawTexture;
-use crate::render_methods::render_method_submit_halo1::Dx9TextureSource;
-use crate::render_methods::render_method_submit_halo1::Dx9VertexStage;
-use blam_sim::bitmaps::bitmap_images::Image;
-use crate::render_methods::render_method_submit_halo1::PASS_GLSL_VERSION;
-use blam_tags::bitmap::SamplerKind;
-use crate::render_methods::render_method_submit_halo1::TagLoader;
-use blam_shade::translate::translate_halo1::TranslatedFxShader;
-use blam_shade::translate::translate_halo1::translate_fx;
-use std::sync::Arc;
+use blam_sim::render_methods::render_method_forms::{BitmapUse, ExternTexture};
+use blam_sim::render_methods::render_state_dx9::{Dx9Address, Dx9Compare, Dx9Cull, Dx9Depth};
 
-pub const COMMON_FILE: &str = "model_common.h";
+/// The rows a vertex stage works its coordinates out with. In one of our own
+/// stages each means what the stage says; for a kit file they are its
+/// registers from c10 on.
+pub(super) type Rows = [[f32; 4]; DX9_TEXTURE_ROWS];
 
-pub const GENERIC_FILE: &str = "transparent_generic_shader.psh";
-
-pub const CHICAGO_FILE: &str = "chicago_shader.psh";
-
-pub const GLASS_TINT_FILE: &str = "transparent_glass_tint.psh";
-
-pub const GLASS_FLAT_FILE: &str = "transparent_glass_reflection_flat.psh";
-
-pub const GLASS_BUMPED_FILE: &str = "transparent_glass_reflection_bumped.psh";
-
-pub const GLASS_DIFFUSE_FILE: &str = "transparent_glass_diffuse.psh";
-
-pub const METER_FILE: &str = "transparent_meter.psh";
-
-pub const PLASMA_FILE: &str = "transparent_plasma.psh";
-
-pub const CAMO_FILE: &str = "active_camouflage_draw.psh";
-
-pub const WATER_OPACITY_FILE: &str = "transparent_water_opacity.psh";
-
-pub const WATER_REFLECTION_FILE: &str = "transparent_water_reflection.psh";
-
-pub const AMBIENT: [f32; 3] = [0.2, 0.2, 0.2];
-
-pub const FIRST_LIGHT_DIRECTION: [f32; 3] = [-0.577, -0.577, -0.577];
-
-pub const FIRST_LIGHT_COLOR: [f32; 3] = [1.0, 1.0, 1.0];
-
-pub const SECOND_LIGHT_DIRECTION: [f32; 3] = [0.0, 0.0, 1.0];
-
-pub const SECOND_LIGHT_COLOR: [f32; 3] = [0.4, 0.4, 0.5];
-
-/// `reflection_tint_color`: alpha, then red, green and blue.
-pub const REFLECTION_TINT: [f32; 4] = [0.5, 1.0, 1.0, 1.0];
+// `default_object_lighting`: what the game falls back on with no level.
+const AMBIENT: [f32; 3] = [0.2, 0.2, 0.2];
+/// The first light's way: a pass's `light_direct`.
+pub(super) const FIRST_LIGHT_DIRECTION: [f32; 3] = [-0.577, -0.577, -0.577];
+const FIRST_LIGHT_COLOR: [f32; 3] = [1.0, 1.0, 1.0];
+const SECOND_LIGHT_DIRECTION: [f32; 3] = [0.0, 0.0, 1.0];
+const SECOND_LIGHT_COLOR: [f32; 3] = [0.4, 0.4, 0.5];
 
 /// `AlphaTest_Greater7F`: between 0x7F and 0x80.
-pub const ALPHA_REFERENCE: f32 = 0.5;
+pub(super) const ALPHA_REFERENCE: f32 = 0.5;
 
-/// What a map defaults to, as `rasterizer_set_texture_for_effect`'s usage has
-/// it: the shape of `global_rasterizer_data`'s default bitmaps.
-pub fn flat(value: u8) -> Arc<Image> {
-    Arc::new(Image::Flat(blam_sim::bitmaps::bitmap_texels::TextureImage {
-        rgba: Arc::new(vec![value, value, value, value].into()),
-        width: 1,
-        height: 1,
-        repeat_x: true,
-        repeat_y: true,
-        scale: [1.0, 1.0],
-    }))
-}
+/// What the game hands a shader that takes its reference as a constant:
+/// 127 / 255 and a little.
+pub(super) const HANDED_ALPHA_REFERENCE: f32 = 127.0 / 255.0 + 0.001;
 
-pub const WHITE: u8 = 255;
+/// How a transparent shader's `unfiltered` map is read: made smaller it takes
+/// the nearest texel of the nearest level, enlarged it is filtered (0x7B1800,
+/// 0x7B22D0, 0x7B2F90).
+pub(super) const UNFILTERED: Filter = Filter::PointMinified;
 
-pub const GREY: u8 = 128;
+pub(super) const RGB: [bool; 4] = [true, true, true, false];
+pub(super) const ALPHA: [bool; 4] = [false, false, false, true];
+pub(super) const NO_COLOR: [bool; 4] = [false; 4];
 
-pub fn texture(slot: u32, kind: SamplerKind, image: Option<Arc<Image>>) -> Dx9DrawTexture {
-    Dx9DrawTexture::image(slot, kind, image)
-}
+/// The depth a solid surface draws with.
+pub(super) const SOLID: Dx9Depth = Dx9Depth { compare: Some(Dx9Compare::LessOrEqual), write: true };
+/// A surface that is seen through.
+pub(super) const SEEN_THROUGH: Dx9Depth = Dx9Depth { compare: Some(Dx9Compare::LessOrEqual), write: false };
+/// A further draw of a surface whose depth is down.
+pub(super) const AGAIN: Dx9Depth = Dx9Depth { compare: Some(Dx9Compare::Equal), write: false };
 
-pub fn read_shader_source(
-    directory: &std::path::Path,
-    name: &str,
-) -> Result<String, String> {
-    let path = directory.join(name);
-    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// Why the kit's shader source in `directory` gave no shader: the folder is
-/// missing, which is said so the user can find it, or `error` translating it.
-pub fn source_error(directory: &std::path::Path, error: &str) -> String {
-    if directory.is_dir() {
-        format!("the kit's shader source in {} could not be translated: {error}", directory.display())
-    } else {
-        format!(
-            "the kit's shader source is not in {}: Game Shaders need the shaders folder in the \
-             editing kit's root folder",
-            directory.display()
-        )
+/// The kit's pixel shader `function` of `file` behind `vertex`.
+/// `alpha_reference` is the alpha a pixel needs to be drawn, 0 for a shader
+/// that tests none.
+pub(super) fn request(vertex: Halo1Vertex, file: &str, function: &str, alpha_reference: f32) -> PassRequest {
+    PassRequest::Halo1 {
+        vertex,
+        file: file.to_owned(),
+        entry: function.to_owned(),
+        alpha_reference: (alpha_reference > 0.0).then(|| alpha_reference.to_bits()),
     }
 }
 
-/// The kit's pass shaders translated so far, by file and defines: many
-/// materials and extra layers translate the same few (chicago's two
-/// variants, glass, meter, water and plasma take no defines at all).
-pub type CeTranslated =
-    std::collections::HashMap<(&'static str, Vec<(String, String)>), Result<Arc<TranslatedFxShader>, String>>;
-
-/// The kit's shader source in `directory`, each file and defines translated
-/// once into `translated` for the whole resolve.
-pub struct CeShaderSource<'a> {
-    pub directory: &'a std::path::Path,
-    pub translated: &'a mut CeTranslated,
+/// A vertex shader of the kit by its file.
+pub(super) fn kit_vertex(file: &str) -> Halo1Vertex {
+    Halo1Vertex::Kit(file.to_owned())
 }
 
-impl CeShaderSource<'_> {
-    /// `file` with `defines`, as a pass shader: translated on first ask.
-    pub fn translate(
-        &mut self,
-        file: &'static str,
-        defines: &[(&str, &str)],
-    ) -> Result<Arc<TranslatedFxShader>, String> {
-        let key = (
-            file,
-            defines
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect(),
-        );
-        let directory = self.directory;
-        self.translated
-            .entry(key)
-            .or_insert_with(|| {
-                let read = |name: &str| read_shader_source(directory, name);
-                translate_fx(file, PASS_GLSL_VERSION, defines, read).map(Arc::new)
-            })
-            .clone()
+pub(super) fn blend(source: Dx9BlendFactor, destination: Dx9BlendFactor) -> Option<Dx9Blend> {
+    Some(Dx9Blend { equation: Dx9BlendEquation::Add, source, destination, constant: [0; 4] })
+}
+
+pub(super) fn cull(two_sided: bool) -> Dx9Cull {
+    if two_sided { Dx9Cull::None } else { Dx9Cull::Back }
+}
+
+/// 1 for a flag that is set, as the shaders take them.
+pub(super) fn truth(on: bool) -> f32 {
+    f32::from(u8::from(on))
+}
+
+/// Image `image` of a shader's map, trilinear.
+pub(super) fn map(slot: u32, kind: TextureKind, bitmap: &BitmapUse, image: u32) -> Dx9DrawTexture {
+    Dx9DrawTexture::of(slot, kind, Dx9TextureSource::Bitmap { bitmap: bitmap.clone(), image })
+}
+
+/// A picture the engine makes, trilinear.
+pub(super) fn engine_map(slot: u32, which: ExternTexture) -> Dx9DrawTexture {
+    Dx9DrawTexture::bitmap(slot, TextureKind::D2, BitmapUse::Extern(which))
+}
+
+/// `texture` repeating on every axis, whatever its bitmap says.
+pub(super) fn wrapped(texture: Dx9DrawTexture) -> Dx9DrawTexture {
+    Dx9DrawTexture { address: Some([Dx9Address::Wrap; 3]), ..texture }
+}
+
+/// `texture` clamped on every axis.
+pub(super) fn clamped(texture: Dx9DrawTexture) -> Dx9DrawTexture {
+    Dx9DrawTexture { address: Some([Dx9Address::Clamp; 3]), ..texture }
+}
+
+/// A picture the engine makes that has one level, clamped.
+fn sheet(slot: u32, which: ExternTexture) -> Dx9DrawTexture {
+    Dx9DrawTexture { filter: Filter::Bilinear, ..clamped(engine_map(slot, which)) }
+}
+
+/// The surface's lightmap page.
+pub(super) fn lightmap_page(slot: u32) -> Dx9DrawTexture {
+    sheet(slot, ExternTexture::LightmapIntensity)
+}
+
+/// The cube that turns a vector into a unit one.
+pub(super) fn normalization(slot: u32) -> Dx9DrawTexture {
+    Dx9DrawTexture::of(slot, TextureKind::Cube, Dx9TextureSource::Normalization)
+}
+
+/// The mirror view's picture, in the slot every mirror shader has it.
+pub(super) fn mirror_picture() -> Dx9DrawTexture {
+    sheet(3, ExternTexture::WaterReflection)
+}
+
+/// Whether a shader names this map, loaded or not.
+pub(super) fn named(map: &BitmapUse) -> bool {
+    match map {
+        BitmapUse::Tag(_) | BitmapUse::Missing(_) | BitmapUse::Extern(_) => true,
+        BitmapUse::Empty(_) => false,
     }
 }
 
-/// Where the editing kit keeps the shader source Game Shaders translate:
-/// `shaders\fx` in the kit's root folder, the one the kit names when its
-/// tags folder is elsewhere (`monaco\tags`, say).
-pub fn shader_directory(reader: &TagLoader) -> Option<std::path::PathBuf> {
-    Some(reader.kit_root()?.join("shaders").join("fx"))
-}
-
-/// A pass of the shaders below: nothing but what differs.
-pub struct SimplePass {
-    pub stage: Dx9VertexStage,
-    pub fragment: String,
-    pub blend: Dx9Blend,
-    pub two_sided: bool,
-    pub write_depth: bool,
-    pub channels: [bool; 4],
-    pub textures: Vec<Dx9DrawTexture>,
-    pub constants: Vec<(u32, [f32; 4])>,
-    pub rows: [[f32; 4]; DX9_TEXTURE_ROWS],
-}
-
-impl SimplePass {
-    pub fn build(self) -> Dx9DrawPass {
-        let depth = Dx9Depth {
-            compare: Some(Dx9Compare::LessOrEqual),
-            write: self.write_depth,
-        };
-        let mut pass = Dx9DrawPass::new(self.stage, self.fragment, depth);
-        pass.blend = Some(self.blend);
-        pass.cull = if self.two_sided {
-            Dx9Cull::None
-        } else {
-            Dx9Cull::Back
-        };
-        pass.channels = self.channels;
-        pass.textures = self.textures;
-        pass.constants = self.constants;
-        pass.texture_rows = self.rows;
-        pass.light_direct = FIRST_LIGHT_DIRECTION;
-        pass
+/// Whether there is a bump map to bend a reflection by. What stands in for
+/// one that did not load holds no normals.
+pub(super) fn bends(bump: &BitmapUse) -> bool {
+    match bump {
+        BitmapUse::Tag(_) | BitmapUse::Extern(_) => true,
+        BitmapUse::Missing(_) | BitmapUse::Empty(_) => false,
     }
 }
 
-pub fn plain_blend(source: Dx9BlendFactor, destination: Dx9BlendFactor) -> Dx9Blend {
-    Dx9Blend {
-        equation: Dx9BlendEquation::Add,
-        source,
-        destination,
-        constant: [0; 4],
-    }
-}
-
-pub fn normalization(slot: u32) -> Dx9DrawTexture {
-    Dx9DrawTexture {
-        slot,
-        kind: SamplerKind::Cube,
-        source: Dx9TextureSource::Normalization,
-        mips: None,
-        address: None,
-    }
-}
-
-/// A flat normal, as the default vector bitmap has it.
-pub fn flat_normal() -> Arc<Image> {
-    Arc::new(Image::Flat(blam_sim::bitmaps::bitmap_texels::TextureImage {
-        rgba: Arc::new(vec![128, 128, 255, 255].into()),
-        width: 1,
-        height: 1,
-        repeat_x: true,
-        repeat_y: true,
-        scale: [1.0, 1.0],
-    }))
+/// Writes the default lights to the rows the lit stages read, 4 to 7. An
+/// object's own light takes their place.
+pub(super) fn put_default_lights(rows: &mut Rows) {
+    let vector = |[x, y, z]: [f32; 3]| [x, y, z, 0.0];
+    rows[4] = vector(AMBIENT);
+    rows[5] = vector(FIRST_LIGHT_COLOR);
+    rows[6] = vector(SECOND_LIGHT_DIRECTION);
+    rows[7] = vector(SECOND_LIGHT_COLOR);
 }

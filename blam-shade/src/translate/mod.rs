@@ -1,172 +1,484 @@
-//! Kit shader source as GLSL: Halo 2's generated
-//! pixel shaders ([`translate_halo2`]) and Halo CE's (MCC) `.fx` effects ([`translate_halo1`]).
+//! Halo CE's and Halo 2's shaders as GLSL, from the kits' own source: Halo
+//! 2's generated pixel shaders ([`translate_halo2`]), Halo CE's (MCC) effects
+//! ([`translate_halo1`]), and the vertex stages of both ([`vertex_stages`]).
 //!
-//! What both translators share lives here: the sampler bindings they report,
-//! the alpha test they fold in, the GLSL helpers spelling HLSL behaviour, and
-//! the statement rewriting that turns HLSL lines into GLSL.
+//! A pixel shader is preprocessed by [`hlsl::pre`](crate::hlsl::pre) like any
+//! other HLSL, laid out one statement to a line, and rewritten statement by
+//! statement. What both translators share lives here: that layout, the
+//! rewriting, the GLSL helpers spelling HLSL behaviour, the constant
+//! registers, and what stands in front of a finished stage.
+//! [`link_dx9`](crate::link_dx9) joins the stages.
 
+mod decorator_vertex_shaders_halo2;
 pub mod translate_halo1;
-pub mod decorator_vertex_shaders_halo2;
 pub mod translate_halo2;
-pub mod translation_cache;
+pub mod vertex_stages;
+#[cfg(test)]
+mod vertex_stages_tests;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::hlsl::wgpu_layout::{Layout, uniform_block, varying_location};
-use crate::interface::{
-    Interpolation, SamplerBinding as WgpuSampler, TEXTURE_GROUP, TextureBinding, TextureKind, UNIFORM_GROUP, ValueType,
-    Varying, WgpuInterface, sampler_binding, texture_binding,
-};
-
-/// The alpha test a pass folds in is a format type (blam-tags
-/// `render_method`).
-pub use blam_tags::render_method::{AlphaCompare, AlphaTest};
-
 use blam_tags::bitmap::SamplerKind;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::hlsl::emit::SHADED_DEPTH;
+use crate::hlsl::parse::{Expression, Scalar, Type, Variable, parse};
+use crate::hlsl::pre::{Include, Preprocessor, Token, TokenKind, tokenize};
+use crate::interface::{SamplerBinding as WgpuSampler, TEXTURE_GROUP, TextureBinding, TextureKind, WgpuInterface, sampler_binding, texture_binding};
+use crate::link_dx9::{VARYINGS, word_count};
+use translate_halo2::ConstantBinding;
+
+/// A texture a pixel stage samples: `register(sN)`, and what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SamplerBinding {
     pub slot: u32,
+    #[serde(with = "KeptSamplerKind")]
     pub kind: SamplerKind,
 }
 
-/// Which GLSL the Halo CE and Halo 2 translators write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Target {
-    /// OpenGL, under the `#version` line the caller gives (the preview's
-    /// `#version 330`).
-    Gl330,
-    /// `#version 450` for naga and wgpu: the uniforms in one std140 block,
-    /// textures and samplers apart, every stage input at its fixed location
-    /// ([`crate::interface`]).
-    Wgpu450,
+/// [`SamplerKind`] as a kept translation has it.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "SamplerKind")]
+enum KeptSamplerKind {
+    Texture2D,
+    Cube,
+    Volume,
 }
 
-/// The `DX11_` sampling helpers as macros: a wgpu texture is two values, a
-/// texture and a sampler, which a function cannot take as one `sampler2D`
-/// argument. `to2`/`to3` make the same truncation the overloads made.
-const WGPU_SAMPLING_MACROS: &str = "\
-#define DX11_tex2D(s, c) texture(s, to2(c))
-#define DX11_tex2Dproj(s, c) texture(s, (c).xy / (c).w)
-#define DX11_texCUBE(s, c) texture(s, to3(c))
+/// A translated pixel stage, for [`link_dx9`](crate::link_dx9::link_dx9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dx9Pixel {
+    /// GLSL without a `#version`: its registers are the loose array `c`, its
+    /// inputs have no places. The linker gives them theirs.
+    pub text: String,
+    /// The textures and samplers the text declares. Everything else the linker
+    /// adds.
+    pub interface: WgpuInterface,
+    /// What the source says fills its registers.
+    pub registers: Box<[ConstantBinding]>,
+    /// The textures by the game's slot; `interface` has slot `N` as `sN`.
+    pub samplers: Box<[SamplerBinding]>,
+}
+
+/// The constant registers a pixel stage can have: `ps_2_0` has as many.
+const REGISTER_COUNT: u32 = 32;
+
+/// The `DX11_` sampling helpers of the kits' files. A texture here is two
+/// values, a texture and a sampler, which a function cannot take as one
+/// argument, so they are macros.
+const SAMPLING_MACROS: &str = "\
+#define DX11_tex2D(s, at) texture(s, to2(at))
+#define DX11_tex2Dproj(s, at) texture(s, (at).xy / (at).w)
+#define DX11_texCUBE(s, at) texture(s, to3(at))
 ";
 
-/// A pixel stage the CE or Halo 2 translator wrote for OpenGL, rewritten for
-/// wgpu, with what it binds. `varyings` names each `v_` input's semantic.
-///
-/// The OpenGL text has a fixed shape these translators write and nothing
-/// else: one `#version` line, `in vec4 v_<name>;` inputs, one `out vec4
-/// out_color;`, `uniform` lines of a float vector, a float or a `vec4` array,
-/// and `uniform sampler2D sN;` textures sampled only through `texture(sN,`
-/// or the `DX11_` helpers. Each texture becomes `sN_t` with its own sampler
-/// slot (at most 8 a pass, so no sharing is needed) and `sN` a macro
-/// pairing the two, so every use reads as before.
-pub fn wgpu_pixel_stage(glsl: &str, varyings: &[(&str, &str)]) -> Result<(String, WgpuInterface), String> {
+/// Names of the kits' files that GLSL keeps for itself, or that stand for
+/// something here: `c` is the registers.
+const RENAMED: [(&str, &str); 3] = [("main", "pixel_main"), ("input", "ps_input"), ("c", "ps_c")];
+
+/// `code`, a stage's functions with its `main`, as a whole pixel stage: in
+/// front of it the registers and inputs it reads, those of `textures` it
+/// samples, and the helpers.
+fn pixel_stage(textures: &[SamplerBinding], registers: Vec<ConstantBinding>, code: &str) -> Dx9Pixel {
+    let mut text = String::with_capacity(code.len() + 8192);
+    if word_count(code, "c") > 0 {
+        let _ = writeln!(text, "uniform vec4 c[{REGISTER_COUNT}];");
+    }
+    for (name, _) in VARYINGS {
+        if word_count(code, name) > 0 {
+            let ty = if name == "v_fog" { "float" } else { "vec4" };
+            let _ = writeln!(text, "in {ty} {name};");
+        }
+    }
+    text.push_str("layout(location = 0) out vec4 out_color;\n");
     let mut interface = WgpuInterface::default();
-    let mut members: Vec<(String, Layout)> = Vec::new();
-    let mut block_lines = String::new();
-    let mut resources = String::new();
-    let mut body = String::new();
-    let mut lines = glsl.lines();
-    lines.next().filter(|line| line.starts_with("#version")).ok_or("no #version line")?;
-    for line in lines {
-        let code = line.trim();
-        if let Some(rest) = code.strip_prefix("in ") {
-            let (ty, name) = rest.trim_end_matches(';').split_once(' ').ok_or_else(|| format!("unreadable input: {line}"))?;
-            let semantic = varyings
-                .iter()
-                .find(|(known, _)| *known == name)
-                .map(|(_, semantic)| *semantic)
-                .ok_or_else(|| format!("no semantic for {name}"))?;
-            let location = varying_location(semantic).ok_or_else(|| format!("no location for {semantic}"))?;
-            let value = match ty {
-                "float" => ValueType::Float,
-                "vec4" => ValueType::Vec4,
-                other => return Err(format!("input of {other}")),
-            };
-            let _ = writeln!(body, "layout(location = {location}) {code}");
-            interface.varyings.push(Varying {
-                semantic: semantic.to_owned(),
-                location,
-                ty: value,
-                interpolation: Interpolation::Smooth,
-            });
-            continue;
-        }
-        if code == "out vec4 out_color;" {
-            body.push_str("layout(location = 0) out vec4 out_color;\n");
-            continue;
-        }
-        let Some(rest) = code.strip_prefix("uniform ") else {
-            if let Some(helper) = code.strip_prefix("vec4 DX11_")
-                && helper.contains("sampler")
-            {
-                continue;
-            }
-            body.push_str(line);
-            body.push('\n');
-            continue;
+    let mut samplers = Vec::new();
+    for texture in textures.iter().filter(|texture| word_count(code, &format!("s{}", texture.slot)) > 0) {
+        let (kind, separate, combined) = match texture.kind {
+            SamplerKind::Texture2D => (TextureKind::D2, "texture2D", "sampler2D"),
+            SamplerKind::Cube => (TextureKind::Cube, "textureCube", "samplerCube"),
+            SamplerKind::Volume => (TextureKind::D3, "texture3D", "sampler3D"),
         };
-        let (ty, name) = rest.trim_end_matches(';').split_once(' ').ok_or_else(|| format!("unreadable uniform: {line}"))?;
-        let kind = match ty {
-            "sampler2D" => Some((TextureKind::D2, "texture2D", "sampler2D")),
-            "samplerCube" => Some((TextureKind::Cube, "textureCube", "samplerCube")),
-            "sampler3D" => Some((TextureKind::D3, "texture3D", "sampler3D")),
-            _ => None,
-        };
-        if let Some((kind, texture, combined)) = kind {
-            let index = interface.textures.len() as u32;
-            let (binding, sampler) = (texture_binding(index), sampler_binding(index));
-            let _ = write!(
-                resources,
-                "layout(set = {TEXTURE_GROUP}, binding = {binding}) uniform {texture} {name}_t;\n\
-                 layout(set = {TEXTURE_GROUP}, binding = {sampler}) uniform sampler {name}_smp;\n\
-                 #define {name} {combined}({name}_t, {name}_smp)\n"
-            );
-            interface.textures.push(TextureBinding { name: name.to_owned(), kind, binding, sampler_slot: index });
-            interface.samplers.push(WgpuSampler { slot: index, binding: sampler });
-            continue;
-        }
-        let (name, count) = match name.split_once('[') {
-            Some((name, count)) => {
-                (name, Some(count.trim_end_matches(']').parse::<u32>().map_err(|_| format!("unreadable uniform: {line}"))?))
-            }
-            None => (name, None),
-        };
-        let value = match ty {
-            "float" => ValueType::Float,
-            "vec2" => ValueType::Vec2,
-            "vec3" => ValueType::Vec3,
-            "vec4" => ValueType::Vec4,
-            other => return Err(format!("uniform of {other}")),
-        };
-        let layout = match count {
-            None => Layout::Value(value),
-            Some(count) if value == ValueType::Vec4 => Layout::Array(Box::new(Layout::Value(value)), count),
-            Some(_) => return Err(format!("uniform array of {ty}")),
-        };
-        let _ = writeln!(block_lines, "    {rest}");
-        members.push((name.to_owned(), layout));
-    }
-    let mut out = String::from("#version 450 core\n");
-    if !members.is_empty() {
+        let index = interface.textures.len() as u32;
+        let (binding, sampler) = (texture_binding(index), sampler_binding(index));
+        let name = format!("s{}", texture.slot);
         let _ = write!(
-            out,
-            "layout(std140, set = {UNIFORM_GROUP}, binding = 0) uniform hlsl_Params {{\n{block_lines}}};\n"
+            text,
+            "layout(set = {TEXTURE_GROUP}, binding = {binding}) uniform {separate} {name}_t;\n\
+             layout(set = {TEXTURE_GROUP}, binding = {sampler}) uniform sampler {name}_smp;\n\
+             #define {name} {combined}({name}_t, {name}_smp)\n"
         );
-        interface.block = Some(uniform_block(&members));
+        interface.textures.push(TextureBinding { name, kind, binding, sampler_slot: index });
+        interface.samplers.push(WgpuSampler { slot: index, binding: sampler });
+        samplers.push(*texture);
     }
-    out.push_str(&resources);
-    out.push_str(WGPU_SAMPLING_MACROS);
-    out.push_str(&body);
-    Ok((out, interface))
+    text.push_str(SAMPLING_MACROS);
+    text.push_str(HELPERS);
+    text.push_str(&promoting_helpers());
+    text.push_str(code);
+    Dx9Pixel { text, interface, registers: registers.into(), samplers: samplers.into() }
+}
+
+/// What a stage's `main` ends with that writes no depth of its own: see
+/// [`SHADED_DEPTH`].
+fn shaded_depth() -> String {
+    format!("#ifdef {SHADED_DEPTH}\n    gl_FragDepth = gl_FragCoord.z;\n#endif\n")
+}
+
+/// `source` with its directives followed and its macros expanded, one
+/// statement to a line ([`statement_lines`]).
+fn preprocessed(source: &str, defines: &[(&str, &str)], include: &mut Include<'_>) -> Result<Vec<String>, String> {
+    let tokens = Preprocessor::new(defines, include).run(&refusing(source))?;
+    Ok(statement_lines(&tokens))
+}
+
+/// `source` with each directive the preprocessor would pass over in silence
+/// made an `#error`, which counts where the code is live. Halo 2's `#const`
+/// names what fills a register and changes no code.
+fn refusing(source: &str) -> String {
+    const FOLLOWED: [&str; 11] = ["define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif", "include", "error", "const"];
+    let mut out = String::with_capacity(source.len());
+    for line in source.lines() {
+        let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
+        match directive {
+            Some(directive) if !FOLLOWED.contains(&&directive[..word_end(directive.as_bytes(), 0)]) => {
+                let _ = write!(out, "#error Unsupported directive: #{}", directive.trim_end());
+            }
+            Some(_) | None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Tokens as lines: a statement, a brace, or a function's head each. What
+/// stands in brackets stays together, and a `;` of its own is left out.
+fn statement_lines(tokens: &[Token]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut depth = 0usize;
+    let mut last: Option<&Token> = None;
+    // Whether the token before is a sign of the one that comes.
+    let mut signed = false;
+    // An empty argument leaves an empty token to keep its neighbors apart.
+    for token in tokens.iter().filter(|token| token.kind != TokenKind::Text || !token.text.is_empty()) {
+        if depth == 0 && (token.is("{") || token.is("}")) {
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            lines.push(token.text.to_string());
+            last = None;
+            signed = false;
+            continue;
+        }
+        if last.is_some_and(|last| !signed && spaced(last, token)) {
+            line.push(' ');
+        }
+        line.push_str(&token.text);
+        let operand_before = last.is_some_and(|last| {
+            last.kind == TokenKind::Number || is_name(last) || last.is(")") || last.is("]")
+        });
+        signed = !operand_before && ["-", "+", "!", "~"].iter().any(|sign| token.is(sign));
+        last = Some(token);
+        if token.is("(") || token.is("[") {
+            depth += 1;
+        } else if token.is(")") || token.is("]") {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && token.is(";") {
+            if line != ";" {
+                lines.push(std::mem::take(&mut line));
+            }
+            line.clear();
+            last = None;
+            signed = false;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+/// Whether a token names something, rather than being a word of the language
+/// that an expression follows.
+fn is_name(token: &Token) -> bool {
+    token.kind == TokenKind::Identifier && !["return", "if", "for", "while"].iter().any(|word| token.is(word))
+}
+
+/// Whether a space stands between two tokens. A call's and an index's bracket
+/// follow their name at once, and a member its value.
+fn spaced(before: &Token, after: &Token) -> bool {
+    let one_of = |token: &Token, marks: &[&str]| marks.iter().any(|mark| token.is(mark));
+    if one_of(before, &["(", "[", "."]) || one_of(after, &[")", "]", ",", ";", "."]) {
+        return false;
+    }
+    !(one_of(after, &["(", "["]) && (is_name(before) || one_of(before, &[")", "]"])))
+}
+
+/// A leading `if (...)`, `else if (...)`, `else`, `for (...)` or `while
+/// (...)`, and what follows it.
+fn statement_head(statement: &str) -> Option<(&str, &str)> {
+    let rest = statement.strip_prefix("else").map_or(statement, str::trim_start);
+    for keyword in ["if", "for", "while"] {
+        if let Some(after) = rest.strip_prefix(keyword) {
+            let after = after.trim_start();
+            if after.starts_with('(') {
+                let open = statement.len() - after.len();
+                let close = closing(statement.as_bytes(), open)?;
+                return Some((&statement[..=close], &statement[close + 1..]));
+            }
+        }
+    }
+    statement.strip_prefix("else").filter(|after| after.is_empty() || after.starts_with(' ')).map(|after| ("else", after))
+}
+
+/// The end of the bracket opening at `open`, which must be an opening
+/// bracket: from anywhere else the first closer would take the depth below
+/// zero.
+fn closing(bytes: &[u8], open: usize) -> Option<usize> {
+    if !matches!(bytes.get(open), Some(b'(' | b'[')) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (at, byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Copy the character starting at byte `at` of `text` to `out` and return
+/// the byte after it. Whole characters, so a non-ASCII byte in kit source is
+/// neither sliced through nor turned into a different character.
+fn copy_char(out: &mut String, text: &str, at: usize) -> usize {
+    let len = text[at..].chars().next().map_or(1, char::len_utf8);
+    out.push_str(&text[at..at + len]);
+    at + len
+}
+
+/// `code` with the names of [`RENAMED`] as they are here.
+fn renamed(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_' {
+            let end = word_end(bytes, at);
+            let word = &code[at..end];
+            let name = RENAMED.iter().find(|(from, _)| *from == word);
+            out.push_str(name.map_or(word, |(_, to)| to));
+            at = end;
+        } else {
+            at = copy_char(&mut out, code, at);
+        }
+    }
+    out
+}
+
+/// A name a source file gives a constant register, or a run of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RegisterConstant {
+    /// As [`renamed`] leaves it.
+    name: String,
+    base: u32,
+    array: bool,
+    boolean: bool,
+    /// Where the declaration starts, and how many components it reads.
+    first: usize,
+    width: usize,
+    /// What it reads as in this pass, where the pass knows.
+    value: Option<String>,
+}
+
+/// `code` with every constant read from its register, `c[N]`: a narrower one
+/// by its components, a `bool` by whether it is 0.
+fn rewrite_registers(code: &str, constants: &[RegisterConstant]) -> String {
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if !(bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+            at = copy_char(&mut out, code, at);
+            continue;
+        }
+        let end = word_end(bytes, at);
+        let word = &code[at..end];
+        let member = at > 0 && bytes[at - 1] == b'.';
+        at = end;
+        let Some(constant) = constants.iter().find(|constant| !member && constant.name == word) else {
+            out.push_str(word);
+            continue;
+        };
+        if let Some(value) = &constant.value {
+            out.push_str(value);
+            continue;
+        }
+        let base = constant.base;
+        let row = if constant.array {
+            let Some(close) = closing(bytes, end) else {
+                out.push_str(word);
+                continue;
+            };
+            at = close + 1;
+            let index = rewrite_registers(&code[end + 1..close], constants);
+            let known = whole_number(&index).and_then(|index| index.checked_add(i64::from(base)));
+            match known.and_then(|row| u32::try_from(row).ok()) {
+                Some(row) => row.to_string(),
+                None => format!("int({base} + ({index}))"),
+            }
+        } else {
+            base.to_string()
+        };
+        // The components read after it, if any: `flags[0].y`.
+        let explicit = bytes.get(at) == Some(&b'.');
+        let swizzle = if explicit {
+            let after = word_end(bytes, at + 1);
+            let components = &code[at + 1..after];
+            at = after;
+            components
+        } else {
+            &"xyzw"[..constant.width]
+        };
+        let mut components = String::new();
+        if explicit || swizzle != "xyzw" || constant.first != 0 {
+            components.push('.');
+            for component in swizzle.bytes() {
+                let index = b"xyzw".iter().position(|&letter| letter == component)
+                    .or_else(|| b"rgba".iter().position(|&letter| letter == component));
+                let mapped = index.and_then(|index| b"xyzw".get(constant.first + index)).copied().unwrap_or(component);
+                components.push(char::from(if constant.first == 0 { component } else { mapped }));
+            }
+        }
+        let _ = if constant.boolean && swizzle.len() == 1 {
+            write!(out, "(c[{row}]{components} != 0.0)")
+        } else if constant.boolean {
+            write!(out, "notEqual(c[{row}]{components}, vec{}(0.0))", swizzle.len())
+        } else {
+            write!(out, "c[{row}]{components}")
+        };
+    }
+    out
+}
+
+/// The value of an index that is plain arithmetic: `6*(2)-3 + 1`.
+fn whole_number(text: &str) -> Option<i64> {
+    fn next(text: &[u8], at: &mut usize) -> Option<u8> {
+        while text.get(*at) == Some(&b' ') {
+            *at += 1;
+        }
+        text.get(*at).copied()
+    }
+    fn sum(text: &[u8], at: &mut usize) -> Option<i64> {
+        let mut value = product(text, at)?;
+        while let Some(sign @ (b'+' | b'-')) = next(text, at) {
+            *at += 1;
+            let term = product(text, at)?;
+            value = if sign == b'+' { value.checked_add(term)? } else { value.checked_sub(term)? };
+        }
+        Some(value)
+    }
+    fn product(text: &[u8], at: &mut usize) -> Option<i64> {
+        let mut value = factor(text, at)?;
+        while next(text, at) == Some(b'*') {
+            *at += 1;
+            value = value.checked_mul(factor(text, at)?)?;
+        }
+        Some(value)
+    }
+    fn factor(text: &[u8], at: &mut usize) -> Option<i64> {
+        match next(text, at)? {
+            b'(' => {
+                *at += 1;
+                let value = sum(text, at)?;
+                let closed = next(text, at) == Some(b')');
+                *at += 1;
+                closed.then_some(value)
+            }
+            b'-' => {
+                *at += 1;
+                factor(text, at)?.checked_neg()
+            }
+            b'0'..=b'9' => {
+                let start = *at;
+                *at = word_end(text, start);
+                std::str::from_utf8(&text[start..*at]).ok()?.parse().ok()
+            }
+            _ => None,
+        }
+    }
+    let mut at = 0;
+    let value = sum(text.as_bytes(), &mut at)?;
+    next(text.as_bytes(), &mut at).is_none().then_some(value)
+}
+
+/// A preprocessed global declaration. Both classic dialects keep the register
+/// assignment even when they lower the shader body to the DX9 register bank.
+fn global_declaration(text: &str) -> Result<Vec<Variable>, String> {
+    let globals = parse(&tokenize(text))?.globals;
+    if globals.is_empty() {
+        return Err(format!("Unsupported declaration: {text}"));
+    }
+    Ok(globals)
+}
+
+impl RegisterConstant {
+    fn of(variable: &Variable, implicit: Option<u32>) -> Result<(Self, u32), String> {
+        let unsupported = || format!("Unsupported register declaration: {}", variable.name);
+        let (scalar, width) = match variable.ty {
+            Type::Scalar(scalar) => (scalar, 1),
+            Type::Vector(scalar, width) => (scalar, width),
+            _ => return Err(unsupported()),
+        };
+        let (base, first) = match variable.register {
+            Some(register) if register.class == 'c' => (register.index, usize::from(register.component)),
+            Some(_) => return Err(unsupported()),
+            None => (implicit.ok_or_else(unsupported)?, 0),
+        };
+        let rows = match variable.dimensions.as_slice() {
+            [] => None,
+            [Some(Expression::Number(count))] => Some(count.parse::<u32>().map_err(|_| unsupported())?),
+            _ => return Err(unsupported()),
+        };
+        let end = base.saturating_add(rows.unwrap_or(1));
+        if end > REGISTER_COUNT || rows == Some(0) || first + width > 4 || (rows.is_some() && first != 0) {
+            return Err(format!("{} does not fit in the {REGISTER_COUNT} pixel registers", variable.name));
+        }
+        Ok((Self {
+            name: renamed(&variable.name),
+            base,
+            array: rows.is_some(),
+            boolean: scalar == Scalar::Bool,
+            first,
+            width,
+            value: None,
+        }, end))
+    }
+}
+
+/// How many components a declaration's type has: `float`, `half3`, `bool4`.
+fn component_count(ty: &str) -> Option<usize> {
+    let count = ["float", "half", "bool", "int"].iter().find_map(|base| ty.strip_prefix(base))?;
+    match count {
+        "" => Some(1),
+        "2" => Some(2),
+        "3" => Some(3),
+        "4" => Some(4),
+        _ => None,
+    }
 }
 
 /// HLSL behaviour GLSL has no direct spelling for. `hlsl_any` keeps `any` of
 /// a scalar, which the generated alpha tests subtract from. The `toN`
 /// overloads are HLSL's implicit splat and truncation on assignment.
-pub const HELPERS: &str = "\
+const HELPERS: &str = "\
 float saturate(float x) { return clamp(x, 0.0, 1.0); }
 vec2 saturate(vec2 x) { return clamp(x, 0.0, 1.0); }
 vec3 saturate(vec3 x) { return clamp(x, 0.0, 1.0); }
@@ -189,12 +501,6 @@ vec3 to3(vec3 x) { return x; }
 vec3 to3(vec4 x) { return x.xyz; }
 vec4 to4(float x) { return vec4(x); }
 vec4 to4(vec4 x) { return x; }
-vec4 DX11_tex2D(sampler2D s, vec2 c) { return texture(s, c); }
-vec4 DX11_tex2D(sampler2D s, vec3 c) { return texture(s, c.xy); }
-vec4 DX11_tex2D(sampler2D s, vec4 c) { return texture(s, c.xy); }
-vec4 DX11_tex2Dproj(sampler2D s, vec4 c) { return texture(s, c.xy / c.w); }
-vec4 DX11_texCUBE(samplerCube s, vec3 c) { return texture(s, c); }
-vec4 DX11_texCUBE(samplerCube s, vec4 c) { return texture(s, c.xyz); }
 float hlsl_dot(float a, float b) { return a * b; }
 float hlsl_lerp(float a, float b, float t) { return mix(a, b, t); }
 float hlsl_max(float a, float b) { return max(a, b); }
@@ -217,7 +523,7 @@ mat4 hlsl_mul(mat4 a, mat4 b) { return b * a; }
 ";
 
 /// `dot`, `lerp` and `max` promote scalar arguments in HLSL, in any position.
-pub fn promoting_helpers() -> String {
+fn promoting_helpers() -> String {
     let mut out = String::new();
     for ty in ["vec2", "vec3", "vec4"] {
         let _ = write!(out, "float hlsl_dot({ty} a, {ty} b) {{ return dot(a, b); }}\n\
@@ -245,7 +551,7 @@ pub fn promoting_helpers() -> String {
 
 /// Generated files can end in a `/* */` copy of their combiner source, which
 /// reads as code to anything working line by line.
-pub fn strip_block_comments(source: &str) -> String {
+fn strip_block_comments(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut rest = source;
     while let Some(start) = rest.find("/*") {
@@ -258,7 +564,7 @@ pub fn strip_block_comments(source: &str) -> String {
 
 /// Rewrite one statement token by token. Integer literals become floats so
 /// the result does not lean on implicit conversions, except a loop's counter.
-pub fn translate_statement(code: &str, alpha_test: Option<AlphaTest>) -> String {
+fn translate_statement(code: &str) -> String {
     let bytes = code.as_bytes();
     let integers = code.starts_with("for");
     let mut out = String::with_capacity(code.len());
@@ -305,9 +611,6 @@ pub fn translate_statement(code: &str, alpha_test: Option<AlphaTest>) -> String 
                 "max" => out.push_str("hlsl_max"),
                 "pow" => out.push_str("hlsl_pow"),
                 "any" => out.push_str("hlsl_any"),
-                "ALPHA_TEST" => out.push_str(&float_literal(
-                    alpha_test.map_or(0.0, |test| test.reference),
-                )),
                 _ => out.push_str(word),
             }
             at = end;
@@ -400,7 +703,7 @@ fn target_width(target: &str, widths: &HashMap<String, usize>) -> Option<usize> 
 }
 
 /// Record declarations, and give each assignment HLSL's implicit conversion.
-pub fn convert_assignments(statement: &str, widths: &mut HashMap<String, usize>) -> String {
+fn convert_assignments(statement: &str, widths: &mut HashMap<String, usize>) -> String {
     let Some(code) = statement.trim_end().strip_suffix(';') else {
         return statement.to_owned();
     };
@@ -434,7 +737,7 @@ pub fn convert_assignments(statement: &str, widths: &mut HashMap<String, usize>)
 }
 
 /// The end of the identifier (letters, digits, `_`) starting at `start`.
-pub(super) fn word_end(bytes: &[u8], start: usize) -> usize {
+fn word_end(bytes: &[u8], start: usize) -> usize {
     let mut end = start;
     while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
         end += 1;
@@ -446,7 +749,7 @@ pub(super) fn word_end(bytes: &[u8], start: usize) -> usize {
 /// from a tag that isn't finite becomes the nearest literal that is: an
 /// infinite reference is the largest float, and NaN, which no comparison
 /// passes, is zero.
-pub fn float_literal(value: f32) -> String {
+fn float_literal(value: f32) -> String {
     let value = if value.is_nan() { 0.0 } else { value.clamp(f32::MIN, f32::MAX) };
     format!("{value:?}")
 }
@@ -462,5 +765,81 @@ mod compound_assignment_tests {
         let mut widths = HashMap::from([("final_color".to_owned(), 3usize)]);
         assert_eq!(convert_assignments("final_color *= c0;", &mut widths), "final_color *= to3(c0);");
         assert_eq!(convert_assignments("final_color.rg += v;", &mut widths), "final_color.rg += to2(v);");
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    use crate::hlsl::pre::tokenize;
+
+    #[test]
+    fn a_statement_has_a_line_of_its_own() {
+        let source = "float4 main(\n    float4 a : COLOR0,\n    float4 b[2]\n)\n    : COLOR\n{\n    a.rgb/=b[1].w;;\n    \
+            for (int i = 0; i < 2; i++) { a= -b[i]*(1-a.x) + !c ? .5 : return_value; }\n    if (a.x>0.5f)\n        return a;\n};\n";
+        assert_eq!(
+            statement_lines(&tokenize(source)),
+            [
+                "float4 main(float4 a : COLOR0, float4 b[2]) : COLOR",
+                "{",
+                "a.rgb /= b[1].w;",
+                "for (int i = 0; i < 2; i ++)",
+                "{",
+                "a = -b[i] * (1 - a.x) + !c ? .5 : return_value;",
+                "}",
+                "if (a.x > 0.5f) return a;",
+                "}",
+            ]
+        );
+        assert_eq!(statement_lines(&tokenize("return (a) - 1;")), ["return (a) - 1;"]);
+    }
+
+    #[test]
+    fn the_head_of_a_statement_comes_off() {
+        assert_eq!(statement_head("if(a == (b)) v = 1;"), Some(("if(a == (b))", " v = 1;")));
+        assert_eq!(statement_head("else if (x)"), Some(("else if (x)", "")));
+        assert_eq!(statement_head("else x = 1;"), Some(("else", " x = 1;")));
+        assert_eq!(statement_head("for (int i = 0; i < 3; i ++) x += i;"), Some(("for (int i = 0; i < 3; i ++)", " x += i;")));
+        assert_eq!(statement_head("elsewhere = 1;"), None);
+        assert_eq!(statement_head("iffy(1);"), None);
+    }
+
+    fn constant(name: &str, base: u32, array: bool, boolean: bool, width: usize) -> RegisterConstant {
+        RegisterConstant { name: name.to_owned(), base, array, boolean, first: 0, width, value: None }
+    }
+
+    #[test]
+    fn a_constant_is_read_from_its_register() {
+        let known = RegisterConstant { value: Some("0.5".to_owned()), ..constant("alpha_ref", 1, false, false, 1) };
+        let constants = [
+            constant("table", 1, true, false, 4),
+            constant("flags", 19, true, true, 4),
+            constant("fog", 16, false, false, 2),
+            known,
+        ];
+        let read = |code: &str| rewrite_registers(code, &constants);
+        assert_eq!(read("table[6 * (p) - 3 + 0].x"), "c[int(1 + (6 * (p) - 3 + 0))].x");
+        assert_eq!(read("table[6 * (2) - 3 + 1].x"), "c[11].x");
+        assert_eq!(read("flags[1].y ? a : fog.x"), "(c[20].y != 0.0) ? a : c[16].x");
+        assert_eq!(read("v.fog + fog - alpha_ref"), "v.fog + c[16].xy - 0.5");
+        // Shapes nobody should write, which must not bring anything down.
+        assert_eq!(read("table[flags[0]]"), "c[int(1 + (notEqual(c[19], vec4(0.0))))]");
+        assert_eq!(read("foo(table)"), "foo(table)");
+        assert_eq!(read("a = \u{e9}; // \u{fc}"), "a = \u{e9}; // \u{fc}");
+        assert_eq!(renamed("main(c, x.y) + cc"), "pixel_main(ps_c, x.y) + cc");
+        assert_eq!(closing(b"(a)", 1), None, "not an opening bracket");
+        assert_eq!(closing(b")(", 0), None);
+        assert_eq!(whole_number("2 +"), None);
+        assert_eq!(whole_number("-(3) * 2"), Some(-6));
+    }
+
+    /// What a kept translation has to read back.
+    #[test]
+    fn a_kept_sampler_keeps_its_kind() {
+        for kind in [SamplerKind::Texture2D, SamplerKind::Cube, SamplerKind::Volume] {
+            let binding = SamplerBinding { slot: 3, kind };
+            let kept = serde_json::to_string(&binding).unwrap();
+            assert_eq!(serde_json::from_str::<SamplerBinding>(&kept).unwrap(), binding);
+        }
     }
 }

@@ -13,7 +13,7 @@
 //!
 //! 1. If the rmop declares a non-`None` `source_extern`, the parameter
 //!    is engine-bound — emit [`ParameterSource::Extern`] and the
-//!    caller resolves it at draw time via [`ExternResolver`].
+//!    renderer fills it in at draw time.
 //! 2. Otherwise, look up the parameter by name in `rmsh.parameters`:
 //!    - If present and animated, evaluate the function at `(0, 0)`
 //!      (the static-resolve case; renderers that animate evaluate the
@@ -28,8 +28,9 @@
 //! When `options` is shorter than `categories` (a common case — newer
 //! rmdfs add categories), missing entries default to option index 0.
 
+use std::borrow::Borrow;
 
-use super::bake::{bake_texture, build_rmop_chain, find_rmsh_override};
+use super::bake::{bake_texture, find_rmsh_override, OptionChain};
 use super::cbuffer::compile_real_constant;
 use super::types::{
     BitmapAddressMode, BitmapFilterMode, RenderMethod, RenderMethodBitmapExternMode,
@@ -56,8 +57,7 @@ pub enum ParameterSource {
     /// The value is fully resolved here. The variant inside matches
     /// the parameter's `RenderMethodParameterType`.
     Inline(ResolvedValue),
-    /// The runtime sources this parameter from engine state. The
-    /// renderer must call its [`ExternResolver`] at draw time.
+    /// The runtime sources this parameter from engine state at draw time.
     Extern(RenderMethodExtern),
 }
 
@@ -110,34 +110,6 @@ pub struct BitmapBinding {
 }
 
 // =============================================================================
-// Extern resolver trait
-// =============================================================================
-
-/// Renderer-supplied resolver for engine-bound externs.
-///
-/// The walker produces [`ParameterSource::Extern`] entries that name
-/// which extern is requested; the renderer implements this trait to
-/// inject engine state (sun direction, change colors, env map, etc.)
-/// at draw time.
-///
-/// Default impls return zero / empty so callers can selectively
-/// override only the externs that matter to their pipeline.
-pub trait ExternResolver {
-    fn resolve_real4(&self, _ext: RenderMethodExtern) -> [f32; 4] { [0.0; 4] }
-    fn resolve_real(&self, ext: RenderMethodExtern) -> f32 { self.resolve_real4(ext)[0] }
-    fn resolve_int(&self, _ext: RenderMethodExtern) -> i32 { 0 }
-    fn resolve_bool(&self, _ext: RenderMethodExtern) -> bool { false }
-    fn resolve_bitmap(&self, _ext: RenderMethodExtern) -> Option<BitmapBinding> { None }
-}
-
-/// No-op resolver — every extern returns its default. Useful for
-/// static / offline analysis where engine state isn't available.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NullExternResolver;
-
-impl ExternResolver for NullExternResolver {}
-
-// =============================================================================
 // Walker
 // =============================================================================
 
@@ -164,19 +136,15 @@ impl ResolvedRenderMethod {
     pub fn resolve(
         rm: &RenderMethod,
         rmdf: &RenderMethodDefinition,
-        mut load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
+        load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
     ) -> Self {
-        let mut parameters = Vec::new();
-        let chain = build_rmop_chain(rm, rmdf, &mut load_rmop);
-        let mut seen = std::collections::HashSet::<&str>::new();
+        Self::of_chain(rm, &OptionChain::load(rm, rmdf, load_rmop))
+    }
 
-        // First declaration wins, as the engine's linear scan does.
-        for op_param in &chain {
-            if seen.insert(op_param.parameter_name.as_str()) {
-                parameters.push(resolve_one(rm, op_param));
-            }
-        }
-
+    /// [`Self::resolve`] over options already loaded, borrowed from whoever
+    /// keeps them.
+    pub fn of_chain<O: Borrow<RenderMethodOption>>(rm: &RenderMethod, chain: &OptionChain<O>) -> Self {
+        let parameters = chain.declared().into_iter().map(|declared| rm.resolve_parameter(declared)).collect();
         Self { parameters, group_tag: rm.group_tag }
     }
 
@@ -187,30 +155,23 @@ impl ResolvedRenderMethod {
     }
 }
 
-/// Build the flat rmop parameter list for a `(rmsh, rmdf)` pair —
-/// equivalent to `c_render_method_definition::build_parameter_list
-/// @ 0x826E31D8` (Reach tag-debug). Walks the rmdf's categories in
-/// declared order, loads each chosen rmop, and concatenates all
-/// rmop parameters. The result is what
-/// [`crate::render_method::cbuffer::compile_real_constant`] queries by
-/// name to apply Stage 1 rmop defaults.
-///
-/// Note: differs from [`ResolvedRenderMethod::resolve`] which DEDUPES
-/// by name (first-wins). The cache builder DOES allow duplicates
-/// (multiple rmops in the chain may declare the same parameter name);
-/// the lookup at slot-time naturally takes the first match by linear
-/// scan, which matches the engine's `find_parameter_list_entry_by_name`.
-pub fn build_rmop_param_list(
-    rm: &RenderMethod,
-    rmdf: &RenderMethodDefinition,
-    load_rmop: impl FnMut(&str) -> Option<RenderMethodOption>,
-) -> Vec<RenderMethodOptionParameter> {
-    build_rmop_chain(rm, rmdf, load_rmop)
-}
-
 // =============================================================================
 // Per-parameter resolution
 // =============================================================================
+
+impl RenderMethod {
+    /// The method's own entry for a parameter an option declares: name and
+    /// type both match.
+    pub fn own_parameter(&self, declared: &RenderMethodOptionParameter) -> Option<&RenderMethodParameter> {
+        find_rmsh_override(self, declared)
+    }
+
+    /// One declared parameter with the method's own value laid over the
+    /// option's default.
+    pub fn resolve_parameter(&self, declared: &RenderMethodOptionParameter) -> ResolvedParameter {
+        resolve_one(self, declared)
+    }
+}
 
 fn resolve_one(rm: &RenderMethod, op_param: &RenderMethodOptionParameter) -> ResolvedParameter {
     let parameter_type = op_param.parameter_type.map(|e| e.get()).unwrap_or(RenderMethodParameterType::Real);

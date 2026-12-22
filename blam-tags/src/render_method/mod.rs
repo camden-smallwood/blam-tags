@@ -32,6 +32,17 @@
 //! The walker (in a sibling module) gives a flat per-parameter name→value
 //! list; routing into per-pass constants is `cbuffer`'s and `bake`'s.
 //!
+//! ## Finishing a shader
+//!
+//! The steps a loaded shader goes through before it draws stand here as
+//! functions: [`RenderMethod::version_update`],
+//! [`RenderMethod::water_version_update`],
+//! [`RenderMethod::terrain_version_update`],
+//! [`RenderMethod::apply_reference_shader`], [`RenderMethod::specular_step`],
+//! then [`OptionChain`] with [`RenderMethod::resolve_parameter`]. Their order
+//! matters, so one place runs them, blam-sim's `FinishedRenderMethod`; a
+//! reader that wants a shader as the game draws it asks for that form.
+//!
 //! ## Naming
 //!
 //! Bungie C++ types drop their `c_` / `s_` / `e_` prefix and member `m_`
@@ -63,17 +74,16 @@ mod version_update;
 mod walker;
 
 pub use bake::{
-    resolve_blend_mode, resolve_reach_blend_mode, BakeError, BLEND_MODES, DEFAULT_BITMAP,
-    REACH_BLEND_MODES,
+    resolve_blend_mode, resolve_reach_blend_mode, BakeError, OptionChain, BLEND_MODES,
+    DEFAULT_BITMAP, REACH_BLEND_MODES,
 };
 pub use choices::{RenderMethodCategoryChoice, RenderMethodChoices};
 pub use cbuffer::{
-    compile_real_constant, compile_real_constant_at_time, is_cbuffer_animated,
-    pack_pixel_cbuffer_at_time, pack_vertex_cbuffer_at_time, rebuild_cbuffer_bytes_at_time,
-    rebuild_cbuffer_bytes_with_optional_rmt2, resolve_pixel_user_cbuffer,
-    resolve_pixel_user_cbuffer_at_time, CbufferSlot, DefaultEvalContext,
-    RenderMethodEvalContext, ResolvedCbuffer,
+    compile_real_constant, compile_real_constant_at_time, rebuild_cbuffer_bytes_at_time,
+    resolve_pixel_user_cbuffer, resolve_pixel_user_cbuffer_at_time, CbufferSlot,
+    DefaultEvalContext, RenderMethodEvalContext, ResolvedCbuffer,
 };
+pub use dialect::Gen3Dialect;
 pub use types::*;
 pub use version_update::SHADER_VERSION;
 
@@ -95,10 +105,7 @@ pub mod bitmap_flags {
     pub const EXTERN: i16 = 0x10;
     pub const COMPARISON_OR_SHARPEN: i16 = 0x20;
 }
-pub use walker::{
-    build_rmop_param_list, BitmapBinding, ExternResolver, NullExternResolver, ParameterSource,
-    ResolvedParameter, ResolvedRenderMethod, ResolvedValue,
-};
+pub use walker::{BitmapBinding, ParameterSource, ResolvedParameter, ResolvedRenderMethod, ResolvedValue};
 
 #[cfg(test)]
 mod never_panics_on_data {
