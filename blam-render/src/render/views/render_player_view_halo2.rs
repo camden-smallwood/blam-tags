@@ -466,7 +466,7 @@ impl Halo2Frame {
                     ],
                     ..DrawOverrides::default()
                 });
-                let mut push = |[diffuse, specular]| {
+                let mut push = |[diffuse, specular]: [EntryName; 2]| {
                     for (id, entry) in [(StageId::LightDiffuse, diffuse), (StageId::LightSpecular, specular)] {
                         let mut stage = solid(id, entry, object);
                         if let StageKind::Draw(draw) = &mut stage.kind {
