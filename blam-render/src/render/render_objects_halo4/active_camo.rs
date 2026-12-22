@@ -330,7 +330,13 @@ fn stages(camouflaged: &[Camouflaged], objects: &[u32], overrides: &Arc<DrawOver
             select: Select { tags: DrawableTags::OBJECT, pass: PassFilter::All },
             entry,
             parts: Some(Arc::new(StageParts(parts.collect()))),
-            overrides: Some(Arc::clone(overrides)),
+            // Only the color pass samples the background. The depth pass
+            // still needs the same per-object constants.
+            overrides: Some(if entry == CAMO_DEPTH {
+                Arc::new(DrawOverrides { values: overrides.values.clone(), ..DrawOverrides::default() })
+            } else {
+                Arc::clone(overrides)
+            }),
             ..DrawStage::default()
         };
         let targets = TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() };

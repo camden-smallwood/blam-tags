@@ -35,8 +35,13 @@ const STRIP_HEADER: usize = ROWS;
 
 #[derive(Clone)]
 pub struct H4Trails {
-    looks: HashMap<(DefinitionId, TrailSource), u32>,
-    has_distortion: bool,
+    looks: HashMap<(DefinitionId, TrailSource), TrailDraw>,
+}
+
+#[derive(Clone, Copy)]
+struct TrailDraw {
+    instance: u32,
+    route: EffectRoute,
 }
 
 impl H4Trails {
@@ -47,7 +52,6 @@ impl H4Trails {
         let runnable = cx.effects.runnable();
         let mut looks = HashMap::new();
         let mut attempted = HashSet::new();
-        let mut has_distortion = false;
         let mut add = |shader: &Arc<SpriteShader>, source: TrailSource| {
             let key = (DefinitionId::of(shader), source);
             if !attempted.insert(key.clone()) {
@@ -60,8 +64,7 @@ impl H4Trails {
             let route = route(shader);
             match native_instance(cx, sink, shader, kind, route, constants, SurfaceInputs::default()) {
                 Ok(slot) => {
-                    looks.insert(key, slot);
-                    has_distortion |= route == EffectRoute::Distortion;
+                    looks.insert(key, TrailDraw { instance: slot, route });
                 }
                 Err(error) => cx.note(format!("Halo 4 {source:?} material: {error}")),
             }
@@ -81,11 +84,11 @@ impl H4Trails {
                 }
             }
         }
-        Ok((!looks.is_empty()).then_some(Self { looks, has_distortion }))
+        Ok((!looks.is_empty()).then_some(Self { looks }))
     }
 
     fn instance(&self, shader: &Arc<SpriteShader>, source: TrailSource) -> Option<u32> {
-        self.looks.get(&(DefinitionId::of(shader), source)).copied()
+        self.looks.get(&(DefinitionId::of(shader), source)).map(|draw| draw.instance)
     }
 
     fn gather(&self, cx: &FrameContext<'_>, distorting: bool) -> (EffectBatch, StorageData) {
@@ -157,8 +160,16 @@ impl H4Trails {
         batch.stage(cx, storage)
     }
 
+    fn warm_route(&self, cx: &FrameContext<'_>, route: EffectRoute) -> Option<Arc<EffectStage>> {
+        EffectBatch::warm_stage(cx, self.looks.values().filter(|draw| draw.route == route).map(|draw| draw.instance))
+    }
+
+    pub(crate) fn warm_distortion(&self, cx: &FrameContext<'_>) -> Option<Arc<EffectStage>> {
+        self.warm_route(cx, EffectRoute::Distortion)
+    }
+
     pub(crate) fn has_distortion(&self) -> bool {
-        self.has_distortion
+        self.looks.values().any(|draw| draw.route == EffectRoute::Distortion)
     }
 }
 
@@ -172,8 +183,8 @@ fn route(shader: &SpriteShader) -> EffectRoute {
 
 impl LayerOutput for H4Trails {
     fn rebase(&mut self, at: SceneBase) {
-        for slot in self.looks.values_mut() {
-            *slot += at.instance;
+        for draw in self.looks.values_mut() {
+            draw.instance += at.instance;
         }
     }
 }
@@ -182,6 +193,12 @@ impl FrameFeature<Halo4Game> for H4Trails {
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
         let (batch, storage) = self.gather(cx, false);
         batch.push(cx, out, EffectRoute::Sorted, storage);
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
+        if let Some(batch) = self.warm_route(cx, EffectRoute::Sorted) {
+            EffectRoute::Sorted.push(out, batch);
+        }
     }
 }
 

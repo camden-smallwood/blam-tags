@@ -130,6 +130,7 @@ pub(crate) struct PreparedDraws {
     /// for those that are left out.
     pub stages: Vec<Vec<PreparedDraw>>,
     pub pending: Pending,
+    pub waiting_stage: Option<(crate::render::render_frame_ids::StageId, &'static str)>,
     pub blocks_written: u32,
     pub blocks_kept: u32,
     /// Why draws are missing for good, in the order of the plan.
@@ -2046,16 +2047,20 @@ impl DrawStore {
             pending: Pending::default(),
         };
         let mut stages: Vec<Vec<PreparedDraw>> = work.plan.stages.iter().map(|stage| Vec::with_capacity(stage.draws.len())).collect();
+        let mut waiting_stage = None;
         for drawn in &draws {
             match binder.draw(drawn) {
                 Ok(Some(draw)) => stages[usize::from(drawn.stage)].push(draw),
+                Ok(None) if waiting_stage.is_none() && binder.pending != Pending::default() => {
+                    waiting_stage = Some((work.stage(drawn.stage).id, drawn.planned.pass.pass.vertex.label()));
+                }
                 Ok(None) => {}
                 Err(CreateError::Invalid(why)) => problems.add(work, drawn.stage, drawn.planned, &why),
                 Err(CreateError::OutOfMemory) => return Err(CreateError::OutOfMemory),
             }
         }
         let pending = binder.pending;
-        Ok(PreparedDraws { stages, pending, blocks_written, blocks_kept, problems: problems.0 })
+        Ok(PreparedDraws { stages, pending, waiting_stage, blocks_written, blocks_kept, problems: problems.0 })
     }
 }
 

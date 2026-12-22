@@ -1,7 +1,7 @@
 //! Visible effect parts and the records their vertex programs draw.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
@@ -486,48 +486,20 @@ impl EffectLayer {
         if records.draws.is_empty() {
             return;
         }
-        let game = cx.world.assets.game;
-        let colors = match game {
-            Some(GameId::Halo3 | GameId::Halo3Odst) => vec![TargetRef::Hdr, TargetRef::Frame(TargetId::Dark)],
-            Some(GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) => vec![TargetRef::Hdr],
-            Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => vec![TargetRef::Ldr],
-        };
         for (slot, effects) in self.pack(records, terms, &cx.input.view) {
             more(&effects, out);
             if slot == DrawSlot::Distortion {
                 continue;
             }
-            let targets = TargetSet { color: colors.clone(), depth: Some(TargetRef::Depth), inputs: Vec::new() };
-            let stage = if slot == DrawSlot::Solid {
-                StageDesc {
-                    targets,
-                    ..StageDesc::draw(StageId::SolidParticles, DrawStage { entry: SOLID_PARTICLE_ENTRY, order: DrawOrder::FrontToBack, ..DrawStage::default() })
-                }
-            } else if game == Some(GameId::Halo2) {
-                // Halo 2 effects test depth in the sorted queue. Their distortion
-                // shaders sample the picture copy, with no scene-depth lookup.
-                StageDesc {
-                    targets,
-                    ..StageDesc::draw(StageId::Transparents, DrawStage { entry: TRANSPARENT_ENTRY, ..DrawStage::default() })
-                }
-            } else {
-                transparents_stage(StageId::Transparents, targets, TRANSPARENT_ENTRY)
-            };
-            let fog_table = matches!(&effects.terms.fog, ParticleFog::Reach(_));
-            let mut stage = stage_with_effects(stage, effects);
-            if fog_table {
-                stage.reads.push((TargetRef::Frame(TargetId::FogTable), Read::Sample));
-            }
-            if game == Some(GameId::Halo2)
-                && let StageKind::Draw(draw) = &mut stage.kind
-            {
-                let copy = TargetRef::Frame(TargetId::Behind);
-                draw.order = DrawOrder::Halo2Transparents;
-                draw.copy_before.push(CopyBefore { from: TargetRef::Ldr, to: copy, when: CopyWhen::EachDraw });
-                stage.reads.push((copy, Read::Material));
-            }
-            out.push(if slot == DrawSlot::Solid { solid } else { G::TRANSPARENTS }, stage);
+            out.push(if slot == DrawSlot::Solid { solid } else { G::TRANSPARENTS }, color_stage(cx.world.assets.game, slot, effects));
         }
+    }
+
+    fn instances_in(&self, slot: DrawSlot) -> impl Iterator<Item = u32> + '_ {
+        self.order.iter().filter_map(move |(key, element)| {
+            let look = &self.looks[key][*element];
+            (look.slot == slot).then_some(look.instance)
+        })
     }
 
     fn images(&self, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
@@ -544,6 +516,62 @@ impl EffectLayer {
             }
         }
     }
+}
+
+fn color_stage(game: Option<GameId>, slot: DrawSlot, effects: Arc<EffectStage>) -> StageDesc {
+    let color = match game {
+        Some(GameId::Halo3 | GameId::Halo3Odst) => vec![TargetRef::Hdr, TargetRef::Frame(TargetId::Dark)],
+        Some(GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) => vec![TargetRef::Hdr],
+        Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => vec![TargetRef::Ldr],
+    };
+    let targets = TargetSet { color, depth: Some(TargetRef::Depth), inputs: Vec::new() };
+    let stage = if slot == DrawSlot::Solid {
+        StageDesc {
+            targets,
+            ..StageDesc::draw(StageId::SolidParticles, DrawStage { entry: SOLID_PARTICLE_ENTRY, order: DrawOrder::FrontToBack, ..DrawStage::default() })
+        }
+    } else if game == Some(GameId::Halo2) {
+        // Halo 2 effects test depth in the sorted queue. Their distortion
+        // shaders sample the picture copy, with no scene-depth lookup.
+        StageDesc {
+            targets,
+            ..StageDesc::draw(StageId::Transparents, DrawStage { entry: TRANSPARENT_ENTRY, ..DrawStage::default() })
+        }
+    } else {
+        transparents_stage(StageId::Transparents, targets, TRANSPARENT_ENTRY)
+    };
+    let fog_table = matches!(&effects.terms.fog, ParticleFog::Reach(_));
+    let mut stage = stage_with_effects(stage, effects);
+    if fog_table {
+        stage.reads.push((TargetRef::Frame(TargetId::FogTable), Read::Sample));
+    }
+    if game == Some(GameId::Halo2)
+        && let StageKind::Draw(draw) = &mut stage.kind
+    {
+        let copy = TargetRef::Frame(TargetId::Behind);
+        draw.order = DrawOrder::Halo2Transparents;
+        draw.copy_before.push(CopyBefore { from: TargetRef::Ldr, to: copy, when: CopyWhen::EachDraw });
+        stage.reads.push((copy, Read::Material));
+    }
+    stage
+}
+
+/// Warming resolves and binds the real passes without recording draws.
+/// Every loaded instance can share one triangle and one buffer big enough
+/// for either the corner or the billboard program.
+pub(crate) fn warm_effect_batch(
+    view: &View,
+    terms: Arc<EffectViewTerms>,
+    instances: impl IntoIterator<Item = u32>,
+) -> Option<Arc<EffectStage>> {
+    let mut seen = HashSet::new();
+    let draws: Vec<_> = instances.into_iter().filter(|&instance| seen.insert(instance))
+        .map(|instance| EffectStageDraw::new(instance, 0..3, None)).collect();
+    if draws.is_empty() {
+        return None;
+    }
+    let storage = StorageData::new(Arc::from([0u8; 3 * size_of::<CornerRecord>()]));
+    Some(Arc::new(EffectStage::new(draws, vec![0, 1, 2], storage, terms, view)))
 }
 
 /// Reach Sapien 0x140BB51C0 and 0x140BB72B0. Particle candidates enter a
@@ -664,10 +692,28 @@ macro_rules! feature {
 
 feature!(
     Halo1Game => Halo1Slot::EffectScenery,
-    Halo3Game => Halo3Slot::SolidParticles,
     ReachGame => ReachSlot::SolidParticles,
     Halo4Game => Halo4Slot::SolidParticles,
 );
+
+impl FrameFeature<Halo3Game> for EffectLayer {
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
+        self.stages::<Halo3Game>(cx, out, Halo3Slot::SolidParticles, |_, _| {});
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
+        let terms = Arc::new(Halo3Game::effect_terms(cx));
+        for (route, slot) in [(DrawSlot::Solid, Halo3Slot::SolidParticles), (DrawSlot::Transparent, Halo3Slot::Transparents)] {
+            if let Some(batch) = warm_effect_batch(&cx.input.view, terms.clone(), self.instances_in(route)) {
+                out.push(slot, color_stage(cx.world.assets.game, route, batch));
+            }
+        }
+    }
+
+    fn images(&self, _cx: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
+        self.images(visit);
+    }
+}
 
 impl FrameFeature<Halo2Game> for EffectLayer {
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
@@ -684,6 +730,39 @@ impl FrameFeature<Halo2Game> for EffectLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_sim::effects::particles::SpriteShader;
+    use blam_tags::render_method::AlphaBlendMode;
+    use super::super::particle_emitter_material::ParticleReads;
+
+    #[test]
+    fn warm_halo3_batches_use_loaded_looks_without_live_parts() {
+        let mut sink = SceneSink::default();
+        let plane = |blend, distortion| {
+            let shader = Arc::new(SpriteShader { distortion, ..SpriteShader::plain(blend) });
+            let passes = ParticleMaterial::of(&shader, None, GameId::Halo3, ParticleReads::default()).expect("particle material");
+            (DefinitionId::of(&shader), EffectMaterial::Particles(Arc::new(passes)))
+        };
+        let layer = EffectLayer::new(&mut sink, Vec::new(), vec![
+            plane(AlphaBlendMode::AlphaBlend, None),
+            plane(AlphaBlendMode::Opaque, None),
+            plane(AlphaBlendMode::Additive, Some(1.0)),
+        ]);
+        assert!(layer.feeds.is_empty());
+        for (route, expected_instance, expected_stage) in [
+            (DrawSlot::Transparent, 0, StageId::Transparents),
+            (DrawSlot::Solid, 1, StageId::SolidParticles),
+        ] {
+            let batch = warm_effect_batch(&View::default(), Arc::default(), layer.instances_in(route)).expect("loaded look");
+            assert_eq!(batch.draws.len(), 1);
+            assert_eq!(batch.draws[0].instance, expected_instance);
+            assert_eq!(batch.draws[0].indices, 0..3);
+            let stage = color_stage(Some(GameId::Halo3), route, batch);
+            assert_eq!(stage.id, expected_stage);
+            assert_eq!(stage.targets.color, [TargetRef::Hdr, TargetRef::Frame(TargetId::Dark)]);
+            assert_eq!(stage.depth_read_only, route == DrawSlot::Transparent);
+        }
+        assert_eq!(layer.instances_in(DrawSlot::Distortion).collect::<Vec<_>>(), [2]);
+    }
 
     #[test]
     fn definition_identity_is_the_shared_allocation() {

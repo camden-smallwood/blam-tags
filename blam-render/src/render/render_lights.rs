@@ -436,13 +436,17 @@ impl FrameFeature<Halo3Game> for Halo3Lights {
         if self.expensive == 0 {
             return;
         }
+        use crate::render::render_instance::DrawableTags;
+        let geometry = DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE).union(DrawableTags::OBJECT);
+        let receivers = cx.visible.set.instances.iter().copied()
+            .filter(|&(slot, _)| cx.world.instance(slot).tags.intersects(geometry)).collect();
         let [width, height] = cx.input.view.size;
         let light = RerenderLight {
             light: 0,
             color: [0.0; 3],
             volume: LightVolume::Cone { apex: cx.input.view.position, axis: cx.input.view.forward, reach: 1.0, half_angle: 0.5 },
             scissor: [0, 0, width, height],
-            receivers: Arc::new(DrawAgain { instances: cx.visible.set.instances.clone(), parts: Arc::default() }),
+            receivers: Arc::new(DrawAgain { instances: receivers, parts: Arc::default() }),
             pattern: None,
             shadow: self.shadows.then_some(0),
             constants: [[0.0; 4]; 5],

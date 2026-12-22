@@ -65,6 +65,9 @@ pub struct FrameStats {
     pub draws_waiting: u32,
     /// Pipelines the frame waits for ...
     pub waiting_pipelines: u32,
+    /// First incomplete stage and its vertex program, for diagnosing
+    /// delayed draws after the loading gate has opened.
+    pub waiting_stage: Option<(StageId, &'static str)>,
     /// ... stages without meshes that wait for one or for a picture ...
     pub waiting_screens: u32,
     /// ... textures being decoded ...
@@ -775,6 +778,7 @@ fn count(stats: &mut FrameStats, plan: &FramePlan, prepared: &PreparedDraws, pen
         stats.pipelines_failed = left_out;
     } else {
         stats.draws_waiting = left_out;
+        stats.waiting_stage = prepared.waiting_stage;
     }
     stats.waiting_pipelines = pending.pipelines;
     stats.waiting_textures = pending.textures;
@@ -834,7 +838,8 @@ impl WarmWork {
         }
         let desc = recipe.as_ref().unwrap_or(&frame.stages);
         let stages = &desc.stages;
-        let compiled = FrameGraph::compile(desc, &plan.reads(desc), &FrameOutputs::default(), &caps).ok()?;
+        let compiled = FrameGraph::compile(desc, &plan.reads(desc), &FrameOutputs::default(), &caps)
+            .inspect_err(|errors| eprintln!("Cannot warm the preview frame: {errors:?}")).ok()?;
         let pixel = |target: &PhysicalTarget| make_target(cx.gpu, "warm-up target", target.format, [1, 1], target.usage);
         let targets = compiled.targets.iter().map(pixel).collect::<Result<Vec<_>, _>>().ok()?;
         // Also stages the graph left out: of several variants that write one

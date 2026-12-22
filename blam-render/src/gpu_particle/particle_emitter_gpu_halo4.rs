@@ -351,18 +351,34 @@ impl EffectBatch {
         Some(Arc::new(EffectStage::new(self.draws, self.indices, storage, terms, &cx.input.view)))
     }
 
+    /// Warm plans prepare draws without recording them. Every material can
+    /// share one degenerate triangle and buffer; no live simulation is needed.
+    pub fn warm_stage(cx: &FrameContext<'_>, instances: impl Iterator<Item = u32>) -> Option<Arc<EffectStage>> {
+        static STORAGE: LazyLock<StorageData> = LazyLock::new(|| storage_of(&[0u32; 32]));
+        let mut draws: Vec<_> = instances.map(|instance| EffectStageDraw::new(instance, 0..3, None)).collect();
+        draws.sort_unstable_by_key(|draw| draw.instance);
+        Self { draws, indices: vec![0; 3] }.stage(cx, STORAGE.clone())
+    }
+
     pub fn push(self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>, route: EffectRoute, storage: StorageData) {
-        let Some(batch) = self.stage(cx, storage) else { return };
+        if let Some(batch) = self.stage(cx, storage) {
+            route.push(out, batch);
+        }
+    }
+}
+
+impl EffectRoute {
+    pub fn push(self, out: &mut StageList<Halo4Game>, batch: Arc<EffectStage>) {
         let hdr = TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() };
-        let (slot, stage) = match route {
-            EffectRoute::Sorted => (Halo4Slot::Transparents, transparents_stage(StageId::Transparents, hdr, TRANSPARENT_ENTRY)),
-            EffectRoute::Solid => (Halo4Slot::SolidParticles, StageDesc {
+        let (slot, stage) = match self {
+            Self::Sorted => (Halo4Slot::Transparents, transparents_stage(StageId::Transparents, hdr, TRANSPARENT_ENTRY)),
+            Self::Solid => (Halo4Slot::SolidParticles, StageDesc {
                 targets: hdr, depth_read_only: true, reads: vec![(TargetRef::Depth, Read::Material)],
                 ..StageDesc::draw(StageId::SolidParticles, DrawStage { entry: SOLID, order: DrawOrder::FrontToBack, ..DrawStage::default() })
             }),
             // The single distortion feature clears the accumulation target
             // and applies all of its feeds together.
-            EffectRoute::Distortion => return,
+            Self::Distortion => return,
         };
         out.push(slot, stage_with_effects(stage, batch));
     }

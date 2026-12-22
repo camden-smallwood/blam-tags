@@ -179,6 +179,15 @@ impl H4Particles {
         distortion.stage(cx, storage)
     }
 
+    fn warm_route(&self, cx: &FrameContext<'_>, route: EffectRoute) -> Option<Arc<EffectStage>> {
+        EffectBatch::warm_stage(cx, self.looks.values().filter(|draw| draw.route == route).map(|draw| draw.instance))
+    }
+
+    /// Warm the native distortion materials under the distortion map's formats.
+    pub(crate) fn warm_distortion(&self, cx: &FrameContext<'_>) -> Option<Arc<EffectStage>> {
+        self.warm_route(cx, EffectRoute::Distortion)
+    }
+
     pub(crate) fn has_distortion(&self) -> bool {
         self.looks.values().any(|look| look.route == EffectRoute::Distortion)
     }
@@ -189,6 +198,14 @@ impl FrameFeature<Halo4Game> for H4Particles {
         let ([sorted, solid], storage) = self.gather(cx, false);
         sorted.push(cx, out, EffectRoute::Sorted, storage.clone());
         solid.push(cx, out, EffectRoute::Solid, storage);
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
+        for route in [EffectRoute::Sorted, EffectRoute::Solid] {
+            if let Some(batch) = self.warm_route(cx, route) {
+                route.push(out, batch);
+            }
+        }
     }
 }
 

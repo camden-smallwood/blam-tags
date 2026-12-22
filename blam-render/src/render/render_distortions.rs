@@ -3,8 +3,9 @@
 use std::sync::{Arc, LazyLock};
 
 use blam_tags::game::GameId;
-use crate::effects::effect_feed::{EffectLayer, stage_with_effects};
+use crate::effects::effect_feed::{DrawSlot, EffectLayer, EffectStage, stage_with_effects, warm_effect_batch};
 use crate::effects::particle_emitter::screen_constants;
+use crate::effects::particle_emitter_material::ParticleMaterial;
 use crate::effects::tracers_halo4::H4Trails;
 use crate::gpu_particle::particle_block_halo4::H4Particles;
 use crate::gpu_particle::trail_material::TrailLayer;
@@ -12,6 +13,7 @@ use crate::main::preview_load::{LayerOutput, SceneBase};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::{Halo3Slot, Halo4Slot, ReachSlot};
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
+use crate::render::render_instance::DrawableTags;
 use crate::render::render_stages::{Content, DrawOverrides, DrawStage, FullScreenShader, FullScreenStage, OverrideValue, Read, TargetSize};
 use crate::render::render_view_features::FeatureGame;
 use crate::render::views::game_views::{Halo3Game, Halo4Game, ReachGame};
@@ -81,8 +83,37 @@ impl Distortion {
         let trails = self.trails.as_ref().and_then(|trails| trails.distortion::<G>(cx));
         let native_particles = self.native_particles.as_ref().and_then(|particles| particles.distortion(cx));
         let native_trails = self.native_trails.as_ref().and_then(|trails| trails.distortion(cx));
-        let records = [particles, trails, native_particles, native_trails];
-        if records.iter().all(Option::is_none) {
+        self.push_stages(cx, out, map, apply, [particles, trails, native_particles, native_trails].into_iter().flatten());
+    }
+
+    fn warm<G: FeatureGame>(&self, cx: &FrameContext<'_>, out: &mut StageList<G>, map: G::Slot, apply: G::Slot) {
+        // Particles and trails share the map. Both register their materials
+        // on effect instances at load, even when no emitter lives yet.
+        let instances = cx.world.instances.iter().filter_map(|(slot, instance)| {
+            if !instance.tags.intersects(DrawableTags::PARTICLES) {
+                return None;
+            }
+            let material = cx.world.mesh(instance.mesh).desc.parts.first()?.material;
+            let passes = cx.world.material(material).passes.as_ref();
+            let particle = (passes as &dyn std::any::Any).downcast_ref::<ParticleMaterial>()?;
+            (particle.slot() == DrawSlot::Distortion).then_some(slot)
+        });
+        let effects = warm_effect_batch(&cx.input.view, Arc::new(G::effect_terms(cx)), instances);
+        let particles = self.native_particles.as_ref().and_then(|particles| particles.warm_distortion(cx));
+        let trails = self.native_trails.as_ref().and_then(|trails| trails.warm_distortion(cx));
+        self.push_stages(cx, out, map, apply, [effects, particles, trails].into_iter().flatten());
+    }
+
+    fn push_stages<G: FeatureGame>(
+        &self,
+        cx: &FrameContext<'_>,
+        out: &mut StageList<G>,
+        map: G::Slot,
+        apply: G::Slot,
+        records: impl IntoIterator<Item = Arc<EffectStage>>,
+    ) {
+        let mut records = records.into_iter().peekable();
+        if records.peek().is_none() {
             return;
         }
         let native = matches!(cx.world.assets.game, Some(GameId::Halo4 | GameId::Halo2Amp));
@@ -109,7 +140,7 @@ impl Distortion {
             reads: vec![(TargetRef::Depth, Read::Material)],
             ..StageDesc::draw(StageId::DistortionAccumulate, draw)
         };
-        for mut records in records.into_iter().flatten() {
+        for mut records in records {
             // A full-size depth buffer cannot be attached to a half-size
             // target. The particle shader tests the corresponding texel.
             Arc::make_mut(&mut records).distortion_depth_test = self.rules.depth_test;
@@ -165,6 +196,10 @@ macro_rules! distortion_feature {
 
             fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<$game>) {
                 self.stages::<$game>(cx, out, $map, $apply);
+            }
+
+            fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<$game>) {
+                self.warm::<$game>(cx, out, $map, $apply);
             }
         }
     };
