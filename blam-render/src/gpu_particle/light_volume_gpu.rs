@@ -246,13 +246,13 @@ fn volume_fog(center: vec3<f32>) -> vec4<f32> {
 }
 
 @vertex
-fn volume_vs(@location(0) unused: f32, @builtin(vertex_index) vertex: u32) -> VolumeVertex {
+fn volume_vs(@builtin(vertex_index) vertex: u32) -> VolumeVertex {
     let at = vertex * 12u;
     let p = vec3<f32>(volume_corners[at], volume_corners[at + 1u], volume_corners[at + 2u]);
     let uv = vec2<f32>(volume_corners[at + 3u], volume_corners[at + 4u]);
     let rgba = vec4<f32>(volume_corners[at + 5u], volume_corners[at + 6u], volume_corners[at + 7u], volume_corners[at + 8u]);
     let extra = vec3<f32>(volume_corners[at + 9u], volume_corners[at + 10u], volume_corners[at + 11u]);
-    let clip = view.view_projection * vec4<f32>(p, 1.0) + vec4<f32>(unused * 0.0);
+    let clip = view.view_projection * vec4<f32>(p, 1.0);
     if volume_look.volume_output.x == 0.0 {
         return VolumeVertex(clip, uv, vec4<f32>(rgba.rgb * volume_view.fog_exposure.z, rgba.a), extra * volume_view.fog_exposure.w);
     }

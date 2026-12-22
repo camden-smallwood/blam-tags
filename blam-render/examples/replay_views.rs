@@ -108,7 +108,12 @@ fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool) -> Result<
     };
     let mut shot = shot.context("missing kit or GPU")?;
     let load_ms = start.elapsed().as_millis();
-    let input = shot.input(view);
+    let mut input = shot.input(view);
+    // The archived vehicle shots used the Default Lights checkbox. Only
+    // Halo 2 uses that switch; the other games keep the camera light.
+    if row.game == GameId::Halo2 && let Some(studio) = &mut input.studio {
+        std::sync::Arc::make_mut(studio).switches.default_lights = true;
+    }
     shot.frame(&input);
     shot.advance_to(row.seconds.max(1.0 / 60.0));
     let picture = shot.draw(&input);

@@ -52,11 +52,11 @@ struct CheapOut {
 };
 
 @vertex
-fn cheap_vs(@location(0) unused: f32, @builtin(vertex_index) index: u32) -> CheapOut {
+fn cheap_vs(@builtin(vertex_index) index: u32) -> CheapOut {
     let corner = cheap_corners[index];
     let clip = view.view_projection * corner.place;
     let layer = clamp(i32(floor(corner.uv_layer.z + 0.5)), 0, i32(textureNumLayers(render_texture)) - 1);
-    return CheapOut(clip + vec4<f32>(unused * 0.0), corner.uv_layer.xy, corner.color, layer);
+    return CheapOut(clip, corner.uv_layer.xy, corner.color, layer);
 }
 
 @fragment

@@ -91,6 +91,16 @@ pub static SOURCE_PATCHES: &[SourcePatch] = &[
         replacement: "vertex_in.position= mul(vertex_in.position, baboon_patchy_world);\n\tvertex_out.position= mul(vertex_in.position, View_Projection);",
         count: 1,
     },
+    // Halo 3 and ODST pass the offset through a helper parameter, which naga
+    // cannot use as a constant sample offset. FXAA samples mip zero, so shift
+    // the UV by the offset times the reciprocal frame size before sampling.
+    SourcePatch {
+        dialect: Gen3Dialect::Halo3,
+        file: "fxaa3_11.fx",
+        anchor: "#define FxaaTexOff(_t, _p, _o, _r) sample2DlodOffset(_t, _p, 0.0, _o)",
+        replacement: "#define FxaaTexOff(_t, _p, _o, _r) sample2Dlod(_t, (_p) + float2(_o) * (_r), 0.0)",
+        count: 1,
+    },
     // Reach's `decorators.hlsl` includes this header, which the include rule
     // cuts to `decorators\decorators`: the decorator source itself. No kit has
     // it. It only sets the alpha test, and Reach's compiled decorator shaders

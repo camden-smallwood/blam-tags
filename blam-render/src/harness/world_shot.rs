@@ -348,7 +348,7 @@ fn object_page() -> StudioInput {
     StudioInput {
         backdrop: Backdrop::Theme([0.1, 0.1, 0.12]),
         exposure: StudioExposure::Default,
-        light: StudioLight::Default,
+        light: StudioLight::Camera,
         switches: StudioSwitches { shield: true, prt: true, bloom: true, lights: true, effects: true, ..StudioSwitches::default() },
         mode: RenderMode::Textured,
         slots: false,

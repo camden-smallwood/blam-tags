@@ -1022,6 +1022,42 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
         ShaderLibrary::new(ShaderLibraryConfig::default())
     }
 
+    #[test]
+    fn halo3_and_odst_kit_fxaa_validate() {
+        use blam_tags::game::GameId;
+        use crate::hlsl::emit::Stage;
+        use crate::hlsl::naga_check::naga_check;
+
+        struct KitIncludes(PathBuf);
+
+        impl ShaderSources for KitIncludes {
+            fn file(&self, file: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
+                let ShaderFile::Include(name) = file else { return Err(SourceError::Missing) };
+                let path = self.0.join(format!("{}.hlsl_include", name.replace('\\', "/").to_ascii_lowercase()));
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(SourceError::Missing),
+                    Err(error) => return Err(SourceError::Unreadable(format!("{}: {error}", path.display()).into())),
+                };
+                let tag = blam_tags::TagFile::read_from_vec(bytes).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                let data = tag.root().field("include file").unwrap().as_data().unwrap();
+                Ok(Arc::new(SourceText::from_bytes(data)))
+            }
+        }
+
+        let library = in_memory();
+        for game in [GameId::Halo3, GameId::Halo3Odst] {
+            let Some(tags) = blam_tags::test_kits::game_kit_tags(game) else { continue };
+            let session = library.session(Arc::new(KitIncludes(tags)));
+            let pass = session.pass(&PassRequest::Engine { shader: engine_shaders::HALO3_FXAA, case: 0 })
+                .unwrap_or_else(|error| panic!("{game:?}: {error:?}"));
+            let text = pass.fragment.as_ref().unwrap().source().text();
+            assert_eq!(pass.interface.textures.len(), 1, "{game:?}");
+            assert!(text.contains("textureLod(") && !text.contains("textureLodOffset("), "{game:?}");
+            naga_check(text, Stage::Pixel).unwrap_or_else(|error| panic!("{game:?}: {error}\n{text}"));
+        }
+    }
+
     fn on_disk(folder: &std::path::Path) -> ShaderLibrary {
         ShaderLibrary::new(ShaderLibraryConfig { folder: Some(folder.to_owned()), ..ShaderLibraryConfig::default() })
     }

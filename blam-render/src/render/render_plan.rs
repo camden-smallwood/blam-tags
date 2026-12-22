@@ -96,13 +96,28 @@ impl FramePlan {
     /// What the frame graph has to know of the draws. `empty` says of every
     /// stage whether it has no draw here; only for a draw stage does that mean
     /// that it does nothing.
-    pub fn reads(&self) -> PlannedReads {
+    pub fn reads(&self, recipe: &FrameDesc) -> PlannedReads {
         let mut planned = PlannedReads::default();
-        for stage in &self.stages {
+        debug_assert_eq!(self.stages.len(), recipe.stages.len());
+        for (stage, desc) in self.stages.iter().zip(&recipe.stages) {
             let mut reads: Vec<TargetRef> = Vec::new();
             for target in stage.draws.iter().flat_map(|draw| draw.pass.reads.iter()) {
                 if !reads.contains(target) {
                     reads.push(*target);
+                }
+            }
+            // A stage may put a frame texture over a kit bitmap. The
+            // material's load-time image list cannot see that substitution.
+            if !stage.draws.is_empty() && let StageKind::Draw(draw) = &desc.kind
+                && let Some(overrides) = &draw.overrides
+            {
+                for (slot, _, texture) in &overrides.textures {
+                    let Some(target @ TargetRef::Frame(_)) = texture.frame_target() else { continue };
+                    if !reads.contains(&target) && slot.is_none_or(|slot| stage.draws.iter().any(|draw| {
+                        self.instances[draw.instances.start as usize..draw.instances.end as usize].iter().any(|row| row.slot == slot)
+                    })) {
+                        reads.push(target);
+                    }
                 }
             }
             reads.sort_unstable();

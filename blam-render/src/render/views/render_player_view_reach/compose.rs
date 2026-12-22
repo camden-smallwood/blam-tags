@@ -28,6 +28,7 @@ use crate::render::lighting_interface_reach::gel::ReachGel;
 use crate::render::render_debug::OverlayFeature;
 use crate::render::render_debug_structure::DebugColor;
 use crate::render::render_flares::FlareFeature;
+use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_game_frame::{ExposureRule, FrameContext, FrameFeature, GameFrame, StageList, StepContext, ViewContext};
 use crate::render::render_layer_filter::{AvailableLayers, FeatureList, Layer, available, hide_layers};
 use crate::render::render_lightmap_shadows_reach::ReachShadows;
@@ -42,7 +43,7 @@ use crate::render::render_scene_patch::{EditReport, LevelEditor, WorldEditor};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_shields::{ReachShieldRules, ShieldLayer};
 use crate::render::render_ssao_reach::ReachSsao;
-use crate::render::render_stages::{FrameDesc, HdrFormat};
+use crate::render::render_stages::{FrameDesc, HdrFormat, Read, TargetRef};
 use crate::render::render_structure::StructureLayer;
 use crate::render::render_visibility::{VisibleLevel, WalkLimit, cull_all, walk_level};
 use crate::render::render_visibility_reach::ReachInstanceOrder;
@@ -251,9 +252,17 @@ impl ReachFrame {
                 feature.stages(cx, &mut list);
             }
         }
+        let mut stages = list.finish();
+        // The shadow feature clears the mask even when shadows are hidden.
+        // Only recipes that include that feature bind it in the lit passes.
+        if targets.iter().any(|target| target.id == TargetId::ShadowMask) {
+            for stage in stages.iter_mut().filter(|stage| matches!(stage.id, StageId::StaticLighting | StageId::CamoLight)) {
+                stage.reads.push((TargetRef::Frame(TargetId::ShadowMask), Read::Sample));
+            }
+        }
         FrameDesc {
             targets,
-            stages: list.finish(),
+            stages,
             shaders: pattern_shaders(),
             // The level's picture has no alpha to keep. An object's has: the
             // backdrop shows where nothing was drawn.
@@ -404,7 +413,6 @@ impl GameFrame for ReachFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::render_frame_ids::StageId;
     use crate::render::render_frame_slots::ReachSlot;
     use crate::render::render_stages::StageDesc;
 

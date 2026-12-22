@@ -180,8 +180,9 @@ impl H4ScreenLights {
         let id = if subtract { StageId::ScreenLightsSubtract } else { StageId::ScreenLights };
         let targets = TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() };
         let mut stage = screen_light_stage(id, program.entry(), &cx.input.view, chosen, targets);
+        // The draw planner cannot infer per-technique reads from the shared light material.
         stage.reads = [TargetRef::Depth, TargetRef::Frame(TargetId::Albedo), TargetRef::Frame(TargetId::Normal)]
-            .into_iter().map(|target| (target, Read::Material)).collect();
+            .into_iter().map(|target| (target, Read::Sample)).collect();
         let exposure = view_exposure(cx, view);
         let mut overrides = DrawOverrides::default();
         for chosen in chosen {
@@ -198,7 +199,7 @@ impl H4ScreenLights {
                     lamp.lay(&mut rows);
                 }
                 let target = TargetRef::Frame(TargetId::LightShadowMap);
-                stage.reads.push((target, Read::Material));
+                stage.reads.push((target, Read::Sample));
                 overrides.textures.push((instance, TextureSlot::Name(SHADOW_MAP), MaterialTexture::frame(target, SamplerState::point_clamp())));
                 overrides.values.push((instance, SHADOW_TAPS, OverrideValue::Rows(Arc::new(poisson_taps(map.side)))));
                 overrides.values.push((instance, SHADOW_INFO, OverrideValue::Vec4(poisson_info(map.side))));
@@ -269,8 +270,10 @@ impl FrameFeature<Halo4Game> for H4ScreenLights {
         }
     }
 
-    fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
-        if let Some(lamps) = self.lamps.as_ref().filter(|lamps| lamps.has_casters()) {
+    fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+        if let Some(lamps) = &self.lamps
+            && cx.game.halo4().is_some_and(|view| !view.lights.shadows.is_empty())
+        {
             out.push(lamps.target());
         }
     }

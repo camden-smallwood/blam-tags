@@ -158,7 +158,8 @@ struct Bound<'p> {
     viewport: [u32; 4],
     scissor: [u32; 4],
     stencil: u32,
-    blend: [f64; 4],
+    // wgpu requires an explicit command even for an all-zero constant.
+    blend: Option<[f64; 4]>,
     pipeline: Option<&'p wgpu::RenderPipeline>,
     groups: [Option<&'p wgpu::BindGroup>; 4],
     /// Of group 3.
@@ -174,7 +175,7 @@ impl<'p> Bound<'p> {
             viewport: whole,
             scissor: whole,
             stencil: 0,
-            blend: [0.0; 4],
+            blend: None,
             pipeline: None,
             groups: [None; 4],
             offsets: &[],
@@ -208,9 +209,9 @@ impl<'p> Bound<'p> {
             pass.set_stencil_reference(stencil);
             self.stencil = stencil;
         }
-        if self.blend != blend {
+        if self.blend != Some(blend) {
             pass.set_blend_constant(color_of(blend));
-            self.blend = blend;
+            self.blend = Some(blend);
         }
     }
 

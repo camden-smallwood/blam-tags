@@ -89,6 +89,8 @@ use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, Mate
 
 const ALBEDO_TARGET: TargetRef = TargetRef::Frame(TargetId::Albedo);
 const NORMAL_TARGET: TargetRef = TargetRef::Frame(TargetId::Normal);
+// The view supplies these externs after the material plan is built.
+const SURFACE_READS: [(TargetRef, Read); 2] = [(ALBEDO_TARGET, Read::Sample), (NORMAL_TARGET, Read::Sample)];
 /// The light above 1, which the 8-bit picture beside it cannot hold.
 const DARK_TARGET: TargetRef = TargetRef::Frame(TargetId::Dark);
 /// The picture behind a camouflaged object.
@@ -587,10 +589,9 @@ fn fade_bytes(cx: &FrameContext<'_>) -> Arc<[(u32, u8)]> {
 /// fills in what differs.
 pub(super) fn lit_stage(id: StageId, tags: DrawableTags, with: impl FnOnce(DrawStage) -> DrawStage) -> StageDesc {
     let draw = with(DrawStage { order: DrawOrder::ClusterTwoPass, ..opaque(tags, LIT) });
-    let surfaces = [(ALBEDO_TARGET, Read::Material), (NORMAL_TARGET, Read::Material)];
     StageDesc {
         targets: TargetSet { color: vec![TargetRef::Hdr, DARK_TARGET], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-        reads: surfaces.into(),
+        reads: SURFACE_READS.into(),
         depth_read_only: true,
         ..StageDesc::draw(id, draw)
     }
@@ -686,6 +687,7 @@ impl Surfaces {
 fn see_through_stage(id: StageId, tags: DrawableTags, view: Option<Arc<StageView>>) -> StageDesc {
     let targets = TargetSet { color: vec![TargetRef::Hdr, DARK_TARGET], depth: Some(TargetRef::Depth), inputs: Vec::new() };
     let mut stage = transparents_stage(id, targets, TRANSPARENT_ENTRY);
+    stage.reads.extend(SURFACE_READS);
     if let StageKind::Draw(draw) = &mut stage.kind {
         draw.select = Select { tags, pass: PassFilter::Transparent };
     }

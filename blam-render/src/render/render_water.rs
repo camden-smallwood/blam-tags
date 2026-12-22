@@ -290,9 +290,12 @@ impl WaterFeature {
             (None, TextureSlot::Role(ExternTexture::SceneCopy), MaterialTexture::frame(WATER_COPY, SamplerState::LINEAR_CLAMP)),
             (None, TextureSlot::Role(ExternTexture::Depth), MaterialTexture::frame(depth, SamplerState::point_clamp())),
         ]);
-        let mut reads = vec![(WATER_COPY, Read::Material), (depth, Read::Material)];
+        // Halo 3 and Reach bind these from the draw and view. The material
+        // plan doesn't see those bindings, so keep the copies and ripple map.
+        let input_read = if h4 { Read::Material } else { Read::Sample };
+        let mut reads = vec![(WATER_COPY, input_read), (depth, input_read)];
         if self.ripples.is_some() {
-            reads.push((reach::SLOPE, Read::Material));
+            reads.push((reach::SLOPE, input_read));
         }
         let mut state = PassState::opaque();
         state.depth_write = reach;

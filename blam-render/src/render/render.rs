@@ -354,7 +354,7 @@ impl FrameStore {
             leave_out_hidden(&mut plan, stages, frame, tests);
         }
         let labels_need_depth = packet.labels.as_ref().is_some_and(|request| !request.anchors.is_empty());
-        let compiled = compile(&mut self.compiled, &self.wanted, recipe, plan.reads(), caps, labels_need_depth)?;
+        let compiled = compile(&mut self.compiled, &self.wanted, recipe, plan.reads(recipe), caps, labels_need_depth)?;
         let ce_seed = (packet.assets.game == Some(GameId::HaloCe)).then(|| {
             *cx.gpu.ce_carry.lock().unwrap_or_else(PoisonError::into_inner)
         });
@@ -834,7 +834,7 @@ impl WarmWork {
         }
         let desc = recipe.as_ref().unwrap_or(&frame.stages);
         let stages = &desc.stages;
-        let compiled = FrameGraph::compile(desc, &plan.reads(), &FrameOutputs::default(), &caps).ok()?;
+        let compiled = FrameGraph::compile(desc, &plan.reads(desc), &FrameOutputs::default(), &caps).ok()?;
         let pixel = |target: &PhysicalTarget| make_target(cx.gpu, "warm-up target", target.format, [1, 1], target.usage);
         let targets = compiled.targets.iter().map(pixel).collect::<Result<Vec<_>, _>>().ok()?;
         // Also stages the graph left out: of several variants that write one

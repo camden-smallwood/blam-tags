@@ -785,9 +785,26 @@ fn the_graph_learns_what_the_materials_sample() {
     let samples = TestMaterial { reads: vec![behind, TargetRef::Depth, behind], ..glass() };
     let level = Level::new(GameId::Halo2, [samples], vec![mesh(0, PartKind::Transparent)], vec![place(0, 1.0)]);
     let nothing = DrawStage { entry: OTHER_ENTRY, ..stage(DrawOrder::AsListed) };
-    let planned = level.plan(vec![described(stage(DrawOrder::AsListed)), described(nothing)], level.all()).reads();
+    let frame = level.frame(vec![described(stage(DrawOrder::AsListed)), described(nothing)], level.all());
+    let planned = level.plan_of(&frame, false, &mut ResolvedPasses::new(), 1).reads(&frame.stages);
     assert_eq!(planned.reads, [vec![behind], Vec::new()]);
     assert_eq!(planned.empty, [false, true]);
+}
+
+#[test]
+fn the_graph_keeps_frame_textures_supplied_by_live_overrides() {
+    use super::render_stages::{DrawOverrides, TextureSlot};
+    let level = Level::new(GameId::Halo4, [glass()], vec![mesh(0, PartKind::Transparent)], vec![place(0, 1.0)]);
+    let target = TargetRef::Frame(TargetId::Composited);
+    let mut draw = stage(DrawOrder::AsListed);
+    let texture = |id| MaterialTexture::frame(id, SamplerState::point_clamp());
+    draw.overrides = Some(Arc::new(DrawOverrides {
+        textures: vec![(None, TextureSlot::Index(0), texture(target)), (Some(9), TextureSlot::Index(1), texture(TargetRef::Frame(TargetId::Behind)))],
+        ..Default::default()
+    }));
+    let frame = level.frame(vec![described(draw)], level.all());
+    let planned = level.plan_of(&frame, false, &mut ResolvedPasses::new(), 1).reads(&frame.stages);
+    assert_eq!(planned.reads, [vec![target]]);
 }
 
 #[test]
