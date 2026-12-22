@@ -24,11 +24,15 @@ jobs:
   # fails the job. Linted with and without every feature, so code gated on a
   # feature is linted too.
   #
-  # Only Linux is linted. The engine has no platform-gated code today; once it
-  # does, add that platform's runner here so its code is linted too.
+  # Device budgets use native Metal and DXGI APIs. Check those paths on
+  # the corresponding hosts, even when the runner cannot draw a frame.
   clippy:
-    name: clippy
-    runs-on: ubuntu-latest
+    name: clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,9 +45,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install Linux build deps
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev
+
+      - name: Install Windows CMake generator
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install ninja --no-progress -y
+          echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
