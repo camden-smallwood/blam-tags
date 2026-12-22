@@ -1,0 +1,192 @@
+//! Replay a local cameras.tsv against the PNGs beside it. The recorded
+//! vertical field of view is in radians. Both the archive and WorldShot put
+//! the lowest row first. The optional second run with game defaults isolates
+//! intentional projection changes from changes to the scene.
+//!
+//! cargo run --release -p blam-render --features test-support --example replay_views \
+//!     -- <cameras.tsv> <new-output-directory> [name-filter] [--defaults]
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail, ensure};
+use blam_render::harness::world_shot::WorldShot;
+use blam_sim::camera::flying_camera::FlyingCamera;
+use blam_sim::game::game_rules::GameRules;
+use blam_sim::render::render_view::reversed_projection;
+use blam_sim::scenario::scenario_zone_sets::BspSelection;
+use blam_tags::game::GameId;
+use blam_tags::math::RealPoint3d;
+use image::RgbImage;
+
+struct Recorded<'a> {
+    game: GameId,
+    scenario: &'a str,
+    selection: Option<BspSelection>,
+    name: &'a str,
+    size: [u32; 2],
+    seconds: f64,
+    camera: FlyingCamera,
+    vertical: f32,
+}
+
+fn parse(line: &str) -> Result<Recorded<'_>> {
+    let fields: Vec<_> = line.split('\t').collect();
+    ensure!(fields.len() >= 10 && fields[0] == "snap", "expected a snap row");
+    let (title, path) = fields[1].split_once(':').context("missing game")?;
+    let game = match title {
+        "HaloCe" => GameId::HaloCe,
+        "Halo2" => GameId::Halo2,
+        "Halo3" => GameId::Halo3,
+        "Halo3Odst" => GameId::Halo3Odst,
+        "HaloReach" => GameId::HaloReach,
+        "Halo4" => GameId::Halo4,
+        "Halo2Amp" => GameId::Halo2Amp,
+        _ => bail!("unknown game {title}"),
+    };
+    let (scenario, selection) = match path.rsplit_once("@z") {
+        Some((name, zone)) => (name, Some(BspSelection::ZoneSet(zone.parse()?))),
+        None => (path, None),
+    };
+    let name = fields[3];
+    ensure!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)), "invalid picture name");
+    let (width, height) = fields[4].split_once('x').context("missing dimensions")?;
+    let size = [width.parse()?, height.parse()?];
+    ensure!(size.iter().all(|&n| (1..=16384).contains(&n)), "invalid dimensions");
+    let seconds: f64 = fields[5].parse()?;
+    ensure!((0.0..=3600.0).contains(&seconds), "invalid time");
+    let xyz = fields[6].split(',').map(str::parse::<f32>).collect::<Result<Vec<_>, _>>()?;
+    let [x, y, z] = xyz[..] else { bail!("expected three position components") };
+    let yaw: f32 = fields[7].parse()?;
+    let pitch: f32 = fields[8].parse()?;
+    let vertical: f32 = fields[9].parse()?;
+    ensure!([x, y, z, yaw, pitch].into_iter().all(f32::is_finite), "invalid camera");
+    ensure!(vertical > 0.0 && vertical < std::f32::consts::PI, "invalid vertical field of view");
+    let camera = FlyingCamera { position: RealPoint3d { x, y, z }, yaw, pitch, ..Default::default() };
+    Ok(Recorded { game, scenario, selection, name, size, seconds, camera, vertical })
+}
+
+fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool) -> Result<serde_json::Value> {
+    let png = format!("{}.png", row.name);
+    let reference = image::open(old.join(&png))?.into_rgb8();
+    let [w, h] = row.size;
+    ensure!(reference.dimensions() == (w, h), "reference size mismatch");
+    let rules = GameRules::of(Some(row.game)).camera;
+    let mut camera = row.camera;
+    if !defaults {
+        // Invert CameraRules::vertical_fov so distance tests use the
+        // same observer as the replayed projection.
+        let half = row.vertical * 0.5 / rules.render_factor;
+        camera.field_of_view = (2.0 * (half.tan() * rules.aspect).atan()).to_degrees();
+    }
+    let mut view = camera.view(rules, row.size);
+    if !defaults {
+        view.projection = reversed_projection(row.vertical, w as f32 / h as f32, rules.near, rules.far);
+    }
+    let start = Instant::now();
+    let mut shot = WorldShot::level(row.game, row.scenario, row.selection).context("missing kit or GPU")?;
+    let load_ms = start.elapsed().as_millis();
+    let input = shot.input(view);
+    shot.frame(&input);
+    shot.advance_to(row.seconds.max(1.0 / 60.0));
+    let picture = shot.draw(&input);
+    let ready_ms = start.elapsed().as_millis();
+    let stats = &picture.stats;
+    ensure!(stats.errors.is_empty(), "{:?}", stats.errors);
+    ensure!(!stats.picture_held && stats.draws_waiting == 0 && stats.pipelines_pending == 0, "incomplete frame");
+    ensure!(stats.pipelines_failed == 0, "{} draws failed", stats.pipelines_failed);
+    ensure!(picture.size == row.size && picture.ldr.len() == w as usize * h as usize * 4, "wrong picture size");
+    let mut rendered = RgbImage::new(w, h);
+    let mut changed = 0u64;
+    let mut over_eight = 0u64;
+    let mut maximum = 0u8;
+    let mut total = 0u64;
+    for ((pixel, old), rgba) in rendered.pixels_mut().zip(reference.pixels()).zip(picture.ldr.chunks_exact(4)) {
+        pixel.0.copy_from_slice(&rgba[..3]);
+        let mut delta = 0;
+        for (a, b) in pixel.0.into_iter().zip(old.0) {
+            let diff = a.abs_diff(b);
+            delta = delta.max(diff);
+            total += u64::from(diff);
+        }
+        changed += u64::from(delta != 0);
+        over_eight += u64::from(delta > 8);
+        maximum = maximum.max(delta);
+    }
+    rendered.save(out.join(png))?;
+    let flat = |image: &RgbImage| image.pixels().all(|p| p == image.get_pixel(0, 0));
+    let reference_flat = flat(&reference);
+    let output_flat = flat(&rendered);
+    ensure!(reference_flat || !output_flat, "nonuniform reference turned into a flat frame");
+    Ok(serde_json::json!({
+        "name": row.name, "defaults": defaults, "changed_pixels": changed,
+        "pixels_over_8": over_eight, "max_delta": maximum,
+        "mean_abs_delta": total as f64 / (3.0 * f64::from(w) * f64::from(h)),
+        "reference_flat": reference_flat, "output_flat": output_flat,
+        "load_ms": load_ms, "ready_including_readback_ms": ready_ms,
+        "draws": stats.draws, "triangles": stats.triangles, "missing_textures": stats.missing_textures,
+        "stages": shot.stage_lines(&picture.frame)
+    }))
+}
+
+fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let input = args.next().context("expected cameras.tsv")?;
+    let out = args.next().context("expected a new output directory")?;
+    let input = Path::new(&input);
+    let out = Path::new(&out);
+    let mut defaults = false;
+    let mut filter = None;
+    for arg in args {
+        if arg == "--defaults" {
+            defaults = true;
+        } else {
+            ensure!(filter.is_none(), "expected at most one name filter");
+            filter = Some(arg.into_string().map_err(|_| anyhow::anyhow!("invalid name filter"))?);
+        }
+    }
+    let text = fs::read_to_string(input)?;
+    let mut names = HashSet::new();
+    let mut rows = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let row = parse(line).with_context(|| format!("row {}", i + 1))?;
+        ensure!(names.insert(row.name), "duplicate picture {}", row.name);
+        if filter.as_ref().is_none_or(|f| row.name.contains(f)) {
+            rows.push(row);
+        }
+    }
+    ensure!(!rows.is_empty(), "no matching views");
+    // Require a fresh directory: reference PNGs and past results are immutable.
+    fs::create_dir(out)?;
+    let mut report = fs::File::create_new(out.join("results.jsonl"))?;
+    let mut failed = 0;
+    for row in rows {
+        let result = replay(&row, input.parent().context("missing input directory")?, out, defaults)
+            .unwrap_or_else(|why| {
+                failed += 1;
+                serde_json::json!({"name":row.name,"error":format!("{why:#}")})
+            });
+        writeln!(report, "{result}")?;
+        eprintln!("{}: {}", row.name, result.get("error").unwrap_or(&result["changed_pixels"]));
+    }
+    ensure!(failed == 0, "{failed} views failed");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_parses_zone_and_rejects_paths_outside_output() {
+        let line = "snap\tHalo4:levels\\test@z10\tstart\tview-01\t1600x1000\t2\t-1,2,3\t0.6\t-0.4\t0.85";
+        let row = parse(line).unwrap();
+        assert_eq!(row.selection, Some(BspSelection::ZoneSet(10)));
+        assert_eq!(row.scenario, "levels\\test");
+        assert!(parse(&line.replace("view-01", "../other")).is_err());
+        assert!(parse(&line.replace("0.85", "NaN")).is_err());
+    }
+}

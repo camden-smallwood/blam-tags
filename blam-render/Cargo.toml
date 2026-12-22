@@ -41,3 +41,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "replay_views"
+required-features = ["test-support"]
