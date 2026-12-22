@@ -404,7 +404,7 @@ impl FrameFeature<Halo2Game> for Halo2Lights {
                 scissor: Some(light.scissor),
                 depth_read_only: true,
                 reads: match layer {
-                    Dx9Layer::ShadowMask => vec![(LAMP_MAP, Read::Material)],
+                     Dx9Layer::ShadowMask => vec![(LAMP_MAP, Read::Sample)],
                     Dx9Layer::LightAlbedo | Dx9Layer::GelMask => Vec::new(),
                     _ => vec![(TargetRef::Frame(TargetId::TexAccum), Read::Material)],
                 },

@@ -120,11 +120,23 @@ fn closing(words: &[&str], open: usize) -> usize {
 fn glsl_reads(words: &[&str]) -> Vec<(u32, u32, Declared)> {
     let mut declared = Vec::new();
     let mut names: HashMap<&str, usize> = HashMap::new();
+    let mut samplers = HashMap::new();
     let mut used = Vec::new();
     let mut at = 0;
     while at < words.len() {
+        // The HLSL emitter writes each texture's alias before declaring
+        // the shared sampler slots. Only a use of the alias reads its slot.
+        if let ["#", "define", alias, slot, ..] = &words[at..]
+            && alias.starts_with("hlsl_s_")
+            && slot.starts_with("hlsl_sampler")
+        {
+            samplers.insert(*alias, *slot);
+            at += 4;
+            continue;
+        }
         if words[at] != "layout" || words.get(at + 1) != Some(&"(") {
-            if let Some(&which) = names.get(words[at]) {
+            let word = samplers.get(words[at]).copied().unwrap_or(words[at]);
+            if let Some(&which) = names.get(word) {
                 used[which] = true;
             }
             at += 1;
@@ -562,6 +574,24 @@ mod tests {
                 (3, 2, Declared::Uniform),
             ]
         );
+    }
+
+    #[test]
+    fn translated_glsl_reads_only_the_sampler_slots_used_by_alias() {
+        let text = "
+            layout(set = 1, binding = 0) uniform texture2D a;
+            #define hlsl_s_a hlsl_sampler0
+            layout(set = 1, binding = 2) uniform texture2D b;
+            #define hlsl_s_b hlsl_sampler0
+            layout(set = 1, binding = 4) uniform texture2D c;
+            #define hlsl_s_c hlsl_sampler1
+            layout(set = 1, binding = 1) uniform sampler hlsl_sampler0;
+            layout(set = 1, binding = 3) uniform sampler hlsl_sampler1;
+            void main() { vec4 sample_b = texture(sampler2D(b, hlsl_s_b), vec2(0.0)); }";
+        assert_eq!(glsl_reads(&words(text)), [
+            (1, 2, Declared::Texture(TextureKind::D2, Sampled::Float)),
+            (1, 1, Declared::Sampler),
+        ]);
     }
 
     /// Two entry points in one text read their own bindings, through what they

@@ -219,7 +219,7 @@ fn apply_projected(cx: &FrameContext<'_>, draw: &ShadowDraw) -> StageDesc {
     let visible = VisibleSet::new(again.instances, camera_parts);
     StageDesc {
         targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-        reads: vec![(CLASSIC_BLURRED, Read::Material)],
+        reads: vec![(CLASSIC_BLURRED, Read::Sample)],
         depth_read_only: true,
         view: Some(Arc::new(StageView { view: cx.input.view, visible: Some(visible), viewport: None })),
         ..StageDesc::draw(StageId::ShadowApply, DrawStage {

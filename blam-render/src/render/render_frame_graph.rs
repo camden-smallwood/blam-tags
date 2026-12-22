@@ -1481,7 +1481,8 @@ mod tests {
         let compiled = compile_as(&frame, &empty(&[0]), &caps());
         let passes = passes(&compiled);
         assert_eq!(passes.len(), 2);
-        assert!(passes[0].stages.is_empty());
+        assert_eq!(passes[0].stages, 0..1);
+        assert_eq!(passes[0].color[0].store, StoreOp::Store);
         assert_eq!(passes[0].color[0].load, LoadOp::Clear(wgpu::Color::TRANSPARENT));
     }
 

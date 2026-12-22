@@ -316,7 +316,15 @@ fn a_sky_objects_parts_sort_behind_the_rest() {
         (sky.union(DrawableTags::PATCHY_FOG), [(1, 0), (0, 0)]),
     ] {
         let level = Level::new(GameId::Halo3, [glass()], vec![mesh(0, PartKind::Transparent)], vec![tagged(tags, 0, 10.0), place(0, 50.0)]);
-        assert_eq!(level.draws(stage(DrawOrder::BackToFront)), order, "{tags:?}");
+        let mut frame = level.frame(vec![described(stage(DrawOrder::BackToFront))], level.all());
+        if tags.intersects(DrawableTags::PATCHY_FOG) {
+            let inactive = level.plan_of(&frame, false, &mut ResolvedPasses::new(), 1);
+            assert_eq!(drawn(&inactive, 0), [(1, 0)]);
+            let GameView::Halo3(game) = &mut frame.game else { unreachable!() };
+            game.patchy.sort = Some(SortKey { layer: SortLayer::NORMAL, region: 0, z_sort: -10.0 });
+        }
+        let plan = level.plan_of(&frame, false, &mut ResolvedPasses::new(), 1);
+        assert_eq!(drawn(&plan, 0), order, "{tags:?}");
     }
 }
 

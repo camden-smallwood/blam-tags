@@ -20,7 +20,7 @@ fn both_visible_spheres_are_covered() {
 /// radius halves and the centre follows.
 #[test]
 fn the_sphere_follows_the_root_and_the_animations_scale() {
-    let root = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0];
+    let root = scale_translation(1.0, [0.0, 0.0, 1.0]);
     let BoundingSphere { center, radius } = scaled_sphere([0.0, 0.0, 0.3], 0.35, &root, &root);
     assert!((center[2] - 1.3).abs() < 1e-6 && radius == 0.35);
     let moved = scale_translation(0.75, [0.0, 0.0, 2.5]);
