@@ -611,6 +611,30 @@ fn reach_m10_scorch_decals_do_not_burn_out_the_courtyard() {
 }
 
 #[test]
+fn m10_kiva_grass_uses_the_first_sky_analytical_sun() {
+    use crate::render::render_stages::{OverrideValue, StageKind};
+
+    let game = GameId::HaloReach;
+    let Some(mut shot) = WorldShot::level(game, M10, Some(BspSelection::ZoneSet(5))) else { return };
+    let input = shot.input(view_at(game, [389.49, 213.54, -12.51], 0.195, -0.016, [1280, 800]));
+    let picture = draw(&mut shot, &input, M10);
+    let assembly = &shot.preview.level.as_ref().unwrap().assembly;
+    let (_, [r, g, b]) = assembly.reach().unwrap().skies[0].sun.unwrap();
+    assert!(r > 2.0 && g > 2.0 && b > 2.0);
+    let mut count = 0;
+    for stage in picture.frame.stages.stages.iter().filter(|stage| stage.id == StageId::Decorators) {
+        let StageKind::Draw(draw) = &stage.kind else { continue };
+        for (_, name, value) in &draw.overrides.as_ref().unwrap().values {
+            if *name == "v_analytical_light_intensity" {
+                assert_eq!(*value, OverrideValue::Vec4([r, g, b, 0.0]));
+                count += 1;
+            }
+        }
+    }
+    assert!(count > 0);
+}
+
+#[test]
 fn m10_decorators_under_the_floor_leave_the_decal_whole() {
     use crate::rasterizer::rasterizer_states::PassState;
     use crate::render::render_stages::StageKind;

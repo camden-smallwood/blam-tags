@@ -518,8 +518,12 @@ fn suns(cx: &LoadCx<'_>) -> (ClusterSuns, BspSuns) {
                 clusters.insert((cluster.bsp, cluster.cluster), last);
             }
         }
-        let sun = if level.scenario.game == GameId::HaloReach {
-            let (toward, intensity) = bsp.sun.unwrap_or(([0.0, 0.0, 1.0], [0.0; 3]));
+        let sun = if let Some(reach) = level.assembly.reach() {
+            // Reach Sapien 0x140B1D450 calls 0x140B601C0 with sky 0. It
+            // reads the render model's sun directly (+548, +560). The
+            // atmosphere's sky-light list includes a separate solid-angle scale.
+            let (toward, intensity) = reach.skies.first().and_then(|sky| sky.sun)
+                .unwrap_or(([0.0, 0.0, 1.0], [1.0; 3]));
             let [x, y, z] = toward;
             ([x, y, z, z.max(0.001).recip()], vec4(intensity))
         } else {
