@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use blam_shade::engine_constants::DRAW_WGSL;
+use crate::rasterizer::rasterizer_wgsl::TO_CLIP_WGSL;
 use blam_shade::interface::TextureKind;
 use blam_shade::stage::ShaderStage;
 use blam_shade::uniform_writer::UniformValue;
@@ -252,7 +253,7 @@ fn volume_vs(@builtin(vertex_index) vertex: u32) -> VolumeVertex {
     let uv = vec2<f32>(volume_corners[at + 3u], volume_corners[at + 4u]);
     let rgba = vec4<f32>(volume_corners[at + 5u], volume_corners[at + 6u], volume_corners[at + 7u], volume_corners[at + 8u]);
     let extra = vec3<f32>(volume_corners[at + 9u], volume_corners[at + 10u], volume_corners[at + 11u]);
-    let clip = view.view_projection * vec4<f32>(p, 1.0);
+    let clip = to_clip(view.view_projection * vec4<f32>(p, 1.0));
     if volume_look.volume_output.x == 0.0 {
         return VolumeVertex(clip, uv, vec4<f32>(rgba.rgb * volume_view.fog_exposure.z, rgba.a), extra * volume_view.fog_exposure.w);
     }
@@ -406,7 +407,7 @@ impl VolumeMaterials {
 
 fn volume_pass(build: &MaterialBuild<'_>, game: GameId, shader: &SpriteShader, circular: Option<[f32; 2]>) -> Result<Arc<ShaderPass>, String> {
     static PROGRAM: LazyLock<[Arc<ShaderStage>; 3]> = LazyLock::new(|| {
-        let source = format!("{DRAW_WGSL}{VOLUME_WGSL}");
+        let source = format!("{DRAW_WGSL}{TO_CLIP_WGSL}{VOLUME_WGSL}");
         [
             ShaderStage::wgsl("light volume", source.clone(), "volume_vs"),
             ShaderStage::wgsl("light volume", source.clone(), "volume_fs"),
