@@ -1,171 +1,231 @@
-//! A decorator set as its own material: its `texture`, which the game
-//! samples for colour and cuts out by alpha (`clip(alpha - 0.3)` in Halo 3's
-//! `decorators.hlsl` on DX11, 0.5 in Reach's and Halo 4's).
-//!
-//! With Game Shaders, a set draws through the explicit shader its `render
-//! shader` names (the wgpu decorator draws translate it); its material binds
-//! the textures that shader's reflection names: Halo 3's and Reach's from
-//! their `hlsl_include` tags, Halo 4's from the source its
-//! `material_shader` carries.
+//! Translate the kit's own decorator passes and bind the constants of a set.
 
-use crate::host::RenderLoader as _;
-use blam_tags::render_method::AlphaBlendMode;
-use crate::render_methods::render_method_submit::Gen3Material;
-use blam_sim::render_methods::render_method_types::Gen3MaterialDialect;
-use blam_sim::render_methods::render_method_types::Gen3MaterialExtension;
-use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
-use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
-use blam_sim::render_methods::render_method_types::Gen3Texture;
-use blam_shade::shader_compiler::shader_compiler_gen3::reflection_of;
-use blam_shade::shader_compiler::material_shader_halo4::{H4_DEFINES, H4ShaderSource, reflect_pass};
-use blam_sim::tag_files::tag_loader::TagLoader;
-use crate::render_methods::render_method_submit::ResolvedMaterial;
-use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
-use blam_sim::decorators::decorator_tag_definitions::DecoratorShader;
-use blam_tags::game::GameId;
-use blam_tags::bitmap::SamplerKind;
-use blam_shade::hlsl::emit::Stage;
-use blam_tags::TagFile;
 use std::sync::Arc;
 
-/// `set`'s texture, as the base map and the map that cuts it out, and with
-/// Game Shaders its translated pass.
-pub fn resolve_decorator_material(
-    reader: &TagLoader,
-    set: &TagFile,
-    caches: &mut ResolveCaches,
-) -> ResolvedMaterial {
-    let path = set
-        .root()
-        .read_tag_ref_path("texture")
-        .map(|path| path.trim().to_owned())
-        .unwrap_or_default();
-    if path.is_empty() {
-        return ResolvedMaterial::failed("this decorator set names no texture");
-    }
-    let mut textures = cutout(reader, &path, caches);
-    if textures.error.is_none() && reader.game_shaders() {
-        match game_material(reader, set, &path, caches) {
-            Ok(material) => textures.gen3 = Some(Arc::new(material)),
-            Err(error) => textures.game_shaders_error = Some(error),
+use blam_shade::interface::{Attribute, BlockLifetime, TextureBinding, TextureKind, ValueType, WgpuInterface};
+use blam_shade::shader_library::engine_shaders::EngineShaderId;
+use blam_shade::shader_library::{PassRequest, ShaderFaultKind, TranslatedPass};
+use blam_shade::stage::{ShaderStage, StageSource};
+use blam_shade::uniform_writer::{UniformValue, UniformWriter};
+use blam_sim::decorators::decorator_rules::InstanceEncoding;
+use blam_sim::decorators::decorator_tag_definitions::DecoratorSetDefinition;
+use blam_sim::render_methods::render_method_forms::DefaultImage;
+
+use crate::cache::texture_table::TextureTable;
+use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
+use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
+use crate::rasterizer::rasterizer_states::PassState;
+use crate::rasterizer::rasterizer_vertex_definitions::StreamStep;
+use crate::render::render_mesh::{StreamDesc, layout_id_with};
+use crate::render_methods::material_build::{MaterialBuild, fault_text, request_ahead, shared_samplers};
+use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, ObjectRows, PassRef, Sharing, VertexKind, ViewVariant, next_revision};
+use crate::render_methods::shader_pass::texture_index;
+
+use super::decorator_instances::{STRIP_PLACE, instance_layout, mesh_layout};
+
+pub(super) struct SetPass {
+    pub entry: EntryName,
+    pub source: PassRequest,
+    pub encoding: InstanceEncoding,
+    pub state: PassState,
+}
+
+pub(super) fn engine_pass(shader: EngineShaderId) -> PassRequest {
+    PassRequest::Engine { shader, case: 0 }
+}
+
+pub(super) fn material(cx: &MaterialBuild<'_>, set: &DecoratorSetDefinition, pass: SetPass) -> Option<MaterialEntry> {
+    match build(cx, set, pass) {
+        Ok(passes) => Some(MaterialEntry { passes: Arc::new(passes), origin: None, wants_scope_camera: false }),
+        Err(why) => {
+            cx.tags.note(format!("decorator {}: {why}", set.shader.name()));
+            None
         }
     }
-    textures
 }
 
-/// The bitmap at `path` as the base map and the map that cuts it out (the
-/// engine's [`decorator_cutout`](blam_sim::decorators::decorator_placement::decorator_cutout)).
-pub(crate) fn cutout(reader: &TagLoader, path: &str, caches: &mut ResolveCaches) -> ResolvedMaterial {
-    blam_sim::decorators::decorator_placement::decorator_cutout(reader, path, &mut caches.description.bitmaps).into()
-}
-
-/// The set's explicit shader, compiled from the kit's source, with its
-/// texture and the wind's gust noise.
-fn game_material(
-    reader: &TagLoader,
-    set: &TagFile,
-    texture: &str,
-    caches: &mut ResolveCaches,
-) -> Result<Gen3Material, String> {
-    let name = blam_sim::decorators::decorator_tag_definitions::read::render_shader_name(set.root(), reader.source().game());
-    let shader = DecoratorShader::from_option_name(&name)
-        .ok_or_else(|| format!("no decorator shader is named \"{name}\""))?;
-    let (lit, dialect) = if matches!(reader.source().game(), Some(GameId::Halo4 | GameId::Halo2Amp)) {
-        let lit = halo_4_pass(reader, shader.source_file())?;
-        (
-            lit,
-            Gen3MaterialDialect::Halo4(Arc::new(DecoratorExtension)),
-        )
-    } else {
-        let sources = caches
-            .gen3_sources
-            .get_or_insert_with(|| Gen3Sources::new(crate::host::RenderLoader::host(reader), reader.source()));
-        (
-            sources.decorator_pass(shader.source_file())?,
-            sources.dialect().into(),
-        )
+fn build(cx: &MaterialBuild<'_>, set: &DecoratorSetDefinition, pass: SetPass) -> Result<SetMaterial, String> {
+    let filter = match pass.encoding {
+        InstanceEncoding::Halo3 | InstanceEncoding::Odst => Filter::Bilinear,
+        InstanceEncoding::Reach | InstanceEncoding::Halo4 => Filter::Trilinear,
     };
-    // Each game names its samplers by its own scope: Halo 3's are local,
-    // Reach's wind texture global, and Halo 4's `diffuse_textureTexture` and
-    // `wind_texture_texture`.
-    let sampler = |wanted: &str| {
-        lit.textures
-            .iter()
-            .map(|(name, _)| name)
-            .find(|name| name.contains(wanted))
-            .cloned()
+    let sampler = SamplerState { filter, ..SamplerState::wrap() };
+    let diffuse = cx.textures.bitmap(cx.tags, set.texture.as_ref(), DefaultImage::White, TextureKind::D2, sampler);
+    let sampler_for = |binding: &TextureBinding| {
+        if binding.name.contains("diffuse_texture") {
+            sampler
+        } else if binding.name.contains("wind") || binding.name.contains("cloud") || binding.name.contains("gel") {
+            SamplerState { filter: Filter::Bilinear, ..SamplerState::wrap() }
+        } else {
+            SamplerState::point_clamp()
+        }
     };
-    let diffuse = sampler("diffuse_texture").ok_or("its shader samples no diffuse texture")?;
-    let mut textures = vec![texture_of(reader, &diffuse, texture)?];
-    if let Some(wind) = sampler("wind_texture") {
-        let gusts = blam_sim::decorators::decorator_placement::wind_gust_bitmap(reader).ok_or("no gust noise for the wind")?;
-        textures.push(texture_of(reader, &wind, &gusts)?);
-    }
-    Ok(Gen3Material {
-        dialect,
-        albedo: None,
-        lit,
-        fringe: None,
-        screen_maps: Vec::new(),
-        decal: false,
-        decal_modulates_specular: false,
-        after_lighting: false,
-        sort_layer: blam_sim::render::render_quads::GlobalSortLayer::Invalid,
-        prt: [None, None, None],
-        camo: None,
-        shadow_generate: None,
-        dynamic_light: None,
-        blend: AlphaBlendMode::Opaque,
-        values: Default::default(),
+    let mut request = pass.source;
+    let translated = match cx.shaders.pass(&request) {
+        Ok(translated) => translated,
+        Err(fault) => {
+            let (PassRequest::Technique { shared_samplers: slots, .. }, ShaderFaultKind::TooManySamplers { interface }) = (&mut request, &fault.why) else {
+                return Err(fault_text(&fault));
+            };
+            let states: Vec<_> = interface.textures.iter().map(sampler_for).collect();
+            *slots = shared_samplers(interface, &states);
+            cx.shaders.pass(&request).map_err(|fault| fault_text(&fault))?
+        }
+    };
+    let mut interface = (*translated.interface).clone();
+    let vertex = packed_vertex(&translated.vertex, pass.encoding, &mut interface)?;
+    let translated = TranslatedPass {
+        vertex,
+        fragment: translated.fragment.clone(),
+        interface: Arc::new(interface),
+        family: translated.family,
+        scope: translated.scope,
+        unknown: translated.unknown.clone(),
+        registers: translated.registers.clone(),
+        samplers: translated.samplers.clone(),
+    };
+    let textures = translated.interface.textures.iter().map(|binding| {
+        let sampler = translated.interface.textures.iter().find(|other| other.sampler_slot == binding.sampler_slot).map_or(sampler, sampler_for);
+        let picture = if binding.name.contains("diffuse_texture") {
+            MaterialTexture { sampler, ..diffuse.clone() }
+        } else {
+            let color = if binding.name.contains("wind") { [0, 0, 0, 255] } else { [255; 4] };
+            TextureTable::constant(binding.kind, color, sampler)
+        };
+        (texture_index(binding), binding.kind, picture)
+    }).collect();
+    let authored = [
+        ("translucency", set.translucency),
+        ("wave_flow", set.wave),
+        ("contrast", [set.shaded[0], set.shaded[1], 0.0, 0.0]),
+    ];
+    let block = |lifetime| {
+        let Some(block) = translated.interface.block(lifetime) else { return Box::default() };
+        let mut bytes = vec![0; block.size as usize];
+        let mut writer = UniformWriter::new(block, &mut bytes);
+        for (name, row) in authored {
+            writer.write_named(name, UniformValue::Vec4(row));
+        }
+        bytes.into_boxed_slice()
+    };
+    let stream = StreamDesc::own(instance_layout(pass.encoding), None, StreamStep::Instance);
+    let layout = layout_id_with(&mesh_layout(pass.encoding), [&stream]);
+    let material = SetMaterial {
+        entry: pass.entry,
+        revision: next_revision(),
+        pass: cx.passes.pass(&translated, layout, pass.state, ObjectRows::Rigid),
         textures,
-        change_colors: Vec::new(),
-        animations: Vec::new(),
-        shield: None,
-        decorator: true,
-    })
+        material: block(BlockLifetime::Material),
+        draw: block(BlockLifetime::Draw),
+    };
+    request_ahead(cx.sink, &material);
+    Ok(material)
 }
 
-/// The bitmap at `path` bound to the sampler `uniform`.
-fn texture_of(
-    reader: &TagLoader,
-    uniform: &str,
-    path: &str,
-) -> Result<Gen3Texture, String> {
-    let (image, texels, mips) = reader.read_gen3_bitmap(path, 0, SamplerKind::Texture2D)
-        .ok_or_else(|| format!("could not read {path}"))?;
-    Ok(Gen3Texture::sampled(uniform, image, texels, mips, None))
+/// These variables are emitted by `emit::translate`, not names from a kit.
+/// Alter the vertex input declaration only: integer HLSL semantics that were
+/// exported as float inputs keep the exact same values after a GLSL cast.
+fn packed_vertex(stage: &Arc<ShaderStage>, encoding: InstanceEncoding, interface: &mut WgpuInterface) -> Result<Arc<ShaderStage>, String> {
+    let StageSource::Glsl { source, fragment: false } = stage.source() else { return Err("expected a translated decorator vertex stage".to_owned()) };
+    let mut text = source.to_string();
+    let (location, semantic) = match encoding {
+        InstanceEncoding::Halo3 | InstanceEncoding::Odst => (8, "TEXCOORD1"),
+        InstanceEncoding::Reach | InstanceEncoding::Halo4 => (28, "COLOR2"),
+    };
+    let declaration = format!("layout(location = {location}) in vec4 a_{semantic};");
+    text = text.replace(&declaration, &format!("layout(location = {location}) in uvec4 packed_{semantic};\n#define a_{semantic} vec4(packed_{semantic})"));
+    if let Some(attribute) = interface.attributes.iter_mut().find(|attribute| attribute.location == location) {
+        attribute.ty = ValueType::UVec4;
+    }
+    if encoding == InstanceEncoding::Odst {
+        // The shared PC text converts its normalized quaternion from [0,1]
+        // to [-1,1], but ODST supplies the latter directly (0x14196B4E0).
+        text = text.replace(
+            "layout(location = 9) in vec4 a_TEXCOORD2;",
+            "layout(location = 9) in vec4 packed_TEXCOORD2;\n#define a_TEXCOORD2 (0.5 * packed_TEXCOORD2 + vec4(0.5))",
+        );
+    }
+    let modern = matches!(encoding, InstanceEncoding::Reach | InstanceEncoding::Halo4);
+    if modern {
+        text = text.replace("layout(location = 16) in float a_POSITION1;", "layout(location = 16) in uint packed_POSITION1;\n#define a_POSITION1 packed_POSITION1");
+        if let Some(attribute) = interface.attributes.iter_mut().find(|attribute| attribute.location == 16) {
+            attribute.ty = ValueType::UInt;
+        }
+        if text.contains("int(gl_VertexIndex)") {
+            let start = text.find('\n').ok_or("invalid GLSL header")? + 1;
+            text = text.replace("int(gl_VertexIndex)", "int(decorator_strip_place)");
+            text.insert_str(start, &format!("layout(location = {STRIP_PLACE}) in uint decorator_strip_place;\n"));
+            interface.attributes.push(Attribute { semantic: "TEXCOORD7".to_owned(), location: STRIP_PLACE, ty: ValueType::UInt });
+        }
+    }
+    Ok(ShaderStage::new(stage.label(), StageSource::Glsl { source: text.into(), fragment: false }, stage.entry()))
 }
 
-/// Where Halo 4 keeps its decorator shaders, which its `rasterizer_globals`
-/// name among its explicit shaders.
-const HALO_4_DECORATORS: &str = "shaders\\material_shaders\\explicit_shaders\\decorators";
-
-/// Halo 4's `file`, reflected from the source its `material_shader`
-/// carries: `_default`'s `decorator` pass, its uniforms and textures (no
-/// text; the wgpu decorator draws translate their own).
-fn halo_4_pass(reader: &TagLoader, file: &str) -> Result<Arc<Gen3Pass>, String> {
-    let source = H4ShaderSource::read(&crate::host::LoaderSources(reader), &format!("{HALO_4_DECORATORS}\\{file}"))?;
-    let program = source.program(&H4_DEFINES)?;
-    let vertex = reflect_pass(&program, "_default", "decorator", Stage::Vertex)?;
-    let pixel = reflect_pass(&program, "_default", "decorator", Stage::Pixel)?;
-    Ok(Arc::new(reflection_of(vertex, pixel, blam_sim::models::render_models::SKINNING_NODE_LIMIT)))
+struct SetMaterial {
+    entry: EntryName,
+    revision: u64,
+    pass: PassRef,
+    textures: Vec<(u32, TextureKind, MaterialTexture)>,
+    material: Box<[u8]>,
+    draw: Box<[u8]>,
 }
 
-/// What a Halo 4 decorator carries as its material's extension: nothing of
-/// a material's own, as its pass is the set's and its values the set's.
-#[derive(Debug)]
-struct DecoratorExtension;
-
-impl Gen3MaterialExtension for DecoratorExtension {
-    fn moves(&self) -> bool {
-        false
+impl MaterialPasses for SetMaterial {
+    fn revision(&self) -> u64 {
+        self.revision
     }
 
-    fn inputs(&self) -> Vec<&str> {
-        Vec::new()
+    fn pass(&self, entry: EntryName, _: VertexKind) -> Option<PassRef> {
+        (entry == self.entry).then(|| self.pass.clone())
     }
 
-    fn after_inputs(&self) -> Vec<&str> {
-        Vec::new()
+    fn facts(&self, _: EntryName) -> EntryFacts {
+        EntryFacts { sharing: Sharing::Stage, animates: false, variant: ViewVariant::default(), copies_frame: None, instanced: false }
+    }
+
+    fn bind(&self, _: EntryName, _: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        for (index, kind, picture) in &self.textures {
+            out.texture(*index, picture, *kind);
+        }
+        write_block(out, BlockLifetime::Material, &self.material);
+    }
+
+    fn bind_draw(&self, _: EntryName, _: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        write_block(out, BlockLifetime::Draw, &self.draw);
+    }
+
+    fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+        for &(_, kind, ref texture) in &self.textures {
+            visit(texture, kind);
+        }
+    }
+
+    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
+        visit(self.entry, VertexKind::World, &self.pass);
+    }
+}
+
+fn write_block(out: &mut BindingWriter<'_>, lifetime: BlockLifetime, data: &[u8]) {
+    if !data.is_empty() {
+        out.block(lifetime, data.len() as u32, &mut |bytes: &mut [u8]| bytes.copy_from_slice(data));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_draw_reads_strip_place_and_compact_attributes() {
+        let source = "#version 450 core\nlayout(location = 16) in float a_POSITION1;\nlayout(location = 28) in vec4 a_COLOR2;\nint n = int(gl_VertexIndex);\n";
+        let original = ShaderStage::new("test", StageSource::Glsl { source: source.into(), fragment: false }, "main");
+        let mut interface = WgpuInterface::default();
+        let stage = packed_vertex(&original, InstanceEncoding::Halo4, &mut interface).expect("translated vertex");
+        let StageSource::Glsl { source, .. } = stage.source() else { panic!("GLSL vertex") };
+        assert!(!source.contains("gl_VertexIndex"));
+        assert!(source.contains("int(decorator_strip_place)"));
+        assert!(source.contains("in uvec4 packed_COLOR2;"));
+        assert!(source.contains("in uint packed_POSITION1;"));
+        assert_eq!(interface.attributes.last().map(|attribute| attribute.location), Some(STRIP_PLACE));
     }
 }

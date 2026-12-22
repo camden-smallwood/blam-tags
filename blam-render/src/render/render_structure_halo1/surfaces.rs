@@ -1,45 +1,60 @@
-//! CE's environment surface flags and dynamic triangle list. The editor
-//! keeps cluster meshes for its tree, picking and per-instance filtering.
-//! The colour passes share one visible index run per material instead.
+//! Visible surface lists. All their indices are relative to the shared
+//! vertex ranges of the scene's structure meshes.
 
-use std::collections::HashMap;
-use std::ops::Range;
-use std::sync::Arc;
-use blam_sim::structures::structures_halo1::Halo1SurfaceVisibility;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use blam_sim::scenario::scenario_constants::BspIndex;
+use blam_sim::scenario::scenario_zone_state::Level;
+use blam_sim::structures::cluster_partitions::{engine_point, structure_clusters_in_sphere};
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
+use blam_sim::structures::structures::StructureOwn;
+use blam_sim::structures::structures_halo1::{Halo1ReceiverBsp, Halo1SurfaceVisibility};
+use blam_sim::visibility::visibility_collection::PortalGraph;
+use blam_sim::visibility::visibility_portal_traversal_halo1::CeVisibility;
 use blam_tags::math::real_math::Aabb;
-use crate::render::render_mesh::{MeshDesc, PartKind};
-use crate::render::render_scene::Scene;
-use crate::render::render_visibility::VisibleSet;
-use crate::render_methods::render_method_submit::MaterialId;
-use super::CeLevelPart;
-use super::receivers::ReceiverMesh;
 
-pub(crate) fn surface_flags(
-    assembly: &blam_sim::scenario::scenario_level_assembly_halo1::Halo1LevelAssembly,
-    visibility: &crate::render::render_visibility::CeVisibility,
-) -> Vec<Vec<bool>> {
-    let mut flags = Vec::new();
-    for bsp in &assembly.bsps {
-        let index = usize::from(bsp.index);
-        if flags.len() <= index {
-            flags.resize_with(index + 1, Vec::new);
+use crate::render::render_mesh::PartKind;
+use crate::render::render_scene::Scene;
+use crate::render::render_stages::{DrawOverrides, ViewIndices};
+use crate::render::render_structure::StructureLayer;
+use crate::render_methods::dressed::Dressed;
+use crate::render_methods::render_method_submit::{EntryName, VertexKind, next_revision};
+
+use super::bindings::LightRows;
+use super::receiver_surfaces::{MAX_SURFACES, ReceiverGather, ReceiverVolume, traverse_clusters};
+use super::receivers::ReceiverRuns;
+pub use super::receivers::ReceiverIndices;
+use super::{DIFFUSE, FOG, IMMEDIATE, LIGHTMAP, MIRROR, MIRROR_GLASS, REFLECTION, REFLECTION_MASK, TRANSPARENT, TRANSPARENT_WATER};
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SurfaceFlags(pub Vec<Vec<bool>>);
+
+impl SurfaceFlags {
+    pub fn of(level: &Level, seen: &CeVisibility) -> Self {
+        let mut flags = Vec::new();
+        for bsp in &level.bsps {
+            let StructureOwn::Halo1(data) = &bsp.structure.own else { continue };
+            let index = usize::from(bsp.index);
+            if flags.len() <= index {
+                flags.resize_with(index + 1, Vec::new);
+            }
+            flags[index] = bsp_surface_flags(&data.visibility, bsp.index, seen);
         }
-        flags[index] = bsp_surface_flags(&bsp.surface_visibility, bsp.index, visibility);
+        Self(flags)
     }
-    flags
+
+    fn bits(&self, bsp: BspIndex) -> Option<&[bool]> {
+        self.0.get(usize::from(bsp)).map(Vec::as_slice).filter(|bits| !bits.is_empty())
+    }
 }
 
-fn bsp_surface_flags(
-    data: &Halo1SurfaceVisibility,
-    bsp: u8,
-    visibility: &crate::render::render_visibility::CeVisibility,
-) -> Vec<bool> {
+fn bsp_surface_flags(data: &Halo1SurfaceVisibility, bsp: BspIndex, visibility: &CeVisibility) -> Vec<bool> {
     let mut selected = vec![false; data.surface_count];
     for hit in visibility.clusters.iter().filter(|hit| hit.cluster.bsp == bsp) {
         let cluster = usize::from(hit.cluster.cluster);
         if let Some(legacy) = &data.legacy_surfaces {
-            let Some(surfaces) = legacy.get(cluster) else { continue };
-            for surface in surfaces {
+            for surface in legacy.get(cluster).into_iter().flatten() {
                 if let Some(flag) = selected.get_mut(surface.surface_id as usize)
                     && !*flag && hit.triangle_visible(&surface.corners)
                 {
@@ -61,298 +76,329 @@ fn bsp_surface_flags(
     selected
 }
 
-#[derive(Debug)]
+const ENTRIES: [EntryName; 10] = [LIGHTMAP, DIFFUSE, REFLECTION_MASK, REFLECTION, MIRROR, FOG, IMMEDIATE, TRANSPARENT_WATER, TRANSPARENT, MIRROR_GLASS];
+const IMMEDIATE_INDEX: usize = 6;
+const TRANSPARENT_INDEX: usize = 8;
+const MIRROR_GLASS_INDEX: usize = 9;
+
+#[derive(Clone, Copy, Debug)]
 struct Triangle {
     surface: u32,
-    instance: u32,
-    part: u32,
     indices: [u32; 3],
 }
 
 #[derive(Debug)]
-struct Material {
-    bsp: u8,
-    kind: PartKind,
-    triangles: Vec<Triangle>,
-    spans: Vec<Range<usize>>,
-}
-
-impl Material {
-    fn sort_triangles(&mut self) {
-        self.triangles.sort_unstable_by_key(|t| t.surface);
-        let mut start = 0;
-        // Group only adjacent triangles. One part may appear again after
-        // another part in the original surface order.
-        for span in self.triangles.chunk_by(|a, b| (a.instance, a.part) == (b.instance, b.part)) {
-            let end = start + span.len();
-            self.spans.push(start..end);
-            start = end;
-        }
-    }
+struct Run {
+    bsp: BspIndex,
+    slot: u32,
+    part: u16,
+    material: u16,
+    triangles: Arc<[Triangle]>,
+    entries: [bool; ENTRIES.len()],
+    transparent: bool,
+    light: Option<LightRows>,
+    glass_rows: Option<Arc<[[f32; 4]]>>,
+    glass: bool,
 }
 
 #[derive(Debug)]
-struct ReceiverTriangle {
-    material: MaterialId,
-    indices: [u32; 3],
+struct BspReceivers {
+    bsp: BspIndex,
+    data: Arc<Halo1SurfaceVisibility>,
+    collision: Arc<Halo1ReceiverBsp>,
+    triangles: Vec<[u32; 2]>,
 }
 
+/// Kept per world. A triangle stores indices into the source mesh's vertex
+/// range; no vertex buffer is built again for the draw or for its receivers.
 #[derive(Debug)]
-pub(crate) struct SurfaceGeometry {
-    water: std::collections::HashSet<u32>,
-    vertices: [Option<MeshDesc>; 2],
-    materials: Vec<Option<Material>>,
-    instance_count: usize,
-    receiver_triangles: HashMap<(u8, u32), ReceiverTriangle>,
+pub struct SurfaceGeometry {
+    revision: u64,
+    runs: Vec<Run>,
+    bsps: Vec<BspReceivers>,
+    portals: Arc<PortalGraph>,
 }
 
 impl SurfaceGeometry {
-    pub(crate) fn build(part: &CeLevelPart, number: impl Fn(u8, u16, usize) -> Option<u32>) -> Option<Self> {
-        let mut vertices: [Vec<u8>; 2] = Default::default();
-        let mut geometry = Self {
-            water: part.water_materials.clone(),
-            vertices: [None, None],
-            materials: std::iter::repeat_with(|| None).take(part.scene.materials.len()).collect(),
-            instance_count: part.source_triangles.len(),
-            receiver_triangles: HashMap::new(),
-        };
-        for (i, starts) in part.source_triangles.iter().enumerate() {
-            let mesh = part.scene.instances[i].mesh.0 as usize;
-            let (bsp, original) = part.meshes[mesh];
-            let desc = &part.scene.meshes[mesh].desc;
-            let slot = usize::from(desc.parts.first()?.kind == PartKind::Transparent);
-            let data = &mut vertices[slot];
-            let base = u32::try_from(data.len() / desc.layout.stride as usize).ok()?;
-            data.extend_from_slice(&desc.vertices);
-            geometry.vertices[slot].get_or_insert_with(|| MeshDesc {
-                layout: desc.layout.clone(), vertices: Arc::from([]), indices: Arc::from([]),
-                parts: Vec::new(), streams: Vec::new(), bounds: part.scene.bounds,
-            });
-            for (p, (&start, range)) in starts.iter().zip(&desc.parts).enumerate() {
-                let material = geometry.materials[range.material.0 as usize].get_or_insert_with(|| Material {
-                    bsp, kind: range.kind, triangles: Vec::new(), spans: Vec::new(),
-                });
-                let first = range.index_start as usize;
-                let indices = desc.indices.get(first..first + range.index_count as usize)?;
-                for (k, triangle) in indices.as_chunks::<3>().0.iter().enumerate() {
-                    let surface = number(bsp, original, start + k)?;
-                    let indices = triangle.map(|v| base + v);
-                    if range.kind == PartKind::Opaque {
-                        geometry.receiver_triangles.insert((bsp, surface), ReceiverTriangle { material: range.material, indices });
+    pub fn of(level: &Level, scene: &Scene, structure: &StructureLayer) -> Self {
+        let mut runs = Vec::new();
+        let mut shared = HashMap::new();
+        for (slot, row) in scene.instances.iter().take(structure.origins.instances.len()).enumerate() {
+            let Some(origin) = structure.origins.meshes.get(row.mesh.0 as usize) else { continue };
+            let Some(bsp) = level.bsp(origin.bsp) else { continue };
+            let StructureOwn::Halo1(data) = &bsp.structure.own else { continue };
+            let Some(numbers) = data.visibility.mesh_triangles.get(usize::from(origin.mesh)) else { continue };
+            let Some(mesh) = scene.meshes.get(row.mesh.0 as usize).map(|mesh| &mesh.desc) else { continue };
+            for (part, range) in mesh.parts.iter().enumerate() {
+                let Some(Some((_, material))) = structure.origins.materials.get(range.material.0 as usize) else { continue };
+                let Some(drawn) = scene.materials.get(range.material.0 as usize) else { continue };
+                let facts = bsp.structure.parts.palettes.halo1.as_ref().and_then(|env| env.materials.get(usize::from(*material)));
+                let group = bsp.structure.materials.get(usize::from(*material)).and_then(|shader| shader.group).map(u32::to_be_bytes);
+                let entries = ENTRIES.map(|entry| drawn.passes.pass(entry, VertexKind::World).is_some());
+                let first = range.index_start / 3;
+                let end = first.saturating_add(range.index_count / 3);
+                let key = (bsp.index, origin.mesh, mesh.indices.buffer.id(), mesh.indices.first, first, end);
+                let triangles: &Arc<[Triangle]> = shared.entry(key).or_insert_with(|| {
+                    let mut triangles: Vec<_> = (first..end).filter_map(|at| {
+                        Some(Triangle { surface: numbers.get(at as usize)?.surface_id, indices: mesh.indices.triangle(at)? })
+                    }).collect();
+                    triangles.sort_by_key(|triangle| triangle.surface);
+                    if group == Some(*b"swat") {
+                        super::clip::align_water(&mut triangles, |vertex| super::clip::position(mesh, vertex), |triangle| &mut triangle.indices);
                     }
-                    material.triangles.push(Triangle {
-                        surface, instance: i as u32, part: p as u32, indices,
-                    });
+                    triangles.into()
+                });
+                if triangles.is_empty() {
+                    continue;
+                }
+                let glass = group == Some(*b"sgla");
+                let glass_rows = glass.then(|| {
+                    let material: &dyn std::any::Any = &*drawn.passes;
+                    let overrides = material.downcast_ref::<Dressed>()?.overrides.as_deref()?;
+                    LightRows::texture_rows(overrides)
+                }).flatten();
+                runs.push(Run {
+                    bsp: bsp.index, slot: slot as u32, part: part as u16, material: *material, triangles: Arc::clone(triangles), entries,
+                    transparent: range.kind == PartKind::Transparent,
+                    light: facts.map(|facts| LightRows::new(&facts.lighting)),
+                    glass_rows, glass,
+                });
+            }
+        }
+        // Material indices follow the BSP's authored lightmap and material blocks.
+        runs.sort_by_key(|run| (run.bsp, run.material, run.slot, run.part));
+        let mut bsps: Vec<_> = level.bsps.iter().filter_map(|bsp| {
+            let StructureOwn::Halo1(data) = &bsp.structure.own else { return None };
+            Some(BspReceivers {
+                bsp: bsp.index, data: Arc::clone(&data.visibility), collision: Arc::clone(&data.receivers),
+                triangles: vec![[u32::MAX; 2]; data.visibility.surface_count],
+            })
+        }).collect();
+        for (run_index, run) in runs.iter().enumerate().filter(|(_, run)| !run.transparent) {
+            let Some(bsp) = bsps.iter_mut().find(|bsp| bsp.bsp == run.bsp) else { continue };
+            for (triangle_index, triangle) in run.triangles.iter().enumerate() {
+                if let Some(place) = bsp.triangles.get_mut(triangle.surface as usize)
+                    && place[0] == u32::MAX
+                {
+                    *place = [run_index as u32, triangle_index as u32];
                 }
             }
         }
-        for (slot, data) in geometry.vertices.iter_mut().zip(vertices) {
-            if let Some(desc) = slot {
-                desc.vertices = data.into();
-            }
-        }
-        for material in geometry.materials.iter_mut().flatten() {
-            material.sort_triangles();
-        }
-        Some(geometry)
+        Self { revision: next_revision(), runs, bsps, portals: Arc::clone(&level.portals) }
     }
 
-    pub(crate) fn opaque_materials(&self) -> impl Iterator<Item = MaterialId> + '_ {
-        self.materials.iter().enumerate().filter_map(|(index, material)| {
-            (material.as_ref()?.kind == PartKind::Opaque).then_some(MaterialId(index as u32))
+    pub fn visible(&self, flags: &SurfaceFlags, previous: Option<&Arc<SurfaceRuns>>) -> Arc<SurfaceRuns> {
+        if let Some(previous) = previous.filter(|old| old.geometry == self.revision && &old.flags == flags) {
+            return Arc::clone(previous);
+        }
+        let mut entries: [ViewIndices; ENTRIES.len()] = Default::default();
+        let mut with_mirror = ViewIndices::default();
+        let mut last_light = None;
+        let mut immediate = Vec::new();
+        let mut transparent = Vec::new();
+        let mut mirrored = Vec::new();
+        let mut previous_glass = None;
+        let mut selected = Vec::new();
+        for run in &self.runs {
+            selected.clear();
+            let bits = flags.bits(run.bsp);
+            selected.extend(run.triangles.iter().filter(|t| bits.and_then(|bits| bits.get(t.surface as usize)) != Some(&false)).flat_map(|t| t.indices));
+            if selected.is_empty() {
+                continue;
+            }
+            let glass_surface = run.glass.then(|| run.triangles.as_ptr());
+            let later_glass_turn = glass_surface.is_some() && glass_surface == previous_glass;
+            previous_glass = glass_surface;
+            let contributes = |index| {
+                if ENTRIES[index] == TRANSPARENT_WATER {
+                    run.transparent && !later_glass_turn
+                } else if ENTRIES[index] == TRANSPARENT {
+                    run.entries[index] && !run.entries[MIRROR_GLASS_INDEX]
+                } else {
+                    run.entries[index]
+                }
+            };
+            for (index, out) in entries.iter_mut().enumerate() {
+                if contributes(index) {
+                    append(out, run, &selected);
+                }
+            }
+            if run.entries[TRANSPARENT_INDEX] || run.entries[MIRROR_GLASS_INDEX] {
+                append(&mut with_mirror, run, &selected);
+            }
+            if run.entries[0] && let Some(light) = run.light {
+                last_light = Some(light);
+            }
+            if run.glass && let Some(light) = run.light {
+                let glass = GlassDraw { slot: run.slot, rows: run.glass_rows.clone(), light };
+                if run.entries[IMMEDIATE_INDEX] {
+                    immediate.push(glass);
+                } else if run.entries[MIRROR_GLASS_INDEX] {
+                    mirrored.push(glass);
+                } else if run.entries[TRANSPARENT_INDEX] {
+                    transparent.push(glass.clone());
+                    mirrored.push(glass);
+                }
+            }
+        }
+        // 0x753E10 sets the light record for queued groups only. A decal
+        // glass draw uses the window's preceding lit structure record.
+        if let Some(light) = last_light {
+            for glass in &mut immediate {
+                glass.light = light;
+            }
+        }
+        let stamp = |mut indices: ViewIndices| {
+            indices.revision = next_revision();
+            Arc::new(indices)
+        };
+        let mut kept: Vec<Arc<ViewIndices>> = Vec::new();
+        let mut stamp = |indices: ViewIndices| {
+            if let Some(same) = kept.iter().find(|same| same.runs == indices.runs) {
+                return Arc::clone(same);
+            }
+            let made = stamp(indices);
+            kept.push(Arc::clone(&made));
+            made
+        };
+        Arc::new(SurfaceRuns {
+            geometry: self.revision, flags: flags.clone(), entries: entries.map(&mut stamp),
+            with_mirror: stamp(with_mirror), empty: Arc::new(ViewIndices::default()),
+            immediate_light: GlassOverrides::new(immediate),
+            transparent_light: GlassOverrides::new(transparent),
+            mirrored_light: GlassOverrides::new(mirrored),
         })
     }
 
-    pub(crate) fn opaque_vertices(&self) -> Option<&MeshDesc> {
-        self.vertices[0].as_ref()
-    }
-}
-
-/// Immutable for a submitted view. Stage copies share the snapshot even
-/// when another viewport updates the same level before submission.
-pub struct SurfaceView {
-    pub(crate) geometry: Arc<SurfaceGeometry>,
-    pub(crate) flags: Option<Arc<Vec<Vec<bool>>>>,
-}
-
-impl std::fmt::Debug for SurfaceView {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SurfaceView")
-            .field("instances", &self.geometry.instance_count)
-            .field("materials", &self.geometry.materials.len())
-            .field("walked", &self.flags.is_some())
-            .finish()
-    }
-}
-
-/// Ordered receiver indices for one view and stage. Each light or caster
-/// adds its own independently capped gather.
-#[derive(Default)]
-pub struct ReceiverView {
-    parts: std::collections::BTreeMap<(u32, u32), Vec<u32>>,
-}
-
-impl std::fmt::Debug for ReceiverView {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReceiverView").field("parts", &self.parts.len()).finish()
-    }
-}
-
-impl ReceiverView {
-    /// One triangle for each of `parts` (instance, part): enough for a frame
-    /// that only asks for their resources, whatever the parts' lights reach.
-    pub(crate) fn requests(parts: impl IntoIterator<Item = (u32, u32)>) -> Self {
-        Self { parts: parts.into_iter().map(|part| (part, vec![0; 3])).collect() }
-    }
-
-    pub(crate) fn parts(&self, instance: u32) -> impl Iterator<Item = u32> + '_ {
-        self.parts.range((instance, 0)..=(instance, u32::MAX)).map(|(&(_, part), _)| part)
-    }
-
-    /// The actual triangles redrawn by this stage for one receiver.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn triangles(&self, instance: u32) -> impl Iterator<Item = &[u32; 3]> {
-        self.parts.iter().filter(move |((id, _), _)| *id == instance)
-            .flat_map(|(_, indices)| indices.as_chunks::<3>().0)
-    }
-
-    /// Resolve the native list through opaque material dispatch. IDs that
-    /// have no receive pass have already had their chance to fill the cap.
-    pub(crate) fn add(&mut self, geometry: &SurfaceGeometry, mesh: &ReceiverMesh, bsp: u8, ids: &[u32]) -> bool {
-        let mut added = false;
-        for &id in ids {
-            let Some(triangle) = geometry.receiver_triangles.get(&(bsp, id)) else { continue };
-            let Some(part) = mesh.part(triangle.material) else { continue };
-            self.parts.entry((mesh.instance, part)).or_default().extend_from_slice(&triangle.indices);
-            added = true;
-        }
-        added
-    }
-
-    pub(crate) fn collect(&self, instance: u32, part: u32, _scene: &Scene, indices: &mut Vec<u32>) -> Option<Range<u32>> {
-        let start = indices.len() as u32;
-        if let Some(selected) = self.parts.get(&(instance, part)) {
-            indices.extend_from_slice(selected);
-        }
-        Some(start..indices.len() as u32)
-    }
-}
-
-pub(crate) struct Run {
-    pub(crate) instance: u32,
-    pub(crate) part: u32,
-    pub(crate) indices: Range<u32>,
-}
-
-impl SurfaceView {
-    pub(crate) fn metal_water(&self, material: u32, indices: &mut [u32]) {
-        if self.geometry.water.contains(&material) && let Some(mesh) = self.vertices(PartKind::Transparent) {
-            super::align_water_triangles(indices, |i| Some(crate::render::render_structure::mesh_vertex_position(mesh, i as usize)));
-        }
-    }
-
-    pub(crate) fn vertices(&self, kind: PartKind) -> Option<&MeshDesc> {
-        self.geometry.vertices[usize::from(kind == PartKind::Transparent)].as_ref()
-    }
-
-    pub(crate) fn collect(&self, scene: &Scene, visible: &VisibleSet, indices: &mut Vec<u32>) -> Vec<Option<Run>> {
-        let mut listed = vec![false; self.geometry.instance_count];
-        for &(i, _) in &visible.instances {
-            if let Some(slot) = listed.get_mut(i as usize) {
-                *slot = true;
-            }
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        if crate::render::render::frame_caches_off("ce_parts") {
-            return self.reference_runs(scene, &listed, indices);
-        }
-        let per_triangle = crate::render::render::frame_caches_off("campaign_ce");
-        self.geometry.materials.iter().map(|material| {
-            let material = material.as_ref()?;
-            let flags = self.flags.as_ref().and_then(|f| f.get(material.bsp as usize)).map(Vec::as_slice);
-            let start = indices.len() as u32;
-            let mut first = None;
-            if per_triangle {
-                for t in &material.triangles {
-                    if listed[t.instance as usize] && surface_selected(flags, t) && part_enabled(scene, t) {
-                        first.get_or_insert(t);
-                        indices.extend_from_slice(&t.indices);
-                    }
-                }
-            } else {
-                for span in &material.spans {
-                    let triangles = &material.triangles[span.clone()];
-                    if !listed[triangles[0].instance as usize] {
-                        continue;
-                    }
-                    let mut selected = triangles.iter().filter(|t| surface_selected(flags, t)).peekable();
-                    let Some(&part) = selected.peek() else { continue };
-                    // Read the current scene so layer and part edits apply
-                    // to the same immutable geometry snapshot.
-                    if !part_enabled(scene, part) {
-                        continue;
-                    }
-                    first.get_or_insert(part);
-                    for t in selected {
-                        indices.extend_from_slice(&t.indices);
-                    }
-                }
-            }
-            let t = first?;
-            Some(Run { instance: t.instance, part: t.part, indices: start..indices.len() as u32 })
-        }).collect()
-    }
-
-    /// Reference for the compact walk: reconstruct native's per-surface
-    /// table, then scan accepted IDs in increasing order. The same bit set
-    /// can name one triangle through more than one cluster.
-    #[cfg(any(test, feature = "test-support"))]
-    fn reference_runs(&self, scene: &Scene, listed: &[bool], indices: &mut Vec<u32>) -> Vec<Option<Run>> {
-        self.geometry.materials.iter().map(|material| {
-            let material = material.as_ref()?;
-            let mut selected = std::collections::BTreeMap::new();
-            for t in &material.triangles {
-                let mesh = scene.instances[t.instance as usize].mesh;
-                let part = &scene.meshes[mesh.0 as usize].desc.parts[t.part as usize];
-                if !listed[t.instance as usize] || part.index_count == 0 {
-                    continue;
-                }
-                if let Some(bits) = self.flags.as_ref().and_then(|all| all.get(material.bsp as usize))
-                    && bits.get(t.surface as usize) == Some(&false)
+    pub fn receivers(&self, volume: &ReceiverVolume, view: Option<&SurfaceRuns>, gather: &mut ReceiverGather) -> ReceiverIndices {
+        let mut count = 0;
+        let mut selected = BTreeMap::new();
+        for bsp in &self.bsps {
+            let bits = view.filter(|view| view.geometry == self.revision).and_then(|view| view.flags.bits(bsp.bsp));
+            let ids = gather.gather(bsp.data.surface_count, bits, MAX_SURFACES - count, |append| {
+                let sphere = volume.sphere;
+                // For a large receiver start at the volume's center, even if
+                // the light itself has a stored list of clusters (0x8951B0).
+                if sphere.radius >= 2.0 && bsp.data.subclusters.first().is_some_and(|sub| !sub.is_empty())
+                    && let Some(cluster) = bsp.collision.cluster_at(sphere.center)
                 {
-                    continue;
+                    let seed = ClusterReference { bsp: bsp.bsp, cluster };
+                    let order = structure_clusters_in_sphere(&self.portals, seed, engine_point(sphere.center), sphere.radius, 512);
+                    let clusters = order.iter().filter(|cluster| cluster.bsp == bsp.bsp).map(|cluster| cluster.cluster);
+                    traverse_clusters(&bsp.data, clusters, *volume, append);
+                } else {
+                    bsp.collision.gather(sphere, volume.bounds, volume.planes(), append);
                 }
-                selected.insert(t.surface, t);
+            });
+            count += ids.len();
+            for &id in ids {
+                if let Some(&[run, triangle]) = bsp.triangles.get(id as usize)
+                    && run != u32::MAX
+                {
+                    let indices: &mut Vec<u32> = selected.entry(run as usize).or_default();
+                    indices.extend_from_slice(&self.runs[run as usize].triangles[triangle as usize].indices);
+                }
             }
-            let first = *selected.first_key_value()?.1;
-            let start = indices.len() as u32;
-            indices.extend(selected.values().flat_map(|t| t.indices));
-            Some(Run { instance: first.instance, part: first.part, indices: start..indices.len() as u32 })
-        }).collect()
+            if count == MAX_SURFACES {
+                break;
+            }
+        }
+        let mut runs = ReceiverRuns::default();
+        for (index, vertices) in selected {
+            let run = &self.runs[index];
+            runs.push(run.slot, run.part, &vertices);
+        }
+        runs.finish(count as u32)
     }
 }
 
-fn surface_selected(flags: Option<&[bool]>, triangle: &Triangle) -> bool {
-    flags.and_then(|bits| bits.get(triangle.surface as usize)) != Some(&false)
+fn append(out: &mut ViewIndices, run: &Run, indices: &[u32]) {
+    let first = out.indices.len() as u32;
+    out.indices.extend_from_slice(indices);
+    out.runs.push((run.slot, run.part, first..out.indices.len() as u32));
 }
 
-fn part_enabled(scene: &Scene, triangle: &Triangle) -> bool {
-    let mesh = scene.instances[triangle.instance as usize].mesh;
-    scene.meshes[mesh.0 as usize].desc.parts.get(triangle.part as usize).is_some_and(|part| part.index_count != 0)
+#[derive(Debug, Clone)]
+struct GlassDraw {
+    slot: u32,
+    rows: Option<Arc<[[f32; 4]]>>,
+    light: LightRows,
+}
+
+#[derive(Debug)]
+struct GlassOverrides {
+    draws: Vec<GlassDraw>,
+    kept: Mutex<Option<([u32; 4], Arc<DrawOverrides>)>>,
+}
+
+impl GlassOverrides {
+    fn new(draws: Vec<GlassDraw>) -> Self {
+        Self { draws, kept: Mutex::default() }
+    }
+
+    fn at(&self, fog: [f32; 4]) -> Option<Arc<DrawOverrides>> {
+        if self.draws.is_empty() {
+            return None;
+        }
+        let key = fog.map(f32::to_bits);
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((previous, overrides)) = &*kept && *previous == key {
+            return Some(Arc::clone(overrides));
+        }
+        let mut overrides = DrawOverrides::default();
+        for draw in &self.draws {
+            draw.light.write(&mut overrides, Some(draw.slot), draw.rows.as_deref(), Some(fog));
+        }
+        let overrides = Arc::new(overrides);
+        *kept = Some((key, Arc::clone(&overrides)));
+        Some(overrides)
+    }
+}
+
+/// Runs for one visible set; stages and the mirror share these immutable lists.
+#[derive(Debug)]
+pub struct SurfaceRuns {
+    geometry: u64,
+    flags: SurfaceFlags,
+    entries: [Arc<ViewIndices>; ENTRIES.len()],
+    with_mirror: Arc<ViewIndices>,
+    empty: Arc<ViewIndices>,
+    immediate_light: GlassOverrides,
+    transparent_light: GlassOverrides,
+    mirrored_light: GlassOverrides,
+}
+
+impl SurfaceRuns {
+    pub fn indices(&self, entry: EntryName) -> Arc<ViewIndices> {
+        Arc::clone(ENTRIES.iter().position(|known| *known == entry).map_or(&self.empty, |at| &self.entries[at]))
+    }
+
+    pub(super) fn transparents(&self, mirror: bool) -> Arc<ViewIndices> {
+        if mirror { Arc::clone(&self.with_mirror) } else { self.indices(TRANSPARENT) }
+    }
+
+    pub(super) fn immediate_light(&self, fog: [f32; 4]) -> Option<Arc<DrawOverrides>> {
+        self.immediate_light.at(fog)
+    }
+
+    pub(super) fn transparent_light(&self, mirror: bool, fog: [f32; 4]) -> Option<Arc<DrawOverrides>> {
+        let lights = if mirror { &self.mirrored_light } else { &self.transparent_light };
+        lights.at(fog)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::structures::structure_bsp_constants::ClusterReference;
+    use blam_sim::render::render_objects_static_lighting_halo1::RenderLighting;
     use blam_sim::structures::structures_halo1::{Halo1LegacySurface, Halo1Subcluster};
     use blam_sim::visibility::visibility_collection::{VisibilityRegion, VisibleCluster};
     use blam_sim::visibility::visibility_projections_and_volumes::{VisibilityProjection, VisibilityVolume};
     use blam_tags::math::{RealPoint3d, RealRectangle2d, RealVector3d};
-    use crate::render::render_instance::DrawableTags;
+    use crate::render::render_stages::OverrideValue;
 
     #[test]
-    fn ce_surface_flags_use_the_reached_clusters_and_the_active_bsp_mode() {
+    fn flags_use_only_reached_clusters_and_the_bsps_surface_list_mode() {
         let projection = VisibilityProjection {
             position: RealPoint3d::default(),
             forward: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
@@ -363,129 +409,82 @@ mod tests {
         };
         let mut region = VisibilityRegion::default();
         region.clusters.push(VisibleCluster { cluster: ClusterReference { bsp: 3, cluster: 1 }, first_volume: 0, volume_count: 1 });
-        let bounds = RealRectangle2d { x0: 0.0, x1: 0.5, y0: -0.5, y1: 0.5 };
-        region.volumes.push(VisibilityVolume { frustum_bounds: bounds, ..Default::default() });
-        let visibility = crate::render::render_visibility::CeVisibility::from_region(&region, &projection, 20.0);
+        let frustum_bounds = RealRectangle2d { x0: 0.0, x1: 0.5, y0: -0.5, y1: 0.5 };
+        region.volumes.push(VisibilityVolume { frustum_bounds, ..VisibilityVolume::default() });
+        let visibility = CeVisibility::from_region(&region, &projection, 20.0);
         let triangle = |surface_id, corners| Halo1LegacySurface { surface_id, corners };
         let inside = [[10.0, -2.0, 0.0], [10.0, -3.0, 0.0], [10.0, -2.0, 1.0]];
-        let beyond_side = inside.map(|[x, y, z]| [x, y - 5.0, z]);
-        let beyond_far = inside.map(|[x, y, z]| [x + 11.0, y, z]);
-        let boundary = inside.map(|[x, _, z]| [x, 0.0, z]);
-        let crossing = [beyond_side[0], beyond_side[1], boundary[2]];
-        let data = Halo1SurfaceVisibility {
-            surface_count: 5,
-            subclusters: vec![Vec::new(), Vec::new()],
+        let outside = inside.map(|[x, y, z]| [x, y - 5.0, z]);
+        let crossing = [outside[0], outside[1], [10.0, 0.0, 1.0]];
+        let legacy = Halo1SurfaceVisibility {
+            surface_count: 4,
             legacy_surfaces: Some(vec![
-                vec![triangle(0, inside), triangle(4, inside)],
-                vec![triangle(0, beyond_side), triangle(1, beyond_far), triangle(2, crossing), triangle(2, crossing), triangle(3, boundary)],
+                vec![triangle(3, inside)],
+                vec![triangle(0, outside), triangle(1, inside), triangle(2, crossing), triangle(2, crossing)],
             ]),
-            ..Default::default()
+            ..Halo1SurfaceVisibility::default()
         };
-        assert_eq!(bsp_surface_flags(&data, 3, &visibility), [false, true, true, true, false]);
-        assert_eq!(bsp_surface_flags(&data, 0, &visibility), [false; 5]);
-        assert_eq!(bsp_surface_flags(&data, 3, &Default::default()), [false; 5]);
-
-        let subcluster = |point, surface_id| Halo1Subcluster { lower: point, upper: point, surface_ids: vec![surface_id] };
+        assert_eq!(bsp_surface_flags(&legacy, 3, &visibility), [false, true, true, false]);
+        assert_eq!(bsp_surface_flags(&legacy, 0, &visibility), [false; 4]);
+        let box_at = |point, id| Halo1Subcluster { lower: point, upper: point, surface_ids: vec![id] };
         let modern = Halo1SurfaceVisibility {
-            subclusters: vec![
-                vec![subcluster(inside[0], 4)],
-                vec![subcluster(inside[0], 0), subcluster(beyond_side[0], 1), subcluster(beyond_far[0], 2)],
-            ],
+            subclusters: vec![vec![box_at(inside[0], 3)], vec![box_at(inside[0], 0), box_at(outside[0], 1)]],
             legacy_surfaces: None,
-            ..data
+            ..legacy
         };
-        assert_eq!(bsp_surface_flags(&modern, 3, &visibility), [true, false, false, false, false]);
+        assert_eq!(bsp_surface_flags(&modern, 3, &visibility), [true, false, false, false]);
     }
 
-    #[test]
-    fn ce_surface_spans_preserve_order_and_read_current_scene_parts() {
-        use crate::render::render::FRAME_PART_OFF;
-
-        let mut scene = Scene::default();
-        let mut material = Material {
-            bsp: 0,
-            kind: PartKind::Opaque,
-            triangles: [(4, 0), (2, 1), (0, 0), (3, 0), (1, 0)].map(|(surface, instance)| Triangle {
-                surface, instance, part: 0, indices: [surface, surface + 10, surface + 20],
-            }).into(),
-            spans: Vec::new(),
-        };
-        material.sort_triangles();
-        let geometry = SurfaceGeometry {
-            water: Default::default(),
-            vertices: [Some(MeshDesc {
-                layout: super::super::structure_layout(), vertices: Arc::from([]), indices: Arc::from([]),
-                parts: Vec::new(), streams: Vec::new(), bounds: scene.bounds,
-            }), None],
-            materials: vec![Some(material)],
-            instance_count: 2,
-            receiver_triangles: HashMap::new(),
-        };
-        for _ in 0..2 {
-            super::super::receivers::place(
-                &mut scene, &geometry, [(MaterialId(0), MaterialId(0))], DrawableTags::STRUCTURE, 11,
-            ).unwrap();
+    fn run(slot: u32, surface: u32, entry: EntryName) -> Run {
+        Run {
+            bsp: 0, slot, part: 0, material: slot as u16,
+            triangles: Arc::from([Triangle { surface, indices: [surface, 2, 1] }]),
+            entries: ENTRIES.map(|known| known == entry), transparent: entry != LIGHTMAP,
+            light: None, glass_rows: None, glass: false,
         }
-        scene.meshes[0].desc.parts[0].index_count = 12;
-        scene.meshes[1].desc.parts[0].index_count = 3;
-        // Out-of-range flag IDs retain the existing visible fallback.
-        let surface = SurfaceView { geometry: Arc::new(geometry), flags: Some(Arc::new(vec![vec![false, false, true, true]])) };
-        let mut visible = VisibleSet { instances: vec![(0, 1.0), (1, 1.0)], objects: Vec::new() };
-        let collect = |scene: &Scene, visible: &VisibleSet, control| {
-            let previous = FRAME_PART_OFF.replace(control);
-            let mut indices = vec![99];
-            let runs = surface.collect(scene, visible, &mut indices);
-            FRAME_PART_OFF.set(previous);
-            let run = runs[0].as_ref().unwrap();
-            (run.instance, run.part, run.indices.clone(), indices)
-        };
-
-        let actual = collect(&scene, &visible, None);
-        assert_eq!(actual, collect(&scene, &visible, Some("campaign_ce")));
-        assert_eq!(actual, (1, 0, 1..10, vec![99, 2, 12, 22, 3, 13, 23, 4, 14, 24]));
-
-        scene.meshes[1].desc.parts[0].index_count = 0;
-        let actual = collect(&scene, &visible, None);
-        assert_eq!(actual, collect(&scene, &visible, Some("campaign_ce")));
-        assert_eq!(actual, (0, 0, 1..7, vec![99, 3, 13, 23, 4, 14, 24]));
-
-        scene.meshes[1].desc.parts[0].index_count = 3;
-        visible.instances.remove(0);
-        let actual = collect(&scene, &visible, None);
-        assert_eq!(actual, collect(&scene, &visible, Some("campaign_ce")));
-        assert_eq!(actual, (1, 0, 1..4, vec![99, 2, 12, 22]));
     }
 
     #[test]
-    fn receiver_runs_preserve_original_winding_and_material_slots() {
-        let mut scene = Scene::default();
+    fn stable_flags_reuse_lists_and_water_lists_every_visible_transparent() {
         let geometry = SurfaceGeometry {
-            water: Default::default(),
-            vertices: [Some(MeshDesc {
-                layout: super::super::structure_layout(), vertices: Arc::from([]), indices: Arc::from([]),
-                parts: Vec::new(), streams: Vec::new(), bounds: scene.bounds,
-            }), None],
-            materials: Vec::new(),
-            instance_count: 0,
-            receiver_triangles: HashMap::from([
-                ((0, 0), ReceiverTriangle { material: MaterialId(2), indices: [2, 1, 0] }),
-                ((0, 1), ReceiverTriangle { material: MaterialId(2), indices: [0, 1, 2] }),
-                ((0, 2), ReceiverTriangle { material: MaterialId(4), indices: [4, 3, 5] }),
-                ((0, 3), ReceiverTriangle { material: MaterialId(5), indices: [8, 6, 7] }),
-                ((1, 0), ReceiverTriangle { material: MaterialId(5), indices: [0, 0, 0] }),
-            ]),
+            revision: next_revision(),
+            runs: vec![run(0, 0, LIGHTMAP), run(1, 1, TRANSPARENT), run(2, 2, MIRROR_GLASS), run(3, 3, IMMEDIATE)],
+            bsps: Vec::new(), portals: Arc::default(),
         };
-        let mesh = super::super::receivers::place(
-            &mut scene, &geometry,
-            [(MaterialId(2), MaterialId(9)), (MaterialId(5), MaterialId(9))],
-            DrawableTags::SHADOW_VOLUME, 11,
-        ).unwrap();
-        let mut receiver = ReceiverView::default();
-        assert!(receiver.add(&geometry, &mesh, 0, &[0, 1, 2, 3]));
-        let mut indices = Vec::new();
-        assert_eq!(receiver.collect(mesh.instance, 0, &scene, &mut indices), Some(0..6));
-        assert_eq!(receiver.collect(mesh.instance, 1, &scene, &mut indices), Some(6..9));
-        assert_eq!(receiver.parts(mesh.instance).collect::<Vec<_>>(), [0, 1]);
-        assert_eq!(indices, [2, 1, 0, 0, 1, 2, 8, 6, 7]);
+        let flags = SurfaceFlags(vec![vec![true, true, true, false]]);
+        let view = geometry.visible(&flags, None);
+        assert!(Arc::ptr_eq(&view, &geometry.visible(&flags, Some(&view))));
+        assert_eq!(view.indices(TRANSPARENT_WATER).runs, [(1, 0, 0..3), (2, 0, 3..6)]);
+        assert_eq!(view.transparents(false).runs, [(1, 0, 0..3)]);
+        assert_eq!(view.transparents(true).runs, [(1, 0, 0..3), (2, 0, 3..6)]);
+        let all = geometry.visible(&SurfaceFlags::default(), Some(&view));
+        assert_eq!(all.indices(TRANSPARENT_WATER).runs.len(), 3);
+        assert_eq!(all.indices(IMMEDIATE).indices, [3, 2, 1]);
+    }
+
+    #[test]
+    fn decal_glass_carries_the_last_visible_wall_light_and_keeps_its_map_rows() {
+        let lit = |ambient| Some(LightRows::new(&RenderLighting { ambient: [ambient; 3], ..RenderLighting::default() }));
+        let geometry = SurfaceGeometry {
+            revision: next_revision(),
+            runs: vec![
+                Run { light: lit(0.25), ..run(0, 0, LIGHTMAP) },
+                Run { light: lit(0.5), ..run(1, 1, LIGHTMAP) },
+                Run { light: lit(0.75), glass_rows: Some(Arc::from([[2.0; 4]; 10])), glass: true, ..run(2, 2, IMMEDIATE) },
+            ],
+            bsps: Vec::new(), portals: Arc::default(),
+        };
+        for (visible, expected) in [([true, true, true], 0.5), ([true, false, true], 0.25), ([false, false, true], 0.75)] {
+            let view = geometry.visible(&SurfaceFlags(vec![visible.into()]), None);
+            let fog = [0.2, 0.3, 0.4, 3.0];
+            let overrides = view.immediate_light(fog).unwrap();
+            assert!(Arc::ptr_eq(&overrides, &view.immediate_light(fog).unwrap()));
+            let rows = LightRows::texture_rows(&overrides).unwrap();
+            assert_eq!(rows[..4], [[2.0; 4]; 4]);
+            assert_eq!(rows[4], [expected, expected, expected, 0.0]);
+            assert_eq!(rows[9], fog);
+            assert!(overrides.values.iter().any(|(slot, name, value)| *slot == Some(2) && *name == "u_ce_light"
+                && matches!(value, OverrideValue::Rows(rows) if rows[0][0] == expected)));
+        }
     }
 }

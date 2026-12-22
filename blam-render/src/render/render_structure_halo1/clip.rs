@@ -1,84 +1,53 @@
-//! A CE cluster can contain thousands of separately drawn material ranges.
-//! Test the triangles of each opaque range once for the view, then reuse
-//! that decision across the lightmap, diffuse, reflection and fog passes.
+//! Position helpers for CE surface runs.
 
-use blam_sim::render::render_view::{DepthConvention, Mat4, View, mat_vec};
-use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use std::collections::HashMap;
 
-use super::{DIFFUSE, FOG, LIGHTMAP, MIRROR, REFLECTION, REFLECTION_MASK, STRUCTURE_STRIDE, record_position};
-use crate::render::render_mesh::{MeshDesc, MeshId, PartKind};
-use crate::render::render_scene::Scene;
-use crate::render::render_lights_halo1::{LIGHT_DIFFUSE, specular::LIGHT_SPECULAR};
-use crate::render_methods::render_method_submit::EntryName;
+use blam_tags::render_geometry::GeometryPiece;
 
-pub(crate) fn opaque(entry: EntryName) -> bool {
-    matches!(entry, LIGHTMAP | DIFFUSE | REFLECTION_MASK | REFLECTION | MIRROR | FOG)
+use crate::render::render_mesh::MeshDesc;
+
+pub(super) fn position(mesh: &MeshDesc, index: u32) -> Option<[f32; 3]> {
+    let stride = mesh.layout.stride as usize;
+    let first = (index as usize).checked_mul(stride)?;
+    let bytes = mesh.vertices.bytes().get(first..first.checked_add(12)?)?;
+    let component = |at| f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    Some([component(0), component(4), component(8)])
 }
 
-#[derive(Default)]
-pub(crate) struct PartClip {
-    matrix: Option<Mat4>,
-    meshes: Vec<Option<Vec<bool>>>,
-    codes: std::collections::HashMap<*const u8, Vec<Option<u8>>>,
-}
-
-impl PartClip {
-    pub(crate) fn for_stage(&mut self, entry: EntryName, view: &View, scene: &Scene) -> Option<&mut Self> {
-        if !(opaque(entry) || matches!(entry, LIGHT_DIFFUSE | LIGHT_SPECULAR))
-            || view.depth != DepthConvention::Direct || crate::render::render::frame_caches_off("ce_parts") {
-            return None;
+/// The fallback if there is no material centroid, as in an old BSP.
+pub(super) fn centroid(piece: &GeometryPiece, first: u32, count: u32) -> [f32; 3] {
+    let view = piece.view();
+    let mut sum = [0.0f64; 3];
+    for vertex in (first..first.saturating_add(count)).filter_map(|at| piece.indices.get(at)) {
+        for (sum, component) in sum.iter_mut().zip(view.position(vertex)) {
+            *sum += f64::from(component);
         }
-        let matrix = view.view_projection();
-        if self.matrix != Some(matrix) {
-            self.matrix = Some(matrix);
-            self.codes.clear();
-            self.meshes.clear();
-            self.meshes.resize_with(scene.meshes.len(), || None);
-        }
-        Some(self)
     }
-
-    pub(crate) fn excludes(&mut self, scene: &Scene, instance: u32, mesh: MeshId, part: u32) -> bool {
-        if scene.instances[instance as usize].transform != IDENTITY_TRANSFORM || scene.moving.contains_key(&instance) {
-            return false;
-        }
-        let desc = &scene.meshes[mesh.0 as usize].desc;
-        let Some(matrix) = &self.matrix else { return false };
-        let hidden = self.meshes[mesh.0 as usize].get_or_insert_with(|| {
-            let codes = self.codes.entry(desc.vertices.as_ptr()).or_insert_with(|| vec![None; desc.vertices.len() / STRUCTURE_STRIDE as usize]);
-            clipped_parts(desc, matrix, codes)
-        });
-        hidden.get(part as usize).copied().unwrap_or(false)
-    }
+    sum.map(|sum| (sum / f64::from(count.max(1))) as f32)
 }
 
-// Homogeneous side-plane outcodes. A triangle is invisible only if all
-// three vertices miss the same side. Keep uncertain boundary vertices:
-// include both the eye translation and the vertex terms in the error bound.
-fn outcode(matrix: &Mat4, point: [f32; 3]) -> u8 {
-    let [x, y, z] = point;
-    let [u, v, _, w] = mat_vec(matrix, [x, y, z, 1.0]);
-    let magnitude = |i: usize| (matrix[0][i] * x).abs() + (matrix[1][i] * y).abs() + (matrix[2][i] * z).abs() + matrix[3][i].abs();
-    let limit = w + 32.0 * f32::EPSILON * (magnitude(3) + magnitude(0).max(magnitude(1)));
-    u8::from(u > limit) | (u8::from(-u > limit) << 1) | (u8::from(v > limit) << 2) | (u8::from(-v > limit) << 3)
-}
-
-fn clipped_parts(mesh: &MeshDesc, matrix: &Mat4, codes: &mut [Option<u8>]) -> Vec<bool> {
-    if mesh.layout.stride != STRUCTURE_STRIDE || !mesh.streams.is_empty() {
-        return Vec::new();
-    }
-    let mut code = |i: u32| {
-        let Some(slot) = codes.get_mut(i as usize) else { return 0 };
-        *slot.get_or_insert_with(|| record_position(&mesh.vertices, i).map_or(0, |p| outcode(matrix, p)))
-    };
-    mesh.parts.iter().map(|part| {
-        if part.kind != PartKind::Opaque || part.index_count == 0 || !part.index_count.is_multiple_of(3) {
-            return false;
+/// Metal can round the depth planes of coincident water triangles differently
+/// when their winding differs. Keep both faces and their vertex attributes,
+/// but order their positions identically so both contribute at equal depth.
+pub(super) fn align_water<T>(triangles: &mut [T], position: impl Fn(u32) -> Option<[f32; 3]>, indices: impl Fn(&mut T) -> &mut [u32; 3]) {
+    let mut orders = HashMap::new();
+    for triangle in triangles {
+        let triangle = indices(triangle);
+        let [Some(a), Some(b), Some(c)] = triangle.map(&position) else { continue };
+        let keys = [a, b, c].map(|p| p.map(f32::to_bits));
+        let mut sorted = keys;
+        sorted.sort_unstable();
+        if sorted[0] == sorted[1] || sorted[1] == sorted[2] {
+            continue;
         }
-        let start = part.index_start as usize;
-        let Some(indices) = mesh.indices.get(start..start + part.index_count as usize) else { return false };
-        indices.as_chunks::<3>().0.iter().all(|&[a, b, c]| code(a) & code(b) & code(c) != 0)
-    }).collect()
+        let order = orders.entry(sorted).or_insert(keys);
+        let old = *triangle;
+        for (index, point) in triangle.iter_mut().zip(order.iter()) {
+            if let Some(at) = keys.iter().position(|key| key == point) {
+                *index = old[at];
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -86,11 +55,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_triangle_crossing_the_view_survives_even_when_every_corner_is_outside() {
-        let matrix = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 }));
-        let code = |x, y| outcode(&matrix, [x, y, 0.5]);
-        assert_ne!(code(2.0, 3.0) & code(2.0, -3.0) & code(4.0, 0.0), 0);
-        assert_eq!(code(-2.0, -2.0) & code(2.0, -2.0) & code(0.0, 3.0), 0);
-        assert_eq!(code(1.0 + f32::EPSILON, 0.0), 0);
+    fn coincident_water_keeps_both_faces_and_their_vertex_attributes() {
+        let mut triangles = [[0, 1, 2], [3, 4, 5], [0, 1, 6]];
+        let x = [0.0, 1.0, 2.0, 2.0, 1.0, 0.0, 2.0001];
+        align_water(&mut triangles, |i| Some([x[i as usize], 0.0, 0.0]), |triangle| triangle);
+        assert_eq!(triangles, [[0, 1, 2], [5, 4, 3], [0, 1, 6]]);
     }
 }

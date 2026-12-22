@@ -8,15 +8,15 @@ use blam_tags::math::real_math::{Aabb, BoundingSphere};
 pub const MAX_SURFACES: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ReceiverVolume {
-    pub(crate) sphere: BoundingSphere,
-    pub(crate) bounds: Aabb,
+pub struct ReceiverVolume {
+    pub sphere: BoundingSphere,
+    pub bounds: Aabb,
     /// Outward-facing planes; positive distance is outside.
-    pub(crate) planes: Option<[[f32; 4]; 6]>,
+    pub planes: Option<[[f32; 4]; 6]>,
 }
 
 impl ReceiverVolume {
-    pub(crate) fn sphere(sphere: BoundingSphere) -> Self {
+    pub fn sphere(sphere: BoundingSphere) -> Self {
         let bounds = Aabb {
             min: sphere.center.map(|coordinate| coordinate - sphere.radius),
             max: sphere.center.map(|coordinate| coordinate + sphere.radius),
@@ -41,40 +41,19 @@ impl ReceiverVolume {
 
 /// Temporary storage for one window's gathers. Epochs avoid clearing the
 /// whole BSP's marks for each light or caster.
-pub(crate) struct ReceiverGather {
-    reuse: bool,
+#[derive(Default)]
+pub struct ReceiverGather {
     epoch: u8,
     seen: Vec<u8>,
     selected: Vec<u32>,
 }
 
 impl ReceiverGather {
-    pub(crate) fn new() -> Self {
-        Self::with_reuse(!crate::render::render::frame_caches_off("campaign_ce"))
-    }
-
-    fn with_reuse(reuse: bool) -> Self {
-        Self { reuse, epoch: 0, seen: Vec::new(), selected: Vec::new() }
-    }
-
     /// Finish one BSP's list. `traverse` calls `append` in authored
     /// traversal order and stops when it returns false.
-    pub(crate) fn gather(&mut self, surface_count: usize, visible: Option<&[bool]>,
+    pub(super) fn gather(&mut self, surface_count: usize, visible: Option<&[bool]>, remaining: usize,
         traverse: impl FnOnce(&mut dyn FnMut(u32) -> bool)) -> &[u32] {
-        if !self.reuse {
-            let all;
-            let visible = match visible {
-                Some(bits) => bits,
-                None => {
-                    all = vec![true; surface_count];
-                    &all
-                }
-            };
-            self.selected = gather_fresh(visible, traverse);
-            return &self.selected;
-        }
-
-        let count = visible.map_or(surface_count, |bits| bits.len());
+        let count = surface_count;
         if self.seen.len() < count {
             self.seen.resize(count, 0);
         }
@@ -86,31 +65,24 @@ impl ReceiverGather {
         self.selected.clear();
         let marks = &mut self.seen[..count];
         let epoch = self.epoch;
-        collect(&mut self.selected, traverse, |index| {
-            index < count && visible.is_none_or(|bits| bits[index])
+        collect(&mut self.selected, remaining, traverse, |index| {
+            index < count && visible.and_then(|bits| bits.get(index)) != Some(&false)
                 && std::mem::replace(&mut marks[index], epoch) != epoch
         });
         &self.selected
     }
 }
 
-fn gather_fresh(visible: &[bool], traverse: impl FnOnce(&mut dyn FnMut(u32) -> bool)) -> Vec<u32> {
-    let mut seen = vec![false; visible.len()];
-    let mut selected = Vec::new();
-    collect(&mut selected, traverse, |index| visible.get(index) == Some(&true) && !std::mem::replace(&mut seen[index], true));
-    selected
-}
-
-fn collect(selected: &mut Vec<u32>, traverse: impl FnOnce(&mut dyn FnMut(u32) -> bool),
+fn collect(selected: &mut Vec<u32>, capacity: usize, traverse: impl FnOnce(&mut dyn FnMut(u32) -> bool),
     mut accept: impl FnMut(usize) -> bool) {
     traverse(&mut |id| {
-        if selected.len() == MAX_SURFACES {
+        if selected.len() == capacity {
             return false;
         }
         if accept(id as usize) {
             selected.push(id);
         }
-        selected.len() < MAX_SURFACES
+        selected.len() < capacity
     });
     selected.sort_unstable();
 }
@@ -148,8 +120,8 @@ mod tests {
         let mut visible = vec![true; high as usize + 1];
         visible[1] = false;
         let mut visited = 0;
-        let mut scratch = ReceiverGather::with_reuse(true);
-        let selected = scratch.gather(visible.len(), Some(&visible), |append| {
+        let mut scratch = ReceiverGather::default();
+        let selected = scratch.gather(visible.len(), Some(&visible), MAX_SURFACES, |append| {
             for id in [1, high, high].into_iter().chain((0..high).rev()) {
                 visited += 1;
                 if !append(id) {
@@ -161,6 +133,15 @@ mod tests {
         assert_eq!(selected.first(), Some(&3));
         assert_eq!(selected.last(), Some(&high));
         assert_eq!(visited, MAX_SURFACES + 2);
+
+        // A later BSP gets only the room left by earlier BSPs in the call.
+        assert_eq!(scratch.gather(16, None, 2, |append| {
+            for id in [9, 9, 3, 1] {
+                if !append(id) {
+                    break;
+                }
+            }
+        }), [3, 9]);
     }
 
     #[test]
@@ -182,15 +163,14 @@ mod tests {
         assert_eq!(seen, [3, 2, 4, 2]);
 
         let small = ReceiverVolume::sphere(BoundingSphere { center: [0.0; 3], radius: 0.05 });
-        let mut scratch = ReceiverGather::with_reuse(true);
-        let selected = scratch.gather(5, Some(&[true, true, true, true, false]), |append| traverse_clusters(&data, [1, 0], small, append));
+        let mut scratch = ReceiverGather::default();
+        let selected = scratch.gather(5, Some(&[true, true, true, true, false]), MAX_SURFACES, |append| traverse_clusters(&data, [1, 0], small, append));
         assert_eq!(selected, [2]);
     }
 
     #[test]
-    fn receiver_scratch_matches_fresh_gathers_across_bsps_and_epoch_wrap() {
-        let mut scratch = ReceiverGather::with_reuse(true);
-        let mut fresh = ReceiverGather::with_reuse(false);
+    fn receiver_marks_do_not_survive_between_gathers_or_after_epoch_wrap() {
+        let mut scratch = ReceiverGather::default();
         let visibility = [true, false, true, false, true];
         for iteration in 0..520 {
             let (count, visible) = match iteration % 3 {
@@ -203,7 +183,12 @@ mod tests {
                     assert!(append(id));
                 }
             };
-            assert_eq!(scratch.gather(count, visible, traverse), fresh.gather(count, visible, traverse));
+            let expected: &[u32] = match iteration % 3 {
+                0 => &[0, 2, 4],
+                1 => &[0, 1, 2, 3, 4, 10],
+                _ => &[0, 1, 2],
+            };
+            assert_eq!(scratch.gather(count, visible, MAX_SURFACES, traverse), expected);
         }
     }
 }
