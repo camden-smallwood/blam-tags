@@ -704,7 +704,7 @@ fn blend_factors(src_factor: wgpu::BlendFactor, dst_factor: wgpu::BlendFactor) -
 /// Color and alpha of a surface's blend mode as `set_alpha_blend_mode` sets
 /// them; `None` draws without a blend. Halo 4 maps its own modes onto these
 /// first ([`halo4::surface_blend`]).
-fn blend_state(blend: AlphaBlendMode) -> Option<wgpu::BlendState> {
+pub(crate) fn blend_state(blend: AlphaBlendMode) -> Option<wgpu::BlendState> {
     use wgpu::BlendFactor as F;
     let (color, alpha) = match blend {
         AlphaBlendMode::Opaque

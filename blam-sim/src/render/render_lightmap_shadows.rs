@@ -1,71 +1,51 @@
-//! Halo 3's lightmap (object) shadows as the game chooses them: which root
-//! objects cast this frame, how strongly, each caster's box, orthographic
-//! camera, map size and apply quality (`c_lightmap_shadows_view::render`,
-//! Ares `render/render_lightmap_shadows.cpp:1313`, G `0x1802A05F4`,
-//! 2-h3-placed §3). Who casts is [`casts_lightmap_shadow`](super::render_objects_static_lighting::casts_lightmap_shadow);
-//! Reach's and Halo 4's choices are `render_lightmap_shadows_reach` and
-//! `_halo4`, Halo 2's `_halo2`. The renderer draws the maps and applies them.
+//! Shadows of objects: which objects cast one in a view, how strongly, the box
+//! each fills, the light's camera over it and the size of its map
+//! (`c_lightmap_shadows_view::render`, Ares
+//! `render/render_lightmap_shadows.cpp:1313`; Halo 3 Sapien `0x140829740`).
+//!
+//! One set of rules for Halo 3, ODST, Reach, Halo 4 and Halo 2 Anniversary;
+//! what differs between them is data ([`ObjectShadowRules`]). Whether an object
+//! casts at all is `ObjectShadow::kind`. The renderer draws the maps and lays
+//! them over the picture.
 
-use std::sync::Arc;
+use blam_tags::math::real_math::{
+    BoundingSphere, Plane, SphereTest, cross, distance, dot, length, minus, plane_distance, plus_scaled, scaled, sphere_test, unit_above,
+    unit_or_unchanged as normalize,
+};
 
-use blam_tags::math::real_math::{BoundingSphere, SphereTest, cross, dot, length, unit_or_unchanged as normalize, sphere_test};
-use crate::decorators::decorator_draw::camera_fov_scale;
-use crate::objects::object_placement::LevelObjects;
-use crate::render::render_objects_static_lighting::LightmapShadowMode;
-use crate::render::render_view::{DepthConvention, Mat4, View, look_along};
+use blam_tags::{TagStruct, game::GameId};
 
-/// `k_shadow_resolution`: the shadow target's side (constant in MCC).
-pub const SHADOW_RESOLUTION: u32 = 512;
-/// `k_lightmap_shadow_resolution_minimum` / `_maximum`.
-pub const SHADOW_SIDE_MIN: u32 = 16;
-pub const SHADOW_SIDE_MAX: u32 = 512;
+use crate::objects::object_definitions::{LightmapShadowMode, ObjectShadow, ShadowKind};
+use crate::objects::object_placement::{ObjectIndex, ObjectType};
+use crate::objects::object_states::{ObjectLight, ObjectStates};
+use crate::objects::placed_state::Life;
+use crate::render::rasterizer_performance_throttles::{BudgetRules, BudgetState, DistanceRange, LevelThrottles};
+use crate::render::render_objects_static_lighting_halo4::Halo4ObjectLight;
+use crate::render::render_objects_static_lighting_reach::ReachObjectLight;
+use crate::render::render_view::{Mat4, View, look_along};
+
 /// `k_lightmap_shadow_falloff_scale`, `k_lightmap_shadow_cutoff_scale`
 /// (Ares `:176–177`).
 const FALLOFF_SCALE: f32 = 2.0;
 const CUTOFF_SCALE: f32 = 1.0;
-/// `k_fade_interpolation_distance` (Ares `visibility_render_objects.cpp:382`).
+/// `k_fade_interpolation_distance` (Ares `visibility_render_objects.cpp:382`):
+/// radii over which a shadow fades, Halo 2 too.
 const FADE_INTERPOLATION: f32 = 7.0;
-/// `k_shadow_alpha_min_cutoff`.
+/// `k_shadow_alpha_min_cutoff`; Halo 2's is higher.
 const ALPHA_MIN_CUTOFF: f32 = 0.03;
+const HALO2_ALPHA_MIN_CUTOFF: f32 = 0.095;
+/// What a level's `shadow quality lod` is a share of: a caster this many
+/// pixels wide has a map of the full side.
+const FULL_MAP_PIXELS: f32 = 512.0;
+/// Steps a new view's budget takes at most before it stands still.
+const SETTLE_FRAMES: usize = 1000;
+/// A direction shorter than this is none: the light falls straight down
+/// (Reach Sapien `0x140B77C30`, Halo 4 `0x140BD6120`).
+const LEAST_DIRECTION: f32 = 0.01;
 
-/// `shadow_apply`'s variants, by the quality the engine picks
-/// (2-h3-placed.md section 3: explicit shaders 76–79).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ShadowApplyQuality {
-    /// One tap (76).
-    Point,
-    /// A 3×3 block with bilinear edges (77).
-    Bilinear,
-    /// 2×2 (79).
-    Faster,
-    /// 4×4, cinematics and screenshots (78).
-    Fancy,
-}
-
-/// The throttles' shadow settings (the default tag for one window: 5
-/// casters, `shadow quality lod` 0.7).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShadowSettings {
-    /// `shadow generate count`; 0 turns shadows off.
-    pub max_casters: usize,
-    pub quality_lod: f32,
-    /// A cinematic or screenshot: the 4×4 apply.
-    pub cinematic: bool,
-    /// The root objects the camera's visibility collection keeps
-    /// (`blam_render::render::render_lightmap_shadows::halo3_shadow_collection`), sorted; `None` (every cluster shown,
-    /// or no walk) keeps every caster whose 3× sphere is in the frustum.
-    pub collected: Option<Arc<[u32]>>,
-}
-
-impl Default for ShadowSettings {
-    fn default() -> Self {
-        Self { max_casters: 5, quality_lod: 0.7, cinematic: false, collected: None }
-    }
-}
-
-/// The box a caster's shadow fills (`object_shadow_visible`, Ares `:266`,
-/// G `0x18029E0DC`): axes, centre and half extents (along forward, left,
-/// up).
+/// The box a caster's shadow fills (`object_shadow_visible`, Ares `:266`):
+/// axes, center and half extents (along forward, left, up). `forward` is the
+/// way the light travels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShadowBox {
     pub forward: [f32; 3],
@@ -76,44 +56,272 @@ pub struct ShadowBox {
 }
 
 impl ShadowBox {
-    /// A box-local point (each axis −1..1 of its extent) in the world.
-    #[cfg(any(test, feature = "test-support"))]
+    /// A point of the box's own space (each axis -1..1 of its extent) in the
+    /// world.
     pub fn world(&self, local: [f32; 3]) -> [f32; 3] {
-        std::array::from_fn(|i| {
-            self.center[i]
-                + self.forward[i] * local[0] * self.extents[0]
-                + self.left[i] * local[1] * self.extents[1]
-                + self.up[i] * local[2] * self.extents[2]
+        let along = plus_scaled(self.center, self.forward, local[0] * self.extents[0]);
+        let across = plus_scaled(along, self.left, local[1] * self.extents[1]);
+        plus_scaled(across, self.up, local[2] * self.extents[2])
+    }
+
+    /// [`Self::world`] as a 4x3 matrix, column major: places the prism's mesh.
+    pub fn transform(&self) -> [f32; 12] {
+        let [f, l, u] = [scaled(self.forward, self.extents[0]), scaled(self.left, self.extents[1]), scaled(self.up, self.extents[2])];
+        let c = self.center;
+        [f[0], f[1], f[2], l[0], l[1], l[2], u[0], u[1], u[2], c[0], c[1], c[2]]
+    }
+
+    /// The 14 faces of the prism ([`OCTAGON_QUADS`]) in box units, `(normal,
+    /// distance)`, facing out: a point is inside where every
+    /// `dot(normal, p) <= distance`.
+    pub fn planes() -> [[f32; 4]; 14] {
+        std::array::from_fn(|face| {
+            let [p, q, r] = [0, 1, 2].map(|corner| OCTAGON_QUADS[face * 4 + corner].map(|c| f32::from(c) / 32767.0));
+            let normal = normalize(cross(minus(q, p), minus(r, p)));
+            // The box's center lies inside the prism.
+            let normal = if dot(normal, p) < 0.0 { normal.map(|axis| -axis) } else { normal };
+            [normal[0], normal[1], normal[2], dot(normal, p)]
+        })
+    }
+
+    /// The light's camera (`setup_camera`, Ares `:470`): orthographic over the
+    /// box and nothing more, `side` texels each way. The eye stands two half
+    /// lengths before the box's center, so the near plane is one half length
+    /// away and the far plane three. Depth is 1 at the light's side and 0 at
+    /// the far end, as every view's.
+    ///
+    /// The camera follows the box without a step to whole texels (Halo 3 Sapien
+    /// `0x1408276D0`, ODST `0x1408B4AD0`).
+    pub fn camera(&self, side: u32) -> View {
+        let half = self.extents[0].max(1e-4);
+        let eye = plus_scaled(self.center, self.forward, -2.0 * half);
+        let (near, far) = (half, 3.0 * half);
+        let projection: Mat4 = [
+            [1.0 / self.extents[1].max(1e-6), 0.0, 0.0, 0.0],
+            [0.0, 1.0 / self.extents[2].max(1e-6), 0.0, 0.0],
+            [0.0, 0.0, 1.0 / (far - near), 0.0],
+            [0.0, 0.0, far / (far - near), 1.0],
+        ];
+        View {
+            position: eye,
+            view: look_along(eye, self.forward, self.up),
+            projection,
+            size: [side, side],
+            forward: self.forward,
+            ..View::default()
+        }
+    }
+
+    /// Outside one of `planes` as a whole; a box across a corner of the volume
+    /// counts as in it, as a sphere does.
+    fn is_outside(&self, planes: &[Plane]) -> bool {
+        planes.iter().any(|plane| {
+            let normal = [plane[0], plane[1], plane[2]];
+            let reach = dot(normal, self.forward).abs() * self.extents[0]
+                + dot(normal, self.left).abs() * self.extents[1]
+                + dot(normal, self.up).abs() * self.extents[2];
+            plane_distance(plane, self.center) > reach
         })
     }
 }
 
-/// One caster this frame.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShadowCaster {
-    /// Its index in [`LevelObjects::objects`].
-    pub object: u32,
-    /// `shadow_alpha`, 0–255; the apply shader takes `alpha / 255`.
-    pub alpha: u8,
-    /// `shadow_resolution`: screen pixels × quality / 512.
-    pub resolution: f32,
-    /// The map's side inside the 512² target.
-    pub map_side: u32,
-    pub quality: ShadowApplyQuality,
-    /// `lightmap shadow mode` = blur with a model: `render_ambient` (no map;
-    /// occlusion-sphere capsules), not ported.
-    pub blur: bool,
-    pub bounds: ShadowBox,
-    /// The orthographic camera of the generate pass (direct reversed depth).
-    pub view: View,
+/// Whether the ground under `b` can be in the picture: the box meets the view.
+/// That the caster is near enough to it (a ball of three times its radius,
+/// `ObjectShadowRules::sphere_scale`) is asked by [`choose_shadows`] (Halo 3 and
+/// ODST by the same rule; Reach Sapien `0x140A53F80`, `0x140BA6490`,
+/// `0x140BA6520`).
+pub fn shadow_box_in_view(view: &View, b: &ShadowBox) -> bool {
+    !b.is_outside(&view.frustum())
 }
 
-/// This frame's casters, and the fade-distance scale that left them.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ShadowFrame {
-    pub casters: Vec<ShadowCaster>,
-    /// `shadow_fade_distance_scale` after settling.
-    pub fade_scale: f32,
+/// How a game chooses who casts and what the shadow is like.
+#[derive(Debug, Clone, Copy)]
+pub struct ObjectShadowRules {
+    /// The least a shadow falls: `z` of its direction is turned down and held to
+    /// at most this (Halo 3 Sapien `0x140814F30`, ODST `0x1408B16EB`, Reach
+    /// `0x140B77C30`, Halo 4 `0x140BD6120`). The object's own light keeps its
+    /// direction.
+    pub direction_floor: Option<f32>,
+    /// A caster out of view counts while a ball of this many radii meets it.
+    pub sphere_scale: f32,
+    /// How the distances of the fade change while too many cast. `limit` stands
+    /// in for the level's `shadow generate count`.
+    pub budget: BudgetRules,
+    pub alpha: ShadowAlpha,
+    pub side: ShadowSide,
+    pub dead: DeadShadow,
+}
+
+/// How a shadow fades with distance. The distance is the camera's from the
+/// middle of the caster's sphere, times the view's field-of-view scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowAlpha {
+    /// By the caster's size on the screen, and by how dark its light makes the
+    /// shadow ([`ShadowCandidate::contrast`]).
+    Halo1,
+    /// Full to `fade.start`, gone 7 radii later.
+    Halo2,
+    /// The same, times the light's contrast.
+    Halo3,
+    /// Gone at a distance of its own, less the caster's radius.
+    Reach,
+    /// Full to `fade.start`, gone a quarter farther than twice that.
+    Halo4,
+}
+
+/// Texels of a map: `clamp(int(surface x resolution), least, most)`, never
+/// rounded to a multiple of 8.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowSide {
+    pub surface: f32,
+    pub least: u32,
+    pub most: u32,
+    /// Reach: twice the side.
+    pub high_quality: bool,
+}
+
+/// What death changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DeadShadow {
+    /// Casts nothing.
+    None,
+    /// Gone at this share of its distance.
+    Reach(f32),
+    /// The camera counts as this many times as far away (Halo 4 Sapien
+    /// `0x140ADEA43`).
+    Distance(f32),
+}
+
+/// One object that may cast.
+#[derive(Debug, Clone, Copy)]
+pub struct ShadowCandidate {
+    pub object: ObjectIndex,
+    /// Of the object and everything it carries.
+    pub sphere: BoundingSphere,
+    pub bounds: ShadowBox,
+    /// Where its shadow starts to fade and where it is gone, the tag's own; both
+    /// 0: the game's rule for its radius. Halo 2, 3 and ODST take the end from
+    /// the radius, Halo 4 and Halo 2 Anniversary from the start, Reach has only
+    /// an end.
+    pub fade: DistanceRange,
+    /// Of its light: 2 casts nothing, 8 fully (Halo 3, ODST). Halo CE: how dark
+    /// the shadow is, 0 to 1.
+    pub contrast: f32,
+    pub dead: bool,
+    pub blob: bool,
+}
+
+/// One that does, in this view.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChosenShadow {
+    /// Index in the candidates.
+    pub candidate: u32,
+    /// Above 0; whole steps of 1/255, as the game keeps it.
+    pub alpha: f32,
+    pub side: u32,
+}
+
+/// What the tags say about an object's shadow, read once per definition. How
+/// each game reads it stands in `render_lightmap_shadows_reach` and `_halo4`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowCasterRules {
+    /// Halo 4 and Halo 2 Anniversary: a soft blot under it. Reach: false.
+    pub blob: bool,
+    /// Constant (a share of the map's whole depth) and slope.
+    pub bias: [f32; 2],
+}
+
+impl ShadowCasterRules {
+    /// The non-cinematic lightmap shadow (Halo 4 Sapien `0x140BD48B0`).
+    /// Standalone dynamic casters, such as machines, have no lightmap map.
+    pub fn halo4(kind: ObjectType, object: &TagStruct<'_>) -> Option<Self> {
+        let object = object.holder_of("lightmap shadow mode")?;
+        let shadow = ObjectShadow {
+            mode: LightmapShadowMode::read(&object),
+            does_not_cast: object.has_flag("flags", "does not cast shadow"),
+            caster: None,
+        };
+        let blob = match shadow.kind(kind, false, Life::Alive, GameId::Halo4) {
+            ShadowKind::Lightmap => false,
+            ShadowKind::Blob => true,
+            ShadowKind::None | ShadowKind::Map | ShadowKind::Volume => return None,
+        };
+        Some(Self { blob, bias: [0.0001, 1.414] })
+    }
+}
+
+/// The way an object's shadow falls: its light's, turned down and with the
+/// game's least slope.
+pub fn shadow_direction(light: &ObjectLight, rules: &ObjectShadowRules) -> [f32; 3] {
+    const DOWN: [f32; 3] = [0.0, 0.0, -1.0];
+    let direction = match light {
+        ObjectLight::None => DOWN,
+        ObjectLight::Halo1(light) => light.lighting.shadow_vector,
+        ObjectLight::Halo2(light) => light.lighting.shadow_direction,
+        ObjectLight::Halo3(light) => light.sample.dominant_direction.map(|axis| -axis),
+        ObjectLight::Reach(light) => reach_direction(light),
+        ObjectLight::Halo4(light) => halo4_direction(light),
+    };
+    let Some(direction) = unit_above(direction, LEAST_DIRECTION) else { return DOWN };
+    match rules.direction_floor {
+        Some(floor) => normalize([direction[0], direction[1], (-direction[2].abs()).min(floor)]),
+        None => direction,
+    }
+}
+
+/// How bright a color looks, as the light code of Reach and Halo 4 weighs it.
+fn brightness(color: [f32; 4]) -> f32 {
+    0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]
+}
+
+/// The two lobes of a light, each a direction (rows 0 and 2) toward its light by
+/// its color's brightness (rows 1 and 3): `s_dual_vmf_basis::GetLobeDirection`.
+fn lobe_direction(lobes: &[[f32; 4]; 4]) -> [f32; 3] {
+    let (first, second) = (brightness(lobes[1]), brightness(lobes[3]));
+    std::array::from_fn(|axis| lobes[0][axis] * first + lobes[2][axis] * second)
+}
+
+fn reach_direction(light: &ReachObjectLight) -> [f32; 3] {
+    lobe_direction(&light.terms).map(|axis| -axis)
+}
+
+/// `calculate_shadow_direction` (Halo 4 Sapien `0x140BD6120`, H2A Sapien
+/// `0x140BD5630`): the lobes mixed with the light that shines on the object by
+/// itself, by how much of it arrives, and where the sun is seen nearly whole
+/// the sun's own direction.
+fn halo4_direction(light: &Halo4ObjectLight) -> [f32; 3] {
+    /// Of the sun: seen less than this it does not count; from the second on it
+    /// begins to win, and it has won the third farther.
+    const SUN_COUNTS: f32 = 0.2;
+    const SUN_BEGINS: f32 = 0.85;
+    const SUN_SPAN: f32 = 0.1;
+    let sample = light.sample.as_ref();
+    let lobes = sample.map_or(light.vmf, |sample| sample.vmf);
+    let lobe = lobe_direction(&lobes);
+    let analytic = sample.and_then(|sample| {
+        let analytic = sample.analytic?;
+        let toward = if analytic.is_sun {
+            unit_above(analytic.vector, 1e-6)?
+        } else {
+            unit_above(minus(analytic.vector, [sample.position.x, sample.position.y, sample.position.z]), 1e-6)?
+        };
+        // One below the object lights it from above for this purpose.
+        let toward = if toward[2] < 0.0 { [0.0, 0.0, 1.0] } else { toward };
+        let [r, g, b] = analytic.colour;
+        Some(scaled(toward, brightness([r, g, b, 0.0])))
+    });
+    let analytic = analytic.unwrap_or_default();
+    let toward: [f32; 3] = std::array::from_fn(|axis| lobe[axis] + (analytic[axis] - lobe[axis]) * lobes[1][3]);
+    let Some(direction) = unit_above(toward, LEAST_DIRECTION) else { return [0.0, 0.0, -1.0] };
+    let direction = direction.map(|axis| -axis);
+    let seen = sample.and_then(|sample| sample.sun_visibility).unwrap_or(0.0);
+    match light.sun {
+        Some((sun, _)) if seen > SUN_COUNTS => {
+            let share = ((seen - SUN_BEGINS) / SUN_SPAN).clamp(0.0, 1.0);
+            std::array::from_fn(|axis| direction[axis] + (sun[axis] - direction[axis]) * share)
+        }
+        _ => direction,
+    }
 }
 
 /// `render_lightmap_shadow_calculate_radius` (Ares `:1409`, G
@@ -134,7 +342,7 @@ pub fn shadow_radii(center: [f32; 3], direction: [f32; 3], radius: f32, spheres:
     (frustum, projected)
 }
 
-/// The caster's box: from `centre − f·Rp`, falloff `2Rp + max(|f.x|, |f.y|)`,
+/// The caster's box: from `center − f·Rp`, falloff `2Rp + max(|f.x|, |f.y|)`,
 /// cutoff `falloff + Rp`, near width `2Rf`; the box is the cutoff long and
 /// `Rf` either side `[inferred: the 0.0056-radian frustum's widening over
 /// the cutoff is not added]`. Up is `f × left` (or `f × backward` when `f`
@@ -165,61 +373,161 @@ pub fn shadow_box(center: [f32; 3], direction: [f32; 3], frustum_radius: f32, pr
     }
 }
 
-/// `setup_camera` (Ares `:470`): the eye `2·extent` behind the box centre
-/// along forward, near = extent, far = 3·extent, orthographic over the
-/// box's cross-section; depth reversed and direct (1 at near, 0 at far).
-pub fn shadow_view(b: &ShadowBox, side: u32) -> View {
-    let e = b.extents[0].max(1e-4);
-    let eye: [f32; 3] = std::array::from_fn(|i| b.center[i] - b.forward[i] * 2.0 * e);
-    let (near, far) = (e, 3.0 * e);
-    let projection: Mat4 = [
-        [1.0 / b.extents[1].max(1e-6), 0.0, 0.0, 0.0],
-        [0.0, 1.0 / b.extents[2].max(1e-6), 0.0, 0.0],
-        [0.0, 0.0, 1.0 / (far - near), 0.0],
-        [0.0, 0.0, far / (far - near), 1.0],
-    ];
-    View { position: eye, view: look_along(eye, b.forward, b.up), projection, size: [side, side], forward: b.forward, depth: DepthConvention::Direct }
+/// The box of the shadow of `root` and everything it carries, along `direction`
+/// ([`shadow_direction`]): [`shadow_radii`] over the family, then
+/// [`shadow_box`].
+pub fn caster_box(objects: &ObjectStates, root: ObjectIndex, direction: [f32; 3]) -> ShadowBox {
+    caster_box_for(objects, root, direction, objects.objects().family(root))
 }
 
-/// `visibility_render_objects_compute_lod_transparency`'s shadow alpha (Ares
-/// `:383–404`) × `(clamp(contrast, 2, 8) − 2) / 6` (`render_object_calculate_
-/// lod_transparency`, `render_objects_static_lighting.cpp:765`): 1 up to the
-/// model's `reduce to L1`, then linear to 0 over 7 radii of the scaled
-/// distance, 0.03 or less → 0; each step kept as a byte as the engine keeps
-/// it.
-pub fn shadow_alpha(distance: f32, fade_scale: f32, reduce_to_l1: f32, radius: f32, contrast: f32) -> u8 {
-    let interpolation = radius * FADE_INTERPOLATION;
-    let d = distance * fade_scale;
-    let mut alpha = 1.0f32;
-    if d < reduce_to_l1 + interpolation {
-        if d > reduce_to_l1 {
-            alpha = (1.0 - (d - reduce_to_l1) / interpolation).clamp(0.0, 1.0);
-        }
+/// The same hull from a family already indexed by the renderer.
+pub fn caster_box_for(
+    objects: &ObjectStates, root: ObjectIndex, direction: [f32; 3], members: impl IntoIterator<Item = ObjectIndex>,
+) -> ShadowBox {
+    let row = objects.row(root);
+    // A root's own row holds the family's sphere: the start is its own radius.
+    let own = objects.objects().definition_of(root).map_or(row.sphere.radius, |definition| definition.cull_bounds.world(&row.transform).radius);
+    let center = row.sphere.center;
+    let family: Vec<BoundingSphere> = members.into_iter().filter(|&member| member != root).map(|member| objects.row(member).sphere).collect();
+    let forward = normalize(direction);
+    let (across, along) = shadow_radii(center, forward, own, &family);
+    shadow_box(center, forward, across, along)
+}
+
+/// Halo 2's, Halo 3's and ODST's fade
+/// (`visibility_render_objects_compute_lod_transparency`, Ares `:383–404`): 1 up
+/// to `full`, then linear to 0 over 7 radii; `cutoff` or less is 0.
+fn fade_over_radii(distance: f32, full: f32, radius: f32, cutoff: f32) -> f32 {
+    let span = radius * FADE_INTERPOLATION;
+    let alpha = if distance <= full {
+        1.0
+    } else if distance < full + span {
+        1.0 - (distance - full) / span
     } else {
-        alpha = 0.0;
-    }
-    if alpha <= ALPHA_MIN_CUTOFF {
-        alpha = 0.0;
-    }
-    let byte = (alpha * 255.0) as u8;
+        0.0
+    };
+    if alpha <= cutoff { 0.0 } else { alpha }
+}
+
+/// Halo 3's shadow alpha: the fade in a byte, times `(clamp(contrast, 2, 8) − 2)
+/// / 6` in a byte again (`render_object_calculate_lod_transparency`,
+/// `render_objects_static_lighting.cpp:765`).
+fn halo3_alpha(distance: f32, full: f32, radius: f32, contrast: f32) -> u8 {
+    let byte = (fade_over_radii(distance, full, radius, ALPHA_MIN_CUTOFF) * 255.0) as u8;
     ((contrast.clamp(2.0, 8.0) - 2.0) * (1.0 / 6.0) * f32::from(byte)) as u8
 }
 
-/// `submit_visibility_and_render`'s choices (Ares `:512`, G `0x18029E848`):
-/// the apply shader by resolution, and the map side `clamp(int(512·res),
-/// 16, 512)`.
-pub fn shadow_quality(resolution: f32, cinematic: bool) -> (ShadowApplyQuality, u32) {
-    let quality = if cinematic {
-        ShadowApplyQuality::Fancy
-    } else if resolution >= 1.0 {
-        ShadowApplyQuality::Bilinear
-    } else if resolution > 0.18 {
-        ShadowApplyQuality::Faster
-    } else {
-        ShadowApplyQuality::Point
-    };
-    let side = ((SHADOW_RESOLUTION as f32 * resolution) as i64).clamp(i64::from(SHADOW_SIDE_MIN), i64::from(SHADOW_SIDE_MAX)) as u32;
-    (quality, side)
+/// Reach's, by the distance from the caster's edge: gone at `end` world units,
+/// full until the last 15 % of that, at least 1.5 units; a byte of 10 or less is
+/// nothing.
+fn reach_alpha(distance: f32, end: f32) -> u8 {
+    let left = (end - distance) / (0.15 * end).max(1.5);
+    let byte = (left.clamp(0.0, 1.0) * 255.0) as u8;
+    if byte <= 10 { 0 } else { byte }
+}
+
+/// Halo 4's and Halo 2 Anniversary's (`0x140ADEA2A`).
+fn halo4_alpha(distance: f32, full: f32) -> u8 {
+    let left = 1.0 - (distance - full) / (1.25 * full).max(3.0);
+    (left.clamp(0.0, 1.0) * 255.0) as u8
+}
+
+/// Halo CE's, by the caster's width in pixels and the darkness of its shadow.
+fn halo1_alpha(pixels: f32, darkness: f32) -> u8 {
+    let by_size = ((pixels - 30.0) / 15.0).clamp(0.0, 1.0);
+    let by_light = ((darkness - 0.19) / 0.11).clamp(0.0, 1.0);
+    (by_size * by_light * 255.0) as u8
+}
+
+/// The distance Reach, Halo 4 and Halo 2 Anniversary give a caster whose tag
+/// names none.
+fn default_reach(radius: f32) -> f32 {
+    0.6 * (100.0 * radius).max(25.0)
+}
+
+/// `caster`'s alpha under the budget's `scale`.
+fn alpha_of(view: &View, caster: &ShadowCandidate, rules: &ObjectShadowRules, scale: f32) -> u8 {
+    let radius = caster.sphere.radius;
+    let ShadowCandidate { fade, dead, .. } = *caster;
+    let (mut near, mut reach) = (1.0, 1.0);
+    if dead {
+        match rules.dead {
+            DeadShadow::None => return 0,
+            DeadShadow::Reach(share) => reach = share,
+            DeadShadow::Distance(times) => near = times,
+        }
+    }
+    let unnamed = fade.start == 0.0 && fade.end == 0.0;
+    let away = distance(caster.sphere.center, view.position);
+    let distance = away * view.fov_scale * near;
+    match rules.alpha {
+        ShadowAlpha::Halo1 => halo1_alpha(view.sphere_pixels(&caster.sphere), caster.contrast),
+        ShadowAlpha::Halo2 => (fade_over_radii(distance * scale, fade.start, radius, HALO2_ALPHA_MIN_CUTOFF) * 255.0) as u8,
+        ShadowAlpha::Halo3 => halo3_alpha(distance * scale, fade.start, radius, caster.contrast),
+        ShadowAlpha::Reach => {
+            let end = if unnamed { default_reach(radius) } else { fade.end.max(fade.start) };
+            reach_alpha((away - radius).max(0.0) * view.fov_scale, end * reach * scale)
+        }
+        ShadowAlpha::Halo4 => halo4_alpha(distance * scale, if unnamed { default_reach(radius) } else { fade.start }),
+    }
+}
+
+/// The casters of a view in the order of `candidates`: near enough to it, their
+/// box in it, not faded out, under the level's `shadow generate count` (0: no
+/// shadows at all).
+///
+/// `scale` belongs to the view: it changes the fade's distances while too many
+/// cast. A view's first frame takes it where it comes to rest, so a still
+/// picture is right at once; then it takes one step a drawn frame, paced by its
+/// own gate, which gets `dt`.
+pub fn choose_shadows(
+    view: &View,
+    candidates: &[ShadowCandidate],
+    rules: &ObjectShadowRules,
+    throttles: &LevelThrottles,
+    scale: &mut BudgetState,
+    dt: f32,
+) -> Vec<ChosenShadow> {
+    if throttles.shadow_casters == 0 {
+        return Vec::new();
+    }
+    let budget = BudgetRules { limit: throttles.shadow_casters, ..rules.budget };
+    let planes = view.frustum();
+    let near: Vec<(u32, &ShadowCandidate)> = (0..)
+        .zip(candidates)
+        .filter(|(_, caster)| {
+            let wide = BoundingSphere { center: caster.sphere.center, radius: caster.sphere.radius * rules.sphere_scale };
+            // Reach first tests the caster itself (Sapien 0x140A53F80).
+            // Its wider sphere and box tests apply to off-screen casters.
+            (rules.alpha == ShadowAlpha::Reach && sphere_test(&planes, &caster.sphere) != SphereTest::Outside)
+                || (sphere_test(&planes, &wide) != SphereTest::Outside && !caster.bounds.is_outside(&planes))
+        })
+        .collect();
+    let count = |scale: f32| near.iter().filter(|(_, caster)| alpha_of(view, caster, rules, scale) > 0).count();
+    if !scale.started {
+        scale.settle(SETTLE_FRAMES, &budget, count);
+        scale.started = true;
+    } else if scale.gate.due(dt) {
+        let cast = count(scale.scale);
+        scale.step(cast, &budget);
+    }
+    near.iter()
+        .filter_map(|&(candidate, caster)| {
+            let alpha = alpha_of(view, caster, rules, scale.scale);
+            let resolution = sphere_pixels(view, caster.sphere).trunc() * throttles.shadow_quality / FULL_MAP_PIXELS;
+            (alpha > 0).then(|| ChosenShadow { candidate, alpha: f32::from(alpha) / 255.0, side: map_side(rules.side, resolution) })
+        })
+        .collect()
+}
+
+fn map_side(rules: ShadowSide, resolution: f32) -> u32 {
+    let side = ((rules.surface * resolution) as i64).clamp(i64::from(rules.least), i64::from(rules.most)) as u32;
+    if rules.high_quality { side * 2 } else { side }
+}
+
+/// A sphere's width in pixels: `2 x radius x projection scale / max(depth, 0.1)`.
+pub fn sphere_pixels(view: &View, sphere: BoundingSphere) -> f32 {
+    view.sphere_pixels(&sphere)
 }
 
 /// `shadow_octagon_quad_vertices` (Ares `:178`, `0x180EC14D0`): 14 quads in
@@ -249,134 +557,63 @@ pub fn shadow_prism(b: &ShadowBox) -> Vec<[f32; 3]> {
     OCTAGON_QUADS.iter().map(|v| b.world(v.map(|c| f32::from(c) / 32767.0))).collect()
 }
 
-/// The fade-distance scale after `frames` of `c_lightmap_shadows_view::
-/// render`'s update with `count(scale)` casters (Ares `:1381–1399`): over
-/// twice the cap × 1.1, over the cap × 1.01, under cap − 1 eased back toward
-/// 1 (0.99·s + 0.01), never below 1. A still view settles where the count
-/// stops changing it.
-pub fn settle_fade_scale(max: usize, frames: usize, count: impl Fn(f32) -> usize) -> f32 {
-    let mut scale = 1.0f32;
-    for _ in 0..frames {
-        let n = count(scale);
-        let next = if n > 2 * max {
-            scale * 1.1
-        } else if n > max {
-            scale * 1.01
-        } else if n + 1 < max {
-            0.99 * scale + 0.01
-        } else {
-            scale
-        };
-        let next = next.max(1.0);
-        if next == scale {
-            break;
-        }
-        scale = next;
-    }
-    scale
-}
-
-/// The casters `view` draws this frame.
-/// `faded_in(index)`: whether object `index`'s fade leaves it visible from
-/// `view` (`visibility_render_objects_compute_lod_transparency` above 0; the
-/// renderer's fade rule over [`LevelObject::fade`](crate::objects::object_placement::LevelObject::fade)).
-pub fn halo3_shadow_casters(objects: &LevelObjects, view: &View, settings: &ShadowSettings, faded_in: &dyn Fn(usize) -> bool) -> ShadowFrame {
-    if settings.max_casters == 0 {
-        return ShadowFrame { casters: Vec::new(), fade_scale: 1.0 };
-    }
-    let planes = view.frustum();
-    let hidden = objects.hidden.current();
-    // Candidates: visible root casters.
-    let candidates: Vec<usize> = objects
-        .objects
-        .iter()
-        .enumerate()
-        .filter(|(_, o)| o.casts_shadow && o.parent.is_none() && o.model.is_some())
-        .filter(|&(i, _)| !hidden.contains(&(i as u32)))
-        .filter(|&(i, _)| faded_in(i))
-        .filter(|&(i, o)| match &settings.collected {
-            Some(collected) => collected.binary_search(&(i as u32)).is_ok(),
-            None => {
-                // An off-screen caster stays while its 3× sphere is in view.
-                let potential = BoundingSphere { center: o.sphere.center, radius: o.sphere.radius * 3.0 };
-                sphere_test(&planes, &potential) != SphereTest::Outside
-            }
-        })
-        .map(|(i, _)| i)
-        .collect();
-    // `center_lod_distance`, its scale taken once: the fade scale below asks
-    // for every caster's alpha up to a thousand times.
-    let fov_scale = camera_fov_scale(view);
-    let alpha_of = |index: usize, scale: f32| -> u8 {
-        let o = &objects.objects[index];
-        let reduce = objects.definition_of(index).map_or(0.0, |d| d.reduce_to_l1);
-        let distance = length(std::array::from_fn(|i| o.sphere.center[i] - view.position[i])) * fov_scale;
-        let contrast = objects.lights.get(o.light as usize).map_or(0.0, |l| l.sample.contrast);
-        shadow_alpha(distance, scale, reduce, o.sphere.radius, contrast)
-    };
-    let fade_scale = settle_fade_scale(settings.max_casters, 1000, |s| candidates.iter().filter(|&&i| alpha_of(i, s) > 0).count());
-    let mut casters = Vec::new();
-    for &index in &candidates {
-        let alpha = alpha_of(index, fade_scale);
-        if alpha == 0 {
-            continue;
-        }
-        let o = &objects.objects[index];
-        let direction = objects.lights.get(o.light as usize).map_or([0.0, 0.0, -1.0], |l| l.shadow_direction);
-        let family: Vec<BoundingSphere> =
-            objects.objects.iter().filter(|c| c.root as usize == index).map(|c| c.sphere).collect();
-        let forward = normalize(direction);
-        let (frustum_radius, projected_radius) = shadow_radii(o.sphere.center, forward, o.sphere.radius, &family);
-        let bounds = shadow_box(o.sphere.center, forward, frustum_radius, projected_radius);
-        let pixels = view.sphere_pixels(&o.sphere).trunc();
-        let resolution = pixels * settings.quality_lod / SHADOW_RESOLUTION as f32;
-        let (quality, map_side) = shadow_quality(resolution, settings.cinematic);
-        let blur = objects.definition_of(index).is_some_and(|d| d.lightmap_shadow_mode == LightmapShadowMode::Blur);
-        casters.push(ShadowCaster { object: index as u32, alpha, resolution, map_side, quality, blur, bounds, view: shadow_view(&bounds, map_side) });
-    }
-    ShadowFrame { casters, fade_scale }
-}
-
-/// Object `index`'s shadow box ([`shadow_radii`] over its family,
-/// [`shadow_box`] along its lighting's shadow direction).
-pub fn caster_box(objects: &LevelObjects, index: usize) -> ShadowBox {
-    let o = &objects.objects[index];
-    let direction = objects.lights.get(o.light as usize).map_or([0.0, 0.0, -1.0], |l| l.shadow_direction);
-    let forward = normalize(direction);
-    let family: Vec<BoundingSphere> = objects.objects.iter().filter(|c| c.root as usize == index).map(|c| c.sphere).collect();
-    let (rf, rp) = shadow_radii(o.sphere.center, forward, o.sphere.radius, &family);
-    shadow_box(o.sphere.center, forward, rf, rp)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::geometry::geometry_sampling::Sh9Light;
+    use crate::render::rasterizer_performance_throttles::BudgetRestore;
+    use crate::render::render_objects_static_lighting::Halo3ObjectLight;
+    use crate::render::render_view::reversed_projection;
+
+    const RULES: ObjectShadowRules = ObjectShadowRules {
+        direction_floor: Some(-0.1),
+        sphere_scale: 3.0,
+        budget: BudgetRules {
+            limit: 5,
+            over_twice: 1.1,
+            over: 1.01,
+            restore: BudgetRestore::Blend { keep: 0.99, add: 0.01 },
+            least: 1.0,
+            most: f32::MAX,
+            dead_band: 1,
+        },
+        alpha: ShadowAlpha::Halo3,
+        side: ShadowSide { surface: 512.0, least: 16, most: 512, high_quality: false },
+        dead: DeadShadow::None,
+    };
 
     #[test]
-    fn shadow_alpha_follows_the_lod_rule_and_the_contrast() {
-        // reduce to L1 10, radius 1: full to 10, gone at 17.
-        assert_eq!(shadow_alpha(5.0, 1.0, 10.0, 1.0, 8.0), 255);
-        assert_eq!(shadow_alpha(13.5, 1.0, 10.0, 1.0, 8.0), 127, "half way down the 7-radius ramp");
-        assert_eq!(shadow_alpha(17.0, 1.0, 10.0, 1.0, 8.0), 0);
-        assert_eq!(shadow_alpha(16.9, 1.0, 10.0, 1.0, 8.0), 0, "0.014 is under the 0.03 cutoff");
-        // A larger fade scale pulls the range in.
-        assert_eq!(shadow_alpha(6.75, 2.0, 10.0, 1.0, 8.0), 127);
+    fn halo_3s_alpha_follows_the_lod_rule_and_the_contrast() {
+        // Full to 10, radius 1: gone at 17.
+        assert_eq!(halo3_alpha(5.0, 10.0, 1.0, 8.0), 255);
+        assert_eq!(halo3_alpha(13.5, 10.0, 1.0, 8.0), 127, "half way down the 7-radius ramp");
+        assert_eq!(halo3_alpha(17.0, 10.0, 1.0, 8.0), 0);
+        assert_eq!(halo3_alpha(16.9, 10.0, 1.0, 8.0), 0, "0.014 is under the 0.03 cutoff");
         // Flat lighting casts nothing; contrast 5 halves it.
-        assert_eq!(shadow_alpha(5.0, 1.0, 10.0, 1.0, 2.0), 0);
-        assert_eq!(shadow_alpha(5.0, 1.0, 10.0, 1.0, 5.0), 127);
+        assert_eq!(halo3_alpha(5.0, 10.0, 1.0, 2.0), 0);
+        assert_eq!(halo3_alpha(5.0, 10.0, 1.0, 5.0), 127);
     }
 
     #[test]
-    fn the_quality_and_side_follow_the_resolution() {
-        assert_eq!(shadow_quality(1.5, false), (ShadowApplyQuality::Bilinear, 512));
-        assert_eq!(shadow_quality(0.5, false), (ShadowApplyQuality::Faster, 256));
-        assert_eq!(shadow_quality(0.1, false), (ShadowApplyQuality::Point, 51));
-        assert_eq!(shadow_quality(0.001, false), (ShadowApplyQuality::Point, 16), "at least 16");
-        assert_eq!(shadow_quality(0.1, true).0, ShadowApplyQuality::Fancy);
+    fn the_later_games_fade_by_their_own_distances() {
+        // Halo 4: full to 10, gone 12.5 farther; at least 3.
+        assert_eq!([halo4_alpha(10.0, 10.0), halo4_alpha(16.25, 10.0), halo4_alpha(22.5, 10.0)], [255, 127, 0]);
+        assert_eq!([halo4_alpha(1.0, 1.0), halo4_alpha(2.5, 1.0), halo4_alpha(4.0, 1.0)], [255, 127, 0]);
+        // Reach: gone at 20, the last 3 units a ramp.
+        assert_eq!([reach_alpha(17.0, 20.0), reach_alpha(18.5, 20.0), reach_alpha(20.0, 20.0)], [255, 127, 0]);
+        assert_eq!(reach_alpha(19.9, 20.0), 0, "a byte of 8 is nothing");
+    }
+
+    #[test]
+    fn the_side_follows_the_resolution() {
+        assert_eq!([1.5, 0.5, 0.1, 0.001].map(|resolution| map_side(RULES.side, resolution)), [512, 256, 51, 16]);
+        assert_eq!(map_side(ShadowSide { high_quality: true, ..RULES.side }, 0.5), 512);
     }
 
     /// Lit from straight above, the box hangs below the object: the camera
-    /// sits above it looking down, the object's centre lands mid-map in
+    /// sits above it looking down, the object's center lands mid-map in
     /// depth 0..1, and its whole sphere fits the map.
     #[test]
     fn a_caster_lit_from_above_gets_a_box_below_and_a_camera_above() {
@@ -385,11 +622,11 @@ mod tests {
         let (rf, rp) = shadow_radii(center, down, 1.0, &[BoundingSphere { center, radius: 1.0 }]);
         assert_eq!((rf, rp), (1.0, 1.0));
         let b = shadow_box(center, down, rf, rp);
-        // From 1 above the centre, 3 long (2·1 + 0 + 1): its centre 0.5 below.
+        // From 1 above the center, 3 long (2·1 + 0 + 1): its center 0.5 below.
         assert!((b.extents[0] - 1.5).abs() < 1e-5);
         assert!((b.center[2] - 4.5).abs() < 1e-5, "{:?}", b.center);
         assert!(dot(b.up, b.forward).abs() < 1e-5 && dot(b.left, b.forward).abs() < 1e-5);
-        let v = shadow_view(&b, 128);
+        let v = b.camera(128);
         assert!(v.position[2] > center[2], "the camera is above");
         let clip = v.clip(center);
         assert!(clip[0].abs() < 1e-4 && clip[1].abs() < 1e-4);
@@ -398,8 +635,8 @@ mod tests {
             let c = v.clip(edge);
             assert!(c[0].abs() <= 1.0 + 1e-4 && c[1].abs() <= 1.0 + 1e-4, "{edge:?} → {c:?}");
         }
-        // The ground 1.9 below the centre is still in front of the far plane;
-        // 3 below is past it (must disagree).
+        // The ground 1.9 below the center is still in front of the far plane;
+        // 4 below is past it.
         let ground = v.clip([10.0, 20.0, 3.1]);
         assert!(ground[2] / ground[3] > 0.0);
         let past = v.clip([10.0, 20.0, 1.0]);
@@ -407,6 +644,34 @@ mod tests {
         // A sideways light pushes the box out by max(|f.x|, |f.y|).
         let side = shadow_box(center, normalize([1.0, 0.0, -1.0]), rf, rp);
         assert!(side.extents[0] > b.extents[0]);
+    }
+
+    /// The camera's picture is the box, corner for corner: left and up are the
+    /// edges of the map, depth is 1 where the light comes in and 0 at the end.
+    #[test]
+    fn a_boxs_camera_covers_exactly_the_box() {
+        let b = ShadowBox {
+            forward: [0.0, 0.0, -1.0],
+            left: [0.0, 1.0, 0.0],
+            up: [1.0, 0.0, 0.0],
+            center: [4.0, -2.0, 7.0],
+            extents: [3.0, 2.0, 1.5],
+        };
+        let v = b.camera(256);
+        assert_eq!(v.size, [256, 256]);
+        let at = |local| {
+            let c = v.clip(b.world(local));
+            [c[0] / c[3], c[1] / c[3], c[2] / c[3]]
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-5);
+        assert!(near(at([0.0, 0.0, 0.0]), [0.0, 0.0, 0.5]), "{:?}", at([0.0, 0.0, 0.0]));
+        assert!(near(at([-1.0, 0.0, 1.0]), [0.0, 1.0, 1.0]), "{:?}", at([-1.0, 0.0, 1.0]));
+        assert!(near(at([1.0, 0.0, -1.0]), [0.0, -1.0, 0.0]), "{:?}", at([1.0, 0.0, -1.0]));
+        let across = at([0.0, 1.0, 0.0]);
+        assert!((across[0].abs() - 1.0).abs() < 1e-5 && across[1].abs() < 1e-5, "{across:?}");
+        // The matrix that places the prism says the same as `world`.
+        let placed = blam_tags::math::matrix_math::transform_point(&b.transform(), [0.5, -0.25, 1.0]);
+        assert!(near(placed, b.world([0.5, -0.25, 1.0])));
     }
 
     #[test]
@@ -423,20 +688,124 @@ mod tests {
         let prism = shadow_prism(&b);
         assert_eq!(prism.len(), 56);
         for p in prism {
-            let d: [f32; 3] = std::array::from_fn(|i| p[i] - b.center[i]);
+            let d = minus(p, b.center);
             assert!(dot(d, b.forward).abs() <= b.extents[0] + 1e-4);
             assert!(dot(d, b.left).abs() <= b.extents[1] + 1e-4);
             assert!(dot(d, b.up).abs() <= b.extents[2] + 1e-4);
         }
     }
 
+    /// Every corner of the prism lies on or behind each of its faces, and the
+    /// box's own corner is cut off.
     #[test]
-    fn the_fade_scale_settles_under_the_cap() {
-        // Twenty casters at distances 1..20; each casts while d·s < 10.
-        let count = |s: f32| (1..=20).filter(|&d| (d as f32) * s < 10.0).count();
-        let s = settle_fade_scale(5, 1000, count);
-        assert!(count(s) <= 5, "{} cast at scale {s}", count(s));
-        assert!(count(s) >= 4, "the scale stops once under the cap: {} at {s}", count(s));
-        assert_eq!(settle_fade_scale(5, 1000, |_| 3), 1.0, "a few casters keep the scale at 1");
+    fn the_prisms_planes_face_out() {
+        let planes = ShadowBox::planes();
+        let ahead = |p: [f32; 3]| planes.iter().map(|plane| plane_distance(plane, p)).fold(f32::MIN, f32::max);
+        for corner in OCTAGON_QUADS {
+            assert!(ahead(corner.map(|c| f32::from(c) / 32767.0)) <= 2e-4, "{corner:?}");
+        }
+        assert!(ahead([0.0; 3]) < 0.0 && ahead([1.0, 1.0, 1.0]) > 0.1);
+    }
+
+    /// A light from below throws the shadow down, and never flatter than the
+    /// game's least slope; without a light it falls straight down.
+    #[test]
+    fn a_shadow_falls_at_least_the_games_slope() {
+        assert_eq!(shadow_direction(&ObjectLight::None, &RULES), [0.0, 0.0, -1.0]);
+        let light = |falls: [f32; 3]| {
+            let sample = Sh9Light { dominant_direction: falls.map(|axis| -axis), ..Sh9Light::default() };
+            ObjectLight::Halo3(Arc::new(Halo3ObjectLight::new(sample)))
+        };
+        let up = shadow_direction(&light([0.6, 0.0, 0.8]), &RULES);
+        assert!((up[0] - 0.6).abs() < 1e-6 && (up[2] + 0.8).abs() < 1e-6, "{up:?}");
+        let flat = shadow_direction(&light([1.0, 0.0, 0.0]), &RULES);
+        assert!((flat[2] / flat[0] + 0.1).abs() < 1e-6 && (length(flat) - 1.0).abs() < 1e-6, "{flat:?}");
+        let short = shadow_direction(&light([0.001, 0.0, 0.0]), &RULES);
+        assert_eq!(short, [0.0, 0.0, -1.0]);
+    }
+
+    /// Looks along +X from the origin.
+    fn camera() -> View {
+        View {
+            position: [0.0; 3],
+            view: look_along([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            projection: reversed_projection(1.0, 1.0, 0.01, None),
+            size: [512, 512],
+            forward: [1.0, 0.0, 0.0],
+            fov_scale: 1.0,
+            ..View::default()
+        }
+    }
+
+    /// The box of an object behind the camera whose shadow reaches in front of
+    /// it is in view; one that stays behind is not.
+    #[test]
+    fn a_box_counts_by_itself() {
+        let forward = normalize([1.0, 0.0, -0.1]);
+        let b = shadow_box([-6.0, 0.0, 0.5], forward, 1.0, 1.0);
+        assert!(!shadow_box_in_view(&camera(), &b));
+        let long = ShadowBox { extents: [6.0, 1.0, 1.0], ..b };
+        assert!(shadow_box_in_view(&camera(), &long));
+    }
+
+    #[test]
+    fn reach_keeps_a_visible_caster_even_when_its_shadow_box_misses() {
+        let eye = camera();
+        let caster = ShadowCandidate {
+            object: ObjectIndex(0),
+            sphere: BoundingSphere { center: [10.0, 0.0, 0.0], radius: 1.0 },
+            bounds: shadow_box([-6.0, 0.0, 0.0], [0.0, 0.0, -1.0], 1.0, 1.0),
+            fade: DistanceRange { start: 20.0, end: 20.0 },
+            contrast: 8.0,
+            dead: false,
+            blob: false,
+        };
+        let throttles = LevelThrottles {
+            set: Default::default(),
+            shadow_casters: 5,
+            shadow_quality: 1.0,
+            screen_lights: 0,
+            rerender_lights: 0,
+            inline_lights: 0,
+            forward_lights: 0,
+        };
+        let choose = |alpha, caster| choose_shadows(
+            &eye, &[caster], &ObjectShadowRules { alpha, ..RULES }, &throttles, &mut BudgetState::default(), 0.0,
+        );
+        assert!(!shadow_box_in_view(&eye, &caster.bounds));
+        assert_eq!(choose(ShadowAlpha::Reach, caster).len(), 1);
+        assert!(choose(ShadowAlpha::Halo3, caster).is_empty());
+        let off_screen = ShadowCandidate { sphere: BoundingSphere { center: [-2.0, 0.0, 0.0], radius: 1.0 }, ..caster };
+        assert!(choose(ShadowAlpha::Reach, off_screen).is_empty());
+    }
+
+    #[test]
+    fn a_dead_objects_shadow_goes_by_the_games_rule() {
+        let caster = ShadowCandidate {
+            object: ObjectIndex(0),
+            sphere: BoundingSphere { center: [10.0, 0.0, 0.0], radius: 1.0 },
+            bounds: shadow_box([10.0, 0.0, 0.0], [0.0, 0.0, -1.0], 1.0, 1.0),
+            fade: DistanceRange { start: 12.0, end: 12.0 },
+            contrast: 8.0,
+            dead: true,
+            blob: false,
+        };
+        let of = |alpha, dead| alpha_of(&camera(), &caster, &ObjectShadowRules { alpha, dead, ..RULES }, 1.0);
+        assert_eq!(of(ShadowAlpha::Halo3, DeadShadow::None), 0);
+        assert_eq!(of(ShadowAlpha::Reach, DeadShadow::Reach(1.0)), 255);
+        assert_eq!(of(ShadowAlpha::Reach, DeadShadow::Reach(0.3)), 0, "gone at 3.6 from its edge");
+        assert_eq!(of(ShadowAlpha::Halo4, DeadShadow::Distance(1.0)), 255);
+        assert_eq!(of(ShadowAlpha::Halo4, DeadShadow::Distance(3.0)), 0, "30 away is past 12 and 15 more");
+    }
+
+    #[test]
+    fn halo4_lightmap_rules_distinguish_blob_and_dynamic_only_objects() {
+        let tag = |group| blam_tags::TagFile::new(blam_tags::test_kits::definition(&format!("halo4_mcc/{group}.json"))).expect("object definition");
+        let machine = tag("device_machine");
+        let crate_tag = tag("crate");
+        let biped = tag("biped");
+        assert!(ShadowCasterRules::halo4(ObjectType::Machine, &machine.root()).is_none());
+        assert!(ShadowCasterRules::halo4(ObjectType::Crate, &crate_tag.root()).is_some_and(|rules| rules.blob));
+        assert!(ShadowCasterRules::halo4(ObjectType::Biped, &biped.root()).is_some_and(|rules| !rules.blob));
     }
 }

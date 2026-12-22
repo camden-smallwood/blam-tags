@@ -203,7 +203,7 @@ fn blend_factor(factor: Dx9BlendFactor) -> wgpu::BlendFactor {
     }
 }
 
-fn blend_state(blend: Option<Dx9Blend>) -> (BlendKey, Option<[f64; 4]>) {
+pub(crate) fn blend_state(blend: Option<Dx9Blend>) -> (BlendKey, Option<[f64; 4]>) {
     let Some(blend) = blend else { return (BlendKey::NONE, None) };
     let operation = match blend.equation {
         Dx9BlendEquation::Add => wgpu::BlendOperation::Add,
