@@ -2,7 +2,11 @@
 //! `physics/physics_models.cpp` reads the constraints): the limits, by node
 //! name, as the game hands them to Havok.
 
-use blam_tags::math::RealQuaternion;
+use blam_tags::game::GameId;
+use blam_tags::math::{RealQuaternion, RealVector3d};
+use blam_tags::{TagFieldData, TagFile, TagStruct};
+
+use crate::animations::skeleton_pose::BoundLimit;
 
 /// A physics model's joint limit, its nodes by name.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +21,9 @@ pub struct JointLimit {
     pub frame_a: RealQuaternion,
     pub frame_b: RealQuaternion,
     pub kind: LimitKind,
+    /// Both nodes found in a skeleton (`SkeletonCache::bind_limits`): what a
+    /// hand pose holds the joint by.
+    pub(super) bound: Option<BoundLimit>,
 }
 
 /// What a joint limit allows, in radians, as the game hands it to Havok.
@@ -54,10 +61,10 @@ impl LimitReading {
     /// Halo 2 Anniversary's multiplayer (Halo 4's engine) and Campaign
     /// Evolved (Reach's tags) are taken as Halo 4's and Reach's: neither's
     /// code was read, nor its characters tried.
-    fn of(game: Option<blam_tags::game::GameId>) -> Self {
+    fn of(game: Option<GameId>) -> Self {
         match game {
-            Some(blam_tags::game::GameId::HaloReach | blam_tags::game::GameId::Halo4 | blam_tags::game::GameId::Halo2Amp | blam_tags::game::GameId::CampaignEvolved) => Self::AsTagged,
-            _ => Self::Negated,
+            Some(GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved) => Self::AsTagged,
+            None | Some(GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo5) => Self::Negated,
         }
     }
 }
@@ -65,13 +72,10 @@ impl LimitReading {
 /// The physics model's ragdoll and limited hinge constraints, read by name,
 /// each range as `game` hands it to Havok ([`LimitReading`]). The tag holds
 /// degrees.
-pub fn read_joint_limits(physics: &blam_tags::TagFile, game: Option<blam_tags::game::GameId>) -> Vec<JointLimit> {
+pub fn read_joint_limits(physics: &TagFile, game: Option<GameId>) -> Vec<JointLimit> {
     let root = physics.root();
-    let names: Vec<String> = crate::tag_files::tag_fields::elements(root, "nodes")
-        .iter()
-        .map(|node| node.read_string_id("name").unwrap_or_default())
-        .collect();
-    let real = |holder: &blam_tags::TagStruct<'_>, name: &str| limit_radians(holder.read_real(name));
+    let names: Vec<&str> = root.elements("nodes").iter().map(|node| node.string_id("name")).collect();
+    let real = |holder: &TagStruct<'_>, name: &str| limit_radians(holder.read_real(name));
     let ordered = |low: f32, high: f32| [low.min(high), low.max(high)];
     let negated = |low: f32, high: f32| ordered(-low, -high);
     // Reach's and Halo 4's: a quarter turn at most either side of straight,
@@ -83,7 +87,7 @@ pub fn read_joint_limits(physics: &blam_tags::TagFile, game: Option<blam_tags::g
     };
     let reading = LimitReading::of(game);
     let mut limits = Vec::new();
-    for constraint in crate::tag_files::tag_fields::elements(root, "ragdoll constraints") {
+    for constraint in root.elements("ragdoll constraints") {
         let range = |low: &str, high: &str| (real(&constraint, low), real(&constraint, high));
         let (twist, cone, plane) = (range("min twist", "max twist"), range("min cone", "max cone"), range("min plane", "max plane"));
         let kind = match reading {
@@ -100,7 +104,7 @@ pub fn read_joint_limits(physics: &blam_tags::TagFile, game: Option<blam_tags::g
         };
         limits.extend(read_bodies(&constraint, &names, kind));
     }
-    for constraint in crate::tag_files::tag_fields::elements(root, "limited hinge constraints") {
+    for constraint in root.elements("limited hinge constraints") {
         let (low, high) = (real(&constraint, "limit min angle"), real(&constraint, "limit max angle"));
         let kind = LimitKind::Hinge {
             angle: match reading {
@@ -123,19 +127,17 @@ fn limit_radians(degrees: Option<f32>) -> f32 {
 }
 
 /// A constraint's `constraint bodies`: its two nodes and their frames.
-fn read_bodies(
-    constraint: &blam_tags::TagStruct<'_>,
-    names: &[String],
-    kind: LimitKind,
-) -> Option<JointLimit> {
+fn read_bodies(constraint: &TagStruct<'_>, names: &[&str], kind: LimitKind) -> Option<JointLimit> {
     let bodies = constraint.field("constraint bodies")?.as_struct()?;
     let node = |field: &str| {
-        let index = usize::try_from(bodies.read_int_any(field)?).ok()?;
-        names.get(index).filter(|name| !name.is_empty()).cloned()
+        let name = names.get(bodies.index(field)?)?;
+        (!name.is_empty()).then(|| (*name).to_owned())
     };
-    let vector = |field: &str| match bodies.field(field).and_then(|field| field.value()) {
-        Some(blam_tags::TagFieldData::RealVector3d(vector)) => Some(vector),
-        _ => None,
+    let vector = |field: &str| -> Option<RealVector3d> {
+        match bodies.field(field).and_then(|field| field.value()) {
+            Some(TagFieldData::RealVector3d(vector)) => Some(vector),
+            _ => None,
+        }
     };
     let frame = |side: &str| {
         let [forward, left, up] =
@@ -143,12 +145,13 @@ fn read_bodies(
         Some(RealQuaternion::from_basis_columns(forward?, left?, up?).normalized())
     };
     Some(JointLimit {
-        name: bodies.read_string_id("name").unwrap_or_default(),
+        name: bodies.string_id("name").to_owned(),
         a: node("node a")?,
         b: node("node b")?,
         frame_a: frame("a")?,
         frame_b: frame("b")?,
         kind,
+        bound: None,
     })
 }
 
@@ -163,5 +166,4 @@ mod tests {
         assert_eq!(limit_radians(None), 0.0);
         assert!((limit_radians(Some(90.0)) - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
     }
-
 }

@@ -3,368 +3,249 @@
 //! marker, mostly the held weapon's, at the offset and weight its animation
 //! carries for it.
 
-use std::cell::OnceCell;
 use std::sync::Arc;
 
-use blam_tags::animation::{AnimationGroup, ExtendedChannel, decode_extended_block};
-use blam_tags::{Skeleton, TagFile};
-
-use crate::animations::animation_ik::solve::IkHolder;
-use crate::animations::animation_ik::solve::IkMarker;
-use crate::animations::animation_ik::solve::PoseSolver;
-use crate::animations::animation_ik::solve::transform_point;
-use crate::animations::animation_ik::solve::two_bone_ik_with_children;
-use crate::animations::animation_ik::solve::unscaled;
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::has_flag;
+use blam_tags::animation::{ExtendedChannel, ModelAnimationGraph, decode_extended_block};
 use blam_tags::math::matrix_math::Matrix4;
 use blam_tags::math::{RealPoint3d, RealQuaternion};
 
-use crate::models::render_model_markers::RenderModelPreviewNode;
+use crate::animations::animation_ik::solve::{
+    BoundSolver, IkHolder, IkMarker, PoseSolver, named, two_bone_ik, unscaled,
+};
+use crate::animations::animation_pose::{NodeMap, SkeletonCache};
 
 /// `apply_ik_chains` solves ranks 0 to 3.
-pub const MOST_RANKS: usize = 4;
-pub const SMALLEST_WEIGHT: f32 = 1e-4;
+const MOST_RANKS: usize = 4;
+const SMALLEST_WEIGHT: f32 = 1e-4;
 
 /// One chain's target through one clip, a value per frame.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReachIkTrack {
+#[derive(Debug, PartialEq)]
+struct ReachIkTrack {
     /// The graph's chain order by start node: the order chains solve in.
-    pub rank: usize,
-    /// The effector node, by name.
-    pub effector: String,
-    /// Where the graph's skeleton has it: where the posed nodes have it too
-    /// whenever their order is the skeleton's, which saves a search by name
-    /// each frame ([`effector_index`]).
-    pub effector_node: Option<usize>,
-    pub holder: IkHolder,
-    pub marker: String,
+    rank: usize,
+    /// The effector, a node of the clip.
+    effector: usize,
+    holder: IkHolder,
+    marker: String,
     /// The effector, in the marker's space.
-    pub effector_frames: Vec<(RealQuaternion, [f32; 3])>,
-    pub weights: Vec<f32>,
+    effector_frames: Vec<(RealQuaternion, RealPoint3d)>,
+    weights: Vec<f32>,
     /// A point the elbow or knee bends toward, in the root node's space.
-    pub poles: Option<Vec<[f32; 3]>>,
-}
-
-/// One graph `ik chains` entry, its nodes by name.
-pub struct GraphChain {
-    pub name: String,
-    /// Its `animation_ik_chain_type_enumeration` option, which an event's
-    /// `chain type` must name too.
-    pub kind: Option<String>,
-    pub start: String,
-    pub effector: String,
-    pub rank: usize,
-}
-
-pub fn node_name(skeleton: &Skeleton, index: i128) -> String {
-    usize::try_from(index)
-        .ok()
-        .and_then(|index| skeleton.nodes.get(index))
-        .map_or_else(String::new, |node| node.name.clone())
-}
-
-/// The chains of the first graph down `graphs` (the clip's own, then its
-/// parents) that has any, `inherit_ik_chains_from_parent_graph` resolving
-/// their nodes by name. Ranked by start node, as `post_process_ik_chains`.
-pub fn graph_chains(graphs: &[&TagFile]) -> Vec<GraphChain> {
-    for graph in graphs {
-        let Some(definitions) = graph.root().descend("definitions") else {
-            continue;
-        };
-        let skeleton = Skeleton::from_tag(graph);
-        let chains = elements(definitions, "ik chains");
-        if chains.is_empty() {
-            continue;
-        }
-        let mut found: Vec<(i128, GraphChain)> = chains
-            .iter()
-            .map(|chain| {
-                let start = chain.read_int_any("start node").unwrap_or(-1);
-                let chain = GraphChain {
-                    name: chain.read_string_id("name").unwrap_or_default(),
-                    kind: chain.read_enum_option("type"),
-                    start: node_name(&skeleton, start),
-                    effector: node_name(
-                        &skeleton,
-                        chain.read_int_any("effector node").unwrap_or(-1),
-                    ),
-                    rank: 0,
-                };
-                (start, chain)
-            })
-            .collect();
-        found.sort_by_key(|(start, _)| *start);
-        return found
-            .into_iter()
-            .enumerate()
-            .map(|(rank, (_, chain))| GraphChain { rank, ..chain })
-            .collect();
-    }
-    Vec::new()
-}
-
-/// What each entry of a section holds, frame by frame.
-pub fn channels(group: &AnimationGroup<'_>, name: &str) -> Vec<ExtendedChannel> {
-    group
-        .data_section(name)
-        .and_then(|section| decode_extended_block(section).ok())
-        .unwrap_or_default()
-}
-
-/// The chain targets the clip `group` of `graphs[0]` carries
-/// (`setup_ik_chain_targets_for_animation`): none if the clip turns its
-/// chains off. Targets through proxies are left out; no kit unit has one.
-pub fn read_reach_ik_tracks(
-    graphs: &[&TagFile],
-    group: &AnimationGroup<'_>,
-) -> Vec<ReachIkTrack> {
-    let Some(graph) = graphs.first() else {
-        return Vec::new();
-    };
-    let Some(clip) = graph.root().descend("definitions").and_then(|definitions| {
-        elements(definitions, "animations")
-            .get(group.index)
-            .copied()
-    }) else {
-        return Vec::new();
-    };
-    if has_flag(clip, "user flags", "disable ik chains") {
-        return Vec::new();
-    }
-    let Some(shared) = elements(clip, "shared animation data").first().copied() else {
-        return Vec::new();
-    };
-    let events = elements(shared, "ik chain events");
-    if events.is_empty() {
-        return Vec::new();
-    }
-    let chains = graph_chains(graphs);
-    let skeleton = Skeleton::from_tag(graph);
-    let transforms = channels(group, "ik_chain_event_data");
-    let weights = channels(group, "ik_chain_control_data");
-    let poles = channels(group, "ik_chain_pole_vector_data");
-    // Reach's indices are signed, −1 for none; Halo 4's are unsigned bytes,
-    // and its sampler takes 0xFF as none (`sample_extended_block_data`,
-    // X360 0x83464668).
-    let entry = |index: i128| usize::try_from(index).ok().filter(|at| *at != 0xFF);
-    let mut tracks = Vec::new();
-    for event in events {
-        if event.read_int_any("proxy id").is_some_and(|id| id != -1) {
-            continue;
-        }
-        let name = event.read_string_id("chain name").unwrap_or_default();
-        let kind = event.read_enum_option("chain type");
-        let start = node_name(
-            &skeleton,
-            event.read_int_any("chain start node").unwrap_or(-1),
-        );
-        let effector_node = event.read_int_any("chain effector node").unwrap_or(-1);
-        let effector = node_name(&skeleton, effector_node);
-        // An event naming no chain of the graph is deleted at load.
-        let Some(chain) = chains.iter().find(|chain| {
-            chain.name == name
-                && chain.kind == kind
-                && chain.start == start
-                && chain.effector == effector
-        }) else {
-            continue;
-        };
-        if chain.rank >= MOST_RANKS {
-            continue;
-        }
-        // `e_animation_ik_chain_event_usage`: whose markers a target names.
-        let holder = match event.read_enum_option("chain usage").as_deref() {
-            Some("self") => IkHolder::Unit,
-            Some("primary weapon") => IkHolder::Weapon(1),
-            Some("secondary weapon") => IkHolder::Weapon(2),
-            // World, parent and assassination targets have nothing to find
-            // in a preview.
-            _ => continue,
-        };
-        let transform = entry(
-            event
-                .read_int_any("effector transform data index")
-                .unwrap_or(-1),
-        );
-        let effector_frames = match transform.and_then(|at| transforms.get(at..at + 2)) {
-            Some(
-                [
-                    ExtendedChannel::Rotation(rotations),
-                    ExtendedChannel::Translation(translations),
-                ],
-            ) => rotations
-                .iter()
-                .zip(translations)
-                .map(|(rotation, translation)| {
-                    (*rotation, [translation.x, translation.y, translation.z])
-                })
-                .collect(),
-            _ => continue,
-        };
-        // With no weight a target stays at the zero it was cleared to.
-        let weight = entry(
-            event
-                .read_int_any("effector weight data index")
-                .unwrap_or(-1),
-        );
-        let Some(ExtendedChannel::Scalar(weights)) = weight.and_then(|at| weights.get(at)) else {
-            continue;
-        };
-        let pole = entry(event.read_int_any("pole point data index").unwrap_or(-1));
-        let poles = match pole.and_then(|at| poles.get(at)) {
-            Some(ExtendedChannel::Translation(points)) => Some(
-                points
-                    .iter()
-                    .map(|point| [point.x, point.y, point.z])
-                    .collect(),
-            ),
-            _ => None,
-        };
-        tracks.push(ReachIkTrack {
-            rank: chain.rank,
-            effector: chain.effector.clone(),
-            effector_node: usize::try_from(effector_node).ok(),
-            holder,
-            marker: event.read_string_id("proxy marker").unwrap_or_default(),
-            effector_frames,
-            weights: weights.clone(),
-            poles,
-        });
-    }
-    tracks.sort_by_key(|track| track.rank);
-    tracks
-}
-
-/// A value of `values` between frames `a` and `b`.
-pub fn sampled<T: Copy>(values: &[T], a: usize, b: usize) -> Option<(T, T)> {
-    let last = values.len().checked_sub(1)?;
-    Some((values[a.min(last)], values[b.min(last)]))
-}
-
-/// Solve every chain of `tracks` on the posed `worlds`, between frames `a`
-/// and `b` at `blend`. A chain whose marker is missing is skipped, where the
-/// game would solve to the offset alone.
-pub fn apply_reach_ik(
-    tracks: &[ReachIkTrack],
-    markers: &[IkMarker],
-    nodes: &[RenderModelPreviewNode],
-    inverse_binds: &[Matrix4],
-    worlds: &mut [Matrix4],
-    (a, b, blend): (usize, usize, f32),
-) {
-    let mut solved: Vec<usize> = Vec::new();
-    let children = OnceCell::new();
-    for track in tracks {
-        let Some((first, second)) = sampled(&track.weights, a, b) else {
-            continue;
-        };
-        let weight = first + (second - first) * blend;
-        if weight.abs() < SMALLEST_WEIGHT {
-            continue;
-        }
-        let Some(marker) = markers
-            .iter()
-            .find(|marker| marker.holder == track.holder && marker.name == track.marker)
-        else {
-            continue;
-        };
-        let (Some(holder), Some(inverse)) =
-            (worlds.get(marker.node), inverse_binds.get(marker.node))
-        else {
-            continue;
-        };
-        let on = *holder * *inverse * marker.bind;
-        let Some(((qa, ta), (qb, tb))) = sampled(&track.effector_frames, a, b) else {
-            continue;
-        };
-        let offset: [f32; 3] = std::array::from_fn(|axis| ta[axis] + (tb[axis] - ta[axis]) * blend);
-        let point = RealPoint3d {
-            x: offset[0],
-            y: offset[1],
-            z: offset[2],
-        };
-        let desired = unscaled(&on) * Matrix4::from_loc_rot_scale(point, qa.nlerp(qb, blend), 1.0);
-        let Some(effector) = effector_index(nodes, track) else {
-            continue;
-        };
-        if solved.contains(&effector) {
-            continue;
-        }
-        solved.push(effector);
-        let pole = track
-            .poles
-            .as_ref()
-            .and_then(|poles| sampled(poles, a, b))
-            .and_then(|(pa, pb)| {
-                let local = [0, 1, 2].map(|axis| pa[axis] + (pb[axis] - pa[axis]) * blend);
-                let root = worlds.first()?;
-                Some(transform_point(root, local))
-            });
-        two_bone_ik_with_children(nodes, worlds, effector, desired, weight, pole, &children);
-    }
-}
-
-/// Where `nodes` has `track`'s effector: at the graph skeleton's index when
-/// the node there has its name, else wherever the name is, else nowhere.
-pub fn effector_index(nodes: &[RenderModelPreviewNode], track: &ReachIkTrack) -> Option<usize> {
-    #[cfg(any(test, feature = "test-support"))]
-    crate::game::game_counters::bump(&crate::game::game_counters::IK_EFFECTOR_LOOKUPS);
-    track
-        .effector_node
-        .filter(|at| nodes.get(*at).is_some_and(|node| node.name == track.effector))
-        .or_else(|| {
-            #[cfg(any(test, feature = "test-support"))]
-            crate::game::game_counters::bump(&crate::game::game_counters::IK_EFFECTOR_SCANS);
-            nodes.iter().position(|node| node.name == track.effector)
-        })
+    poles: Option<Vec<RealPoint3d>>,
 }
 
 /// A clip's IK chains, solved after its IK set.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ReachIkChains(pub Vec<ReachIkTrack>);
+pub(super) struct ReachIkChains(Arc<[ReachIkTrack]>);
 
-/// The clip's chains, if it has any.
-pub fn read_reach_ik_chains(
-    graphs: &[&TagFile],
-    group: &AnimationGroup<'_>,
-) -> Option<Arc<dyn PoseSolver>> {
-    let tracks = read_reach_ik_tracks(graphs, group);
-    (!tracks.is_empty()).then(|| Arc::new(ReachIkChains(tracks)) as Arc<dyn PoseSolver>)
+impl ReachIkChains {
+    /// The chain targets that clip `clip` of `graphs[0]` (its parents after it)
+    /// carries (`setup_ik_chain_targets_for_animation`), out of its `bytes`:
+    /// none if the clip turns its chains off. Targets through proxies are left
+    /// out; no kit unit has one.
+    ///
+    /// The chains are those of the first graph that has any
+    /// (`inherit_ik_chains_from_parent_graph`), their nodes matched by name.
+    pub(super) fn of(graphs: &[Arc<ModelAnimationGraph>], clip: usize, bytes: &[u8]) -> Option<Self> {
+        let graph = graphs.first()?;
+        let entry = graph.clips.get(clip).filter(|entry| !entry.ik_chains_off && !entry.ik_events.is_empty())?;
+        let above = graphs.iter().find(|graph| !graph.ik_chains.is_empty())?;
+        let channels = |name: &str| {
+            let section = graph.section(clip, bytes, name);
+            section.and_then(|section| decode_extended_block(section).ok()).unwrap_or_default()
+        };
+        let transforms = channels("ik_chain_event_data");
+        let weights = channels("ik_chain_control_data");
+        let poles = channels("ik_chain_pole_vector_data");
+        let mut tracks = Vec::new();
+        for event in entry.ik_events.iter().filter(|event| event.proxy == -1) {
+            // An event naming no chain of the graph is deleted at load.
+            let Some(chain) = above.ik_chains.iter().find(|chain| {
+                chain.name == event.chain
+                    && chain.kind == event.kind
+                    && node_name(above, chain.start) == node_name(graph, event.start)
+                    && node_name(above, chain.effector) == node_name(graph, event.effector)
+            }) else {
+                continue;
+            };
+            let rank = usize::from(chain.rank);
+            // `e_animation_ik_chain_event_usage`: whose markers a target names.
+            let holder = match event.usage.as_str() {
+                "self" => IkHolder::Unit,
+                "primary weapon" => IkHolder::Weapon(1),
+                "secondary weapon" => IkHolder::Weapon(2),
+                // World, parent and assassination targets have nothing to find
+                // on a unit that stands alone.
+                _ => continue,
+            };
+            let first = event.transform.map(usize::from);
+            let Some([ExtendedChannel::Rotation(rotations), ExtendedChannel::Translation(translations)]) =
+                first.and_then(|at| transforms.get(at..at + 2))
+            else {
+                continue;
+            };
+            // With no weight a target stays at the zero it was cleared to.
+            let Some(ExtendedChannel::Scalar(weights)) = event.weight.and_then(|at| weights.get(usize::from(at)))
+            else {
+                continue;
+            };
+            if rank >= MOST_RANKS {
+                continue;
+            }
+            let poles = match event.pole.and_then(|at| poles.get(usize::from(at))) {
+                Some(ExtendedChannel::Translation(points)) => Some(points.clone()),
+                Some(ExtendedChannel::Rotation(_) | ExtendedChannel::Scalar(_)) | None => None,
+            };
+            tracks.push(ReachIkTrack {
+                rank,
+                effector: usize::from(event.effector),
+                holder,
+                marker: event.marker.clone(),
+                effector_frames: rotations.iter().copied().zip(translations.iter().copied()).collect(),
+                weights: weights.clone(),
+                poles,
+            });
+        }
+        tracks.sort_by_key(|track| track.rank);
+        (!tracks.is_empty()).then(|| Self(tracks.into()))
+    }
+}
+
+/// A node's name; none for a number past the skeleton.
+fn node_name(graph: &ModelAnimationGraph, node: u16) -> Option<&str> {
+    graph.nodes.nodes.get(usize::from(node)).map(|node| node.name.as_str())
+}
+
+/// `values` in frames `a` and `b`.
+fn sampled<T: Copy>(values: &[T], (a, b, _): (usize, usize, f32)) -> Option<(T, T)> {
+    let last = values.len().checked_sub(1)?;
+    Some((values[a.min(last)], values[b.min(last)]))
+}
+
+fn between((a, b): (RealPoint3d, RealPoint3d), share: f32) -> RealPoint3d {
+    a + (b - a) * share
 }
 
 impl PoseSolver for ReachIkChains {
-    fn solve(
-        &self,
-        markers: &[IkMarker],
-        nodes: &[RenderModelPreviewNode],
-        inverse_binds: &[Matrix4],
-        worlds: &mut [Matrix4],
-        frames: (usize, usize, f32),
-    ) {
-        apply_reach_ik(&self.0, markers, nodes, inverse_binds, worlds, frames);
-    }
-
-    /// Each track's frame `at` alone.
-    fn held_at(&self, at: usize) -> Arc<dyn PoseSolver> {
-        let tracks = self
+    /// A chain whose marker is missing is skipped, where the game would solve
+    /// to the offset alone.
+    fn bind(&self, markers: &[IkMarker], nodes: &NodeMap) -> Option<Arc<dyn BoundSolver>> {
+        let targets: Vec<Target> = self
             .0
             .iter()
-            .cloned()
-            .map(|track| ReachIkTrack {
-                effector_frames: track.effector_frames.get(at).copied().into_iter().collect(),
-                weights: track.weights.get(at).copied().into_iter().collect(),
-                poles: track
-                    .poles
-                    .map(|poles| poles.get(at).copied().into_iter().collect()),
-                ..track
+            .enumerate()
+            .filter_map(|(track, chain)| {
+                let marker = named(markers, chain.holder, &chain.marker)?;
+                Some(Target { track, effector: nodes.node(chain.effector)?, on: marker.node, marker: marker.local })
             })
             .collect();
-        Arc::new(ReachIkChains(tracks))
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
+        (!targets.is_empty()).then(|| Arc::new(BoundIkChains { tracks: self.0.clone(), targets }) as Arc<dyn BoundSolver>)
     }
 }
 
+/// The chains of a clip that found their markers.
+#[derive(Debug)]
+struct BoundIkChains {
+    tracks: Arc<[ReachIkTrack]>,
+    targets: Vec<Target>,
+}
+
+#[derive(Debug)]
+struct Target {
+    /// In `BoundIkChains::tracks`.
+    track: usize,
+    /// Nodes of the model: the one that is moved, and the one the marker rides.
+    effector: usize,
+    on: usize,
+    marker: Matrix4,
+}
+
+impl BoundSolver for BoundIkChains {
+    fn solve(&self, model: &SkeletonCache, worlds: &mut [Matrix4], frames: (usize, usize, f32)) {
+        let (_, _, share) = frames;
+        // Each effector is solved once; a chain has one, and there are at most
+        // `MOST_RANKS` chains.
+        let mut solved = [None; MOST_RANKS];
+        for target in &self.targets {
+            let track = &self.tracks[target.track];
+            let Some((first, second)) = sampled(&track.weights, frames) else {
+                continue;
+            };
+            let weight = first + (second - first) * share;
+            if weight.abs() < SMALLEST_WEIGHT || solved.contains(&Some(target.effector)) {
+                continue;
+            }
+            let (Some(&on), Some((a, b))) = (worlds.get(target.on), sampled(&track.effector_frames, frames)) else {
+                continue;
+            };
+            let offset = Matrix4::from_loc_rot_scale(between((a.1, b.1), share), a.0.nlerp(b.0, share), 1.0);
+            let desired = unscaled(&(on * target.marker)) * offset;
+            solved[track.rank] = Some(target.effector);
+            let pole = track.poles.as_ref().and_then(|poles| {
+                let local = between(sampled(poles, frames)?, share);
+                Some(worlds.first()?.transform_point(local.to_array()))
+            });
+            two_bone_ik(model, worlds, target.effector, desired, weight, pole);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::render_model_markers::RenderModelPreviewNode;
+    use blam_tags::math::matrix_math::{matrix_of, place_of};
+    use blam_tags::math::real_math::distance;
+
+    fn at(place: [f32; 3]) -> Matrix4 {
+        matrix_of([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], place)
+    }
+
+    fn track(rank: usize, marker: &str, weights: Vec<f32>) -> ReachIkTrack {
+        let offset = |z: f32| (RealQuaternion::IDENTITY, RealPoint3d { x: 0.0, y: 0.0, z });
+        ReachIkTrack {
+            rank,
+            effector: 0,
+            holder: IkHolder::Weapon(1),
+            marker: marker.to_owned(),
+            effector_frames: vec![offset(0.0), offset(0.2)],
+            weights,
+            poles: None,
+        }
+    }
+
+    /// Of two chains on one hand the first that has a weight in the frame is
+    /// solved, to its offset between the two frames, and the other is not. The
+    /// clip's node is found on the model through the map.
+    #[test]
+    fn an_effector_is_solved_once_by_the_first_chain_with_a_weight() {
+        let node = |parent: i16| RenderModelPreviewNode {
+            parent,
+            bind_rotation: [0.0, 0.0, 0.0, 1.0],
+            ..RenderModelPreviewNode::default()
+        };
+        let model = SkeletonCache::of(&[node(-1), node(0), node(1), node(2), node(0)]);
+        let marker = |name: &str, x: f32| IkMarker {
+            holder: IkHolder::Weapon(1),
+            name: name.to_owned(),
+            node: 4,
+            local: at([x, 0.0, 0.0]),
+        };
+        let markers = [marker("grip", 0.5), marker("stock", -0.5)];
+        let nodes = NodeMap { to: Some(vec![Some(3)].into()), ..NodeMap::SAME };
+        let start = [at([0.0; 3]), at([0.0; 3]), at([1.0, 0.0, 0.0]), at([1.0, 1.0, 0.0]), at([0.8, 0.6, 0.0])];
+        let hand = |first: Vec<f32>, frames| {
+            let chains = ReachIkChains(vec![track(0, "grip", first), track(1, "stock", vec![1.0])].into());
+            let Some(bound) = chains.bind(&markers, &nodes) else { panic!("both markers are there") };
+            let mut worlds = start;
+            bound.solve(&model, &mut worlds, frames);
+            place_of(&worlds[3])
+        };
+        let held = hand(vec![1.0], (0, 1, 0.5));
+        assert!(distance(held, [1.3, 0.6, 0.1]) < 1e-4, "{held:?}");
+        let let_go = hand(vec![0.0], (0, 0, 0.0));
+        assert!(distance(let_go, [0.3, 0.6, 0.0]) < 1e-4, "{let_go:?}");
+        let chains = ReachIkChains(vec![track(0, "grip", vec![1.0])].into());
+        assert!(chains.bind(&[], &nodes).is_none(), "no weapon is held");
+    }
+}

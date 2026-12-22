@@ -2,49 +2,67 @@
 //! two-bone solve that brings an effector to one, and the solvers a clip
 //! carries, which pose after its sampled frames.
 
-use std::cell::OnceCell;
 use std::sync::Arc;
 
-use blam_tags::TagFile;
-use blam_tags::animation::AnimationGroup;
-use blam_tags::math::matrix_math::Matrix4;
-use blam_tags::math::RealPoint3d;
+use blam_tags::animation::{AnimationClip, ModelAnimationGraph};
+use blam_tags::math::RealOrientation;
+use blam_tags::math::matrix_math::{Matrix4, axis_of, matrix_of, place_of, rigid_inverse};
+use blam_tags::math::real_math::{cross, dot, minus, plus, scaled, unit_by_reciprocal};
 
-use crate::models::render_model_markers::RenderModelPreviewNode;
-use blam_tags::math::matrix_math::axis_of;
-use blam_tags::math::matrix_math::matrix_of;
-use blam_tags::math::matrix_math::place_of;
-use blam_tags::math::matrix_math::rigid_inverse;
-use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::dot;
-use blam_tags::math::real_math::minus;
-use blam_tags::math::real_math::plus;
-use blam_tags::math::real_math::scaled;
-use blam_tags::math::real_math::unit_by_reciprocal;
+use crate::animations::animation_ik::weapon::{WeaponHold, WeaponIk};
+use crate::animations::animation_pose::{ClipLayer, NodeMap, SkeletonCache, matrix_of_columns, orientation_of};
+use crate::animations::ik_chains_reach::ReachIkChains;
+use crate::animations::ik_sets_halo4::H4IkSet;
+use crate::objects::object_definitions::ModelMarker;
 
-/// What a clip solves after its sampled pose and the held weapon's IK, read
-/// from its graph by a game's reader: Halo 4's IK sets, Reach's IK chains.
-pub trait PoseSolver: std::fmt::Debug + Send + Sync + std::any::Any {
-    /// Solve on the posed `worlds`, between frames `a` and `b` at `blend`.
-    fn solve(
-        &self,
-        markers: &[IkMarker],
-        nodes: &[RenderModelPreviewNode],
-        inverse_binds: &[Matrix4],
-        worlds: &mut [Matrix4],
-        frames: (usize, usize, f32),
-    );
+/// What a clip solves after its sampled pose and the held weapon's IK, as its
+/// graph has it: Halo 4's IK set, Reach's IK chains. It belongs to the clip and
+/// names its markers; a unit that plays the clip binds it to its own
+/// ([`clip_ik`]).
+pub trait PoseSolver: std::fmt::Debug + Send + Sync {
+    /// The solver for a unit that has `markers` and whose nodes `nodes` gives.
+    /// `None`: it has none of the markers.
+    fn bind(&self, markers: &[IkMarker], nodes: &NodeMap) -> Option<Arc<dyn BoundSolver>>;
 
-    /// The solver as a pose held on frame `at` alone reads it.
-    fn held_at(&self, at: usize) -> Arc<dyn PoseSolver>;
-
-    fn as_any(&self) -> &dyn std::any::Any;
+    /// How the clip lies over a pose, when it is this that the clip carries
+    /// here: a layer solves nothing and is never bound.
+    fn layer(&self) -> Option<&ClipLayer> {
+        None
+    }
 }
 
-/// A reader of a [`PoseSolver`] from the clip `group` of `graphs[0]` (its
-/// parents after it): none where the clip carries nothing it solves.
-pub type PoseSolverReader =
-    fn(&[&TagFile], &AnimationGroup<'_>) -> Option<Arc<dyn PoseSolver>>;
+/// A [`PoseSolver`] with its nodes and markers found, so that a frame looks
+/// nothing up by name.
+pub trait BoundSolver: std::fmt::Debug + Send + Sync {
+    /// Solve on the posed `worlds`, between two frames of the clip by the share
+    /// of the second.
+    fn solve(&self, model: &SkeletonCache, worlds: &mut [Matrix4], frames: (usize, usize, f32));
+}
+
+/// `ClipPose::solvers` of clip `clip` of `graphs[0]` (its parents after it),
+/// `decoded` from `bytes`: how it lies over a pose, then what it solves after
+/// its sampled pose, in the order it solves: Halo 4's IK set, then Reach's IK
+/// chains, which Halo 4's graphs carry too. Every graph is read for each, as
+/// each reads only what names it.
+pub fn read_pose_solvers(
+    graphs: &[Arc<ModelAnimationGraph>],
+    clip: usize,
+    decoded: &AnimationClip,
+    bytes: &[u8],
+) -> Vec<Arc<dyn PoseSolver>> {
+    let Some(graph) = graphs.first() else { return Vec::new() };
+    let layer = ClipLayer::of(graph, clip, decoded, bytes).map(|layer| Arc::new(layer) as Arc<dyn PoseSolver>);
+    let set = H4IkSet::of(graph, clip).map(|set| Arc::new(set) as Arc<dyn PoseSolver>);
+    let chains = ReachIkChains::of(graphs, clip, bytes).map(|chains| Arc::new(chains) as Arc<dyn PoseSolver>);
+    layer.into_iter().chain(set).chain(chains).collect()
+}
+
+/// `ClipPose::solvers` for a unit that plays the clip: `markers` are its own
+/// and those of what it holds ([`ik_markers`]), `nodes` gives the clip's nodes
+/// on its model.
+pub fn clip_ik(solvers: &[Arc<dyn PoseSolver>], markers: &[IkMarker], nodes: &NodeMap) -> Vec<WeaponIk> {
+    solvers.iter().filter_map(|solver| solver.bind(markers, nodes)).map(WeaponIk::Clip).collect()
+}
 
 /// Whose marker a target is relative to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,58 +76,42 @@ pub enum IkHolder {
     Weapon(u8),
 }
 
-/// A marker an IK target can name: the node it rides and where it sits on
-/// that node in bind space.
+/// A marker an IK target can name: the unit's node it rides and where it sits
+/// on that node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IkMarker {
     pub holder: IkHolder,
     pub name: String,
     pub node: usize,
-    pub bind: Matrix4,
+    pub local: Matrix4,
 }
 
-/// Each of `markers` by its first of a name, as `object_get_markers_by_string_id`
-/// takes the first, moved by `place` into the unit's bind space onto `node`
-/// (none: the marker's own node).
-pub fn ik_markers(
-    markers: &[crate::models::render_model_markers::RenderModelPreviewMarker],
-    holder: IkHolder,
-    place: impl Fn(&crate::objects::object_markers::MarkerFrame) -> ([[f32; 3]; 3], [f32; 3]),
-    node: Option<usize>,
-) -> Vec<IkMarker> {
+/// Each of `markers`, a model's, by its first of a name, as
+/// `object_get_markers_by_string_id` takes the first. `hold`: how the unit
+/// holds the object they belong to; `None` for the unit's own.
+pub fn ik_markers(markers: &[ModelMarker], holder: IkHolder, hold: Option<&WeaponHold>) -> Vec<IkMarker> {
     let mut out: Vec<IkMarker> = Vec::new();
     for marker in markers {
-        if out
-            .iter()
-            .any(|known| known.name.eq_ignore_ascii_case(&marker.name))
-        {
+        if out.iter().any(|known| known.name.eq_ignore_ascii_case(&marker.group)) {
             continue;
         }
-        let frame =
-            crate::objects::object_markers::MarkerFrame::find(markers, &marker.name);
-        let (axes, position) = place(&frame);
-        out.push(IkMarker {
-            holder,
-            name: marker.name.clone(),
-            node: node.unwrap_or(frame.node.max(0) as usize),
-            bind: matrix_of(axes, position),
-        });
+        let (node, local) = match hold {
+            Some(hold) => (hold.node(), hold.place(marker)),
+            None => (usize::from(marker.node), matrix_of_columns(&marker.local)),
+        };
+        out.push(IkMarker { holder, name: marker.group.clone(), node, local });
     }
     out
 }
 
-pub fn transform_point(
-    matrix: &Matrix4,
-    point: [f32; 3],
-) -> [f32; 3] {
-    let m = &matrix.m;
-    [0, 1, 2]
-        .map(|row| m[row][0] * point[0] + m[row][1] * point[1] + m[row][2] * point[2] + m[row][3])
+/// The marker a target names.
+pub(in crate::animations) fn named<'a>(markers: &'a [IkMarker], holder: IkHolder, name: &str) -> Option<&'a IkMarker> {
+    markers.iter().find(|marker| marker.holder == holder && marker.name.eq_ignore_ascii_case(name))
 }
 
 /// A matrix with its axes made unit length: `matrix4x3_to_orientation` with
 /// the scale forced to 1.
-pub fn unscaled(matrix: &Matrix4) -> Matrix4 {
+pub(in crate::animations) fn unscaled(matrix: &Matrix4) -> Matrix4 {
     matrix_of(
         [0, 1, 2].map(|axis| unit_by_reciprocal(axis_of(matrix, axis))),
         place_of(matrix),
@@ -117,14 +119,14 @@ pub fn unscaled(matrix: &Matrix4) -> Matrix4 {
 }
 
 /// Only the turn of `matrix`.
-pub fn turn_of(matrix: &Matrix4) -> Matrix4 {
+fn turn_of(matrix: &Matrix4) -> Matrix4 {
     matrix_of([0, 1, 2].map(|axis| axis_of(matrix, axis)), [0.0; 3])
 }
 
 /// `a × b`, unit length; where they lie along each other, `a` crossed with
 /// the global up, or failing that the global left, as the frame builders
 /// fall back on global axes.
-pub fn square(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+fn square(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     for other in [b, [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]] {
         let crossed = cross(a, other);
         if dot(crossed, crossed) > 1e-10 {
@@ -136,20 +138,20 @@ pub fn square(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 /// `frame_forward_up`'s axes: forward along `forward`, up as near `up` as
 /// it can be, left square to both.
-pub fn frame_forward_up(forward: [f32; 3], up: [f32; 3]) -> [[f32; 3]; 3] {
+fn frame_forward_up(forward: [f32; 3], up: [f32; 3]) -> [[f32; 3]; 3] {
     let forward = unit_by_reciprocal(forward);
     let left = square(up, forward);
     [forward, left, cross(forward, left)]
 }
 
 /// `frame_forward_left`'s up: square to `forward` and `left`.
-pub fn up_of_forward_left(forward: [f32; 3], left: [f32; 3]) -> [f32; 3] {
+fn up_of_forward_left(forward: [f32; 3], left: [f32; 3]) -> [f32; 3] {
     square(unit_by_reciprocal(forward), unit_by_reciprocal(left))
 }
 
 /// `ik_alignment`: the turn that takes `matrix`'s forward exactly along
 /// `bone`, as a turn to apply after it.
-pub fn ik_alignment(matrix: &Matrix4, bone: [f32; 3]) -> Matrix4 {
+fn ik_alignment(matrix: &Matrix4, bone: [f32; 3]) -> Matrix4 {
     let forward = unit_by_reciprocal(bone);
     if dot(forward, unit_by_reciprocal(axis_of(matrix, 0))) >= 1.0 - 1e-4 {
         return Matrix4::IDENTITY;
@@ -164,83 +166,36 @@ pub fn ik_alignment(matrix: &Matrix4, bone: [f32; 3]) -> Matrix4 {
     rigid_inverse(&turn_of(matrix)) * aligned
 }
 
-/// Each node's children, by the preview's own hierarchy: found once per
-/// solve, so walking a subtree costs its size rather than a scan of every
-/// node per step. A parent out of range, or a node naming itself, has none.
-pub fn children_of(nodes: &[RenderModelPreviewNode]) -> Vec<Vec<usize>> {
-    let mut children = vec![Vec::new(); nodes.len()];
-    for (index, node) in nodes.iter().enumerate() {
-        if let Ok(parent) = usize::try_from(node.parent)
-            && parent != index
-            && let Some(list) = children.get_mut(parent)
-        {
-            list.push(index);
+/// Everything that hangs below `node` moved by `moved`, but for its child `but`
+/// and what hangs below that (`model_adjust_node_matrices_children_recursive`,
+/// and `render_model_adjust_hand` for a held weapon's hand).
+pub(super) fn carry(model: &SkeletonCache, worlds: &mut [Matrix4], node: usize, but: Option<usize>, moved: &Matrix4) {
+    for &child in model.children(node) {
+        if Some(child) == but {
+            continue;
         }
-    }
-    children
-}
-
-/// Every node below `node`, each once, by `children` ([`children_of`]): a
-/// parent chain that loops back on itself ends rather than repeating.
-pub fn below(children: &[Vec<usize>], node: usize) -> Vec<usize> {
-    let mut seen = vec![false; children.len()];
-    if let Some(start) = seen.get_mut(node) {
-        *start = true;
-    }
-    let mut out = Vec::new();
-    let mut stack = vec![node];
-    while let Some(at) = stack.pop() {
-        for &child in children.get(at).map_or(&[][..], Vec::as_slice) {
-            if !std::mem::replace(&mut seen[child], true) {
-                out.push(child);
-                stack.push(child);
-            }
+        if let Some(world) = worlds.get_mut(child) {
+            *world = *moved * *world;
         }
+        carry(model, worlds, child, None, moved);
     }
-    out
-}
-
-/// Every node below `node` in `nodes`' hierarchy, each once and never
-/// `node` itself, however the parents loop or point past the end: what a
-/// turn of `node` carries along, here and for a held weapon's hand
-/// (`render_model_adjust_hand`).
-pub fn descendants(
-    nodes: &[RenderModelPreviewNode],
-    node: usize,
-) -> Vec<usize> {
-    below(&children_of(nodes), node)
 }
 
 /// `render_model_apply_two_bone_ik` with `g_enable_new_ik_method`: the
 /// effector's parent and grandparent turned so it reaches `desired`, taking
 /// its turn, then what hangs off each moved along with it.
-pub fn two_bone_ik(
-    nodes: &[RenderModelPreviewNode],
-    worlds: &mut [Matrix4],
-    effector: usize,
-    desired: Matrix4,
-    weight: f32,
-    pole: Option<[f32; 3]>,
-) {
-    two_bone_ik_with_children(nodes, worlds, effector, desired, weight, pole, &OnceCell::new());
-}
-
-/// Solve against the same node hierarchy throughout a batch. Populate the
-/// child lists only when the first target reaches the child fixup.
-pub(crate) fn two_bone_ik_with_children(
-    nodes: &[RenderModelPreviewNode],
+pub(in crate::animations) fn two_bone_ik(
+    model: &SkeletonCache,
     worlds: &mut [Matrix4],
     effector: usize,
     mut desired: Matrix4,
     weight: f32,
     pole: Option<[f32; 3]>,
-    children: &OnceCell<Vec<Vec<usize>>>,
 ) {
-    let parent = |node: usize| usize::try_from(nodes.get(node)?.parent).ok();
-    let Some(joint) = parent(effector) else {
+    let Some(joint) = model.parent(effector) else {
         return;
     };
-    let Some(base) = parent(joint) else {
+    let Some(base) = model.parent(joint) else {
         return;
     };
     let (Some(&e_old), Some(&j_old), Some(&a_old)) =
@@ -249,22 +204,10 @@ pub(crate) fn two_bone_ik_with_children(
         return;
     };
     if (weight - 1.0).abs() >= 1e-4 {
-        let (_, from, _) = e_old.decompose();
-        let (_, to, _) = desired.decompose();
-        let place = [0, 1, 2].map(|axis| {
-            let (from, to) = (place_of(&e_old)[axis], place_of(&desired)[axis]);
-            from + (to - from) * weight
-        });
-        let turn = from.nlerp(to, weight);
-        desired = Matrix4::from_loc_rot_scale(
-            RealPoint3d {
-                x: place[0],
-                y: place[1],
-                z: place[2],
-            },
-            turn,
-            1.0,
-        );
+        let RealOrientation { rotation, translation, .. } = orientation_of(&e_old);
+        let to = orientation_of(&desired);
+        let place = translation + (to.translation - translation) * weight;
+        desired = Matrix4::from_loc_rot_scale(place, rotation.nlerp(to.rotation, weight), 1.0);
     }
     let (mut a, mut j, mut e) = (a_old, j_old, e_old);
     let (a_at, j_at, e_at) = (place_of(&a), place_of(&j), place_of(&e));
@@ -316,7 +259,7 @@ pub(crate) fn two_bone_ik_with_children(
     a = a * rigid_inverse(&align_a);
     j = j * rigid_inverse(&align_j);
     // The root never moves: its solve runs on a copy.
-    let root = nodes.get(base).is_some_and(|node| node.parent < 0);
+    let root = model.parent(base).is_none();
     let moved = |new: &Matrix4, old: &Matrix4| *new * rigid_inverse(old);
     let (d_e, d_j, d_a) = (
         moved(&e, &e_old),
@@ -332,66 +275,56 @@ pub(crate) fn two_bone_ik_with_children(
     }
     worlds[joint] = j;
     worlds[effector] = e;
-    // `model_adjust_node_matrices_children_recursive`, then the child fixup.
-    let children = children.get_or_init(|| children_of(nodes));
-    for node in below(children, effector) {
-        worlds[node] = d_e * worlds[node];
-    }
-    let others = |of: usize, skip: usize| -> Vec<usize> {
-        let mut out = Vec::new();
-        for &index in children.get(of).map_or(&[][..], Vec::as_slice) {
-            if index != skip {
-                out.push(index);
-                out.extend(below(children, index));
-            }
-        }
-        out
-    };
-    for node in others(joint, effector) {
-        worlds[node] = d_j * worlds[node];
-    }
-    for node in others(base, joint) {
-        worlds[node] = d_a * worlds[node];
-    }
-}
-
-
-/// What the clip `group` of `graphs[0]` solves after its sampled pose, in
-/// the order it solves: Halo 4's IK set, then Reach's IK chains (which Halo
-/// 4's graphs carry too). Every graph is read for each, as each reads only
-/// the blocks that name it.
-pub fn read_pose_solvers(
-    graphs: &[&blam_tags::TagFile],
-    group: &blam_tags::animation::AnimationGroup<'_>,
-) -> Vec<std::sync::Arc<dyn PoseSolver>> {
-    const READERS: [PoseSolverReader; 2] = [
-        crate::animations::ik_sets_halo4::read_h4_ik_set_solver,
-        crate::animations::ik_chains_reach::read_reach_ik_chains,
-    ];
-    READERS.iter().filter_map(|read| read(graphs, group)).collect()
+    carry(model, worlds, effector, None, &d_e);
+    carry(model, worlds, joint, Some(effector), &d_j);
+    carry(model, worlds, base, Some(joint), &d_a);
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::models::render_model_markers::RenderModelPreviewNode;
+    use blam_tags::math::matrix_math::translation;
     use blam_tags::math::real_math::distance;
-    use crate::animations::animation_ik::solve::*;
-    use blam_tags::math::RealQuaternion;
+    use blam_tags::math::{RealPoint3d, RealQuaternion};
 
-    /// The nodes below one are its whole subtree, each once and never itself,
-    /// and a parent chain that loops ends rather than repeating.
+    /// What hangs below a node moves with it, each once; a side that is left
+    /// out keeps all that hangs on it.
     #[test]
-    fn the_nodes_below_one_are_its_subtree_each_once() {
-        let nodes = [node("root", -1), node("spine", 0), node("arm", 1), node("hand", 2), node("leg", 0)];
-        let children = children_of(&nodes);
-        let mut found = below(&children, 1);
-        found.sort_unstable();
-        assert_eq!(found, [2, 3]);
-        let mut all = below(&children, 0);
-        all.sort_unstable();
-        assert_eq!(all, [1, 2, 3, 4]);
-        // `a` and `b` each name the other as parent.
-        let looped = [node("a", 1), node("b", 0)];
-        assert_eq!(below(&children_of(&looped), 0), [1]);
+    fn what_hangs_below_a_node_is_carried_once() {
+        let model = SkeletonCache::of(&[node("root", -1), node("spine", 0), node("arm", 1), node("hand", 2), node("leg", 0)]);
+        let moved = |from: usize, but: Option<usize>| {
+            let mut worlds = vec![Matrix4::IDENTITY; 5];
+            carry(&model, &mut worlds, from, but, &at([1.0, 0.0, 0.0]));
+            worlds.iter().map(|world| place_of(world)[0]).collect::<Vec<_>>()
+        };
+        assert_eq!(moved(1, None), [0.0, 0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(moved(0, None), [0.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(moved(0, Some(1)), [0.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// The unit's own markers sit on their own nodes, a held object's on the
+    /// node that holds it; the first of a name counts.
+    #[test]
+    fn a_held_objects_markers_ride_the_node_that_holds_it() {
+        let marker = |group: &str, node: u16, x: f32| ModelMarker {
+            group: group.to_owned(),
+            region: None,
+            permutation: None,
+            node,
+            frame: translation([x, 0.0, 0.0]),
+            local: translation([x, 1.0, 0.0]),
+        };
+        let markers = [marker("grip", 2, 3.0), marker("Grip", 4, 9.0), marker("muzzle", 1, 5.0)];
+        let own = ik_markers(&markers, IkHolder::Unit, None);
+        assert_eq!(own.iter().map(|marker| (marker.name.as_str(), marker.node)).collect::<Vec<_>>(), [("grip", 2), ("muzzle", 1)]);
+        assert_eq!(place_of(&own[0].local), [3.0, 1.0, 0.0]);
+        let hold = WeaponHold::new(7, &translation([0.0, 0.0, 2.0]), Some(&markers[0]));
+        let held = ik_markers(&markers, IkHolder::Weapon(1), Some(&hold));
+        assert_eq!(held.iter().map(|marker| marker.node).collect::<Vec<_>>(), [7, 7]);
+        assert_eq!(place_of(&held[1].local), [2.0, 0.0, 2.0], "from the grip, not from the weapon's origin");
+        assert!(named(&held, IkHolder::Weapon(1), "MUZZLE").is_some());
+        assert!(named(&held, IkHolder::Weapon(2), "muzzle").is_none());
     }
 
     fn node(name: &str, parent: i16) -> RenderModelPreviewNode {
@@ -408,14 +341,14 @@ mod tests {
 
     /// A root, a shoulder, an upper arm and forearm of 1 each along x, a
     /// hand, and a finger off the hand.
-    fn arm() -> (Vec<RenderModelPreviewNode>, Vec<Matrix4>) {
-        let nodes = vec![
+    fn arm() -> (SkeletonCache, Vec<Matrix4>) {
+        let model = SkeletonCache::of(&[
             node("root", -1),
             node("upper", 0),
             node("fore", 1),
             node("hand", 2),
             node("finger", 3),
-        ];
+        ]);
         let worlds = vec![
             at([0.0; 3]),
             at([0.0; 3]),
@@ -423,51 +356,12 @@ mod tests {
             at([2.0, 0.0, 0.0]),
             at([2.5, 0.0, 0.0]),
         ];
-        (nodes, worlds)
-    }
-
-    #[test]
-    fn reused_ik_children_preserve_sequential_world_matrix_bits() {
-        let (mut nodes, mut worlds) = arm();
-        nodes.extend([
-            node("joint side", 2),
-            node("base side", 1),
-            node("other arm", 1),
-            node("other hand", 7),
-            node("other finger", 8),
-        ]);
-        worlds.extend([
-            at([1.0, 0.5, -0.0]),
-            at([0.0, -0.0, 1.0]),
-            at([0.0, 1.0, -0.0]),
-            at([0.0, 2.0, -0.0]),
-            at([0.0, 2.5, -0.0]),
-        ]);
-        let mut rebuilt = worlds.clone();
-        let children = OnceCell::new();
-        two_bone_ik_with_children(&nodes, &mut worlds, 0, at([0.0; 3]), 1.0, None, &children);
-        assert!(children.get().is_none(), "an invalid target never builds the child lists");
-        for (effector, finger, desired, weight, pole) in [
-            (3, 4, at([1.18, 0.65, -0.21]), 1.0, Some([0.3, -0.4, 1.0])),
-            (8, 9, at([0.64, 1.33, 0.43]), 0.6, None),
-        ] {
-            let before = worlds[finger];
-            two_bone_ik(&nodes, &mut rebuilt, effector, desired, weight, pole);
-            two_bone_ik_with_children(&nodes, &mut worlds, effector, desired, weight, pole, &children);
-            assert_ne!(worlds[finger], before, "the solve moves descendants");
-            for (index, (actual, expected)) in worlds.iter().zip(&rebuilt).enumerate() {
-                assert_eq!(
-                    actual.m.map(|row| row.map(f32::to_bits)),
-                    expected.m.map(|row| row.map(f32::to_bits)),
-                    "effector {effector}, node {index}",
-                );
-            }
-        }
+        (model, worlds)
     }
 
     #[test]
     fn the_hand_lands_on_a_target_in_reach_with_its_turn() {
-        let (nodes, mut worlds) = arm();
+        let (model, mut worlds) = arm();
         let turned = Matrix4::from_loc_rot_scale(
             RealPoint3d {
                 x: 1.2,
@@ -482,7 +376,7 @@ mod tests {
                 [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
                 [0.0; 3],
             );
-        two_bone_ik(&nodes, &mut worlds, 3, turned, 1.0, None);
+        two_bone_ik(&model, &mut worlds, 3, turned, 1.0, None);
         assert!(
             distance(place_of(&worlds[3]), [1.2, 0.8, 0.3]) < 1e-4,
             "{:?}",
@@ -508,8 +402,8 @@ mod tests {
 
     #[test]
     fn a_target_on_the_shoulder_of_an_even_arm_gives_finite_matrices() {
-        let (nodes, mut worlds) = arm();
-        two_bone_ik(&nodes, &mut worlds, 3, at([0.0; 3]), 1.0, None);
+        let (model, mut worlds) = arm();
+        two_bone_ik(&model, &mut worlds, 3, at([0.0; 3]), 1.0, None);
         for (index, world) in worlds.iter().enumerate() {
             let values = [
                 place_of(world),
@@ -526,19 +420,19 @@ mod tests {
 
     #[test]
     fn a_base_that_is_the_root_keeps_its_matrix_and_its_other_children() {
-        let nodes = vec![
+        let model = SkeletonCache::of(&[
             node("upper", -1),
             node("fore", 0),
             node("hand", 1),
             node("side", 0),
-        ];
+        ]);
         let mut worlds = vec![
             at([0.0; 3]),
             at([1.0, 0.0, 0.0]),
             at([2.0, 0.0, 0.0]),
             at([0.0, 0.0, 1.0]),
         ];
-        two_bone_ik(&nodes, &mut worlds, 2, at([1.2, 0.8, 0.3]), 1.0, None);
+        two_bone_ik(&model, &mut worlds, 2, at([1.2, 0.8, 0.3]), 1.0, None);
         assert!(
             distance(place_of(&worlds[2]), [1.2, 0.8, 0.3]) < 1e-4,
             "the hand still reaches: {:?}",
@@ -563,8 +457,8 @@ mod tests {
 
     #[test]
     fn a_target_out_of_reach_takes_the_arm_to_its_limit() {
-        let (nodes, mut worlds) = arm();
-        two_bone_ik(&nodes, &mut worlds, 3, at([5.0, 0.0, 0.0]), 1.0, None);
+        let (model, mut worlds) = arm();
+        two_bone_ik(&model, &mut worlds, 3, at([5.0, 0.0, 0.0]), 1.0, None);
         assert!(
             (place_of(&worlds[3])[0] - 1.96).abs() < 1e-4,
             "0.98 of the arm: {:?}",
@@ -574,9 +468,9 @@ mod tests {
 
     #[test]
     fn half_weight_reaches_half_way() {
-        let (nodes, mut worlds) = arm();
+        let (model, mut worlds) = arm();
         let target = [1.0, 1.0, 0.0];
-        two_bone_ik(&nodes, &mut worlds, 3, at(target), 0.5, None);
+        two_bone_ik(&model, &mut worlds, 3, at(target), 0.5, None);
         assert!(
             distance(place_of(&worlds[3]), [1.5, 0.5, 0.0]) < 1e-4,
             "{:?}",

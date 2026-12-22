@@ -1,6 +1,8 @@
 //! Halo CE and Halo 2 levels of detail (Ares `models/render_model_definitions.h`
 //! is Halo 3's, which has none): each permutation names its geometry once per
-//! level, and the level picked is drawn.
+//! level, and the level picked is drawn. Only its geometry is decoded: the
+//! caller asks for the meshes the permutations name once
+//! [`apply_detail_level`] has pointed them there.
 
 use blam_tags::TagFile;
 use blam_tags::game::Game;
@@ -44,7 +46,8 @@ const H2_LABELS: [&str; 6] = [
 /// (by index, lowest first; `None` for the highest), and say which levels
 /// the model has. A permutation without the level picked takes the nearest
 /// higher one it has, else the nearest lower, so nothing vanishes. `None`
-/// for a game without levels (Halo 3 and later).
+/// for a game without levels (Halo 3 and later). `mesh_count`: how many
+/// geometries the tag stores.
 pub fn apply_detail_level(
     tag: &TagFile,
     model: &mut RenderModel,
@@ -54,7 +57,7 @@ pub fn apply_detail_level(
     let (fields, labels): (&[&str], &'static [&'static str]) = match Game::of(tag) {
         Game::Halo1 => (&CE_FIELDS, &CE_LABELS),
         Game::Halo2 => (&H2_FIELDS, &H2_LABELS),
-        _ => return None,
+        Game::Halo3 => return None,
     };
     let regions = tag.root().field("regions")?.as_block()?;
     // Every permutation's geometry per level, in the tag's order, which the

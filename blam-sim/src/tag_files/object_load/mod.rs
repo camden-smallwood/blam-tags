@@ -1,587 +1,523 @@
-//! One object or model tag loaded into what the simulation and a renderer
-//! read of it (Ares `tag_files/tag_files.cpp`'s `tag_load` is the nearest:
-//! no Ares function loads a tag as something to draw): a tag that is its own
-//! geometry, by its group ([`load_geometry_tag`]); the game it loads as
-//! ([`game_of`]); what every feature reader is handed ([`load_cx`]) and the
-//! guards that keep a crashing reader from costing the rest ([`load_guard`]);
-//! and an object, `.model` or geometry tag loaded whole ([`load_object`]),
-//! its game's feature readers dispatched by game, and its animations listed
-//! and decoded by its entry.
+//! One tag opened on its own, as what the simulation and a renderer read of it
+//! (Ares `tag_files/tag_files.cpp`'s `tag_load` is the nearest: no Ares
+//! function loads a tag as something to draw).
+//!
+//! An object or a `.model` becomes the objects of a small level
+//! ([`load_object`]): the opened one, what its variant attaches and what its
+//! hands hold. A tag that is geometry of its own becomes one object with a
+//! model or a mesh, and [`load_geometry_tag`] gives that mesh alone. Nothing of
+//! a decoded tag is kept here: definitions, models, graphs and geometry are the
+//! kit's shared forms, so another pick reads only what no pick had before.
 
-pub mod load_cx;
-pub mod load_guard;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use blam_tags::TagFile;
 use blam_tags::game::{Game, GameId};
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::tag_file_backends::TagSource;
+use blam_tags::tag_files::tag_group_table::TagGroupTable;
+use blam_tags::{TagFile, TagKey, TagLoadError, is_particle_model_group};
+use blam_tags_definitions::runtime::TagReference;
 
-use crate::decorators::decorator_placement_reach::Layout;
-use crate::decorators::decorator_set_patch::{
-    DECORATOR_SET_GROUP, DETAIL_OBJECT_COLLECTION_GROUP, HALO_2_DECORATOR_SET_GROUP,
-};
-use blam_tags::tag_file_backends::{TagEntry, TagEntryLocation, TagSource};
-use blam_tags::text::TagNameIndex;
+use crate::animations::clip_poses::ObjectClips;
+use crate::geometry::derived_geometry::{collision_or_physics_object, structure_bsp_geometry, structure_bsp_object};
+use crate::models::imposter_models_reach::imposter_model_geometry;
+use crate::models::models::{LoadedObject, LoadedRenderModel, RenderModelInstances, RenderModelLayer, VariantRoll};
+use crate::models::render_models::{game_of, particle_model_geometry, render_model_geometry, tag_stem};
+use crate::objects::object_attachments::{CarriedThings, carried};
+use crate::objects::object_definitions::{ModelPermutation, ModelRegion, ObjectDefinition, ObjectModel, ObjectRole};
+use crate::objects::object_placement::{LevelObjects, MadeObject, ObjectIndex, ObjectOrigin, ObjectPicks, opened_object};
+use crate::tag_files::{TagKit, Tags};
+use crate::units::units::{UnitHolds, kit_equippables};
 
-use crate::models::models::{LoadedObject, LoadedRenderModel};
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::objects::object_markers::MarkerFrame;
-use crate::tag_files::object_load::load_cx::LoadCx;
-use crate::tag_files::tag_fields::{object_default_variant, object_reference};
-use crate::tag_files::tag_loader::TagLoader;
-use crate::tag_files::tag_reads::TagReads;
-
-/// The tag a load opens, by its names: as shown, as another tag names it,
-/// and (asked only by what needs it) as stored, which finds its owner.
-pub struct ObjectLoadName<'a> {
-    /// The tag's path as shown, with its group's extension.
-    pub path: &'a str,
-    /// Its path as another tag's reference names it: no group extension.
-    pub reference: &'a str,
-    /// Its own reference path where it is stored, which a collision or
-    /// physics tag's owning `.model` is found beside; `None` when it can't
-    /// be told.
-    pub stored_reference: &'a dyn Fn() -> Option<String>,
+/// How a tag is opened.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ObjectLoadSettings {
+    /// Off: no shader, effect, light, flare, particle or bitmap tag is read
+    /// ([`LoadedObject::carried`] is empty).
+    pub game_shaders: bool,
+    pub picks: ObjectPicks,
 }
 
-/// What a load is asked to show of a tag drawn as its own geometry.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ObjectLoadOptions<'a> {
-    /// The level of detail a Halo CE or Halo 2 render model draws; `None`
-    /// for its highest.
-    pub detail_level: Option<usize>,
-    /// How a decorator set opened alone is laid out.
-    pub decorator_layout: Layout,
-    /// A scenario's structure BSPs to compose, by index.
-    pub scenario_selection: &'a [usize],
-}
-
-/// A tag that is its own geometry, loaded by its group through `loader`: a
-/// particle model, a render model or gbxmodel, an imposter model, a
-/// decorator set (any game's) or a Halo CE detail object collection, a
-/// collision or physics model (posed on its owning `.model`'s skeleton), a
-/// structure BSP, or a scenario (the BSPs selected). `None` for any other
-/// tag: an object, a `.model`, or a tag no load draws, which the host
-/// loads.
-pub fn load_geometry_tag(
-    tag: &TagFile,
-    name: &ObjectLoadName<'_>,
-    loader: Option<&TagLoader>,
-    options: &ObjectLoadOptions<'_>,
-) -> Option<Result<LoadedObject, String>> {
-    use crate::decorators::decorator_set_patch::{
-        decorator_set_object, detail_object_collection_object, halo_2_decorator_set_object,
-    };
-    use crate::geometry::derived_geometry::{collision_or_physics_object, structure_bsp_object};
-    if blam_tags::is_particle_model_group(tag.header.group_tag) {
-        return Some(crate::models::render_models::particle_model_object(tag, name.path));
+/// The only loader of an opened object, for a worker thread. What is left out,
+/// and why, is noted in the report of `tags`.
+///
+/// Opened are objects of every kind, a `.model`, a render model, a particle
+/// model, an imposter, a collision or physics model and a structure BSP.
+/// Growth stands on a patch of ground of its own
+/// ([`decorator_set_patch`](crate::decorators::decorator_set_patch)), and a
+/// scenario is a level: neither is opened here.
+pub fn load_object(tag: &TagReference, settings: &ObjectLoadSettings, tags: &Tags) -> Result<LoadedObject, TagLoadError> {
+    let key = tags.key(tag)?;
+    if is_object_family_group(tags, key.group) || key.group == u32::from_be_bytes(*b"hlmt") {
+        let (definition, objects, carried) = opened(tag, settings, tags)?;
+        return Ok(with_animations(&definition, objects, carried, tags));
     }
-    let group = tag.header.group_tag.to_be_bytes();
-    let layout = options.decorator_layout;
-    Some(match &group {
-        b"mode" | b"mod2" => crate::models::render_models::render_model_object(
-            tag,
-            name.path,
-            loader.and_then(TagLoader::game),
-            options.detail_level,
-        ),
-        b"impo" => crate::models::imposter_models_reach::imposter_model_object(tag, name.path),
-        &DECORATOR_SET_GROUP => decorator_set_object(tag, name.path, name.reference, loader, layout),
-        &DETAIL_OBJECT_COLLECTION_GROUP => {
-            detail_object_collection_object(tag, name.path, name.reference, loader, layout)
-        }
-        &HALO_2_DECORATOR_SET_GROUP => halo_2_decorator_set_object(tag, name.path, loader, layout),
+    match &key.group.to_be_bytes() {
+        b"mode" | b"mod2" => render_model_object(tag, &key, settings.picks.detail_level, tags),
         b"coll" | b"phmo" => {
-            let skeleton = loader.and_then(|loader| {
-                crate::models::model_definitions::owning_model_skeleton(&loader.reread(), &(name.stored_reference)()?)
-            });
-            collision_or_physics_object(tag, name.path, skeleton.as_ref())
+            // Held, so that the reader finds it parsed; a file that is not
+            // there says so itself.
+            let _raw = tags.raw(tag)?;
+            or_not_usable(collision_or_physics_object(tag, tags), &key, tags)
         }
-        b"sbsp" => structure_bsp_object(tag, name.path),
-        b"scnr" => crate::scenario::scenario::scenario_object(tag, name.path, loader, options.scenario_selection),
+        b"sbsp" => {
+            let _raw = tags.raw(tag)?;
+            or_not_usable(structure_bsp_object(tag, tags), &key, tags)
+        }
+        _ => match load_geometry_tag(tag, settings.picks.detail_level, tags) {
+            Some(mesh) => Ok(LoadedObject::of_mesh(&key, mesh?)),
+            None => Err(not_usable(&key, "nothing in it can be shown as an object", tags)),
+        },
+    }
+}
+
+/// The same object with another variant, other weapons or other equipment. What
+/// depends on the opened definition alone (animations, how it holds things, the
+/// collision and physics meshes) is taken over from `loaded`; definitions and
+/// models both have are the same `Arc`s.
+pub fn load_held(loaded: &LoadedObject, settings: &ObjectLoadSettings, tags: &Tags) -> Result<LoadedObject, TagLoadError> {
+    if let Some(source) = &loaded.render_mesh_source {
+        let detail_level = settings.picks.detail_level;
+        if let Some(levels) = loaded.mesh.as_ref().and_then(|mesh| mesh.detail_levels.as_ref()) {
+            let requested = detail_level.filter(|&level| level < levels.labels.len());
+            let shown = requested.or_else(|| levels.available.iter().rposition(|&available| available));
+            if shown == Some(levels.shown) {
+                return Ok(loaded.clone());
+            }
+        }
+        return render_model_object(source, &tags.key(source)?, detail_level, tags);
+    }
+    let Some(known) = loaded.objects.definition_of(ObjectIndex(0)) else {
+        // A tag that is geometry of its own: there is nothing to pick.
+        return Ok(loaded.clone());
+    };
+    let (definition, objects, carried) = opened(&known.tag, settings, tags)?;
+    if !Arc::ptr_eq(known, &definition) {
+        // The tag, or one it is made of, has changed since.
+        return Ok(with_animations(&definition, objects, carried, tags));
+    }
+    let mut held = LoadedObject { objects: Arc::new(objects), carried: Arc::new(carried), mesh: None, ..loaded.clone() };
+    if let Some(mesh) = &loaded.mesh {
+        place_mesh(&mut held, Arc::clone(mesh));
+    }
+    Ok(held)
+}
+
+/// The definition of `tag`, its objects as `settings` pick them, and what they
+/// carry.
+fn opened(
+    tag: &TagReference,
+    settings: &ObjectLoadSettings,
+    tags: &Tags,
+) -> Result<(Arc<ObjectDefinition>, LevelObjects, CarriedThings), TagLoadError> {
+    let definition = tags.runtime::<ObjectDefinition>(tag, &())?;
+    let objects = or_not_usable(opened_object(tag, &settings.picks, tags), &tags.key(tag)?, tags)?;
+    let carried = if settings.game_shaders { carried(&objects, tags) } else { CarriedThings::default() };
+    if tags.is_cancelled() {
+        return Err(TagLoadError::Cancelled);
+    }
+    Ok((definition, objects, carried))
+}
+
+/// `objects` with what the root, of `definition`, can play and hold. No clip is
+/// decoded.
+fn with_animations(definition: &ObjectDefinition, objects: LevelObjects, carried: CarriedThings, tags: &Tags) -> LoadedObject {
+    let clips = ObjectClips::new(tags);
+    let chain = clips.chain(definition);
+    let unit = match &definition.role {
+        ObjectRole::Unit(unit) => Some(unit),
+        ObjectRole::Plain
+        | ObjectRole::Weapon(_)
+        | ObjectRole::Equipment(_)
+        | ObjectRole::Device(_)
+        | ObjectRole::Projectile(_)
+        | ObjectRole::Crate(_) => None,
+    };
+    let holds = unit.and(chain.as_ref()).map(|chain| Arc::new(UnitHolds::read(definition, chain, &kit_equippables(tags))));
+    let entries = chain.as_ref().map(|chain| chain.entries()).unwrap_or_default();
+    LoadedObject {
+        objects: Arc::new(objects),
+        carried: Arc::new(carried),
+        clips,
+        chain,
+        entries: entries.into(),
+        holds,
+        jeep: unit.and_then(|unit| unit.jeep.clone()),
+        mesh: None,
+        render_mesh_source: None,
+        helpers: Arc::default(),
+    }
+}
+
+/// Gives an opened object the mesh of its `.model` that no tag holds (Campaign
+/// Evolved's Unreal meshes): it becomes [`LoadedObject::mesh`]. The root draws
+/// what its variant picks of the mesh's own regions and is as large as the mesh.
+pub fn with_foreign_model(object: &mut LoadedObject, model: LoadedRenderModel) {
+    place_mesh(object, Arc::new(model));
+}
+
+fn place_mesh(object: &mut LoadedObject, mesh: Arc<LoadedRenderModel>) {
+    let objects = Arc::make_mut(&mut object.objects);
+    let definition = objects.definition_of(ObjectIndex(0)).cloned();
+    if let Some(root) = objects.objects.first_mut() {
+        let regions = mesh.regions.iter().map(|region| ModelRegion {
+            name: region.name.clone(),
+            permutations: region.permutations.iter().map(|name| ModelPermutation { name: name.clone(), sections: Vec::new() }).collect(),
+        });
+        let regions = ObjectModel { regions: regions.collect(), ..ObjectModel::default() };
+        let variant = definition.as_deref().and_then(|definition| definition.variant(&root.variant));
+        root.permutations = regions.region_permutations(variant, root.roll);
+        root.sphere = bounds_of(&mesh).sphere().transformed(&root.transform);
+    }
+    object.mesh = Some(mesh);
+}
+
+/// A render model or `gbxmodel` opened alone: one object that draws the first
+/// permutation of each region.
+fn render_model_object(
+    tag: &TagReference,
+    key: &TagKey,
+    detail_level: Option<usize>,
+    tags: &Tags,
+) -> Result<LoadedObject, TagLoadError> {
+    let raw = tags.raw(tag)?;
+    let game = game_of(&raw, tags.game());
+    if matches!(game, Some(GameId::HaloCe | GameId::Halo2)) {
+        let mesh = render_model_geometry(tag, detail_level, tags)?;
+        let mut opened = LoadedObject::mesh_with_tags(key, mesh, tags);
+        opened.render_mesh_source = Some(tag.clone());
+        return Ok(opened);
+    }
+    let model = tags.runtime::<ObjectModel>(tag, &())?;
+    let bounds = match model.compression_bounds {
+        Some(bounds) => bounds,
+        None => bounds_of(&render_model_geometry(tag, None, tags)?),
+    };
+    let mut objects = lone_object(key, game, tags);
+    if let Some(root) = objects.objects.first_mut() {
+        root.model = Some(0);
+        // No variant, and so none of the render model's instances
+        // (`model_select_initial_instances`).
+        root.permutations = model.region_permutations(None, VariantRoll::Likeliest);
+        root.sphere = bounds.sphere();
+    }
+    objects.models = vec![model];
+    Ok(bare(objects, None, tags))
+}
+
+impl LoadedObject {
+    /// An object made of a model alone, called by `key`: one root that carries,
+    /// plays and holds nothing, whose [`LoadedObject::mesh`] is `model`, drawn
+    /// with the first permutation of each region.
+    pub fn of_mesh(key: &TagKey, model: LoadedRenderModel) -> Self {
+        // Nothing can be read from this kit.
+        let kit = TagKit::of_source(&TagSource::SingleFile { path: PathBuf::new() }, Path::new(""));
+        Self::mesh_with_tags(key, model, &kit.tags())
+    }
+
+    fn mesh_with_tags(key: &TagKey, model: LoadedRenderModel, tags: &Tags) -> Self {
+        let mut objects = lone_object(key, model.game, tags);
+        if let Some(root) = objects.objects.first_mut() {
+            root.permutations = model.regions.iter().map(|region| (!region.permutations.is_empty()).then_some(0)).collect();
+            root.sphere = bounds_of(&model).sphere();
+        }
+        bare(objects, Some(Arc::new(model)), tags)
+    }
+}
+
+/// One opened object at the origin without a definition or a model.
+fn lone_object(key: &TagKey, game: Option<GameId>, tags: &Tags) -> LevelObjects {
+    let mut objects = LevelObjects::default();
+    if let Some(game) = game {
+        objects.game = game;
+    }
+    let made = MadeObject {
+        definition: TagReference::default(),
+        variant: String::new(),
+        transform: IDENTITY_TRANSFORM,
+    };
+    objects.add_made(&[made], tags);
+    if let Some(root) = objects.objects.first_mut() {
+        root.origin = ObjectOrigin::Opened;
+        root.roll = VariantRoll::Likeliest;
+        root.name = Some(key.name.as_str().to_owned());
+    }
+    objects
+}
+
+/// `objects` that carry, play and hold nothing.
+fn bare(objects: LevelObjects, mesh: Option<Arc<LoadedRenderModel>>, tags: &Tags) -> LoadedObject {
+    LoadedObject {
+        objects: Arc::new(objects),
+        carried: Arc::default(),
+        clips: ObjectClips::new(tags),
+        chain: None,
+        entries: Arc::from(Vec::new()),
+        holds: None,
+        jeep: None,
+        mesh,
+        render_mesh_source: None,
+        helpers: Arc::default(),
+    }
+}
+
+fn bounds_of(model: &LoadedRenderModel) -> Aabb {
+    Aabb { min: model.bounds_min, max: model.bounds_max }
+}
+
+/// The one plain mesh of a tag that is geometry of its own: a render model or
+/// `gbxmodel` at `detail_level` (`None`: its highest), a particle model, an
+/// imposter, a collision or physics model, a structure BSP. `None` for every
+/// other tag.
+pub fn load_geometry_tag(
+    tag: &TagReference,
+    detail_level: Option<usize>,
+    tags: &Tags,
+) -> Option<Result<LoadedRenderModel, TagLoadError>> {
+    let key = match tags.key(tag) {
+        Ok(key) => key,
+        Err(error) => return Some(Err(error)),
+    };
+    let from = |file: &TagFile, mesh: Result<LoadedRenderModel, String>| {
+        let of_game = |mesh| LoadedRenderModel { game: game_of(file, tags.game()), generation: Some(Game::of(file)), ..mesh };
+        or_not_usable(mesh, &key, tags).map(of_game)
+    };
+    if is_particle_model_group(key.group) {
+        // A reference is without the extension that the stem is cut before.
+        let stem = tag_stem(&format!("{}.particle_model", tag.path));
+        return Some(tags.tag(tag).and_then(|file| from(&file, particle_model_geometry(&file, &stem))));
+    }
+    Some(match &key.group.to_be_bytes() {
+        b"mode" | b"mod2" => render_model_geometry(tag, detail_level, tags),
+        b"impo" => tags.tag(tag).and_then(|file| from(&file, imposter_model_geometry(tag, &file))),
+        b"sbsp" => tags.raw(tag).and_then(|file| from(&file, structure_bsp_geometry(tag, false, tags))),
+        b"coll" | b"phmo" => tags.raw(tag).and_then(|file| {
+            let object = collision_or_physics_object(tag, tags);
+            from(&file, object.map(|object| object.mesh.map(Arc::unwrap_or_clone).unwrap_or_default()))
+        }),
         _ => return None,
     })
 }
 
-/// The game a tag is loaded as: Halo CE's and Halo 2's by their tags'
-/// generation, the Halo 3 family's by the kit (`kit_game`), which
-/// [`Game::of`] cannot tell apart.
-pub fn game_of(generation: Game, kit_game: Option<GameId>) -> Option<GameId> {
-    match generation {
-        Game::Halo1 => Some(GameId::HaloCe),
-        Game::Halo2 => Some(GameId::Halo2),
-        Game::Halo3 => kit_game,
-    }
-}
-
-impl LoadedObject {
-    /// Set the game and generation `tag` loads as ([`game_of`], `kit_game`
-    /// the kit's).
-    pub fn set_game_of(&mut self, tag: &TagFile, kit_game: Option<GameId>) {
-        let generation = Game::of(tag);
-        // Just built: no other handle shares it, so this does not copy.
-        let model = std::sync::Arc::make_mut(&mut self.model);
-        model.game = game_of(generation, kit_game);
-        model.generation = Some(generation);
-    }
-
-    /// Take what `loader`'s readers with no notes of their own left out
-    /// ([`TagLoader::note`]) into the notes, once each.
-    pub fn take_notes_of(&mut self, loader: &TagLoader) {
-        for note in loader.take_notes() {
-            if !self.notes.contains(&note) {
-                self.notes.push(note);
-            }
+/// Whether `group` is a kind of object in its game's group table. Without a
+/// game, any game's word is taken.
+pub fn is_object_family_group(tags: &Tags, group: u32) -> bool {
+    match tags.game() {
+        Some(_) => tags.group_is_a(group, b"obje"),
+        None => {
+            let definitions = tags.kit().definitions_root();
+            let object = u32::from_be_bytes(*b"obje");
+            GameId::ALL.iter().any(|&game| TagGroupTable::for_definitions(definitions, game).is_a(group, object))
         }
     }
 }
 
-/// How an object loads for the level and object views. The default is a
-/// load of everything, Game Shaders' share too (as the object view's own
-/// default load).
-#[derive(Debug, Clone)]
-pub struct ObjectLoadSettings {
-    /// Whether what only Game Shaders draws is read.
-    pub game_shaders: bool,
-    /// The editing kit's root folder, where its shader sources live.
-    pub kit_root: Option<std::path::PathBuf>,
-    /// Halo 2: attach only this variant's children (an object placed in a
-    /// level); `None` attaches every variant's.
-    pub variant_children: Option<String>,
-}
-
-impl Default for ObjectLoadSettings {
-    fn default() -> Self {
-        Self { game_shaders: true, kit_root: None, variant_children: None }
-    }
-}
-
-/// What the object readers read through: a load's [`TagLoader`], its game's
-/// load rules, and the per-game readers of what an attached object brings.
-pub struct ObjectLoader(pub TagLoader);
-
-impl std::borrow::Borrow<TagLoader> for ObjectLoader {
-    fn borrow(&self) -> &TagLoader {
-        &self.0
-    }
-}
-
-impl crate::objects::objects::ObjectReader for ObjectLoader {
-    fn load_rules(&self) -> &crate::game::game_rules::LoadRules {
-        crate::game::game_rules::LoadRules::of_game(self.0.game())
-    }
-
-    fn read_attached_features<F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize)>(
-        cx: &LoadCx<'_, F, Self>,
-        attached: &LoadedRenderModel,
-        preview: &mut LoadedRenderModel,
-    ) {
-        read_attached_features(cx, attached, preview);
-    }
-
-    fn read_extension_weapon_features<F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize)>(
-        cx: &LoadCx<'_, F, Self>,
-        preview: &mut LoadedRenderModel,
-    ) {
-        read_extension_weapon_features(cx, preview);
-    }
-}
-
-/// `tag` (listed as `entry`) loaded from `source` through `loader` as
-/// `settings` say: a tag that is its own geometry by its group
-/// ([`load_geometry_tag`]), a Halo CE object
-/// ([`crate::objects::objects_halo1::load_ce_object`]), any later object
-/// through the `.model` it names (its game's features, the weapons its unit
-/// holds, what its variants attach), and a `.model` through the render model
-/// it names. One load, one loader, whose notes join the object's; `reads`
-/// reads what the load names beyond its loader.
-pub fn load_object<T: TagReads + ?Sized>(
-    reads: &T,
-    loader: TagLoader,
-    tag: &TagFile,
-    entry: &TagEntry,
-    names: &TagNameIndex,
-    source: &TagSource,
-    settings: &ObjectLoadSettings,
-) -> Result<LoadedObject, String> {
-    let reader = ObjectLoader(loader);
-    let mut object = load_tag(reads, tag, entry, names, source, &reader, settings)?;
-    object.set_game_of(tag, source.game());
-    read_model_features(&reader.0, &mut object);
-    // What readers with no notes of their own left out (`TagLoader::note`).
-    object.take_notes_of(&reader.0);
-    Ok(object)
-}
-
-/// The load of `tag` by its group ([`load_object`]).
-fn load_tag<T: TagReads + ?Sized>(
-    reads: &T,
-    tag: &TagFile,
-    entry: &TagEntry,
-    names: &TagNameIndex,
-    source: &TagSource,
-    reader: &ObjectLoader,
-    settings: &ObjectLoadSettings,
-) -> Result<LoadedObject, String> {
-    let reference = blam_tags::paths::reference_path_without_group_extension(&entry.display_path, entry.group_tag, names);
-    let stored_reference = || stored_reference_path(source, entry);
-    let name = ObjectLoadName { path: &entry.display_path, reference: &reference, stored_reference: &stored_reference };
-    if let Some(result) = load_geometry_tag(tag, &name, Some(&reader.0), &ObjectLoadOptions::default()) {
-        return result;
-    }
-    let object = is_object_family_group(reads, tag.header.group_tag, source);
-    if object && Game::of(tag) == Game::Halo1 {
-        let load = crate::objects::objects_halo1::CeObjectLoad { detail_level: None, weapon: None, equippable: None, picks: None };
-        return crate::objects::objects_halo1::load_ce_object(&reader.0, tag, &load);
-    }
-    if object {
-        return load_object_tag(reads, tag, entry, names, source, reader, settings);
-    }
-    load_model(reads, tag, entry, names, source, reader)
-}
-
-/// A later object: the `.model` it names loaded as itself, then its own
-/// features, what its unit holds and what its variants attach (the
-/// engine's `ObjectLoad`).
-fn load_object_tag<T: TagReads + ?Sized>(
-    reads: &T,
-    tag: &TagFile,
-    entry: &TagEntry,
-    names: &TagNameIndex,
-    source: &TagSource,
-    reader: &ObjectLoader,
-    settings: &ObjectLoadSettings,
-) -> Result<LoadedObject, String> {
-    use crate::objects::objects::{HeldWeapons, ObjectLoad, ObjectReader as _};
-    let reference = object_reference(tag, "model").ok_or("This object references no model.")?;
-    let model = reads
-        .read_tag(source, &reference, "model", *b"hlmt")
-        .map_err(|error| format!("Could not load {reference}.model: {error}"))?;
-    let mut object = load_tag(reads, &model, entry, names, source, reader, settings)?;
-    object.default_variant = object_default_variant(tag);
-    let mut notes = std::mem::take(&mut object.notes);
-    let load = ObjectLoad { reader, object: tag, model: &model };
-    read_object_features(&load, &mut object, &mut notes);
-    if reader.load_rules().unit_weapons {
-        // The variant it is made as: the placement's, else its default
-        // (`""`), as its variant children are chosen.
-        load.attach_unit_weapons(&mut object, &mut notes, &HeldWeapons::default(), settings.variant_children.as_deref().unwrap_or_default());
-        load.attach_variant_children(&mut object, &mut notes, settings.variant_children.as_deref());
-    }
-    object.notes = notes;
-    Ok(object)
-}
-
-/// A `.model`: the render model it names, the hologram and shield shaders
-/// it lays over that, its variants' instances, and, when the `.model`
-/// itself is the tag loaded, what its variants attach.
-fn load_model<T: TagReads + ?Sized>(
-    reads: &T,
-    model_tag: &TagFile,
-    entry: &TagEntry,
-    names: &TagNameIndex,
-    source: &TagSource,
-    reader: &ObjectLoader,
-) -> Result<LoadedObject, String> {
-    use crate::objects::objects::{ObjectLoad, ObjectReader as _};
-    let Some((group_tag, rel_path)) = model_tag.root().read_tag_ref_with_group("render model") else {
-        return Err("This model tag has no render model reference.".to_owned());
+/// The error of a tag that loads and holds nothing to show.
+pub(crate) fn not_usable(key: &TagKey, why: impl Into<Arc<str>>, tags: &Tags) -> TagLoadError {
+    let name = key.name.as_str();
+    let file = match tags.group_name(key.group) {
+        Some(extension) => format!("{name}.{extension}"),
+        None => name.to_owned(),
     };
-    if rel_path.trim().is_empty() {
-        return Err("This model tag has an empty render model reference.".to_owned());
-    }
-    if source.loose_root().is_none() {
-        return Err("Render model preview requires a loaded loose-folder editing kit.".to_owned());
-    }
-    let extension =
-        names.name_for(group_tag).or_else(|| blam_tags::paths::group_tag_to_extension(group_tag)).unwrap_or("render_model");
-    let mut normalized = rel_path;
-    if let Some(stripped) = normalized.strip_suffix(&format!(".{extension}")) {
-        normalized = stripped.to_owned();
-    }
-    let render_tag = reads.read_tag(source, &normalized, extension, group_tag.to_be_bytes()).map_err(|error| error.to_string())?;
-    let rules = reader.load_rules();
-    let mut object = crate::models::model_definitions::model_object(model_tag, &render_tag, &normalized, Some(&reader.0), rules, None)?;
-    // The `.model` loaded itself lists what its variants attach. An object
-    // reaches here for its `.model` and attaches them once it has read its own.
-    if rules.unit_weapons && entry.group_tag == u32::from_be_bytes(*b"hlmt") {
-        let load = ObjectLoad { reader, object: model_tag, model: model_tag };
-        let mut notes = std::mem::take(&mut object.notes);
-        load.attach_variant_children(&mut object, &mut notes, None);
-        object.notes = notes;
-    }
-    Ok(object)
+    TagLoadError::NotUsable { file, why: why.into() }
 }
 
-/// Whether a group is a kind of object, by the ancestry in its game's
-/// definitions (`source`'s own, else `reads`'); with no game, any game's
-/// word is taken.
-pub fn is_object_family_group<T: TagReads + ?Sized>(reads: &T, group_tag: u32, source: &TagSource) -> bool {
-    let object = u32::from_be_bytes(*b"obje");
-    let definitions = source.definitions_root().map(std::path::Path::to_path_buf).unwrap_or_else(|| reads.definitions_root());
-    let is_a = |game: GameId| blam_tags::tag_files::tag_group_table::TagGroupTable::for_definitions(&definitions, game).is_a(group_tag, object);
-    match source.game() {
-        Some(game) => is_a(game),
-        None => GameId::ALL.iter().any(|game| is_a(*game)),
+/// `result` of a reader that says in words why it gave nothing.
+fn or_not_usable<T>(result: Result<T, String>, key: &TagKey, tags: &Tags) -> Result<T, TagLoadError> {
+    result.map_err(|why| if tags.is_cancelled() { TagLoadError::Cancelled } else { not_usable(key, why, tags) })
+}
+
+/// Which kinds of batches [`visible_batches`] gives, a bit each. Error reports
+/// are no batches: who draws [`LoadedRenderModel::errors`] asks for `ERRORS`
+/// itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerMask(pub u32);
+
+impl LayerMask {
+    pub const RENDER: Self = Self(1);
+    pub const COLLISION: Self = Self(1 << 1);
+    pub const PHYSICS: Self = Self(1 << 2);
+    pub const ERRORS: Self = Self(1 << 3);
+
+    fn has(self, layer: RenderModelLayer) -> bool {
+        let of_layer = match layer {
+            RenderModelLayer::Render | RenderModelLayer::LodModel | RenderModelLayer::Imposter => Self::RENDER,
+            RenderModelLayer::Collision => Self::COLLISION,
+            RenderModelLayer::Physics => Self::PHYSICS,
+        };
+        self.0 & of_layer.0 != 0
     }
 }
 
-/// `entry`'s own reference path where it is stored: a monolithic tag's
-/// name, or a loose file's path under its source's tags folder without its
-/// group's extension.
-pub fn stored_reference_path(source: &TagSource, entry: &TagEntry) -> Option<String> {
-    let extension = entry.group_name.as_deref().or_else(|| blam_tags::paths::group_tag_to_extension(entry.group_tag))?;
-    match &entry.location {
-        TagEntryLocation::Monolithic { name, .. } if !name.is_empty() => Some(name.clone()),
-        TagEntryLocation::LooseFile(path) => {
-            let relative = blam_tags::paths::relative_tag_path(path.strip_prefix(source.loose_root()?).ok()?);
-            let reference = relative.strip_suffix(&format!(".{extension}")).unwrap_or(&relative);
-            (!reference.is_empty()).then(|| reference.to_owned())
+/// The batches of `model` that an object with these `permutations` draws, by
+/// index, ascending. `permutations`: one entry a region of the model, `None`
+/// for a region that draws nothing; a region past them draws its first.
+/// `instances`: the instance placements the variant's group chose, of which the
+/// drawn permutations allow some (`model_compute_instance_bitfield_visible`).
+///
+/// Collision, physics and stand-ins share the render model's choice by region
+/// and permutation name. Where their names differ (a Halo CE `gbxmodel` calls
+/// its monitor's permutations `monitor` and `lightning-100`, the collision
+/// model has only `__base`), the region's first permutation of that layer is
+/// drawn instead of none.
+pub fn visible_batches(model: &LoadedRenderModel, permutations: &[Option<u16>], instances: u128, layers: LayerMask) -> Vec<u32> {
+    // The permutation name that each region draws; a hidden one is not in it.
+    let mut picked: HashMap<&str, &str> = HashMap::new();
+    for (index, region) in model.regions.iter().enumerate() {
+        let choice = permutations.get(index).copied().unwrap_or(Some(0));
+        if let Some(name) = choice.and_then(|choice| region.permutations.get(usize::from(choice))) {
+            picked.entry(&region.name).or_insert(name);
         }
-        _ => None,
     }
-}
+    let placed = model.instances.visible(instances, picked.iter().map(|(&region, &permutation)| (region, permutation)));
 
-/// The object's change colors, functions and its game's own features, each
-/// noted if its reader crashes, by the kit's game. Halo 4's tracers resolve
-/// their materials through the loader's rules
-/// ([`SimRules::tracer_material`](crate::game::game_rules::SimRules::tracer_material)).
-pub fn read_object_features<R: crate::objects::objects::ObjectReader>(
-    object: &crate::objects::objects::ObjectLoad<'_, R>,
-    loaded: &mut LoadedObject,
-    notes: &mut Vec<String>,
-) {
-    let loader: &TagLoader = std::borrow::Borrow::borrow(object.reader);
-    match loader.game() {
-        Some(GameId::Halo3 | GameId::Halo3Odst) => object.read_h3_features(loaded, notes),
-        Some(GameId::HaloReach) => object.read_reach_features(loaded, notes),
-        Some(GameId::Halo4 | GameId::Halo2Amp) => {
-            let tracer_material = tracer_material(loader);
-            object.read_h4_features(loaded, notes, &tracer_material);
+    // What a layer beside the render geometry draws of each region.
+    let mut beside: HashMap<(u8, &str), &str> = HashMap::new();
+    for batch in model.batches.iter().filter(|batch| batch.layer != RenderModelLayer::Render) {
+        let (region, permutation) = (batch.region_name.as_str(), batch.permutation_name.as_str());
+        let drawn = beside.entry((batch.layer as u8, region)).or_insert(permutation);
+        if picked.get(region) == Some(&permutation) {
+            *drawn = permutation;
         }
-        Some(GameId::Halo2) => object.read_h2_features(loaded, notes),
-        _ => {}
     }
-}
 
-/// The resolve of a Halo 4 tracer's `actual material` by `loader`'s rules
-/// ([`SimRules::tracer_material`](crate::game::game_rules::SimRules::tracer_material)).
-pub fn tracer_material(
-    loader: &TagLoader,
-) -> impl Fn(&blam_tags::material::Material) -> Result<Box<dyn crate::tag_files::extension::Extension>, String> + '_ {
-    move |material| match loader.rules().tracer_material {
-        Some(read) => read(loader, material),
-        None => Err("no renderer resolves tracer materials in this load".to_owned()),
-    }
-}
-
-/// An attached object's own features, by its game's readers: Halo 4's and
-/// Reach's own (`Game::of` calls them `Halo3` too, and they read their
-/// attachments, lights and held weapons differently), the Halo 3 family's
-/// with the unit's extension weapons, or Halo 2's.
-pub fn read_attached_features<F, R>(cx: &LoadCx<'_, F, R>, attached: &LoadedRenderModel, preview: &mut LoadedRenderModel)
-where
-    F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
-    R: crate::objects::objects::ObjectReader,
-{
-    let loader: &TagLoader = std::borrow::Borrow::borrow(cx.reader);
-    let center = || crate::camera::orbiting_camera::model_center(attached);
-    match loader.game() {
-        Some(GameId::Halo4 | GameId::Halo2Amp) => {
-            let tracer_material = tracer_material(loader);
-            crate::objects::object_attachments_halo4::read_h4_attached_features(cx, center(), preview, &tracer_material);
+    let draws = |index: u32| {
+        let batch = &model.batches[index as usize];
+        if !layers.has(batch.layer) {
+            return false;
         }
-        Some(GameId::HaloReach) => {
-            crate::objects::object_attachments_reach::read_reach_attached_features(cx, center(), preview);
+        if let Some(&placement) = model.instances.batches.get(&(index as usize)) {
+            return RenderModelInstances::has(placed, placement);
         }
-        _ if Game::of(cx.object) == Game::Halo3 => {
-            crate::objects::object_attachments::read_h3_attached_features(cx, preview);
-            crate::objects::objects::read_extension_weapons(cx, preview);
+        let region = batch.region_name.as_str();
+        let Some(pick) = picked.get(region) else { return false };
+        *beside.get(&(batch.layer as u8, region)).unwrap_or(pick) == batch.permutation_name
+    };
+    (0..model.batches.len() as u32).filter(|&index| draws(index)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::models::RenderModelBatch;
+    use crate::models::render_model_markers::RenderModelPreviewRegion;
+
+    const EVERYTHING: LayerMask = LayerMask(u32::MAX);
+
+    fn region(name: &str, permutations: &[&str]) -> RenderModelPreviewRegion {
+        RenderModelPreviewRegion { name: name.to_owned(), permutations: permutations.iter().map(|&name| name.to_owned()).collect() }
+    }
+
+    fn batch(layer: RenderModelLayer, region: &str, permutation: &str) -> RenderModelBatch {
+        RenderModelBatch { layer, region_name: region.to_owned(), permutation_name: permutation.to_owned(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_region_draws_the_permutation_picked_for_it() {
+        let render = |region, permutation| batch(RenderModelLayer::Render, region, permutation);
+        let model = LoadedRenderModel {
+            regions: vec![region("hull", &["base", "damaged"]), region("gun", &["base"])],
+            batches: vec![render("hull", "base"), render("hull", "damaged"), render("gun", "base"), render("hull", "base")],
+            ..Default::default()
+        };
+        let visible = |permutations: &[Option<u16>]| visible_batches(&model, permutations, 0, EVERYTHING);
+        assert_eq!(visible(&[Some(0), Some(0)]), [0, 2, 3]);
+        assert_eq!(visible(&[Some(1), None]), [1]);
+        assert_eq!(visible(&[Some(1)]), [1, 2], "a region without a choice draws its first");
+        assert!(visible(&[Some(7), None]).is_empty(), "no such permutation");
+        assert!(visible_batches(&model, &[], 0, LayerMask::COLLISION).is_empty());
+    }
+
+    #[test]
+    fn a_layer_without_the_picked_permutation_draws_its_first() {
+        let collision = |region, permutation| batch(RenderModelLayer::Collision, region, permutation);
+        let physics = |region, permutation| batch(RenderModelLayer::Physics, region, permutation);
+        let model = LoadedRenderModel {
+            regions: vec![region("body", &["monitor", "lightning-100"]), region("eye", &["base"])],
+            batches: vec![
+                collision("body", "__base"),
+                collision("body", "__broken"),
+                physics("body", "monitor"),
+                physics("body", "lightning-100"),
+                collision("eye", "base"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(visible_batches(&model, &[Some(1), Some(0)], 0, EVERYTHING), [0, 3, 4]);
+        assert_eq!(visible_batches(&model, &[Some(0), Some(0)], 0, LayerMask::PHYSICS), [2]);
+        assert_eq!(visible_batches(&model, &[None, Some(0)], 0, EVERYTHING), [4], "a hidden region hides its shapes");
+    }
+
+    /// The instances drawn are those the variant's group chose and a drawn
+    /// permutation allows; a hidden region's mask allows none.
+    #[test]
+    fn the_drawn_permutations_masks_allow_the_variants_instances() {
+        let mut model = LoadedRenderModel {
+            regions: vec![region("hull", &["base", "damaged"]), region("gun", &["base"])],
+            batches: vec![RenderModelBatch::default(); 4],
+            ..Default::default()
+        };
+        model.instances.batches = (0..4).map(|index| (index, index)).collect();
+        let hull = model.instances.masks.entry("hull".to_owned()).or_default();
+        hull.insert("base".to_owned(), 0b0011);
+        hull.insert("damaged".to_owned(), 0b0100);
+        model.instances.masks.entry("gun".to_owned()).or_default().insert("base".to_owned(), 0b1000);
+        let visible = |permutations: &[Option<u16>], chosen| visible_batches(&model, permutations, chosen, LayerMask::RENDER);
+        assert_eq!(visible(&[Some(0), None], 0b1111), [0, 1]);
+        assert_eq!(visible(&[Some(0), Some(0)], 0b1111), [0, 1, 3]);
+        assert_eq!(visible(&[Some(1), Some(0)], 0b1101), [2, 3]);
+        assert!(visible(&[Some(0), Some(0)], 0).is_empty(), "no variant chooses none");
+    }
+
+    #[test]
+    fn a_mesh_alone_is_one_root_that_draws_the_first_of_each_region() -> Result<(), TagLoadError> {
+        let kit = TagKit::of_source(&TagSource::SingleFile { path: PathBuf::new() }, Path::new(""));
+        let key = kit.tags().key((b"mode", "a\\mesh"))?;
+        let model = LoadedRenderModel {
+            game: Some(GameId::Halo2),
+            regions: vec![region("hull", &["base", "damaged"]), region("nothing", &[])],
+            bounds_min: [-1.0, -2.0, -2.0],
+            bounds_max: [3.0, 2.0, 2.0],
+            ..Default::default()
+        };
+        let object = LoadedObject::of_mesh(&key, model);
+        assert_eq!(object.objects.game, GameId::Halo2);
+        let [root] = object.objects.objects.as_slice() else { panic!("one object") };
+        assert_eq!(root.origin, ObjectOrigin::Opened);
+        assert_eq!(*root.permutations, [Some(0), None]);
+        assert_eq!((root.sphere.center, root.sphere.radius), ([1.0, 0.0, 0.0], 12f32.sqrt()));
+        assert!(object.mesh.is_some() && object.chain.is_none() && object.entries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_classic_models_draw_the_detail_level_requested() -> Result<(), TagLoadError> {
+        for (game, group, path) in [
+            (GameId::HaloCe, b"mod2", "characters\\cyborg\\cyborg"),
+            (GameId::Halo2, b"mode", "objects\\characters\\brute\\brute"),
+        ] {
+            let Some(kit) = crate::tag_files::test_kits::kit(game) else { continue };
+            let tags = kit.tags();
+            if !tags.exists((group, path)) {
+                continue;
+            }
+            let tag = TagReference { group: Some(u32::from_be_bytes(*group)), path: path.to_owned() };
+            let mut settings = ObjectLoadSettings::default();
+            let opened = load_object(&tag, &settings, &tags)?;
+            let highest = opened.mesh.as_ref().expect("standalone mesh");
+            let levels = highest.detail_levels.as_ref().expect("classic detail levels");
+            let lowest = levels.available.iter().position(|&available| available).expect("at least one level");
+            assert!(lowest < levels.shown);
+
+            settings.picks.detail_level = Some(lowest);
+            let changed = load_held(&opened, &settings, &kit.tags())?;
+            let low = changed.mesh.as_ref().expect("mesh at requested level");
+            assert_eq!(low.detail_levels.as_ref().map(|levels| levels.shown), Some(lowest));
+            assert!(low.indices.len() < highest.indices.len(), "{game}: {path}");
         }
-        _ => crate::objects::object_attachments_halo2::read_h2_attached_features(cx, preview),
-    }
-}
-
-/// What a unit's `extension of parent` weapon, `cx`'s object, plays at the
-/// unit's markers, by the weapon's own generation: the Halo 3 family's
-/// attached features, or Halo 2's effects.
-pub fn read_extension_weapon_features<F, R>(cx: &LoadCx<'_, F, R>, preview: &mut LoadedRenderModel)
-where
-    F: Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
-    R: crate::objects::objects::ObjectReader,
-{
-    if Game::of(cx.object) == Game::Halo3 {
-        crate::objects::object_attachments::read_h3_attached_features(cx, preview);
-    } else {
-        crate::objects::object_attachments_halo2::read_h2_extension_weapon_features(cx, preview);
-    }
-}
-
-/// What a model's game reads of its own once its load is built: Halo 4's
-/// colour grading, for Game Shaders.
-pub fn read_model_features(reader: &TagLoader, object: &mut LoadedObject) {
-    if reader.game_shaders() && matches!(reader.game(), Some(GameId::Halo4 | GameId::Halo2Amp)) {
-        // Just built: no other handle shares it, so this does not copy.
-        std::sync::Arc::make_mut(&mut object.model).h4.color_grading = crate::render::camera_fx_settings_halo4::read_h4_color_grading(reader);
-    }
-}
-
-/// `entry`'s tag, read through `reads` by its stored reference path.
-pub fn read_entry_tag<T: TagReads + ?Sized>(reads: &T, source: &TagSource, entry: &TagEntry) -> Result<TagFile, String> {
-    let extension = entry
-        .group_name
-        .as_deref()
-        .or_else(|| blam_tags::paths::group_tag_to_extension(entry.group_tag))
-        .ok_or_else(|| format!("{}: no extension for its group", entry.display_path))?;
-    let reference = stored_reference_path(source, entry).ok_or_else(|| format!("{}: not stored where it can be read", entry.display_path))?;
-    reads.read_tag(source, &reference, extension, entry.group_tag.to_be_bytes()).map_err(|error| error.to_string())
-}
-
-/// The `.model` a later object (`tag`) names, or `tag` itself: a `.model`,
-/// a Halo CE object, or a tag that is no object.
-pub fn object_model_tag<T: TagReads + ?Sized>(reads: &T, source: &TagSource, tag: TagFile) -> Result<TagFile, String> {
-    if !is_object_family_group(reads, tag.header.group_tag, source) || Game::of(&tag) == Game::Halo1 {
-        return Ok(tag);
-    }
-    let reference = object_reference(&tag, "model").ok_or("This object references no model.")?;
-    reads
-        .read_tag(source, &reference, "model", *b"hlmt")
-        .map_err(|error| format!("Could not load {reference}.model: {error}"))
-}
-
-/// The animations the object or `.model` listed as `entry` plays
-/// ([`crate::animations::model_animations`]): a Halo CE object's from its
-/// `model_animations`, any other's through its `.model`'s graph chain.
-pub fn list_model_animations<T: TagReads + ?Sized>(
-    reads: &T,
-    source: &TagSource,
-    entry: &TagEntry,
-) -> Result<Vec<crate::animations::animation_playback::PreviewAnimationEntry>, String> {
-    use crate::animations::model_animations;
-    let read = |path: &str, extension: &str, group: [u8; 4]| reads.read_tag(source, path, extension, group);
-    let tag = read_entry_tag(reads, source, entry)?;
-    if Game::of(&tag) == Game::Halo1 {
-        return model_animations::list_ce_animations(&read, &tag);
-    }
-    model_animations::list_model_animations(&read, &object_model_tag(reads, source, tag)?)
-}
-
-/// Animation `index` of the object or `.model` listed as `entry`, decoded
-/// with `layers` held over it.
-pub fn decode_held_animation<T: TagReads + ?Sized>(
-    reads: &T,
-    source: &TagSource,
-    entry: &TagEntry,
-    index: usize,
-    layers: &[crate::units::unit_animation::PoseLayer],
-) -> Result<crate::animations::animation_pose::DecodedAnimationPose, String> {
-    use crate::animations::model_animations;
-    let read = |path: &str, extension: &str, group: [u8; 4]| reads.read_tag(source, path, extension, group);
-    let tag = read_entry_tag(reads, source, entry)?;
-    if Game::of(&tag) == Game::Halo1 {
-        return model_animations::decode_ce_animation(&read, &tag, index);
-    }
-    model_animations::decode_held_animation(&read, &object_model_tag(reads, source, tag)?, index, layers)
-}
-
-/// `overlays` (animation index, ratio) laid at rest over the default pose of
-/// the object or `.model` listed as `entry`.
-pub fn decode_overlays_at_rest<T: TagReads + ?Sized>(
-    reads: &T,
-    source: &TagSource,
-    entry: &TagEntry,
-    overlays: &[(usize, f32)],
-) -> Result<crate::animations::animation_pose::DecodedAnimationPose, String> {
-    use crate::animations::model_animations::{self, RestOverlay};
-    let read = |path: &str, extension: &str, group: [u8; 4]| reads.read_tag(source, path, extension, group);
-    let model = object_model_tag(reads, source, read_entry_tag(reads, source, entry)?)?;
-    let overlays: Vec<RestOverlay> = overlays.iter().map(|&(animation_index, ratio)| RestOverlay { animation_index, ratio }).collect();
-    model_animations::decode_overlays_at_rest(&read, &model, &overlays)
-}
-
-/// Frame `frame` of overlay animation `index` of the object or `.model`
-/// listed as `entry` laid over `frames` (nodes named by `skeleton_names`).
-pub fn lay_overlay_frame<T: TagReads + ?Sized>(
-    reads: &T,
-    source: &TagSource,
-    entry: &TagEntry,
-    index: usize,
-    frame: usize,
-    skeleton_names: &[String],
-    frames: &mut [Vec<crate::animations::animation_pose::PreviewNodeTransform>],
-) -> Result<(), String> {
-    let read = |path: &str, extension: &str, group: [u8; 4]| reads.read_tag(source, path, extension, group);
-    let model = object_model_tag(reads, source, read_entry_tag(reads, source, entry)?)?;
-    crate::animations::model_animations::lay_overlay_frame(&read, &model, index, frame, skeleton_names, frames)
-}
-
-/// An object a host loaded ([`ObjectHost::load_object`]): what the load
-/// produced, and the identity of this load (what running effects and
-/// function inputs belong to). The host's own record of it is reached by
-/// [`Self::as_any`].
-pub trait HostObject: Send + Sync {
-    fn object(&self) -> &LoadedObject;
-    fn geometry_id(&self) -> u64;
-    fn as_any(&self) -> &dyn std::any::Any;
-}
-
-/// What a load of a level's objects asks of its host beyond its tag reads:
-/// a loader over a source, and an object loaded as the host's object view
-/// loads one.
-pub trait ObjectHost: TagReads {
-    /// A loader over `source`, Game Shaders as `game_shaders` says.
-    fn loader(&self, source: &TagSource, game_shaders: bool) -> TagLoader;
-
-    /// The object `tag` (listed as `entry`) loaded as the host loads it.
-    fn load_object(
-        &self,
-        tag: &TagFile,
-        entry: &TagEntry,
-        names: &TagNameIndex,
-        source: &TagSource,
-        settings: &ObjectLoadSettings,
-    ) -> Result<std::sync::Arc<dyn HostObject>, String>;
-}
-
-/// An object [`SourceHost`] loaded.
-pub struct SourceObject {
-    pub object: LoadedObject,
-    pub geometry_id: u64,
-}
-
-impl HostObject for SourceObject {
-    fn object(&self) -> &LoadedObject {
-        &self.object
-    }
-
-    fn geometry_id(&self) -> u64 {
-        self.geometry_id
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-/// No host and no renderer: each source's own store, its game's simulation
-/// rules, the engine's object load ([`load_object`]).
-pub struct SourceHost;
-
-impl TagReads for SourceHost {}
-
-impl ObjectHost for SourceHost {
-    fn loader(&self, source: &TagSource, game_shaders: bool) -> TagLoader {
-        crate::tag_files::tag_reads::source_loader(source, crate::game::game_rules::SimRules::of_game(source.game()), game_shaders)
-    }
-
-    fn load_object(
-        &self,
-        tag: &TagFile,
-        entry: &TagEntry,
-        names: &TagNameIndex,
-        source: &TagSource,
-        settings: &ObjectLoadSettings,
-    ) -> Result<std::sync::Arc<dyn HostObject>, String> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let object = load_object(self, self.loader(source, settings.game_shaders), tag, entry, names, source, settings)?;
-        Ok(std::sync::Arc::new(SourceObject { object, geometry_id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }))
+        Ok(())
     }
 }

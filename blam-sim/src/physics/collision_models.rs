@@ -1,331 +1,433 @@
-//! Placed objects' collision for particles (H2-FX-AUDIT; shared with the
-//! Halo 3 and Reach effect audits, which consume it) and for Halo 3's object
-//! lighting rays (blam-sim `render_objects_static_lighting`).
+//! What a ray meets of a world's objects: each object's collision model at
+//! its present permutations and node matrices. Sound, light rays, particles
+//! and effects ask one table ([`ObjectCollision`]).
 //!
 //! `collision_test_vector` with object bits tests the objects the ray
 //! passes (Halo 2 halo2_tag_test 0x503440 → `sub_504E50`: an object of type
 //! `t` is tested when the flags hold bit `t + 4`, its collision model's BSPs
 //! at its nodes). A level's static collision holds the structure and its
-//! instanced geometry only, so this provider places each created object's
-//! collision model once, at rest:
+//! instanced geometry only ([`crate::physics::collisions`]).
 //!
-//! - **Which objects.** `Level::objects` whose placement runs at rest
-//!   ([`runs_at_rest`](crate::effects::effect_scenery::runs_at_rest)), whose definition's
-//!   `model` names a `collision model`.
-//! - **Which BSPs.** Each collision region's permutation the object draws at
-//!   rest: the one its model variant names for that region (the placement's
-//!   variant, else the definition's default variant), else `default`, else
-//!   the region's first. Each permutation's `bsps[]` at its `node index`.
-//! - **Where.** A BSP's node at the render model's rest pose (its `default
-//!   translation` and `default rotation`, chained through `parent node`),
-//!   matched to the collision model's node by name (else by index), times
-//!   the placement's transform ([`placement_transform_of`]). No physics and
-//!   no animation: the object stands as placed.
+//! - **Which objects.** Placed ones, the children their variants make (a
+//!   vehicle's turret), and an object opened alone, while they are shown.
+//!   What a unit holds, the sky and creatures of a flock are left out.
+//! - **Which BSPs.** Halo 2 on: in the collision region with the name of a
+//!   render region, the permutation with the name of the one drawn there,
+//!   else the first, never `default` ([`collision_permutation`]). The games
+//!   work this out when a `model` loads (Halo 2 0x6BC9F0, Halo 3
+//!   0x1405B5560, ODST 0x14063A790, Reach 0x140605FA0, Halo 4 0x1406BC540,
+//!   Halo 2 Anniversary 0x1406BAC30); the block `runtime regions` they put
+//!   it in is empty in every file. A hidden region does not collide. Halo CE
+//!   goes by number ([`crate::physics::collision_models_halo1`]).
+//! - **Which models.** The same step drops a collision model whose nodes are
+//!   not the render model's, or that has a region the render model has not
+//!   ([`CollisionModel::fits`]): such an object is not collided with at all.
+//! - **Where.** A BSP stands at its node's present matrix, so a door that
+//!   moved is met where it stands.
 //! - **The test.** A segment `p + t·v` (`t` in `[0, 1]`, the world) against
-//!   each placed BSP whose world box it meets, in the BSP's space, through
-//!   blam-sim's `CollisionBspModel::test_vector` (the walk `LevelCollision`
-//!   and the decals use) with front faces and `invisible` skipped; the
-//!   nearest hit, its normal carried back to the world.
+//!   each BSP whose world box it meets, in the BSP's space, through
+//!   [`CollisionBspModel::test_vector`] with front faces and `invisible`
+//!   skipped; the nearest hit, of two at one distance the later object's,
+//!   its normal carried back to the world.
 //!
-//! Not done (named): objects attached to a parent's marker stand at their
-//! own placement; breakable surfaces are all intact; a model's `bsp_physics`
-//! and Havok shapes are not read (the BSP is what `collision_test_vector`
-//! walks).
+//! Not done (named): breakable surfaces are all intact; a model's
+//! `bsp_physics` and Havok shapes are not read (the BSP is what
+//! `collision_test_vector` walks).
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::sync::Arc;
 
-use crate::objects::object_placement::ObjectType;
-use crate::physics::collision_bsp::{CollisionBspModel, CollisionTestFlags, read_collision_bsp};
-use crate::scenario::scenario_zone_state::Level;
-use blam_tags::math::{RealPoint3d, RealVector3d};
-use blam_tags::{TagFile, TagStruct};
-
-use crate::effects::effect_scenery::placement_transform_of;
-use crate::effects::effect_scenery::runs_at_rest;
-use crate::objects::object_types::object_group_tag;
-use blam_tags::math::matrix_math::affine_inverse;
-use crate::tag_files::tag_fields::elements;
-use blam_tags::math::real_math::unit_or_unchanged as normalize;
-use blam_tags::math::matrix_math::transform_point;
-use blam_tags::math::matrix_math::transform_vector;
+use blam_tags::TagStruct;
 use blam_tags::game::GameId;
-use blam_tags::tag_file_backends::TagSource;
+use blam_tags::math::matrix_math::{affine_inverse, transform_point, transform_vector};
+use blam_tags::math::real_math::{Aabb, cross, dot, unit_or_unchanged};
+use blam_tags::math::{RealPoint3d, RealVector3d};
 
-use crate::objects::object_placement::ObjectKinds;
-
+use crate::objects::object_definitions::{ObjectDefinition, ObjectModel};
+use crate::objects::object_placement::{LevelObjects, ObjectIndex, ObjectKinds, ObjectOrigin, ObjectType};
+use crate::objects::object_states::ObjectStates;
+use crate::physics::box_bvh::BoxBvh;
+use crate::physics::collision_bsp::{CollisionBspModel, CollisionError, CollisionTestFlags, read_collision_bsp};
+use crate::physics::collision_models_halo1::{drawn_by_number, read_collision_model_halo1};
 use crate::physics::collisions::{ObjectColliders, ObjectHit};
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::tag_files::{TagLoadError, Tags};
 
-/// One collision BSP of one object, placed.
-#[derive(Debug)]
-struct PlacedBsp {
-    object: u32,
-    kind: ObjectType,
-    bsp: Arc<CollisionBspModel>,
-    to_world: [f32; 12],
-    from_world: [f32; 12],
-    /// Its world box, for the broad test.
-    min: [f32; 3],
-    max: [f32; 3],
+/// One `collision_model` tag (Halo CE: `model_collision_geometry`).
+#[derive(Debug, Clone)]
+pub struct CollisionModel {
+    pub regions: Vec<CollisionRegion>,
+    /// Every BSP once.
+    pub bsps: Vec<Arc<CollisionBspModel>>,
+    pub nodes: Vec<CollisionNode>,
+    local_bounds: Vec<Aabb>,
 }
 
-/// The level's placed objects' collision (module doc).
-#[derive(Debug, Default)]
-pub struct ObjectCollision {
-    placed: Vec<PlacedBsp>,
-    /// What did not load, and why.
-    pub notes: Vec<String>,
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollisionRegion {
+    pub name: String,
+    /// Each permutation's name and its BSPs: `(node, index in
+    /// [`CollisionModel::bsps`])`.
+    pub permutations: Vec<(String, Vec<(u16, u32)>)>,
 }
 
-/// A definition's collision, read once: each region's permutations, each
-/// `(permutation name, [(node, bsp)])`, and its node's rest matrix.
-#[derive(Debug, Default)]
-#[allow(clippy::type_complexity, reason = "a one-off type, spelled where it is used")]
-struct DefinitionCollision {
-    regions: Vec<(String, Vec<(String, Vec<(usize, Arc<CollisionBspModel>)>)>)>,
-    /// The rest matrix of each collision node.
-    nodes: Vec<[f32; 12]>,
-    /// The model's variants: region name to permutation name, by variant.
-    variants: Vec<(String, HashMap<String, String>)>,
-    default_variant: String,
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollisionNode {
+    pub name: String,
+    pub parent: Option<u16>,
+    pub first_child: Option<u16>,
+    pub sibling: Option<u16>,
 }
 
-impl ObjectCollision {
-    /// Every created object of `level` (module doc), read through `source`.
-    pub fn build(level: &Level, source: &TagSource, game: GameId) -> Self {
-        let mut out = Self::default();
-        let mut known: HashMap<String, Option<Arc<DefinitionCollision>>> = HashMap::new();
-        for (index, object) in level.objects.iter().enumerate() {
-            let Some(placement) = level.scenario.placements.get(object.placement as usize) else { continue };
-            if !runs_at_rest(game, placement) {
-                continue;
-            }
-            let Some(definition) = placement.definition.as_ref().filter(|d| !d.path.is_empty()) else { continue };
-            let key = format!("{}.{}", definition.path.to_ascii_lowercase(), crate::tag_files::reference_group_name(definition));
-            let read = known
-                .entry(key)
-                .or_insert_with(|| match read_definition(source, game, &definition.path, crate::tag_files::reference_group_name(definition)) {
-                    Ok(read) => read.map(Arc::new),
-                    Err(why) => {
-                        out.notes.push(format!("{}: {why}", definition.path));
-                        None
-                    }
-                })
-                .clone();
-            let Some(read) = read else { continue };
-            let placement_matrix = placement_transform_of(game, placement);
-            let variant = placement.variant.as_deref().filter(|v| !v.is_empty()).unwrap_or(read.default_variant.as_str());
-            let names = read.variants.iter().find(|(name, _)| name.eq_ignore_ascii_case(variant)).map(|(_, regions)| regions);
-            for (region, permutations) in &read.regions {
-                let wanted = names.and_then(|names| names.get(&region.to_ascii_lowercase()));
-                let chosen = wanted
-                    .and_then(|name| permutations.iter().find(|(p, _)| p.eq_ignore_ascii_case(name)))
-                    .or_else(|| permutations.iter().find(|(p, _)| p.eq_ignore_ascii_case("default")))
-                    .or_else(|| permutations.first());
-                let Some((_, bsps)) = chosen else { continue };
-                for (node, bsp) in bsps {
-                    let node_matrix = read.nodes.get(*node).copied().unwrap_or(IDENTITY);
-                    let to_world = compose(&placement_matrix, &node_matrix);
-                    let (min, max) = world_box(bsp, &to_world);
-                    out.placed.push(PlacedBsp { object: index as u32, kind: placement.kind, bsp: Arc::clone(bsp), to_world, from_world: affine_inverse(&to_world), min, max });
-                }
+impl RuntimeTag for CollisionModel {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, (): &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        match cx.game() {
+            Some(GameId::HaloCe) => Ok(read_collision_model_halo1(tag.root(), cx)),
+            Some(
+                game @ (GameId::Halo2
+                | GameId::Halo2Amp
+                | GameId::Halo3
+                | GameId::Halo3Odst
+                | GameId::HaloReach
+                | GameId::Halo4
+                | GameId::CampaignEvolved
+                | GameId::Halo5),
+            ) => Ok(read_collision_model(tag.root(), game, cx)),
+            None => Err(TagLoadError::NotUsable { file: format!("{}.collision_model", cx.key().name), why: "the kit's game is not known".into() }),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let regions: usize = self
+            .regions
+            .iter()
+            .flat_map(|region| &region.permutations)
+            .map(|(_, bsps)| size_of::<(String, Vec<(u16, u32)>)>() + size_of_val(bsps.as_slice()))
+            .sum();
+        let bsps: usize = self.bsps.iter().map(|bsp| size_of::<CollisionBspModel>() + bsp.heap_bytes()).sum();
+        regions + bsps + size_of_val(self.nodes.as_slice()) + size_of_val(self.local_bounds.as_slice())
+    }
+}
+
+impl CollisionModel {
+    pub(super) fn assembled(
+        regions: Vec<CollisionRegion>,
+        bsps: Vec<Arc<CollisionBspModel>>,
+        nodes: Vec<CollisionNode>,
+    ) -> Self {
+        let local_bounds = bsps.iter().map(|bsp| Aabb::from_points(bsp.vertices.iter().map(|point| point.to_array()))).collect();
+        Self { regions, bsps, nodes, local_bounds }
+    }
+
+    /// Whether an object that draws `render` can be collided with through
+    /// this model: as many nodes with the same parents, and a render region
+    /// for the name of every region here. Node names are not compared. The
+    /// games compare each node's first child and next sibling too; the
+    /// render nodes kept here have only the parent, and in no kit from Halo 3
+    /// to Halo 2 Anniversary do the links of two models differ whose parents
+    /// are the same.
+    pub fn fits(&self, render: &ObjectModel) -> bool {
+        let same_nodes = self.nodes.len() == render.nodes.len()
+            && self.nodes.iter().zip(render.nodes.iter()).all(|(own, other)| own.parent == u16::try_from(other.parent).ok());
+        same_nodes && self.regions.iter().all(|own| render.regions.iter().any(|region| region.name.eq_ignore_ascii_case(&own.name)))
+    }
+
+    /// What of the model collides while an object draws `permutations` of
+    /// `render`, by name: `(node, index in [`Self::bsps`])`.
+    pub(crate) fn drawn_by_name(&self, render: &ObjectModel, permutations: &[Option<u16>]) -> Vec<(u16, u32)> {
+        let mut out = Vec::new();
+        for (region, drawn) in render.regions.iter().zip(permutations) {
+            let Some(drawn) = drawn.and_then(|number| region.permutations.get(usize::from(number))) else { continue };
+            let Some(own) = self.regions.iter().find(|own| own.name.eq_ignore_ascii_case(&region.name)) else { continue };
+            if let Some((_, bsps)) = own.permutations.get(collision_permutation(&own.permutations, &drawn.name)) {
+                out.extend_from_slice(bsps);
             }
         }
         out
     }
+}
 
-    /// The BSPs placed.
-    pub fn len(&self) -> usize {
-        self.placed.len()
+/// Which of a collision region's permutations belongs to the drawn one: the
+/// one of its name, else the first.
+fn collision_permutation(permutations: &[(String, Vec<(u16, u32)>)], drawn: &str) -> usize {
+    permutations.iter().position(|(name, _)| name.eq_ignore_ascii_case(drawn)).unwrap_or(0)
+}
+
+/// A BSP of the form's own tag was left out.
+pub(super) fn note_left_out(cx: &BuildContext<'_>, error: &CollisionError) {
+    cx.note(format!("{}: {error}", cx.key().name));
+}
+
+/// A node's fields in every game: `name` and its three links.
+pub(super) fn read_nodes(root: TagStruct<'_>) -> Vec<CollisionNode> {
+    let link = |node: &TagStruct<'_>, name: &str| node.index(name).and_then(|index| u16::try_from(index).ok());
+    root.elements("nodes")
+        .iter()
+        .map(|node| CollisionNode {
+            name: node.string_id("name").to_owned(),
+            parent: link(node, "parent node"),
+            first_child: link(node, "first child node"),
+            sibling: link(node, "next sibling node"),
+        })
+        .collect()
+}
+
+/// A `collision_model` from Halo 2 on: `regions[]/permutations[]/bsps[]`,
+/// each a node and its BSP. A BSP that cannot be read is left out with a
+/// note.
+fn read_collision_model(root: TagStruct<'_>, game: GameId, cx: &BuildContext<'_>) -> CollisionModel {
+    let mut bsps: Vec<Arc<CollisionBspModel>> = Vec::new();
+    let mut regions = Vec::new();
+    for region in root.elements("regions") {
+        let mut permutations = Vec::new();
+        for permutation in region.elements("permutations") {
+            let mut own = Vec::new();
+            for element in permutation.elements("bsps") {
+                let Ok(node) = u16::try_from(element.int("node index")) else { continue };
+                let Some(bsp) = element.field("bsp").and_then(|field| field.as_struct()) else { continue };
+                match read_collision_bsp(bsp, game, false) {
+                    Ok(model) => {
+                        own.push((node, bsps.len() as u32));
+                        bsps.push(Arc::new(model));
+                    }
+                    Err(error) => note_left_out(cx, &error),
+                }
+            }
+            permutations.push((permutation.string_id("name").to_owned(), own));
+        }
+        regions.push(CollisionRegion { name: region.string_id("name").to_owned(), permutations });
+    }
+    CollisionModel::assembled(regions, bsps, read_nodes(root))
+}
+
+/// One collision BSP of one object, placed.
+#[derive(Debug)]
+struct PlacedBsp {
+    bsp: Arc<CollisionBspModel>,
+    to_world: [f32; 12],
+    from_world: [f32; 12],
+    /// In the world.
+    bounds: Aabb,
+}
+
+#[derive(Debug, Clone)]
+struct PlacedObject {
+    object: ObjectIndex,
+    kind: ObjectType,
+    /// Of all of `bsps`.
+    bounds: Aabb,
+    bsps: Arc<[PlacedBsp]>,
+}
+
+/// A definition of the world and what of it collides.
+#[derive(Debug)]
+struct KnownDefinition {
+    definition: Arc<ObjectDefinition>,
+    /// `None`: it names no collision model, or one that does not fit.
+    collision: Option<Arc<CollisionModel>>,
+}
+
+/// The collision of a world's objects at their places and permutations
+/// (module doc). One type for a level and for an object opened alone.
+#[derive(Debug)]
+pub struct ObjectCollision {
+    /// In the order of the world's definitions; `None` for one that no
+    /// object here uses.
+    known: Arc<[Option<KnownDefinition>]>,
+    /// Ascending by object; only objects with a BSP.
+    placed: Vec<PlacedObject>,
+    /// Over `placed`.
+    bvh: BoxBvh,
+}
+
+/// How far a ray may pass an object's box and still be tested against the
+/// object: room for rounding, a wall's box may have no thickness.
+const BOX_PADDING: f32 = 1e-3;
+
+impl ObjectCollision {
+    /// `objects` as `states` has them now. A collision model that cannot be
+    /// read or does not fit is left out with a note.
+    pub fn new(objects: &LevelObjects, states: &ObjectStates, tags: &Tags) -> Self {
+        let mut used = vec![false; objects.definitions.len()];
+        for (_, object) in objects.iter() {
+            if collides(object.origin)
+                && let Some(used) = object.definition.and_then(|definition| used.get_mut(definition as usize))
+            {
+                *used = true;
+            }
+        }
+        let known: Arc<[Option<KnownDefinition>]> = objects
+            .definitions
+            .iter()
+            .zip(used)
+            .map(|(definition, used)| used.then(|| KnownDefinition { definition: Arc::clone(definition), collision: collision_of(definition, tags) }))
+            .collect();
+        let placed = objects.iter().filter_map(|(object, _)| place(objects, states, &known, object)).collect();
+        Self::of(known, placed)
     }
 
-    /// Whether no BSPs are placed.
-    pub fn is_empty(&self) -> bool {
-        self.placed.is_empty()
+    /// Another table with these objects changed: moved, posed, hidden, drawn
+    /// with other permutations or added. Everything else is shared. An
+    /// object of a definition that no object of this table's world had is
+    /// not in it: its collision model would have to be read, which is what
+    /// [`Self::new`] is for.
+    pub fn with_changed(&self, states: &ObjectStates, changed: &[ObjectIndex]) -> Self {
+        let mut placed = self.placed.clone();
+        for &object in changed {
+            let now = place(states.objects(), states, &self.known, object);
+            match (placed.binary_search_by_key(&object, |placed| placed.object), now) {
+                (Ok(at), Some(now)) => placed[at] = now,
+                (Ok(at), None) => {
+                    placed.remove(at);
+                }
+                (Err(at), Some(now)) => placed.insert(at, now),
+                (Err(_), None) => {}
+            }
+        }
+        Self::of(Arc::clone(&self.known), placed)
+    }
+
+    fn of(known: Arc<[Option<KnownDefinition>]>, placed: Vec<PlacedObject>) -> Self {
+        let boxes: Vec<Aabb> = placed.iter().map(|object| object.bounds).collect();
+        Self { known, placed, bvh: BoxBvh::build(&boxes) }
     }
 }
 
+/// Whether an object of this origin is one a ray meets.
+fn collides(origin: ObjectOrigin) -> bool {
+    match origin {
+        ObjectOrigin::Placed { .. } | ObjectOrigin::VariantChild { .. } | ObjectOrigin::Opened => true,
+        ObjectOrigin::Held { .. } | ObjectOrigin::Sky { .. } | ObjectOrigin::Made => false,
+    }
+}
+
+/// The collision model of a definition, if objects of it collide.
+fn collision_of(definition: &ObjectDefinition, tags: &Tags) -> Option<Arc<CollisionModel>> {
+    let reference = definition.collision.as_ref()?;
+    let collision = tags.noted(tags.runtime::<CollisionModel>(reference, &()))?;
+    // Halo CE compares nothing, and collides without a render model too.
+    if definition.game == GameId::HaloCe {
+        return Some(collision);
+    }
+    let render = definition.model.as_deref()?;
+    if !collision.fits(render) {
+        tags.note(format!("{}: its nodes or regions are not those of {}, so nothing collides with it", reference.path, render.render_model.path));
+        return None;
+    }
+    Some(collision)
+}
+
+/// `object` as it stands now, or `None` when a ray meets nothing of it.
+fn place(objects: &LevelObjects, states: &ObjectStates, known: &[Option<KnownDefinition>], object: ObjectIndex) -> Option<PlacedObject> {
+    let entry = objects.get(object)?;
+    if !collides(entry.origin) || object.at() >= states.len() {
+        return None;
+    }
+    let row = states.row(object);
+    if !row.shown {
+        return None;
+    }
+    let definition = objects.definition_of(object)?;
+    // Its place in the list first: the lists differ only after an edit.
+    let is_it = |known: &&KnownDefinition| Arc::ptr_eq(&known.definition, definition);
+    let at_its_place = known.get(entry.definition? as usize).and_then(Option::as_ref).filter(is_it);
+    let collision = at_its_place.or_else(|| known.iter().flatten().find(is_it))?.collision.as_ref()?;
+
+    let render = definition.model.as_deref();
+    let drawn = match definition.game {
+        GameId::HaloCe => drawn_by_number(collision, &row.permutations),
+        GameId::Halo2 | GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach
+        | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => collision.drawn_by_name(render?, &row.permutations),
+    };
+    // An object without a render model has its own place and no other node.
+    let nodes = render.map_or(1, |render| render.nodes.len());
+    let bsps: Arc<[PlacedBsp]> = drawn
+        .into_iter()
+        .filter(|(node, _)| usize::from(*node) < nodes)
+        .filter_map(|(node, bsp_index)| {
+            let bsp = collision.bsps.get(bsp_index as usize)?;
+            let to_world = if render.is_some() { states.node_world(object, node) } else { row.transform };
+            // A clip can hide a node by giving it zero scale; it has no
+            // inverse space for a ray to enter.
+            let [ax, ay, az, bx, by, bz, cx, cy, cz, _, _, _] = to_world;
+            let determinant = dot([ax, ay, az], cross([bx, by, bz], [cx, cy, cz]));
+            if !determinant.is_finite() || determinant.abs() < 1e-20 {
+                return None;
+            }
+            let bounds = collision.local_bounds.get(bsp_index as usize)?.transformed(&to_world);
+            (!bounds.is_empty()).then(|| PlacedBsp { bsp: Arc::clone(bsp), to_world, from_world: affine_inverse(&to_world), bounds })
+        })
+        .collect();
+    let bounds = bsps.iter().fold(Aabb::EMPTY, |all, bsp| all.union(bsp.bounds));
+    (!bsps.is_empty()).then_some(PlacedObject { object, kind: entry.kind, bounds, bsps })
+}
+
 impl ObjectColliders for ObjectCollision {
-    fn test_vector_ignoring(&self, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<u32>) -> Option<ObjectHit> {
-        let end: [f32; 3] = std::array::from_fn(|k| p[k] + v[k]);
+    fn test_vector_ignoring(&self, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<ObjectIndex>) -> Option<ObjectHit> {
+        if self.placed.is_empty() || kinds.is_empty() {
+            return None;
+        }
+        thread_local! {
+            static NEAR: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        }
+        NEAR.with_borrow_mut(|near| {
+            self.bvh.segment(p, v, BOX_PADDING, near);
+            let mut best: Option<ObjectHit> = None;
+            for placed in near.iter().filter_map(|&at| self.placed.get(at as usize)) {
+                if kinds.contains(placed.kind) && Some(placed.object) != ignore {
+                    best = placed.test_vector(p, v, best);
+                }
+            }
+            best
+        })
+    }
+}
+
+impl PlacedObject {
+    /// The nearer of `best` and what the segment meets of this object; at
+    /// one distance this object's.
+    fn test_vector(&self, p: [f32; 3], v: [f32; 3], mut best: Option<ObjectHit>) -> Option<ObjectHit> {
         let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
-        let mut best: Option<ObjectHit> = None;
-        for placed in self.placed.iter().filter(|placed| kinds.contains(placed.kind) && Some(placed.object) != ignore) {
-            let outside = (0..3).any(|k| p[k].max(end[k]) < placed.min[k] || p[k].min(end[k]) > placed.max[k]);
+        for placed in self.bsps.iter() {
+            let outside = (0..3).any(|k| {
+                let end = p[k] + v[k];
+                p[k].max(end) < placed.bounds.min[k] - BOX_PADDING || p[k].min(end) > placed.bounds.max[k] + BOX_PADDING
+            });
             if outside {
                 continue;
             }
             let start = transform_point(&placed.from_world, p);
             let along = transform_vector(&placed.from_world, v);
-            let reach = best.map_or(1.0, |b| b.t);
-            let Some(hit) = placed.bsp.test_vector(
+            let reach = best.map_or(1.0, |best| best.t);
+            let hit = placed.bsp.test_vector(
                 RealPoint3d { x: start[0], y: start[1], z: start[2] },
                 RealVector3d { i: along[0], j: along[1], k: along[2] },
                 reach,
                 flags,
-            ) else {
-                continue;
-            };
-            if hit.t > reach {
-                continue;
-            }
+            );
+            let Some(hit) = hit.filter(|hit| hit.t <= reach) else { continue };
             let normal = placed.bsp.hit_normal(&hit);
             best = Some(ObjectHit {
                 t: hit.t,
                 point: transform_point(&placed.to_world, [hit.point.x, hit.point.y, hit.point.z]),
-                normal: normalize(transform_vector(&placed.to_world, [normal.i, normal.j, normal.k])),
-                object: placed.object,
+                normal: unit_or_unchanged(transform_vector(&placed.to_world, [normal.i, normal.j, normal.k])),
+                object: self.object,
             });
         }
         best
     }
 }
 
-const IDENTITY: [f32; 12] = blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-
-/// `a · b` for column-major affine matrices (axes, then the translation).
-fn compose(a: &[f32; 12], b: &[f32; 12]) -> [f32; 12] {
-    let column = |c: usize| transform_vector(a, [b[c * 3], b[c * 3 + 1], b[c * 3 + 2]]);
-    let [x, y, z] = [column(0), column(1), column(2)];
-    let t = transform_point(a, [b[9], b[10], b[11]]);
-    [x[0], x[1], x[2], y[0], y[1], y[2], z[0], z[1], z[2], t[0], t[1], t[2]]
-}
-
-/// A BSP's vertices' box in the world.
-fn world_box(bsp: &CollisionBspModel, to_world: &[f32; 12]) -> ([f32; 3], [f32; 3]) {
-    let mut min = [f32::MAX; 3];
-    let mut max = [f32::MIN; 3];
-    for v in &bsp.vertices {
-        let w = transform_point(to_world, [v.x, v.y, v.z]);
-        for k in 0..3 {
-            min[k] = min[k].min(w[k]);
-            max[k] = max[k].max(w[k]);
-        }
-    }
-    (min, max)
-}
-
-/// The rotation and translation of a node's `default rotation` (`i, j, k,
-/// w`) and `default translation`, as a column-major affine matrix.
-fn node_local(rotation: [f32; 4], translation: [f32; 3]) -> [f32; 12] {
-    let [x, y, z, w] = rotation;
-    let length = (x * x + y * y + z * z + w * w).sqrt();
-    let [x, y, z, w] = if length > 0.0 { [x / length, y / length, z / length, w / length] } else { [0.0, 0.0, 0.0, 1.0] };
-    [
-        1.0 - 2.0 * (y * y + z * z),
-        2.0 * (x * y + z * w),
-        2.0 * (x * z - y * w),
-        2.0 * (x * y - z * w),
-        1.0 - 2.0 * (x * x + z * z),
-        2.0 * (y * z + x * w),
-        2.0 * (x * z + y * w),
-        2.0 * (y * z - x * w),
-        1.0 - 2.0 * (x * x + y * y),
-        translation[0],
-        translation[1],
-        translation[2],
-    ]
-}
-
-/// The render model's nodes at rest, by name: each node's model-space
-/// matrix, parents first.
-fn rest_nodes(render: &TagFile) -> Vec<(String, [f32; 12])> {
-    let nodes = elements(render.root(), "nodes");
-    let mut out: Vec<(String, [f32; 12])> = Vec::with_capacity(nodes.len());
-    for node in &nodes {
-        let q = node.read_quat("default rotation");
-        let t = node.read_point3d("default translation");
-        let local = node_local([q.i, q.j, q.k, q.w], [t.x, t.y, t.z]);
-        let parent = usize::try_from(node.read_block_index("parent node")).ok().and_then(|p| out.get(p)).map(|(_, m)| *m);
-        let matrix = parent.map_or(local, |parent| compose(&parent, &local));
-        out.push((node.read_string_id("name").unwrap_or_default(), matrix));
-    }
-    out
-}
-
-/// A collision permutation's BSPs: each `bsps[]` element's `node index` and
-/// its BSP (a nested `bsp` struct, or the element itself).
-fn permutation_bsps(permutation: TagStruct<'_>) -> Vec<(usize, Arc<CollisionBspModel>)> {
-    let mut out = Vec::new();
-    for (block, large) in [("bsps", false), ("large bsps", true)] {
-        for element in elements(permutation, block) {
-            let node = usize::try_from(element.read_int_any("node index").unwrap_or(0)).unwrap_or(0);
-            let bsp = element.field("bsp").and_then(|f| f.as_struct()).unwrap_or(element);
-            if let Ok(model) = read_collision_bsp(bsp, large) {
-                out.push((node, Arc::new(model)));
-            }
-        }
-    }
-    out
-}
-
-/// What a definition at `path` of `group` brings: none without a collision
-/// model.
-fn read_definition(source: &TagSource, game: GameId, path: &str, group: &str) -> Result<Option<DefinitionCollision>, String> {
-    let group_tag = object_group_tag(game, group).ok_or_else(|| format!("`{group}` is not an object group"))?;
-    // The store's own read (its backend, no instance table).
-    let load = |path: &str, group: &str, tag: [u8; 4]| {
-        use blam_tags::tag_files::TagFilesBackend as _;
-        source.load_from_backend(&blam_tags::tag_files::TagFileName::new(u32::from_be_bytes(tag), group, path.replace('/', "\\"))).map_err(|e| e.to_string())
-    };
-    let object = load(path, group, group_tag)?;
-    let Some(model_path) = crate::tag_files::tag_fields::object_reference(&object, "model").filter(|p| !p.is_empty()) else { return Ok(None) };
-    let model = load(&model_path, "model", *b"hlmt")?;
-    let Some(collision_path) = model.root().read_tag_ref_path("collision model").filter(|p| !p.is_empty()) else { return Ok(None) };
-    let collision = load(&collision_path, "collision_model", *b"coll")?;
-    let render = model.root().read_tag_ref_path("render model").filter(|p| !p.is_empty()).and_then(|p| load(&p, "render_model", *b"mode").ok());
-    let rest = render.as_deref().map(rest_nodes).unwrap_or_default();
-    let nodes: Vec<[f32; 12]> = elements(collision.root(), "nodes")
-        .iter()
-        .enumerate()
-        .map(|(index, node)| {
-            let name = node.read_string_id("name").unwrap_or_default();
-            rest.iter().find(|(n, _)| !name.is_empty() && n.eq_ignore_ascii_case(&name)).or_else(|| rest.get(index)).map_or(IDENTITY, |(_, m)| *m)
-        })
-        .collect();
-    let regions = elements(collision.root(), "regions")
-        .iter()
-        .map(|region| {
-            let permutations = elements(*region, "permutations").iter().map(|p| (p.read_string_id("name").unwrap_or_default(), permutation_bsps(*p))).collect();
-            (region.read_string_id("name").unwrap_or_default(), permutations)
-        })
-        .collect();
-    let variants = elements(model.root(), "variants")
-        .iter()
-        .map(|variant| {
-            let regions = elements(*variant, "regions")
-                .iter()
-                .filter_map(|region| {
-                    let name = region.read_string_id("region name")?.to_ascii_lowercase();
-                    let permutation = elements(*region, "permutations").first()?.read_string_id("permutation name")?;
-                    Some((name, permutation))
-                })
-                .collect();
-            (variant.read_string_id("name").unwrap_or_default(), regions)
-        })
-        .collect();
-    let _ = game;
-    Ok(Some(DefinitionCollision { regions, nodes, variants, default_variant: crate::tag_files::tag_fields::object_default_variant(&object).unwrap_or_default() }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A node turned a quarter about z carries x to y; composed with a
-    /// translation it moves after turning (control: the identity leaves a
-    /// point).
-    #[test]
-    fn node_matrices_turn_then_move() {
-        let s = std::f32::consts::FRAC_1_SQRT_2;
-        let quarter = node_local([0.0, 0.0, s, s], [0.0; 3]);
-        let p = transform_point(&quarter, [1.0, 0.0, 0.0]);
-        assert!((p[0]).abs() < 1e-6 && (p[1] - 1.0).abs() < 1e-6);
-        let moved = compose(&node_local([0.0, 0.0, 0.0, 1.0], [5.0, 0.0, 0.0]), &quarter);
-        let q = transform_point(&moved, [1.0, 0.0, 0.0]);
-        assert!((q[0] - 5.0).abs() < 1e-6 && (q[1] - 1.0).abs() < 1e-6);
-        assert_eq!(transform_point(&IDENTITY, [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
-    }
+    use crate::models::render_model_markers::RenderModelPreviewNode;
+    use crate::objects::object_definitions::{ModelPermutation, ModelRegion};
+    use crate::physics::collision_bsp::tests::floor;
 
     /// The kinds hold their types' bits (control: a vehicle is no scenery).
     #[test]
@@ -336,49 +438,157 @@ mod tests {
         assert!(ObjectKinds::NONE.is_empty());
     }
 
-    /// With `BLAM_TEST_H2EK`: 03a's crates placed at load stand in the
-    /// provider, and a segment dropped onto one from two units above its
-    /// origin meets it, between the start and the origin, facing up-ish.
-    /// Controls: the same segment asking for vehicles only meets nothing, and
-    /// a segment beside every object (far above the level) meets nothing.
+    fn node(parent: i16) -> RenderModelPreviewNode {
+        RenderModelPreviewNode {
+            name: String::new(),
+            parent,
+            bind_rotation: [0.0, 0.0, 0.0, 1.0],
+            bind_translation: [0.0; 3],
+            inverse_bind: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        }
+    }
+
+    fn render(regions: &[(&str, &[&str])], parents: &[i16]) -> ObjectModel {
+        let permutation = |name: &&str| ModelPermutation { name: (*name).to_owned(), sections: Vec::new() };
+        ObjectModel {
+            regions: regions.iter().map(|(name, permutations)| ModelRegion { name: (*name).to_owned(), permutations: permutations.iter().map(permutation).collect() }).collect(),
+            nodes: parents.iter().map(|&parent| node(parent)).collect(),
+            ..ObjectModel::default()
+        }
+    }
+
+    /// Two regions; each permutation has one BSP, numbered through.
+    fn collision() -> CollisionModel {
+        let link = |parent| CollisionNode { name: String::new(), parent, first_child: None, sibling: None };
+        let one = |name: &str, node: u16, bsp: u32| (name.to_owned(), vec![(node, bsp)]);
+        CollisionModel::assembled(
+            vec![
+                CollisionRegion { name: "Hull".to_owned(), permutations: vec![one("minor", 0, 0), one("default", 0, 1), one("major", 1, 2)] },
+                CollisionRegion { name: "turret".to_owned(), permutations: vec![one("default", 1, 3)] },
+            ],
+            (0..4).map(|_| Arc::new(floor())).collect(),
+            vec![link(None), link(Some(0))],
+        )
+    }
+
+    /// The drawn permutation's name chooses, whatever its number and letter
+    /// case; a name the collision region has not takes the first one, though
+    /// a `default` stands beside it; a hidden region and one without a
+    /// collision region give nothing.
+    #[test]
+    fn the_drawn_permutations_name_chooses_the_bsp() {
+        let model = render(&[("glass", &["default"]), ("hull", &["major", "MINOR", "burnt"]), ("turret", &["default"])], &[-1, 0]);
+        let drawn = |permutations: &[Option<u16>]| collision().drawn_by_name(&model, permutations);
+        assert_eq!(drawn(&[Some(0), Some(0), Some(0)]), [(1, 2), (1, 3)]);
+        assert_eq!(drawn(&[Some(0), Some(1), None]), [(0, 0)]);
+        assert_eq!(drawn(&[None, Some(2), None]), [(0, 0)], "the first, not `default`");
+        assert!(drawn(&[Some(0), None, None]).is_empty());
+    }
+
+    /// Other nodes, or a collision region the render model has not, and the
+    /// whole model does not collide. A render region more is no matter.
+    #[test]
+    fn a_collision_model_has_to_fit_its_render_model() {
+        let regions: &[(&str, &[&str])] = &[("hull", &["default"]), ("turret", &["default"]), ("glass", &["default"])];
+        assert!(collision().fits(&render(regions, &[-1, 0])));
+        assert!(!collision().fits(&render(regions, &[-1, 0, 0])), "a node more");
+        assert!(!collision().fits(&render(regions, &[-1, -1])), "another parent");
+        assert!(!collision().fits(&render(&regions[..1], &[-1, 0])), "no region `turret`");
+    }
+
+    /// Two floors at one height under different objects: the later object is
+    /// met, unless the ray passes through it or asks for another kind. A
+    /// floor below is met only where the upper two are not.
+    #[test]
+    fn of_two_objects_at_one_distance_the_later_is_met() {
+        let placed = |object: u32, kind: ObjectType, at: [f32; 3]| {
+            let to_world = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, at[0], at[1], at[2]];
+            let bsp = Arc::new(floor());
+            let bounds = Aabb::from_points(bsp.vertices.iter().map(|v| transform_point(&to_world, [v.x, v.y, v.z])));
+            let bsps = [PlacedBsp { bsp, to_world, from_world: affine_inverse(&to_world), bounds }].into();
+            PlacedObject { object: ObjectIndex(object), kind, bounds, bsps }
+        };
+        let table = ObjectCollision::of(
+            [].into(),
+            vec![placed(1, ObjectType::Scenery, [0.0, 0.0, -1.0]), placed(4, ObjectType::Scenery, [0.0; 3]), placed(9, ObjectType::Machine, [0.0; 3])],
+        );
+        let both = ObjectKinds::SCENERY.union(ObjectKinds::of(ObjectType::Machine));
+        let down = |kinds: ObjectKinds, ignore: Option<u32>| {
+            table.test_vector_ignoring([0.5, 0.5, 2.0], [0.0, 0.0, -4.0], kinds, ignore.map(ObjectIndex)).map(|hit| (hit.object.0, hit.t))
+        };
+        assert_eq!(down(both, None), Some((9, 0.5)));
+        assert_eq!(down(both, Some(9)), Some((4, 0.5)));
+        assert_eq!(down(ObjectKinds::SCENERY, Some(4)), Some((1, 0.75)));
+        assert_eq!(down(ObjectKinds::VEHICLES, None), None);
+        assert_eq!(table.test_vector([0.5, 0.5, -2.0], [0.0, 0.0, 4.0], both), None, "from below: their backs");
+    }
+
+    /// With `BLAM_TEST_H2EK`: 03a's crates placed at load stand in the table,
+    /// and a segment dropped onto one from two units above its origin meets
+    /// it, between the start and the origin, facing up-ish. One that is
+    /// hidden is not met. Controls: the same segment asking for vehicles only
+    /// meets another object or nothing, and a segment beside every object
+    /// (far above the level) meets nothing.
     #[test]
     fn halo2_crates_meet_a_dropped_segment() {
+        use crate::animations::clip_poses::ObjectClips;
         use crate::objects::object_placement::CreationOptions;
-        use crate::scenario::scenario_zone_state::level_load;
-        let tags = crate::tag_files::test_kits::kit_tags(GameId::Halo2);
+        use crate::scenario::scenario_zone_state::{LevelInputs, LoadedLevel};
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
         let scenario = "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa";
-        let file = tags.join(format!("{}.scenario", scenario.replace('\\', "/")));
-        if !file.exists() {
-            blam_tags::test_kits::skip_missing("BLAM_TEST_H2EK", &file);
+        if !tags.exists((b"scnr", scenario)) {
             return;
         }
-        let definitions = blam_tags::test_kits::definitions_root();
-        let provider = crate::tag_files::BackendTags::kit_folder(GameId::Halo2, &tags, &definitions);
-        let level = level_load(&provider, scenario, None, &CreationOptions::default()).expect("03a loads");
-        let source = crate::tag_files::test_kits::kit_source_at(&tags, GameId::Halo2);
-        let collision = ObjectCollision::build(&level, &source, GameId::Halo2);
-        println!("03a: {} object BSPs placed; notes {:?}", collision.len(), collision.notes.iter().take(5).collect::<Vec<_>>());
-        assert!(!collision.is_empty(), "03a's objects bring collision");
-        let crates: Vec<[f32; 3]> = level
+        let inputs = LevelInputs { scenario, selection: None, creation: CreationOptions::default(), previous: None, threads: 4 };
+        let level = LoadedLevel::load(&tags, &inputs).expect("03a loads");
+        let mut states = ObjectStates::new(Arc::clone(&level.objects), ObjectClips::new(&tags));
+        let collision = ObjectCollision::new(&level.objects, &states, &tags);
+        println!("03a: {} objects collide; notes {:?}", collision.placed.len(), tags.report().notes().iter().take(5).collect::<Vec<_>>());
+        let crates: Vec<ObjectIndex> = level
             .objects
             .iter()
-            .filter_map(|o| level.scenario.placements.get(o.placement as usize))
-            .filter(|p| p.kind == ObjectType::Crate && !p.flags.not_automatically)
-            .map(|p| [p.position.x, p.position.y, p.position.z])
+            .filter(|(_, object)| object.kind == ObjectType::Crate && matches!(object.origin, ObjectOrigin::Placed { .. }))
+            .map(|(index, _)| index)
             .collect();
         assert!(!crates.is_empty(), "03a places crates at load");
-        let mut met = 0;
-        for at in &crates {
+        let drop_onto = |collision: &ObjectCollision, states: &ObjectStates, index: ObjectIndex, kinds: ObjectKinds| {
+            let at = &states.row(index).transform[9..];
             let start = [at[0], at[1], at[2] + 2.0];
-            if let Some(hit) = collision.test_vector(start, [0.0, 0.0, -2.5], ObjectKinds::CRATES) {
-                assert!(hit.point[2] < start[2] && hit.point[2] > at[2] - 0.6, "{hit:?} from {start:?}");
+            collision.test_vector(start, [0.0, 0.0, -2.5], kinds).map(|hit| (hit, start))
+        };
+        let mut met = Vec::new();
+        for &index in &crates {
+            if let Some((hit, start)) = drop_onto(&collision, &states, index, ObjectKinds::CRATES) {
+                assert!(hit.point[2] < start[2] && hit.point[2] > start[2] - 2.6, "{hit:?} from {start:?}");
                 assert!(hit.normal[2] > 0.0, "the top faces up: {hit:?}");
-                assert!(collision.test_vector(start, [0.0, 0.0, -2.5], ObjectKinds::VEHICLES).is_none_or(|v| v.object != hit.object), "control: not a vehicle");
-                met += 1;
+                let vehicle = drop_onto(&collision, &states, index, ObjectKinds::VEHICLES);
+                assert!(vehicle.is_none_or(|(v, _)| v.object != hit.object), "control: not a vehicle");
+                met.push((index, hit.object));
             }
         }
-        println!("{met} of {} crates met from above", crates.len());
-        assert!(met * 2 >= crates.len(), "most crates are met from above ({met} of {})", crates.len());
+        println!("{} of {} crates met from above", met.len(), crates.len());
+        assert!(met.len() * 2 >= crates.len(), "most crates are met from above ({} of {})", met.len(), crates.len());
         assert!(collision.test_vector([0.0, 0.0, 5000.0], [1.0, 0.0, 0.0], ObjectKinds(u32::MAX)).is_none(), "control: nothing far above");
+
+        let (over, hidden) = met[0];
+        let at = states.row(over).transform;
+        let start = [at[9], at[10], at[11] + 2.0];
+        let step = [0.0, 0.0, -2.5];
+        let mut moved = states.row(hidden).transform;
+        moved[11] += 1000.0;
+        states.set_transform(hidden, moved);
+        let relocated = collision.with_changed(&states, &[hidden]);
+        assert!(relocated.test_vector(start, step, ObjectKinds::CRATES).is_none_or(|hit| hit.object != hidden));
+        let above_moved = [start[0], start[1], start[2] + 1000.0];
+        assert_eq!(
+            relocated.test_vector(above_moved, step, ObjectKinds::CRATES).map(|hit| hit.object),
+            Some(hidden),
+        );
+
+        states.set_shown(hidden, false);
+        let without = relocated.with_changed(&states, &[hidden]);
+        assert_eq!(without.placed.len() + 1, collision.placed.len());
+        assert!(without.test_vector(above_moved, step, ObjectKinds::CRATES).is_none_or(|hit| hit.object != hidden));
     }
 }

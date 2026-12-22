@@ -47,9 +47,9 @@
 
 use crate::game::Game;
 use crate::geometry::write_floats;
-use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
+use crate::math::{RealOrientation, RealPoint3d, RealQuaternion, RealVector3d};
 
-use super::{AnimationType, MovementData, MovementFrame, MovementKind, NodeTransform, Pose, Skeleton};
+use super::{AnimationType, MovementData, MovementFrame, MovementKind, Pose, Skeleton};
 
 /// JMA-family file extension — picked from the animation's
 /// `animation type` × `frame info type` × world-relative flag.
@@ -198,7 +198,7 @@ impl Pose {
         &self,
         writer: &mut W,
         skeleton: &Skeleton,
-        defaults: &[NodeTransform],
+        defaults: &[RealOrientation],
         header: &JmaHeader<'_>,
         movement: Option<&MovementData>,
     ) -> std::io::Result<()> {
@@ -280,7 +280,7 @@ impl Pose {
         let mut accumulated_rotation = RealQuaternion::IDENTITY;
         let movement_absolute = movement.map(|m| m.kind.is_absolute()).unwrap_or(false);
 
-        let compose = |composed: &mut Vec<NodeTransform>, frame: &[NodeTransform], translation: RealPoint3d, rotation: RealQuaternion| {
+        let compose = |composed: &mut Vec<RealOrientation>, frame: &[RealOrientation], translation: RealPoint3d, rotation: RealQuaternion| {
             composed.clear();
             composed.extend(frame.iter().enumerate().map(|(bone_idx, transform)| {
                 compose_frame_bone(*transform, bone_idx, translation, rotation, kind)
@@ -373,9 +373,9 @@ pub struct JmaHeader<'a> {
 #[derive(Default)]
 struct FrameScratch {
     /// The frame to write, parent-relative.
-    composed: Vec<NodeTransform>,
+    composed: Vec<RealOrientation>,
     /// Object-space transforms, filled by [`object_space_frame`].
-    resolved: Vec<Option<NodeTransform>>,
+    resolved: Vec<Option<RealOrientation>>,
     /// [`object_space_frame`]'s walk up a node's parents.
     chain: Vec<usize>,
 }
@@ -396,7 +396,7 @@ fn write_frame<W: std::io::Write>(
     }
     object_space_frame(skeleton, &scratch.composed, &mut scratch.resolved, &mut scratch.chain);
     for transform in &scratch.resolved {
-        write_transform(writer, transform.unwrap_or(NodeTransform::IDENTITY), false)?;
+        write_transform(writer, transform.unwrap_or(RealOrientation::IDENTITY), false)?;
     }
     Ok(())
 }
@@ -404,13 +404,14 @@ fn write_frame<W: std::io::Write>(
 /// Compose a frame of parent-relative transforms into object space, each node
 /// through its chain of parents, into `resolved` (one entry per node; `None`
 /// stands for the identity). A node with no parent, or a parent outside the
-/// frame, is already in object space. `chain` is a walk buffer, passed in so
-/// a caller writing many frames allocates it once.
+/// frame, is already in object space. [`RealOrientation::multiply`] is how
+/// Halo 2 tool.exe composes a real orientation (`sub_682D50`). `chain` is a
+/// walk buffer, passed in so a caller writing many frames allocates it once.
 #[allow(clippy::indexing_slicing, reason = "every index is a node checked to be below frame.len(), and resolved has frame.len() entries")]
 pub(crate) fn object_space_frame(
     skeleton: &Skeleton,
-    frame: &[NodeTransform],
-    resolved: &mut Vec<Option<NodeTransform>>,
+    frame: &[RealOrientation],
+    resolved: &mut Vec<Option<RealOrientation>>,
     chain: &mut Vec<usize>,
 ) {
     resolved.clear();
@@ -437,32 +438,12 @@ pub(crate) fn object_space_frame(
             let local = frame[node];
             resolved[node] = Some(match parent {
                 p if p >= 0 && (p as usize) < frame.len() && p as usize != node => match resolved[p as usize] {
-                    Some(parent) => compose_transforms(parent, local),
+                    Some(parent) => parent.multiply(local),
                     None => local,
                 },
                 _ => local,
             });
         }
-    }
-}
-
-/// `parent * child`, as Halo 2 tool.exe composes a real orientation
-/// (`sub_682D50`): rotations multiply, the child's translation is rotated and
-/// scaled by the parent's before the parent's is added, and scales multiply.
-pub(crate) fn compose_transforms(parent: NodeTransform, child: NodeTransform) -> NodeTransform {
-    let rotated = parent.rotation.rotate(RealVector3d {
-        i: child.translation.x,
-        j: child.translation.y,
-        k: child.translation.z,
-    });
-    NodeTransform {
-        rotation: parent.rotation * child.rotation,
-        translation: RealPoint3d {
-            x: parent.translation.x + parent.scale * rotated.i,
-            y: parent.translation.y + parent.scale * rotated.j,
-            z: parent.translation.z + parent.scale * rotated.k,
-        },
-        scale: parent.scale * child.scale,
     }
 }
 
@@ -489,12 +470,12 @@ fn advance_movement(translation: &mut RealPoint3d, accumulated_rotation: &mut Re
 /// transform to write (post-conjugate / scale-by-100 are still applied
 /// by [`write_transform`]).
 fn compose_frame_bone(
-    transform: NodeTransform,
+    transform: RealOrientation,
     bone_idx: usize,
     accumulated_translation: RealPoint3d,
     accumulated_rotation: RealQuaternion,
     kind: JmaKind,
-) -> NodeTransform {
+) -> RealOrientation {
     let mut t = transform.translation;
     let mut q = transform.rotation;
     let s = transform.scale;
@@ -507,7 +488,7 @@ fn compose_frame_bone(
         q = accumulated_rotation * q;
     }
 
-    NodeTransform { translation: t, rotation: q, scale: s }
+    RealOrientation { translation: t, rotation: q, scale: s }
 }
 
 /// Write one (translation, rotation, scale) bone-frame triple in
@@ -515,7 +496,7 @@ fn compose_frame_bone(
 /// **conjugated** (`(-i, -j, -k, w)`) when `conjugate` (versions before
 /// [`JMA_ABSOLUTE_VERSION`], whose readers negate `w` back) or as it is, and
 /// scale unchanged.
-fn write_transform<W: std::io::Write>(writer: &mut W, t: NodeTransform, conjugate: bool) -> std::io::Result<()> {
+fn write_transform<W: std::io::Write>(writer: &mut W, t: RealOrientation, conjugate: bool) -> std::io::Result<()> {
     let p = t.translation;
     write_floats(writer, &[p.x * 100.0, p.y * 100.0, p.z * 100.0])?;
     let q = t.rotation;
@@ -540,23 +521,23 @@ mod tests {
 
     /// `root` turned 90° about Z and lifted 1 unit, with `hand` 1 unit along
     /// root's X and `tip` 1 unit along hand's X, half scale.
-    fn arm() -> (Skeleton, Vec<NodeTransform>) {
+    fn arm() -> (Skeleton, Vec<RealOrientation>) {
         let skeleton = Skeleton {
             nodes: vec![node("root", 1, -1, -1), node("hand", 2, -1, 0), node("tip", -1, -1, 1)],
         };
         let half = std::f32::consts::FRAC_1_SQRT_2;
         let frame = vec![
-            NodeTransform {
+            RealOrientation {
                 rotation: RealQuaternion { i: 0.0, j: 0.0, k: half, w: half },
                 translation: RealPoint3d { x: 0.0, y: 0.0, z: 1.0 },
                 scale: 1.0,
             },
-            NodeTransform {
+            RealOrientation {
                 rotation: RealQuaternion::IDENTITY,
                 translation: RealPoint3d { x: 1.0, y: 0.0, z: 0.0 },
                 scale: 0.5,
             },
-            NodeTransform {
+            RealOrientation {
                 rotation: RealQuaternion::IDENTITY,
                 translation: RealPoint3d { x: 1.0, y: 0.0, z: 0.0 },
                 scale: 1.0,
@@ -682,12 +663,12 @@ mod tests {
         let (skeleton, frame) = arm();
         let text = write(16394);
         let lines: Vec<&str> = text.lines().collect();
-        let mut read: Vec<NodeTransform> = (0..3)
+        let mut read: Vec<RealOrientation> = (0..3)
             .map(|n| {
                 let t = floats(lines[13 + n * 3]);
                 let q = floats(lines[14 + n * 3]);
                 let s = floats(lines[15 + n * 3]);
-                NodeTransform {
+                RealOrientation {
                     translation: RealPoint3d { x: t[0] * 0.01, y: t[1] * 0.01, z: t[2] * 0.01 },
                     rotation: RealQuaternion { i: q[0], j: q[1], k: q[2], w: q[3] }.normalized(),
                     scale: s[0],
@@ -695,11 +676,11 @@ mod tests {
             })
             .collect();
         // The tool's `real_orientation` inverse (`sub_682960`).
-        let inverse = |t: NodeTransform| {
+        let inverse = |t: RealOrientation| {
             let rotation = RealQuaternion { i: t.rotation.i, j: t.rotation.j, k: t.rotation.k, w: -t.rotation.w };
             let scale = 1.0 / t.scale;
             let moved = rotation.rotate(RealVector3d { i: t.translation.x, j: t.translation.y, k: t.translation.z });
-            NodeTransform {
+            RealOrientation {
                 rotation,
                 translation: RealPoint3d { x: -moved.i * scale, y: -moved.j * scale, z: -moved.k * scale },
                 scale,
@@ -708,7 +689,7 @@ mod tests {
         for index in (0..3).rev() {
             let parent = skeleton.nodes[index].parent;
             if parent >= 0 {
-                read[index] = compose_transforms(inverse(read[parent as usize]), read[index]);
+                read[index] = inverse(read[parent as usize]).multiply(read[index]);
             }
         }
         for (index, (got, want)) in read.iter().zip(&frame).enumerate() {
@@ -739,7 +720,7 @@ mod tests {
     #[test]
     fn absolute_movement_is_written_on_its_own_frame() {
         let skeleton = Skeleton { nodes: vec![node("root", -1, -1, -1)] };
-        let rest = NodeTransform {
+        let rest = RealOrientation {
             rotation: RealQuaternion::IDENTITY,
             translation: RealPoint3d { x: 0.0, y: 0.0, z: 1.0 },
             scale: 1.0,

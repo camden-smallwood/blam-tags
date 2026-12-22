@@ -3,17 +3,85 @@
 //! them (`water_physics_test_vector`, `water_physics_test_sphere`; Ares
 //! `physics/water_physics.cpp`), the underwater settings, and the game tick
 //! the water's ripples count in.
+//!
+//! One reader for every game with such volumes, Halo 3 on. What differs is in
+//! [`WaterRules`]: where the scenario names the designs, how an instance
+//! stores its flow, and where its fog is. Halo CE's and Halo 2's water is a
+//! medium of their fog ([`LevelMedia`](crate::scenario::level_media::LevelMedia)).
+
+use blam_tags::TagStruct;
+use blam_tags::game::GameId;
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::game::game_rules::MCC_TICK_RATE;
-use blam_tags::TagStruct;
-
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::BackendTags;
+use crate::tag_files::{TagLoadError, Tags};
 
-fn point(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
-    let p = s.read_point3d(name);
-    [p.x, p.y, p.z]
+/// Which of a level's structure designs hold its water.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaterDesigns {
+    /// None: the game has no water volumes.
+    None,
+    /// The active BSPs' own (`structure bsps[]/structure design`).
+    ActiveBsps,
+    /// Every one of the scenario's `structure designs`, taken as active, as
+    /// `rain_reach`'s occluders take them `[inferred]`.
+    Scenario,
+}
+
+/// How a water instance stores its flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaterFlow {
+    /// `angle` and `direction` ([`water_velocity`]).
+    AngleAndDirection,
+    /// `flow velocity` as it stands (the result
+    /// `water_physics_test_sphere_result_write`, Reach X `0x83011858`, copies
+    /// from the instance's word 1).
+    Velocity,
+}
+
+/// Where the fog of a point under water comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaterFog {
+    /// The element of the skya's `underwater settings` with the name of the
+    /// instance's group.
+    SkySettings,
+    /// The instance's own `fog color` and `fog murkiness`
+    /// (`scenario_position_underwater`, Reach X `0x82D195D8`).
+    Instance,
+}
+
+/// What of the water volumes differs from game to game.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaterRules {
+    pub designs: WaterDesigns,
+    pub flow: WaterFlow,
+    pub fog: WaterFog,
+    /// What `c_water_renderer::setup_for_frame` multiplies the frame's
+    /// murkiness by; `None`: nothing.
+    pub murkiness_scale: Option<f32>,
+}
+
+impl WaterRules {
+    /// Halo CE, Halo 2, and the games whose levels are not read.
+    pub const PLAIN: Self = Self { designs: WaterDesigns::None, flow: WaterFlow::AngleAndDirection, fog: WaterFog::SkySettings, murkiness_scale: None };
+    /// ODST's too.
+    pub const HALO3: Self = Self { designs: WaterDesigns::ActiveBsps, ..Self::PLAIN };
+    /// `setup_for_frame` (X `0x8277E4B8`) takes the murkiness times log2 e
+    /// (1.442695).
+    pub const REACH: Self = Self { murkiness_scale: Some(std::f32::consts::LOG2_E), ..Self::HALO4 };
+    /// Halo 2 Anniversary's too.
+    pub const HALO4: Self = Self { designs: WaterDesigns::Scenario, flow: WaterFlow::Velocity, fog: WaterFog::Instance, murkiness_scale: None };
+
+    pub fn of(game: Option<GameId>) -> &'static Self {
+        match game {
+            Some(GameId::Halo3 | GameId::Halo3Odst) => &Self::HALO3,
+            Some(GameId::HaloReach) => &Self::REACH,
+            Some(GameId::Halo4 | GameId::Halo2Amp) => &Self::HALO4,
+            Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => &Self::PLAIN,
+        }
+    }
 }
 
 /// `k_default_underwater_murkiness`, `k_default_underwater_fog_color`.
@@ -24,19 +92,17 @@ pub const DEFAULT_UNDERWATER_FOG_COLOR: [f32; 3] = [0.1, 0.2, 0.12];
 /// (`physics/water instances block[]`), and its debug triangles' corners.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WaterVolume {
+    /// The BSP whose design it is in; with [`WaterDesigns::Scenario`] the
+    /// design's place in the scenario's list.
     pub bsp: BspIndex,
     /// `water groups block[group]/name`.
     pub group: Option<String>,
     /// `water planes block[]/plane`: `(i, j, k, d)`, outward.
     pub planes: Vec<[f32; 4]>,
     pub debug_points: Vec<[f32; 3]>,
-    /// `water_velocity_from_instance` (Ares `water_physics.cpp:1223`):
-    /// `direction · (angle · 2/π · 3 + 0.5)`
-    /// (`water_physics_velocity_maximum`, `_minimum`).
+    /// Its flow, world units a second ([`WaterFlow`]).
     pub velocity: [f32; 3],
-    /// Reach: the instance's own `fog color` and `fog murkiness`, which
-    /// `scenario_position_underwater` (the 360's 0x82D195D8) returns for a
-    /// point in it (REACH-FX-AUDIT); Halo 3 takes the skya's by group name.
+    /// Its own `fog color` and `fog murkiness`, with [`WaterFog::Instance`].
     pub fog: Option<([f32; 3], f32)>,
 }
 
@@ -46,7 +112,9 @@ const WATER_VELOCITY_MAXIMUM: f32 = 3.0;
 /// `k_maximum_surface_distance`.
 const MAXIMUM_SURFACE_DISTANCE: f32 = 2.0;
 
-/// `water_velocity_from_instance` for an instance's `angle` and `direction`.
+/// `water_velocity_from_instance` (Ares `water_physics.cpp:1223`) for an
+/// instance's `angle` and `direction`: `direction · (angle · 2/π · 3 + 0.5)`
+/// (`water_physics_velocity_maximum`, `_minimum`).
 pub fn water_velocity(angle: f32, direction: [f32; 3]) -> [f32; 3] {
     let magnitude = angle * (2.0 / std::f32::consts::PI) * WATER_VELOCITY_MAXIMUM + WATER_VELOCITY_MINIMUM;
     direction.map(|d| magnitude * d)
@@ -94,21 +162,69 @@ pub struct Underwater {
     pub fog_color: [f32; 3],
 }
 
-/// The active BSPs' water volumes and the scenario skya's underwater
-/// settings.
+/// The water volumes of a level's structure designs and the scenario skya's
+/// underwater settings.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WaterVolumes {
-    /// Every active BSP's instances, BSP by BSP.
+    /// Every design's instances, design by design.
     pub instances: Vec<WaterVolume>,
+    /// Empty where the instances have their own fog.
     pub settings: Vec<UnderwaterSetting>,
+    /// What did not load, and why.
     pub warnings: Vec<String>,
-    /// Reach: what `c_water_renderer::setup_for_frame` (the 360's 0x8277E4B8)
-    /// multiplies the frame's murkiness by, under water or not (1.442695,
-    /// log2 e); none for Halo 3 (REACH-FX-AUDIT).
+    /// [`WaterRules::murkiness_scale`]: applied under water or not.
     pub murkiness_scale: Option<f32>,
 }
 
 impl WaterVolumes {
+    /// The water of `level` by its game's `rules`. A design or skya that
+    /// cannot be read is left out, with a warning that is also a note of the
+    /// job.
+    pub fn read(level: &Level, rules: &WaterRules, tags: &Tags) -> Self {
+        let settings = &level.scenario.settings;
+        let designs: Vec<(BspIndex, &TagReference)> = match rules.designs {
+            WaterDesigns::None => return Self::default(),
+            WaterDesigns::ActiveBsps => settings
+                .structure_designs
+                .iter()
+                .filter_map(|design| Some((design.bsp.filter(|bsp| level.bsps.iter().any(|active| active.index == *bsp))?, &design.tag)))
+                .collect(),
+            WaterDesigns::Scenario => settings
+                .structure_designs
+                .iter()
+                .enumerate()
+                .map(|(place, design)| (BspIndex::try_from(place).unwrap_or(BspIndex::MAX), &design.tag))
+                .collect(),
+        };
+        let mut out = Self { murkiness_scale: rules.murkiness_scale, ..Self::default() };
+        for (bsp, tag) in designs {
+            // An empty row of the scenario's list.
+            if tag.path.is_empty() {
+                continue;
+            }
+            if let Some(design) = out.noted(tags, tags.tag(tag)) {
+                read_design(&design.root(), bsp, rules, &mut out.instances);
+            }
+        }
+        match (rules.fog, &settings.atmosphere) {
+            (WaterFog::SkySettings, Some(skya)) => {
+                if let Some(skya) = out.noted(tags, tags.tag(skya)) {
+                    out.settings = read_underwater_settings(&skya.root());
+                }
+            }
+            (WaterFog::SkySettings, None) | (WaterFog::Instance, _) => {}
+        }
+        out
+    }
+
+    fn noted<T>(&mut self, tags: &Tags, result: Result<T, TagLoadError>) -> Option<T> {
+        match &result {
+            Ok(_) | Err(TagLoadError::NoReference | TagLoadError::Cancelled) => {}
+            Err(error) => self.warnings.push(format!("water volumes: {error}")),
+        }
+        tags.noted(result)
+    }
+
     /// The instance `p` is in: `water_physics_test_sphere(true, p, 0)`
     /// (Ares `physics/water_physics.cpp:973-1074`). A point is in an
     /// instance when no plane has it in front (`distance > radius`) and the
@@ -198,6 +314,11 @@ impl WaterVolumes {
     pub fn test_vector(&self, position: [f32; 3], vector: [f32; 3]) -> Option<WaterVectorHit> {
         let mut best: Option<WaterVectorHit> = None;
         for (index, volume) in self.instances.iter().enumerate() {
+            // Without planes it holds nothing. (It would count as the start
+            // being behind every plane, and end the test.)
+            if volume.planes.is_empty() {
+                continue;
+            }
             let mut behind = 0;
             let mut hit_instance = false;
             let mut entry = 0.0f32;
@@ -238,8 +359,12 @@ impl WaterVolumes {
 
     /// `scenario_position_underwater(p)` and the settings
     /// `update_water_part_list` takes for it (Ares `render_water.cpp:615-639`):
-    /// the skya element whose `Name` is the instance's group name, else the
-    /// defaults.
+    /// the instance's own fog where it has one, else the skya element whose
+    /// `Name` is the instance's group name, else the defaults. Halo 2
+    /// Anniversary asks the same (`setup_for_frame` `0x14089E8C0` →
+    /// `0x1400A0AE0` → `0x14016E3C0` with radius 0); it also needs the point
+    /// inside the instance's `bounds` (+60, `0x1400B0360`), which every kit tag
+    /// stores as 0..0, so they are taken to enclose the planes' volume.
     pub fn underwater(&self, p: [f32; 3]) -> Option<Underwater> {
         let volume = self.test_point(p)?;
         let group = self.instances[volume].group.clone();
@@ -252,35 +377,43 @@ impl WaterVolumes {
     }
 }
 
-fn read_design(root: &TagStruct<'_>, bsp: BspIndex, out: &mut Vec<WaterVolume>) {
-    let groups: Vec<Option<String>> = root
-        .field_path("physics/water groups block")
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().map(|g| g.read_string_id("name")).collect())
-        .unwrap_or_default();
-    let Some(instances) = root.field_path("physics/water instances block").and_then(|f| f.as_block()) else { return };
-    for instance in instances.iter() {
-        let group = usize::try_from(instance.read_block_index("group")).ok().and_then(|g| groups.get(g).cloned().flatten());
-        let planes = instance
-            .field("water planes block")
-            .and_then(|f| f.as_block())
-            .map(|b| {
-                b.iter()
-                    .map(|e| {
-                        let p = e.read_plane3d("plane");
-                        [p.i, p.j, p.k, p.d]
-                    })
-                    .collect()
+/// One `structure_design`'s water instances (`physics/water instances
+/// block`): each with its group's name, its planes and its debug triangles'
+/// corners.
+fn read_design(root: &TagStruct<'_>, bsp: BspIndex, rules: &WaterRules, out: &mut Vec<WaterVolume>) {
+    let groups: Vec<Option<String>> = root.elements("physics/water groups block").iter().map(|g| g.read_string_id("name")).collect();
+    for instance in root.elements("physics/water instances block") {
+        let vector = |name: &str| {
+            let v = instance.read_vec3(name);
+            [v.i, v.j, v.k]
+        };
+        let plane = |row: &TagStruct<'_>| {
+            let p = row.read_plane3d("plane");
+            [p.i, p.j, p.k, p.d]
+        };
+        let corners = |row: &TagStruct<'_>| {
+            ["point0", "point1", "point2"].map(|name| {
+                let p = row.read_point3d(name);
+                [p.x, p.y, p.z]
             })
-            .unwrap_or_default();
-        let debug_points = instance
-            .field("water debug triangles block")
-            .and_then(|f| f.as_block())
-            .map(|b| b.iter().flat_map(|t| ["point0", "point1", "point2"].map(|n| point(&t, n))).collect())
-            .unwrap_or_default();
-        let direction = instance.read_vec3("direction");
-        let velocity = water_velocity(instance.read_real("angle").unwrap_or(0.0), [direction.i, direction.j, direction.k]);
-        out.push(WaterVolume { bsp, group, planes, debug_points, velocity, fog: None });
+        };
+        out.push(WaterVolume {
+            bsp,
+            group: instance.index("group").and_then(|group| groups.get(group).cloned().flatten()),
+            planes: instance.elements("water planes block").iter().map(plane).collect(),
+            debug_points: instance.elements("water debug triangles block").iter().flat_map(corners).collect(),
+            velocity: match rules.flow {
+                WaterFlow::AngleAndDirection => water_velocity(instance.read_real("angle").unwrap_or(0.0), vector("direction")),
+                WaterFlow::Velocity => vector("flow velocity"),
+            },
+            fog: match rules.fog {
+                WaterFog::SkySettings => None,
+                WaterFog::Instance => instance
+                    .field("fog color")
+                    .and(instance.read_real("fog murkiness"))
+                    .map(|murkiness| (instance.rgb("fog color"), murkiness)),
+            },
+        });
     }
 }
 
@@ -301,57 +434,6 @@ fn read_underwater_settings(root: &TagStruct<'_>) -> Vec<UnderwaterSetting> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// The water volumes of `scenario`'s BSPs (`bsps`, or every one): each
-/// `structure bsps[]/structure design`'s `physics` water groups and
-/// instances, and the `atmospheric` skya's `underwater settings`.
-pub fn water_volumes_read(p: &BackendTags, scenario: &str, bsps: Option<&[BspIndex]>) -> WaterVolumes {
-    let mut out = WaterVolumes::default();
-    let tag = match p.read_tag("scenario", scenario) {
-        Ok(tag) => tag,
-        Err(error) => {
-            out.warnings.push(format!("water volumes: {scenario} did not read: {error:?}"));
-            return out;
-        }
-    };
-    let root = tag.root();
-    let designs: Vec<(BspIndex, String)> = root
-        .field("structure bsps")
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            b.iter()
-                .enumerate()
-                .filter_map(|(i, e)| {
-                    let index = BspIndex::try_from(i).ok()?;
-                    if bsps.is_some_and(|active| !active.contains(&index)) {
-                        return None;
-                    }
-                    Some((index, e.read_tag_ref_path("structure design")?))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let atmosphere = root.read_tag_ref_path("atmospheric");
-    for (bsp, path) in designs {
-        match p.read_tag("structure_design", &path) {
-            Ok(design) => read_design(&design.root(), bsp, &mut out.instances),
-            Err(error) => out.warnings.push(format!("water volumes: {path} did not read: {error:?}")),
-        }
-    }
-    if let Some(path) = atmosphere {
-        match p.read_tag("sky_atm_parameters", &path) {
-            Ok(skya) => out.settings = read_underwater_settings(&skya.root()),
-            Err(error) => out.warnings.push(format!("water volumes: {path} did not read: {error:?}")),
-        }
-    }
-    out
-}
-
-/// [`water_volumes_read`] for `level`'s active BSPs.
-pub fn water_volumes_load(p: &BackendTags, level: &Level) -> WaterVolumes {
-    let active: Vec<BspIndex> = level.bsps.iter().map(|b| b.index).collect();
-    water_volumes_read(p, &level.scenario.path, Some(active.as_slice()))
 }
 
 /// Game ticks ([`MCC_TICK_RATE`] a second; the Sapiens' too: game options
@@ -413,6 +495,49 @@ mod tests {
         assert_eq!(pool.test_vector([1.0, 2.0, 1.0], [0.0, 0.0, 2.0]), None, "control: going up");
         assert_eq!(pool.test_vector([1.0, 2.0, 1.0], [0.0, 0.0, -0.5]), None, "control: stopping short");
         assert_eq!(pool.test_vector([20.0, 2.0, 1.0], [0.0, 0.0, -2.0]), None, "control: beside the pool");
+        // A volume without planes before it holds nothing and hides nothing.
+        let mut with_empty = pool;
+        with_empty.instances.insert(0, WaterVolume::default());
+        assert_eq!(with_empty.test_vector([1.0, 2.0, 1.0], [0.0, 0.0, -2.0]).map(|hit| hit.volume), Some(1));
+        assert_eq!(with_empty.test_point([1.0, 2.0, -1.0]), Some(1));
+    }
+
+    /// An instance's own fog is what a point in it sees, without a setting
+    /// and before one, times the game's murkiness scale. Controls: a point
+    /// above the surface plane, and a volume with no up-facing plane (a wall
+    /// only), are not under water.
+    #[test]
+    fn an_instances_own_fog_wins() {
+        let water = WaterVolume {
+            group: Some("pool".to_owned()),
+            // x in −10..10, z in −14.7..−4.7 (the surface's normal up).
+            planes: vec![[1.0, 0.0, 0.0, 10.0], [-1.0, 0.0, 0.0, 10.0], [0.0, 0.0, 1.0, -4.7], [0.0, 0.0, -1.0, 14.7]],
+            fog: Some(([0.1, 0.2, 0.3], 0.5)),
+            ..WaterVolume::default()
+        };
+        let walls = WaterVolume { planes: vec![[1.0, 0.0, 0.0, 10.0], [-1.0, 0.0, 0.0, 10.0]], ..water.clone() };
+        let settings = vec![UnderwaterSetting { name: "pool".to_owned(), murkiness: 1.0, fog_color: [1.0; 3] }];
+        let volumes = WaterVolumes { instances: vec![walls, water], settings, ..WaterVolumes::default() };
+        let seen = |volumes: &WaterVolumes| volumes.underwater([0.0, 5.0, -8.0]).map(|u| (u.volume, u.fog_color, u.murkiness));
+        assert_eq!(seen(&volumes), Some((1, [0.1, 0.2, 0.3], 0.5)));
+        assert_eq!(volumes.underwater([0.0, 5.0, -2.7]), None, "control: above the surface");
+        let reach = WaterVolumes { murkiness_scale: WaterRules::REACH.murkiness_scale, ..volumes };
+        assert_eq!(seen(&reach), Some((1, [0.1, 0.2, 0.3], 0.5 * std::f32::consts::LOG2_E)));
+    }
+
+    /// The games' rules: where each has its designs, its flow and its fog.
+    #[test]
+    fn each_game_has_its_water_rules() {
+        let rules = |game| WaterRules::of(Some(game));
+        assert_eq!(rules(GameId::Halo3), rules(GameId::Halo3Odst));
+        assert_eq!((rules(GameId::Halo3).designs, rules(GameId::Halo3).fog), (WaterDesigns::ActiveBsps, WaterFog::SkySettings));
+        for game in [GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            assert_eq!((rules(game).designs, rules(game).flow, rules(game).fog), (WaterDesigns::Scenario, WaterFlow::Velocity, WaterFog::Instance));
+            assert_eq!(rules(game).murkiness_scale.is_some(), game == GameId::HaloReach);
+        }
+        for game in [GameId::HaloCe, GameId::Halo2] {
+            assert_eq!(rules(game).designs, WaterDesigns::None);
+        }
     }
 
     /// `water_physics_test_sphere` for a point: inside every plane of an

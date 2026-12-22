@@ -15,11 +15,10 @@
 
 use crate::tag_files::single_tag_file::TagFile;
 use crate::math::matrix_math::Matrix4;
-use crate::math::{RealPoint3d, RealQuaternion};
+use crate::math::{RealOrientation, RealPoint3d, RealQuaternion};
 
-use super::{
-    AnimationClip, BitArray, NodeFlags, ObjectSpaceParentNode, OrientationComponents, TOP_LEVEL_NAMES,
-};
+use super::graph::read_skeleton;
+use super::{AnimationClip, BitArray, NodeFlags, ObjectSpaceParentNode, ObjectSpaceRule, OrientationComponents};
 
 //================================================================================
 // Skeleton + Pose
@@ -44,47 +43,11 @@ pub struct Skeleton {
 }
 
 impl Skeleton {
-    /// Walk `definitions/skeleton nodes` (or `resources/skeleton nodes`
-    /// for older inline-layout tags) into a flat list of nodes.
-    /// Returns an empty skeleton if the block is missing.
+    /// `definitions/skeleton nodes` (or `resources/skeleton nodes` for older
+    /// inline-layout tags; Halo CE's `nodes`) as a flat list. Empty if the
+    /// block is missing.
     pub fn from_tag(tag: &TagFile) -> Self {
-        let root = tag.root();
-        for prefix in TOP_LEVEL_NAMES {
-            if let Some(block) = root
-                .field_path(&format!("{prefix}/skeleton nodes"))
-                .and_then(|f| f.as_block())
-            {
-                let mut nodes = Vec::with_capacity(block.len());
-                for i in 0..block.len() {
-                    let Some(elem) = block.element(i) else { continue };
-                    let name = elem.read_string_id("name").unwrap_or_default();
-                    let first_child = elem.read_block_index("first child node index");
-                    let next_sibling = elem.read_block_index("next sibling node index");
-                    let parent = elem.read_block_index("parent node index");
-                    nodes.push(SkeletonNode { name, first_child, next_sibling, parent });
-                }
-                return Self { nodes };
-            }
-        }
-        // Halo CE `model_animations` (antr): the skeleton is a root-level
-        // `nodes` block, its name an inline string rather than a string-id.
-        if let Some(block) = root.field_path("nodes").and_then(|f| f.as_block()) {
-            let mut nodes = Vec::with_capacity(block.len());
-            for i in 0..block.len() {
-                let Some(elem) = block.element(i) else { continue };
-                let name = elem.read_string("name")
-                    .or_else(|| elem.read_string_id("name"))
-                    .unwrap_or_default();
-                nodes.push(SkeletonNode {
-                    name,
-                    first_child: elem.read_block_index("first child node index"),
-                    next_sibling: elem.read_block_index("next sibling node index"),
-                    parent: elem.read_block_index("parent node index"),
-                });
-            }
-            return Self { nodes };
-        }
-        Self { nodes: Vec::new() }
+        read_skeleton(tag.root())
     }
 
     /// Node `i`'s parent, when it names a node of this skeleton.
@@ -118,7 +81,7 @@ impl Skeleton {
     /// the caller converts before using them as defaults (Foundry's
     /// `world_to_local`). `object[i]` must align with `self.nodes[i]`;
     /// nodes assume parent-before-child order (true for skeleton blocks).
-    pub fn object_to_local(&self, object: &[NodeTransform]) -> Vec<NodeTransform> {
+    pub fn object_to_local(&self, object: &[RealOrientation]) -> Vec<RealOrientation> {
         let world: Vec<Matrix4> = object.iter()
             .map(|t| Matrix4::from_loc_rot_scale(t.translation, t.rotation, t.scale))
             .collect();
@@ -131,36 +94,17 @@ impl Skeleton {
                 None => own,
             };
             let (translation, rotation, scale) = local.decompose();
-            NodeTransform { translation, rotation, scale }
+            RealOrientation { translation, rotation, scale }
         }).collect()
     }
 }
 
-/// One bone's transform at one frame — the unit JMA writes per
-/// `(frame, node)` cell.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NodeTransform {
-    pub rotation: RealQuaternion,
-    pub translation: RealPoint3d,
-    pub scale: f32,
-}
-
-impl NodeTransform {
-    /// Identity transform: rotation `(0,0,0,1)`, translation
-    /// `(0,0,0)`, scale `1.0`. Useful as a fallback when no rest
-    /// pose is available — note `Default` is all-zeros (rotation
-    /// included) which is *not* identity.
-    pub const IDENTITY: Self = Self {
-        rotation: RealQuaternion::IDENTITY,
-        translation: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
-        scale: 1.0,
-    };
-}
-
-/// Per-frame, per-bone transform table. `frames[frame_index][bone_index]`.
+/// Per-frame, per-bone transform table: `frames[frame_index][bone_index]`,
+/// each relative to the bone's parent. One [`RealOrientation`] is the unit JMA
+/// writes per `(frame, node)` cell.
 #[derive(Debug, Clone)]
 pub struct Pose {
-    pub frames: Vec<Vec<NodeTransform>>,
+    pub frames: Vec<Vec<RealOrientation>>,
 }
 
 impl Pose {
@@ -183,9 +127,9 @@ impl Pose {
     /// matrices.
     pub fn apply_object_space_corrections(
         &mut self,
-        reference: &mut [NodeTransform],
+        reference: &mut [RealOrientation],
         skeleton: &Skeleton,
-        base: &[NodeTransform],
+        base: &[RealOrientation],
         targets: &[ObjectSpaceParentNode],
     ) {
         if targets.is_empty() {
@@ -208,9 +152,9 @@ impl Pose {
         // Running base copy used to derive each target's delta (Foundry's
         // `reference_frame`) — separate object from the exported leading
         // frame, but corrected in lock-step so compounding matches.
-        let mut correction_ref: Vec<NodeTransform> = base.to_vec();
+        let mut correction_ref: Vec<RealOrientation> = base.to_vec();
         if correction_ref.len() < n {
-            correction_ref.resize(n, NodeTransform::IDENTITY);
+            correction_ref.resize(n, RealOrientation::IDENTITY);
         }
 
         for (target_index, target_matrix) in corrections {
@@ -229,9 +173,10 @@ impl Pose {
 }
 
 /// `node`'s object-space orientation in `frame`: its local orientation
-/// composed up through every parent (`parent × child`).
-fn object_orientation(frame: &[NodeTransform], skeleton: &Skeleton, node: usize) -> NodeTransform {
-    let at = |i: usize| frame.get(i).copied().unwrap_or(NodeTransform::IDENTITY);
+/// composed up through every parent (`parent × child`, the game's
+/// `orientations_multiply`).
+fn object_orientation(frame: &[RealOrientation], skeleton: &Skeleton, node: usize) -> RealOrientation {
+    let at = |i: usize| frame.get(i).copied().unwrap_or(RealOrientation::IDENTITY);
     let mut object = at(node);
     let mut parent = skeleton.nodes.get(node).map_or(-1, |n| n.parent);
     let mut guard = 0;
@@ -239,56 +184,38 @@ fn object_orientation(frame: &[NodeTransform], skeleton: &Skeleton, node: usize)
         if index >= skeleton.len() || guard > skeleton.len() {
             break;
         }
-        object = orientations_multiply(at(index), object);
+        object = at(index).multiply(object);
         parent = skeleton.nodes.get(index).map_or(-1, |n| n.parent);
         guard += 1;
     }
     object
 }
 
-/// The game's `orientations_multiply`: `a` applied after `b`.
-fn orientations_multiply(a: NodeTransform, b: NodeTransform) -> NodeTransform {
-    let rotated = a.rotation.rotate(b.translation.as_vector()) * a.scale;
-    NodeTransform {
-        rotation: a.rotation * b.rotation,
-        translation: RealPoint3d {
-            x: a.translation.x + rotated.i,
-            y: a.translation.y + rotated.j,
-            z: a.translation.z + rotated.k,
-        },
-        scale: b.scale * a.scale,
-    }
-}
-
-/// The game's `orientation_inverse`, including its stand-in of 10000 for
-/// the inverse of a zero scale.
-fn orientation_inverse(a: NodeTransform) -> NodeTransform {
+/// The game's `orientation_inverse`, whose inverse of a zero scale is 10000
+/// where [`RealOrientation::inverse`] answers 0.
+fn orientation_inverse(a: RealOrientation) -> RealOrientation {
     let rotation = a.rotation.conjugate();
     let scale = if a.scale == 0.0 { 10000.0 } else { 1.0 / a.scale };
     let t = rotation.rotate(a.translation.as_vector()) * scale;
-    NodeTransform { rotation, translation: RealPoint3d { x: -t.i, y: -t.j, z: -t.k }, scale }
+    RealOrientation { rotation, translation: RealPoint3d { x: -t.i, y: -t.j, z: -t.k }, scale }
 }
 
 /// The node whose object-space orientation an object-space parent entry
 /// stores, which the export pins to it.
 ///
-/// The two tool generations name different nodes. H2, H3 and ODST (the
-/// entries with `component flags`) store the **parent** itself: their
+/// The two tool generations name different nodes. H2, H3 and ODST
+/// ([`ObjectSpaceRule::Children`]) store the **parent** itself: their
 /// importers record an animated node's parent and that parent's
-/// orientation from the file's leading frame. Reach and Halo 4 store the
-/// **child** and the orientation of its parent, which is Foundry's
-/// `_object_space_parent_target_index`: the node's parent, or the node
-/// itself when it is a root. `node_index` must be in range.
+/// orientation from the file's leading frame. Reach and Halo 4
+/// ([`ObjectSpaceRule::Node`]) store the **child** and the orientation of
+/// its parent, which is Foundry's `_object_space_parent_target_index`: the
+/// node's parent, or the node itself when it is a root. `node_index` must
+/// be in range.
 fn object_space_target_index(entry: &ObjectSpaceParentNode, skeleton: &Skeleton) -> usize {
     let node_index = entry.node_index as usize;
-    if entry.components.is_some() {
-        return node_index;
-    }
-    let parent = skeleton.nodes.get(node_index).map_or(-1, |n| n.parent);
-    if parent < 0 || (parent as usize) >= skeleton.len() {
-        node_index
-    } else {
-        parent as usize
+    match entry.rule {
+        ObjectSpaceRule::Children(_) => node_index,
+        ObjectSpaceRule::Node { .. } => skeleton.parent_of(node_index).unwrap_or(node_index),
     }
 }
 
@@ -344,7 +271,7 @@ fn descendant_indices(target: usize, skeleton: &Skeleton) -> Vec<usize> {
 
 /// Forward-kinematic object-space matrix per bone for one frame:
 /// `os[node] = os[parent] * local(node)`.
-fn frame_object_space_matrices(frame: &[NodeTransform], skeleton: &Skeleton) -> Vec<Matrix4> {
+fn frame_object_space_matrices(frame: &[RealOrientation], skeleton: &Skeleton) -> Vec<Matrix4> {
     let n = skeleton.len();
     let mut os: Vec<Option<Matrix4>> = vec![None; n];
     for i in 0..n {
@@ -367,7 +294,7 @@ fn frame_object_space_matrices(frame: &[NodeTransform], skeleton: &Skeleton) -> 
 /// nothing above it to compose.
 fn resolve_os(
     i: usize,
-    frame: &[NodeTransform],
+    frame: &[RealOrientation],
     skeleton: &Skeleton,
     os: &mut [Option<Matrix4>],
 ) -> Matrix4 {
@@ -411,7 +338,7 @@ fn resolve_os(
         if os.get(node).is_some_and(Option::is_some) {
             continue;
         }
-        let t = frame.get(node).copied().unwrap_or(NodeTransform::IDENTITY);
+        let t = frame.get(node).copied().unwrap_or(RealOrientation::IDENTITY);
         let local = Matrix4::from_loc_rot_scale(t.translation, t.rotation, t.scale);
         object_space = object_space * local;
         if let Some(slot) = os.get_mut(node) {
@@ -427,7 +354,7 @@ fn resolve_os(
 /// parent is also listed), so only the subtree root's local actually
 /// changes. Mirrors Foundry's `_apply_object_space_delta_to_frame`.
 fn apply_delta_to_frame(
-    frame: &mut [NodeTransform],
+    frame: &mut [RealOrientation],
     skeleton: &Skeleton,
     node_indices: &[usize],
     delta: Matrix4,
@@ -452,9 +379,107 @@ fn apply_delta_to_frame(
         };
         let (translation, rotation, scale) = local.decompose();
         if let Some(slot) = frame.get_mut(node) {
-            *slot = NodeTransform { translation, rotation, scale };
+            *slot = RealOrientation { translation, rotation, scale };
         }
     }
+}
+
+/// What a replacement's `object-space parent nodes` add to one node: a turn
+/// before the clip's and one after it, and what is added to its translation and
+/// multiplied into its scale. `None` leaves the component alone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReplacementCorrection {
+    turn: Option<(RealQuaternion, RealQuaternion)>,
+    offset: Option<RealPoint3d>,
+    scale: Option<f32>,
+}
+
+impl ReplacementCorrection {
+    /// Correct `t`, a replacement's own value, in the components it animates.
+    pub fn apply(&self, t: &mut RealOrientation, animated: OrientationComponents) {
+        if let (true, Some((before, after))) = (animated.rotation, self.turn) {
+            t.rotation = before * t.rotation * after;
+        }
+        if let (true, Some(offset)) = (animated.translation, self.offset) {
+            t.translation = t.translation + offset.as_vector();
+        }
+        if let (true, Some(scale)) = (animated.scale, self.scale) {
+            t.scale *= scale;
+        }
+    }
+}
+
+/// The correction of every node of `skeleton`
+/// ([`AnimationClip::retargeted_replacement_pose`]); an entry later in the
+/// block wins over an earlier one for the same node. For a caller that lays
+/// one frame over a pose that moves, where `base` differs each time.
+pub fn replacement_corrections(
+    skeleton: &Skeleton,
+    base: &[RealOrientation],
+    start: &[RealOrientation],
+    object_space: &[ObjectSpaceParentNode],
+) -> Vec<Option<ReplacementCorrection>> {
+    let n = skeleton.len();
+    let mut out: Vec<Option<ReplacementCorrection>> = vec![None; n];
+    for entry in object_space {
+        let Some(node) = usize::try_from(entry.node_index).ok().filter(|&node| node < n) else { continue };
+        match entry.rule {
+            ObjectSpaceRule::Children(components) => {
+                let stored = RealOrientation {
+                    rotation: entry.rotation,
+                    translation: entry.translation,
+                    scale: entry.scale,
+                };
+                let correction = orientation_inverse(object_orientation(base, skeleton, node)).multiply(stored);
+                let correction = ReplacementCorrection {
+                    turn: components.rotation.then_some((correction.rotation, RealQuaternion::IDENTITY)),
+                    offset: components.translation.then_some(correction.translation),
+                    scale: components.scale.then_some(correction.scale),
+                };
+                let mut child = skeleton.first_child_of(node);
+                let mut guard = 0;
+                while let Some(index) = child {
+                    if guard > n {
+                        break;
+                    }
+                    if let Some(slot) = out.get_mut(index) {
+                        *slot = Some(correction);
+                    }
+                    child = skeleton.nodes.get(index).and_then(|n| skeleton.node_index(n.next_sibling));
+                    guard += 1;
+                }
+            }
+            ObjectSpaceRule::Node { components, motion_root } => {
+                let below = base.get(node).copied().unwrap_or(RealOrientation::IDENTITY);
+                let began = start.get(node).copied().unwrap_or(RealOrientation::IDENTITY);
+                let since = began.rotation.conjugate() * below.rotation;
+                let correction = if motion_root {
+                    let parent = skeleton
+                        .parent_of(node)
+                        .map_or(RealQuaternion::IDENTITY, |parent| object_orientation(base, skeleton, parent).rotation);
+                    ReplacementCorrection {
+                        turn: components.rotation.then_some((parent.conjugate() * entry.rotation, since)),
+                        offset: None,
+                        scale: None,
+                    }
+                } else {
+                    ReplacementCorrection {
+                        turn: components.rotation.then_some((RealQuaternion::IDENTITY, since)),
+                        offset: components.translation.then_some(RealPoint3d {
+                            x: below.translation.x - began.translation.x,
+                            y: below.translation.y - began.translation.y,
+                            z: below.translation.z - began.translation.z,
+                        }),
+                        scale: components.scale.then_some(below.scale * orientation_inverse(began).scale),
+                    }
+                };
+                if let Some(slot) = out.get_mut(node) {
+                    *slot = Some(correction);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// One node of one overlay frame: the components the overlay animates.
@@ -468,7 +493,7 @@ pub struct OverlayDelta {
 impl AnimationClip {
     /// Compose `static_tracks` + `animated_tracks` against the skeleton
     /// using the per-component `node_flags` bitarrays. Result has one
-    /// `NodeTransform` per (frame, skeleton bone).
+    /// `RealOrientation` per (frame, skeleton bone).
     ///
     /// `defaults` supplies the per-bone rest pose used when a bone is
     /// flagged neither static nor animated. Pass `None` for identity
@@ -477,21 +502,21 @@ impl AnimationClip {
     /// translation` / `default rotation`); pass `Some(&[..])` with one
     /// entry per skeleton bone for the canonical render_model defaults
     /// (matches TagTool's `AnimationDefaultNodeHelper` behavior).
-    pub fn pose(&self, skeleton: &Skeleton, defaults: Option<&[NodeTransform]>) -> Pose {
+    pub fn pose(&self, skeleton: &Skeleton, defaults: Option<&[RealOrientation]>) -> Pose {
         let resolutions = self.bone_resolutions(skeleton);
         self.compose(|f| self.posed_frame(&resolutions, defaults, f))
     }
 
     /// The clip's frames (at least one), each built by `row`: the frames x
     /// bones loop every whole-clip pose shares.
-    fn compose(&self, row: impl FnMut(usize) -> Vec<NodeTransform>) -> Pose {
+    fn compose(&self, row: impl FnMut(usize) -> Vec<RealOrientation>) -> Pose {
         let frames_n = self.frame_count.max(1) as usize;
         Pose { frames: (0..frames_n).map(row).collect() }
     }
 
     /// One frame of [`Self::pose`], without building the others: frame `f`
     /// (clamped to the last) of every skeleton bone.
-    pub fn pose_frame(&self, skeleton: &Skeleton, defaults: Option<&[NodeTransform]>, f: usize) -> Vec<NodeTransform> {
+    pub fn pose_frame(&self, skeleton: &Skeleton, defaults: Option<&[RealOrientation]>, f: usize) -> Vec<RealOrientation> {
         let last = self.frame_count.max(1) as usize - 1;
         self.posed_frame(&self.bone_resolutions(skeleton), defaults, f.min(last))
     }
@@ -509,9 +534,9 @@ impl AnimationClip {
     fn posed_frame(
         &self,
         resolutions: &[BoneResolution],
-        defaults: Option<&[NodeTransform]>,
+        defaults: Option<&[RealOrientation]>,
         f: usize,
-    ) -> Vec<NodeTransform> {
+    ) -> Vec<RealOrientation> {
         resolutions
             .iter()
             .enumerate()
@@ -519,11 +544,11 @@ impl AnimationClip {
                 let default = defaults
                     .and_then(|d| d.get(b))
                     .copied()
-                    .unwrap_or(NodeTransform::IDENTITY);
+                    .unwrap_or(RealOrientation::IDENTITY);
                 let rotation = pick_rotation(self, res, f).unwrap_or(default.rotation);
                 let translation = pick_translation(self, res, f).unwrap_or(default.translation);
                 let scale = pick_scale(self, res, f).unwrap_or(default.scale);
-                NodeTransform { rotation, translation, scale }
+                RealOrientation { rotation, translation, scale }
             })
             .collect()
     }
@@ -557,18 +582,18 @@ impl AnimationClip {
     pub fn overlay_pose(
         &self,
         skeleton: &Skeleton,
-        base: &[NodeTransform],
-    ) -> (Vec<NodeTransform>, Pose) {
+        base: &[RealOrientation],
+    ) -> (Vec<RealOrientation>, Pose) {
         let resolutions = self.bone_resolutions(skeleton);
 
         // Per-bone reference: static value where static-flagged, else the
         // rest pose. Animated/identity components fall back to `base`.
-        let reference: Vec<NodeTransform> = resolutions
+        let reference: Vec<RealOrientation> = resolutions
             .iter()
             .enumerate()
             .map(|(b, res)| {
-                let base_b = base.get(b).copied().unwrap_or(NodeTransform::IDENTITY);
-                NodeTransform {
+                let base_b = base.get(b).copied().unwrap_or(RealOrientation::IDENTITY);
+                RealOrientation {
                     rotation: match res.rotation {
                         TrackSource::Static(_) => pick_rotation(self, res, 0).unwrap_or(base_b.rotation),
                         _ => base_b.rotation,
@@ -588,7 +613,7 @@ impl AnimationClip {
         let pose = self.compose(|f| {
             let mut row = Vec::with_capacity(resolutions.len());
             for (b, res) in resolutions.iter().enumerate() {
-                let r = reference.get(b).copied().unwrap_or(NodeTransform::IDENTITY);
+                let r = reference.get(b).copied().unwrap_or(RealOrientation::IDENTITY);
                 let rotation = match res.rotation {
                     TrackSource::Animated(_) => {
                         r.rotation * pick_rotation(self, res, f).unwrap_or(RealQuaternion::IDENTITY)
@@ -606,7 +631,7 @@ impl AnimationClip {
                     TrackSource::Animated(_) => r.scale * pick_scale(self, res, f).unwrap_or(1.0),
                     _ => r.scale,
                 };
-                row.push(NodeTransform { rotation, translation, scale });
+                row.push(RealOrientation { rotation, translation, scale });
             }
             row
         });
@@ -647,7 +672,7 @@ impl AnimationClip {
     /// [`overlay_pose`](Self::overlay_pose), which keeps an overlay's static
     /// values as its reference the way an exported JMO does, this is the
     /// pose the game shows.
-    pub fn runtime_overlay_pose(&self, skeleton: &Skeleton, base: &[NodeTransform]) -> Pose {
+    pub fn runtime_overlay_pose(&self, skeleton: &Skeleton, base: &[RealOrientation]) -> Pose {
         let resolutions = self.bone_resolutions(skeleton);
         self.compose(|f| self.runtime_overlay_row(&resolutions, base, f))
     }
@@ -657,14 +682,14 @@ impl AnimationClip {
     /// changes from frame to frame (an overlay played over another clip),
     /// building the whole pose per frame to keep one row costs the clip's
     /// length squared.
-    pub fn runtime_overlay_frame(&self, skeleton: &Skeleton, base: &[NodeTransform], frame: usize) -> Vec<NodeTransform> {
+    pub fn runtime_overlay_frame(&self, skeleton: &Skeleton, base: &[RealOrientation], frame: usize) -> Vec<RealOrientation> {
         self.runtime_overlay_row(&self.bone_resolutions(skeleton), base, frame)
     }
 
-    fn runtime_overlay_row(&self, resolutions: &[BoneResolution], base: &[NodeTransform], f: usize) -> Vec<NodeTransform> {
+    fn runtime_overlay_row(&self, resolutions: &[BoneResolution], base: &[RealOrientation], f: usize) -> Vec<RealOrientation> {
         let mut row = Vec::with_capacity(resolutions.len());
         for (b, res) in resolutions.iter().enumerate() {
-            let mut transform = base.get(b).copied().unwrap_or(NodeTransform::IDENTITY);
+            let mut transform = base.get(b).copied().unwrap_or(RealOrientation::IDENTITY);
             if let TrackSource::Animated(_) = res.rotation {
                 transform.rotation =
                     transform.rotation * pick_rotation(self, res, f).unwrap_or(RealQuaternion::IDENTITY);
@@ -681,69 +706,50 @@ impl AnimationClip {
         row
     }
 
-    /// Compose a **replacement** the way Halo 3 and ODST play one at full
-    /// weight: [`replacement_pose`](Self::replacement_pose), retargeted by
-    /// the animation's `object-space parent nodes`
-    /// (`build_object_space_correction_data`). Each entry names a node N
-    /// and the object-space orientation it was authored at; the correction
-    /// `inverse(N in object space, from base) × stored` is applied to N's
-    /// **direct children**, and only to the components its `component
-    /// flags` select that the animation itself animates: rotation
-    /// `correction × child`, translation `child + correction` (added, not
-    /// rotated, as the game does) and scale `correction × child`. N itself,
-    /// its other descendants and unflagged components keep the
-    /// replacement's values. Entries without component flags (Reach and
-    /// Halo 4 store a parent orientation instead) are skipped.
+    /// Compose a **replacement** the way the games play one at full weight:
+    /// [`replacement_pose`](Self::replacement_pose) over `base` (the pose
+    /// below), corrected by the animation's `object-space parent nodes`.
+    /// `start` is the pose the whole stack began with, before any channel was
+    /// laid over it. Only components the animation itself animates change.
+    ///
+    /// What an entry does is its [`ObjectSpaceRule`]:
+    ///
+    /// - [`Children`](ObjectSpaceRule::Children) (Halo 3's and ODST's
+    ///   `build_object_space_correction_data`): the entry names a node N and
+    ///   the object-space orientation it was authored at. The correction
+    ///   `inverse(N in object space, from base) × stored` is applied to N's
+    ///   **direct children**: rotation `correction × child`, translation
+    ///   `child + correction` (added, not rotated) and scale
+    ///   `correction × child`. N itself, its other descendants and unflagged
+    ///   components keep the replacement's values.
+    /// - [`Node`](ObjectSpaceRule::Node) (Halo 4 and Halo 2 Anniversary,
+    ///   0x14069AF00 and 0x140695720): the entry names the animated node
+    ///   itself, and nothing else moves. Without `motion_root` what the layers
+    ///   below have added since `start` is kept: rotation
+    ///   `clip × conj(start) × base`, translation `clip + (base - start)`,
+    ///   scale `clip × base / start`. With it the turn is fixed in object
+    ///   space, `conj(P) × stored × clip × conj(start) × base` with `P` the
+    ///   turn of the node's parent in `base`, and the translation and the
+    ///   scale stay the clip's.
     pub fn retargeted_replacement_pose(
         &self,
         skeleton: &Skeleton,
-        base: &[NodeTransform],
+        base: &[RealOrientation],
+        start: &[RealOrientation],
         object_space: &[ObjectSpaceParentNode],
     ) -> Pose {
         let mut pose = self.replacement_pose(skeleton, base);
-        let n = skeleton.len();
-        let mut corrections: Vec<Option<(NodeTransform, OrientationComponents)>> = vec![None; n];
-        for entry in object_space {
-            let Some(components) = entry.components else { continue };
-            let Ok(node) = usize::try_from(entry.node_index) else { continue };
-            if node >= n {
-                continue;
-            }
-            let stored = NodeTransform {
-                rotation: entry.rotation,
-                translation: entry.translation,
-                scale: entry.scale,
+        for (b, correction) in replacement_corrections(skeleton, base, start, object_space).into_iter().enumerate() {
+            let Some(correction) = correction else { continue };
+            let res = BoneResolution::for_bone(b, self.node_flags.as_ref());
+            let animated = OrientationComponents {
+                rotation: matches!(res.rotation, TrackSource::Animated(_)),
+                translation: matches!(res.translation, TrackSource::Animated(_)),
+                scale: matches!(res.scale, TrackSource::Animated(_)),
             };
-            let correction =
-                orientations_multiply(orientation_inverse(object_orientation(base, skeleton, node)), stored);
-            let mut child = skeleton.nodes.get(node).map_or(-1, |n| n.first_child);
-            let mut guard = 0;
-            while let Ok(index) = usize::try_from(child) {
-                if index >= n || guard > n {
-                    break;
-                }
-                if let Some(slot) = corrections.get_mut(index) {
-                    *slot = Some((correction, components));
-                }
-                child = skeleton.nodes.get(index).map_or(-1, |n| n.next_sibling);
-                guard += 1;
-            }
-        }
-
-        let flags = self.node_flags.as_ref();
-        for (b, correction) in corrections.into_iter().enumerate() {
-            let Some((c, components)) = correction else { continue };
-            let res = BoneResolution::for_bone(b, flags);
             for frame in &mut pose.frames {
-                let Some(t) = frame.get_mut(b) else { continue };
-                if components.rotation && matches!(res.rotation, TrackSource::Animated(_)) {
-                    t.rotation = c.rotation * t.rotation;
-                }
-                if components.translation && matches!(res.translation, TrackSource::Animated(_)) {
-                    t.translation = t.translation + c.translation.as_vector();
-                }
-                if components.scale && matches!(res.scale, TrackSource::Animated(_)) {
-                    t.scale *= c.scale;
+                if let Some(t) = frame.get_mut(b) {
+                    correction.apply(t, animated);
                 }
             }
         }
@@ -761,21 +767,21 @@ impl AnimationClip {
     /// reference implementations drop static-track data here (they
     /// condition on the animated flag alone), so this deliberately does
     /// NOT read [`pose`](Self::pose)'s static-first track value.
-    pub fn replacement_pose(&self, skeleton: &Skeleton, base: &[NodeTransform]) -> Pose {
+    pub fn replacement_pose(&self, skeleton: &Skeleton, base: &[RealOrientation]) -> Pose {
         let resolutions = self.bone_resolutions(skeleton);
         self.compose(|f| self.replacement_row(&resolutions, base, f))
     }
 
     /// One frame of [`replacement_pose`](Self::replacement_pose), without
     /// composing the rest of the clip, for a base that changes per frame.
-    pub fn replacement_frame(&self, skeleton: &Skeleton, base: &[NodeTransform], frame: usize) -> Vec<NodeTransform> {
+    pub fn replacement_frame(&self, skeleton: &Skeleton, base: &[RealOrientation], frame: usize) -> Vec<RealOrientation> {
         self.replacement_row(&self.bone_resolutions(skeleton), base, frame)
     }
 
-    fn replacement_row(&self, resolutions: &[BoneResolution], base: &[NodeTransform], f: usize) -> Vec<NodeTransform> {
+    fn replacement_row(&self, resolutions: &[BoneResolution], base: &[RealOrientation], f: usize) -> Vec<RealOrientation> {
         let mut row = Vec::with_capacity(resolutions.len());
         for (b, res) in resolutions.iter().enumerate() {
-            let base_b = base.get(b).copied().unwrap_or(NodeTransform::IDENTITY);
+            let base_b = base.get(b).copied().unwrap_or(RealOrientation::IDENTITY);
             let rotation = match res.rotation {
                 TrackSource::Animated(_) => pick_rotation(self, res, f).unwrap_or(base_b.rotation),
                 _ => base_b.rotation,
@@ -788,7 +794,7 @@ impl AnimationClip {
                 TrackSource::Animated(_) => pick_scale(self, res, f).unwrap_or(base_b.scale),
                 _ => base_b.scale,
             };
-            row.push(NodeTransform { rotation, translation, scale });
+            row.push(RealOrientation { rotation, translation, scale });
         }
         row
     }
@@ -885,7 +891,7 @@ mod tests {
         assert_eq!(good.parent_of(1), Some(0));
         assert_eq!(good.first_child_of(0), Some(1));
 
-        let rest = vec![NodeTransform::IDENTITY; 2];
+        let rest = vec![RealOrientation::IDENTITY; 2];
         let corrections = crate::extract::animation::halo_bone_reorientation(&skeleton, &rest).expect("two nodes");
         let mut frame = rest.clone();
         crate::extract::animation::apply_reorientation(&mut frame, &skeleton, &corrections);
@@ -897,9 +903,9 @@ mod tests {
         RealQuaternion { i: 0.0, j: 0.0, k: half.sin(), w: half.cos() }
     }
 
-    fn at(translation: [f32; 3], rotation: RealQuaternion) -> NodeTransform {
+    fn at(translation: [f32; 3], rotation: RealQuaternion) -> RealOrientation {
         let [x, y, z] = translation;
-        NodeTransform { rotation, translation: RealPoint3d { x, y, z }, scale: 1.0 }
+        RealOrientation { rotation, translation: RealPoint3d { x, y, z }, scale: 1.0 }
     }
 
     fn tracks(rotations: Vec<RealQuaternion>, translations: Vec<RealPoint3d>) -> AnimationTracks {
@@ -933,6 +939,7 @@ mod tests {
                 animated_scale: BitArray::from_u64(0),
             }),
             movement: MovementData::default(),
+            object_space_offsets: None,
         }
     }
 
@@ -990,7 +997,7 @@ mod tests {
         );
         let overlay = clip.runtime_overlay_frame(&skeleton, &base, 0);
         let replacement = clip.replacement_frame(&skeleton, &base, 0);
-        let flat = |row: &[NodeTransform]| -> Vec<f32> {
+        let flat = |row: &[RealOrientation]| -> Vec<f32> {
             row.iter()
                 .flat_map(|t| {
                     let (q, p) = (t.rotation, t.translation);
@@ -1033,10 +1040,10 @@ mod tests {
             translation: RealPoint3d { x: 0.0, y: 0.0, z: 2.0 },
             rotation: RealQuaternion::IDENTITY,
             scale: 1.0,
-            components: Some(OrientationComponents { rotation: true, translation: true, scale: false }),
+            rule: ObjectSpaceRule::Children(OrientationComponents { rotation: true, translation: true, scale: false }),
         }];
 
-        let pose = clip.retargeted_replacement_pose(&skeleton, &base, &object_space);
+        let pose = clip.retargeted_replacement_pose(&skeleton, &base, &base, &object_space);
         let frame = &pose.frames[0];
         // correction = inverse(root: 90° about z, up 1) × (identity, up 2)
         //            = (−90° about z, up 1)
@@ -1053,6 +1060,54 @@ mod tests {
         assert_rotation(exported.frames[0][0].rotation, RealQuaternion::IDENTITY, "export re-orients the root");
     }
 
+    /// Halo 4's replacement keeps what the layers below have added since the
+    /// stack began, and with the clip's motion root its turn is fixed in object
+    /// space instead (0x14069AF00). Only the named node moves.
+    #[test]
+    fn a_replacement_of_halo_4_corrects_the_named_node_itself() {
+        // root ── spine ── arm; spine and arm animated in rotation, spine in
+        // translation too.
+        let skeleton = Skeleton {
+            nodes: vec![node("root", 1, -1, -1), node("spine", 2, -1, 0), node("arm", -1, -1, 1)],
+        };
+        let start = vec![
+            at([0.0, 0.0, 1.0], about_z(90.0)),
+            at([0.5, 0.0, 0.0], about_z(10.0)),
+            at([0.25, 0.0, 0.0], RealQuaternion::IDENTITY),
+        ];
+        // An overlay below has turned the spine by 5 degrees and raised it.
+        let mut base = start.clone();
+        base[1] = at([0.5, 0.0, 0.25], about_z(15.0));
+        let clip = clip(
+            (0, Vec::new()),
+            (0b110, vec![about_z(30.0), about_z(25.0)]),
+            (0b010, vec![RealPoint3d { x: 1.0, y: 0.0, z: 0.0 }]),
+        );
+        let entry = |motion_root| ObjectSpaceParentNode {
+            node_index: 1,
+            translation: RealPoint3d { x: 0.0, y: 0.0, z: 3.0 },
+            rotation: about_z(-40.0),
+            scale: 1.0,
+            rule: ObjectSpaceRule::Node {
+                components: OrientationComponents { rotation: true, translation: true, scale: false },
+                motion_root,
+            },
+        };
+
+        let kept = clip.retargeted_replacement_pose(&skeleton, &base, &start, &[entry(false)]);
+        assert_rotation(kept.frames[0][1].rotation, about_z(35.0), "the clip's turn, then the overlay's");
+        assert_translation(kept.frames[0][1].translation, [1.0, 0.0, 0.25], "the clip's place and the overlay's rise");
+        assert_rotation(kept.frames[0][2].rotation, about_z(25.0), "the child keeps the replacement");
+        assert_rotation(kept.frames[0][0].rotation, about_z(90.0), "the root is not animated");
+
+        let fixed = clip.retargeted_replacement_pose(&skeleton, &base, &start, &[entry(true)]);
+        // The root's 90 degrees undone, the stored turn of the parent put in
+        // its place: in object space the spine stands at -40 + 30 + 5.
+        assert_rotation(fixed.frames[0][1].rotation, about_z(-95.0), "the turn stands in object space");
+        assert_translation(fixed.frames[0][1].translation, [1.0, 0.0, 0.0], "the place stays the clip's");
+        assert_rotation(fixed.frames[0][2].rotation, about_z(25.0), "the child keeps the replacement");
+    }
+
     #[test]
     fn the_export_pins_the_node_each_game_stores_the_orientation_of() {
         // root ── spine ── arm; only arm is animated, in rotation.
@@ -1065,12 +1120,12 @@ mod tests {
             at([0.25, 0.0, 0.0], RealQuaternion::IDENTITY),
         ];
         let clip = clip((0, Vec::new()), (0b100, vec![about_z(25.0)]), (0, Vec::new()));
-        let entry = |components| ObjectSpaceParentNode {
+        let entry = |rule| ObjectSpaceParentNode {
             node_index: 1,
             translation: RealPoint3d { x: 0.0, y: 0.0, z: 3.0 },
             rotation: about_z(-40.0),
             scale: 1.0,
-            components,
+            rule,
         };
         let export = |entry: ObjectSpaceParentNode| {
             let mut pose = clip.replacement_pose(&skeleton, &base);
@@ -1082,7 +1137,7 @@ mod tests {
         // H2/H3/ODST: tool stores the named node's own orientation, read
         // from the leading frame, so that node lands on it in every frame.
         let components = OrientationComponents { rotation: true, translation: false, scale: false };
-        let (pose, reference) = export(entry(Some(components)));
+        let (pose, reference) = export(entry(ObjectSpaceRule::Children(components)));
         for (frame, what) in [(&reference, "leading frame"), (&pose.frames[0], "body frame")] {
             let spine = object_orientation(frame, &skeleton, 1);
             assert_rotation(spine.rotation, about_z(-40.0), what);
@@ -1092,7 +1147,7 @@ mod tests {
         assert_rotation(pose.frames[0][2].rotation, about_z(25.0), "the animated child keeps its raw value");
 
         // Reach/H4: the entry names the child, and its parent is pinned.
-        let (pose, reference) = export(entry(None));
+        let (pose, reference) = export(entry(ObjectSpaceRule::Node { components, motion_root: true }));
         for (frame, what) in [(&reference, "leading frame"), (&pose.frames[0], "body frame")] {
             let root = object_orientation(frame, &skeleton, 0);
             assert_rotation(root.rotation, about_z(-40.0), what);
@@ -1112,18 +1167,18 @@ mod tests {
                 SkeletonNode { name: "b".into(), first_child: -1, next_sibling: -1, parent: 0 },
             ],
         };
-        let a = NodeTransform {
+        let a = RealOrientation {
             translation: RealPoint3d { x: 1.0, y: 0.0, z: 0.0 },
-            ..NodeTransform::IDENTITY
+            ..RealOrientation::IDENTITY
         };
-        let b = NodeTransform {
+        let b = RealOrientation {
             translation: RealPoint3d { x: 0.0, y: 2.0, z: 0.0 },
-            ..NodeTransform::IDENTITY
+            ..RealOrientation::IDENTITY
         };
 
         let os = frame_object_space_matrices(&[a, b], &skeleton);
 
-        let local = |t: NodeTransform| {
+        let local = |t: RealOrientation| {
             Matrix4::from_loc_rot_scale(t.translation, t.rotation, t.scale)
         };
         assert_eq!(os.len(), 2);

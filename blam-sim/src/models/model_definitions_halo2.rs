@@ -1,119 +1,67 @@
 //! What a Halo 2 `.model` says beside its render model (Ares
-//! `models/model_definitions.h`): the shaders it draws again over it, and
-//! how its variants order their regions among the transparents.
+//! `models/model_definitions.h`): the shaders it is drawn again with, and how
+//! its variants order their regions among the transparents.
 
-use crate::models::models::{LoadedRenderModel, RenderModelMaterial};
+use blam_tags::TagStruct;
+use blam_tags_definitions::runtime::TagReference;
+
 use crate::render::render_layers_dx9::Dx9Layer;
-use crate::tag_files::tag_fields::elements;
-use blam_tags::{TagFile, TagStruct};
-use std::collections::HashMap;
 
-/// How much farther than its sort point each region's parts are taken to
-/// lie, by region name, for the regions a variant gives a `sort order`.
-pub type RegionSortOrders = HashMap<String, f32>;
-
-/// Each variant's [`RegionSortOrders`], in the tag's order; none for another
-/// game's `.model`, which sorts its regions by their index.
+/// How much farther than its sort point the parts of a variant's `region` are
+/// taken to lie.
 ///
 /// The game takes the stored option, not the number in its label: `(option -
 /// 5) * 0.001` for any but `no sorting` (Sapien 0x82C500, from the order
 /// tag_test 0x6C16A0 copies out of the object's variant), so `0 (same as
 /// model)`, the sixth, still lies a thousandth farther.
-pub fn region_sort_orders(model_tag: &TagFile) -> Vec<RegionSortOrders> {
-    if blam_tags::game::Game::of(model_tag) != blam_tags::game::Game::Halo2 {
-        return Vec::new();
+pub fn region_sort_distance(region: &TagStruct<'_>) -> f32 {
+    match region.int("sort order") {
+        option if option > 0 => (option - 5) as f32 * 0.001,
+        _ => 0.0,
     }
-    let Some(variants) = model_tag.root().field("variants").and_then(|field| field.as_block()) else {
-        return Vec::new();
+}
+
+/// A shader a `.model` is drawn again with over every section, from no part of
+/// its render model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayShader {
+    pub layer: Dx9Layer,
+    pub shader: TagReference,
+    /// The object function it is drawn by, while that is above 0. `None` for
+    /// the shield's two, which the object's damage drives.
+    pub control: Option<String>,
+}
+
+/// The overlay shaders of a `.model`, in the order the game lays them
+/// (`sub_6C18F0`): the hologram shader, whose bloom passes join the frame's
+/// bloom, then the shield's. A hologram shader without a `hologram control
+/// function` is never drawn.
+pub fn read_overlay_shaders(model: &TagStruct<'_>) -> Vec<OverlayShader> {
+    let shader = |holder: &TagStruct<'_>, field: &str| {
+        let reference = holder.reference(field)?;
+        (reference.group == u32::from_be_bytes(*b"shad"))
+            .then(|| TagReference { group: Some(reference.group), path: reference.name.to_owned() })
     };
-    (0..variants.len()).map(|index| variants.element(index).map(variant_sort_orders).unwrap_or_default()).collect()
-}
-
-/// One variant's [`RegionSortOrders`].
-fn variant_sort_orders(variant: TagStruct<'_>) -> RegionSortOrders {
-    elements(variant, "regions")
-        .into_iter()
-        .filter_map(|region| {
-            let order = region.read_int_any("sort order").filter(|&order| order > 0)?;
-            Some((region.read_string_id("region name")?, (order - 5) as f32 * 0.001))
-        })
-        .collect()
-}
-
-/// The shaders a `.model` lays over its render model: its hologram shader
-/// and its shield shaders, each drawn again over every section.
-pub fn add_overlay_shaders(
-    model_tag: &TagFile,
-    preview: &mut LoadedRenderModel,
-) {
-    // `sub_6C18F0`: while the model's `hologram control function` is above
-    // nothing, `render_hologram_group` draws it again with its hologram shader
-    // over every section. That shader's bloom passes join the frame's bloom.
-    let shader_group = u32::from_be_bytes(*b"shad");
-    let reference = model_tag
-        .root()
-        .field("hologram shader")
-        .and_then(|field| field.value());
-    if let Some(blam_tags::TagFieldData::TagReference(reference)) = reference
-        && let Some((group, shader_path)) = reference.group_tag_and_name
-        && group == shader_group
-        && !shader_path.is_empty()
+    let mut overlays = Vec::new();
+    let control = model.string_id("hologram control function");
+    if let Some(shader) = shader(model, "hologram shader")
+        && !control.is_empty()
     {
-        let control = model_tag
-            .root()
-            .read_string_id("hologram control function")
-            .filter(|name| !name.is_empty());
-        if let Some(control) = control {
-            preview.h2.hologram_control = Some(control);
-            preview.materials.push(RenderModelMaterial {
-                shader_path,
-                shader_group,
-                ce: Default::default(),
-                h2: crate::render_methods::render_method_definitions_halo2::H2MaterialLook {
-                    shield: Some(Dx9Layer::HologramBloom),
-                    decorator: None,
-                },
-                object: 0,
-                surface: String::new(),
-            });
-        }
+        overlays.push(OverlayShader { layer: Dx9Layer::HologramBloom, shader, control: Some(control.to_owned()) });
     }
-    // `sub_6C18F0` lays its shield shaders over it the same way.
-    let damage = model_tag
-        .root()
-        .field("new damage info")
-        .and_then(|field| field.as_block());
-    if let Some(damage) = damage.and_then(|block| block.element(0)) {
-        let shaders = [
-            ("shield damaged shader", Dx9Layer::ShieldDamaged),
-            ("overshield shader", Dx9Layer::Overshield),
-        ];
-        for (name, layer) in shaders {
-            let Some(shader_path) = damage
-                .read_tag_ref_path(name)
-                .filter(|path| !path.is_empty())
-            else {
-                continue;
-            };
-            preview.materials.push(RenderModelMaterial {
-                shader_path,
-                shader_group,
-                ce: Default::default(),
-                h2: crate::render_methods::render_method_definitions_halo2::H2MaterialLook {
-                    shield: Some(layer),
-                    decorator: None,
-                },
-                object: 0,
-                surface: String::new(),
-            });
-        }
+    if let Some(damage) = model.elements("new damage info").first() {
+        let shields = [("shield damaged shader", Dx9Layer::ShieldDamaged), ("overshield shader", Dx9Layer::Overshield)];
+        overlays.extend(shields.into_iter().filter_map(|(field, layer)| {
+            Some(OverlayShader { layer, shader: shader(damage, field)?, control: None })
+        }));
     }
+    overlays
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_tags::{StringIdData, TagFieldData};
+    use blam_tags::TagFile;
 
     /// Every option of `sort order` as the game reads it: by its place in
     /// the list, `no sorting` leaving the region where its parts sort.
@@ -121,6 +69,13 @@ mod tests {
     fn a_variants_sort_orders_move_its_regions() {
         let schema = blam_tags::test_kits::definition("halo2_mcc/model.json");
         let mut tag = TagFile::new(schema).unwrap();
+        let orders = [
+            ("no sorting", 0.0),
+            ("-5 (closest)", -4.0),
+            ("-1", 0.0),
+            ("0 (same as model)", 1.0),
+            ("5 (farthest)", 6.0),
+        ];
         {
             let mut root = tag.root_mut();
             let mut variants = root.field_mut("variants").unwrap();
@@ -129,25 +84,14 @@ mod tests {
             let mut variant = variants.element_mut(variant).unwrap();
             let mut regions = variant.field_mut("regions").unwrap();
             let mut regions = regions.as_block_mut().unwrap();
-            for (name, order) in [
-                ("unsorted", "no sorting"),
-                ("closest", "-5 (closest)"),
-                ("before", "-1"),
-                ("same", "0 (same as model)"),
-                ("farthest", "5 (farthest)"),
-            ] {
+            for (order, _) in orders {
                 let region = regions.add_element();
                 let mut region = regions.element_mut(region).unwrap();
-                let name = TagFieldData::StringId(StringIdData { string: name.to_owned() });
-                region.field_mut("region name").unwrap().set(name).unwrap();
                 region.field_mut("sort order").unwrap().set_option(order).unwrap();
             }
         }
-        let variant = tag.root().field("variants").unwrap().as_block().unwrap().element(0).unwrap();
-        let expected: RegionSortOrders = [("closest", -4.0), ("before", 0.0), ("same", 1.0), ("farthest", 6.0)]
-            .into_iter()
-            .map(|(name, thousandths)| (name.to_owned(), thousandths * 0.001))
-            .collect();
-        assert_eq!(variant_sort_orders(variant), expected);
+        let regions = tag.root().elements("variants")[0].elements("regions");
+        let distances: Vec<f32> = regions.iter().map(region_sort_distance).collect();
+        assert_eq!(distances, orders.map(|(_, thousandths)| thousandths * 0.001));
     }
 }

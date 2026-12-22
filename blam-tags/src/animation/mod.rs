@@ -13,6 +13,10 @@
 //! Inheriting jmads (zero local animations, parent reference set) are
 //! a normal success: `Animation::len() == 0` with `parent()` non-null.
 //!
+//! [`Animation`] borrows a whole tag, for import, export and tools. Whoever
+//! only plays a clip takes a [`ModelAnimationGraph`]: the same reading of the
+//! same fields, but it holds no tag and leaves the clips' bytes where they are.
+//!
 //! The engine-specific blob layouts (H3 hardcoded vs Reach
 //! cumulative-sum) are described on [`SizeLayout`] and in [`codec`],
 //! with the binary references they were verified against.
@@ -34,18 +38,21 @@ pub mod pose;
 
 pub use codec::{decode_extended_block, Codec, ExtendedChannel};
 pub use graph::{
-    AnimationGraph, GraphAction, GraphActionAnimation, GraphMode, GraphSet, GraphTransition,
-    GraphTransitionDestination,
-    GraphWeaponClass, GraphWeaponType,
+    AnimationId, BlendScreenAxes, ClipData, GraphAction, GraphBlendScreen, GraphClip, GraphDamage,
+    GraphFunctionOverlay, GraphIkChain, GraphIkEvent, GraphIkPoint, GraphIkSet, GraphMarkerIk, GraphMode,
+    GraphObjectOverlay, GraphOverlayGroup, GraphSet, GraphSuspension, GraphTransition,
+    GraphTransitionDestination, GraphWeaponClass, GraphWeaponType, InheritanceFlags, ModelAnimationGraph,
+    ObjectSpaceRule, SharedStatic, SharedStaticPart, StoredClip,
 };
 pub use jma::{JmaHeader, JmaKind, JMA_ABSOLUTE_VERSION, JMA_FRAME_RATE, jma_version};
-pub use name::{base_state_candidates, AnimationName, AnimationStateType};
-pub use pose::{NodeTransform, OverlayDelta, Pose, Skeleton, SkeletonNode};
+pub use name::{AnimationName, AnimationStateType};
+pub use pose::{OverlayDelta, Pose, Skeleton, SkeletonNode};
 
-use crate::tag_files::tag_groups::TagStruct;
+use crate::game::Game;
+use crate::tag_files::tag_groups::{TagField, TagStruct};
 use crate::tag_files::tag_fields::TagFieldData;
 use crate::tag_files::single_tag_file::TagFile;
-use crate::math::{RealPoint3d, RealQuaternion};
+use crate::math::{RealOrientation, RealPoint3d, RealQuaternion};
 
 /// The games' reciprocal of `i16::MAX` (`0x38000100`, about 1/32767): Halo
 /// CE's keyframe readers multiply by it (`x 0.000030518509`) and so does
@@ -61,6 +68,14 @@ const DEQUANTIZE_I16_SCALE: f32 = 0.000_030_518_51;
 #[inline]
 pub(crate) fn dequantize_i16(v: i16) -> f32 {
     v as f32 * DEQUANTIZE_I16_SCALE
+}
+
+/// A rotation stored as four [`dequantize_i16`] components, normalized. One
+/// without a length is the identity.
+fn quantized_rotation(stored: [i16; 4]) -> RealQuaternion {
+    let [i, j, k, w] = stored.map(dequantize_i16);
+    let rotation = RealQuaternion { i, j, k, w };
+    if rotation.length() <= 1e-6 { RealQuaternion::IDENTITY } else { rotation.normalized() }
 }
 
 /// Errors returned by [`Animation::new`] / [`AnimationGroup::decode`].
@@ -89,6 +104,12 @@ pub enum AnimationError {
     /// A `data sizes` field holds a negative byte count. The sizes place
     /// every section in the blob, so none can be trusted.
     NegativeDataSize { field: String, value: i64 },
+    /// The clip takes its rest pose from the values its graph shares among all
+    /// clips, and a skim passed those over
+    /// ([`ModelAnimationGraph::unread_shared_static`]).
+    SharedStaticNotRead,
+    /// A Halo CE clip's static values or root movement are not in the form.
+    ClassicDataNotRead,
 }
 
 impl std::fmt::Display for AnimationError {
@@ -103,6 +124,8 @@ impl std::fmt::Display for AnimationError {
             Self::TruncatedPayload { codec, want_end, blob_size } =>
                 write!(f, "{codec:?} payload: slice ends at {want_end} but blob is {blob_size} bytes"),
             Self::UnsupportedExtendedCodec(codec) => write!(f, "extended block codec {codec} not yet supported"),
+            Self::SharedStaticNotRead => write!(f, "the graph's shared static values were not read"),
+            Self::ClassicDataNotRead => write!(f, "the animation's default data or frame info was not read"),
             Self::UnknownExtendedChannel(tag) => write!(f, "extended block entry tagged 0x{tag:02x}, not R, T or S"),
         }
     }
@@ -137,6 +160,21 @@ impl PackedDataSizes {
     /// Lookup a named subsection size. Returns 0 if absent.
     pub fn get(&self, name: &str) -> i64 {
         self.fields.iter().find(|(n, _)| n == name).map(|(_, v)| *v).unwrap_or(0)
+    }
+
+    /// Where the section `name` lies in the blob, `None` for an absent or an
+    /// empty one: the sections lie in the struct's order, each starting where
+    /// those before it end (`c_animation_data_sizes::get_data_offset`).
+    fn section(&self, name: &str) -> Option<std::ops::Range<usize>> {
+        let mut offset = 0usize;
+        for (field, size) in &self.fields {
+            let end = offset.checked_add(usize::try_from(*size).ok()?)?;
+            if field == name {
+                return (end > offset).then_some(offset..end);
+            }
+            offset = end;
+        }
+        None
     }
 
     /// Bytes of the static codec stream: H3's `default_data`, or the first
@@ -279,20 +317,10 @@ pub struct AnimationGroup<'a> {
 
 impl<'a> AnimationGroup<'a> {
     /// One section of a Reach-style blob, by its `data sizes` name
-    /// (`blend_screen_data`, `ik_chain_event_data`, ...): the sections lie in
-    /// the struct's order, each starting where those before it end
-    /// (`c_animation_data_sizes::get_data_offset`). None when it is empty.
+    /// (`blend_screen_data`, `ik_chain_event_data`, ...). None when it is
+    /// empty.
     pub fn data_section(&self, name: &str) -> Option<&'a [u8]> {
-        let sizes = self.data_sizes.as_ref()?;
-        let mut offset = 0usize;
-        for (field, size) in &sizes.fields {
-            let size = usize::try_from(*size).ok()?;
-            if field == name {
-                return (size > 0).then(|| self.blob.get(offset..offset + size)).flatten();
-            }
-            offset += size;
-        }
-        None
+        self.blob.get(self.data_sizes.as_ref()?.section(name)?)
     }
 
     /// A group standing for nothing but a blob, so it can be decoded on its own.
@@ -341,7 +369,7 @@ impl<'a> AnimationGroup<'a> {
 /// codec stream (codec 11) holds int16 indices into these vectors.
 /// Rotations are 4×int16/0x7FFF quaternions; translations/scales are
 /// raw f32. RE'd from the H4 Xbox debug build (`c_shared_static_data_codec`).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SharedStaticPool {
     pub rotations: Vec<RealQuaternion>,
     pub translations: Vec<RealPoint3d>,
@@ -350,12 +378,12 @@ pub struct SharedStaticPool {
 
 /// One `object-space parent nodes` entry: a node whose object-space
 /// orientation is pinned to `(translation, rotation, scale)` for a pose
-/// overlay. Rotation is dequantized from four int16s, each times the games'
-/// reciprocal of `i16::MAX`.
+/// overlay or a replacement. Rotation is dequantized from four int16s, each
+/// times the games' reciprocal of `i16::MAX`.
 /// Translation is in world units (metres) — the JMA `×100` happens at
 /// write time. Mirrors Foundry's
 /// `_object_space_parent_orientation_transform`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ObjectSpaceParentNode {
     /// Skeleton node index this entry targets: in H2/H3/ODST the node
     /// whose orientation is stored (the parent of the animated nodes),
@@ -364,14 +392,11 @@ pub struct ObjectSpaceParentNode {
     pub translation: RealPoint3d,
     pub rotation: RealQuaternion,
     pub scale: f32,
-    /// Halo 3's and ODST's `component flags`: which components of the
-    /// node's children the game retargets. `None` where the entry has no
-    /// such field; Reach and Halo 4 store a `parent orientation` with
-    /// `flags` of their own instead.
-    pub components: Option<OrientationComponents>,
+    /// Which nodes the entry corrects, and which of their components.
+    pub rule: ObjectSpaceRule,
 }
 
-/// A set of `orientation_component_flags`, read by option name.
+/// The components of an orientation that an entry's flags name.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OrientationComponents {
     pub rotation: bool,
@@ -459,6 +484,165 @@ pub struct Animation<'a> {
 /// ~4601) call it `resources`. Try both.
 const TOP_LEVEL_NAMES: &[&str] = &["definitions", "resources"];
 
+/// The one of [`TOP_LEVEL_NAMES`] that this graph has its `animations` in.
+fn top_level(root: &TagStruct<'_>) -> Option<&'static str> {
+    TOP_LEVEL_NAMES
+        .iter()
+        .copied()
+        .find(|name| root.field_path(&format!("{name}/animations")).is_some())
+}
+
+/// `parent animation graph` of the struct `top`, for the inheritance case.
+fn read_parent(root: &TagStruct<'_>, top: &str) -> Option<String> {
+    root.descend(top)?.read_tag_ref_path("parent animation graph").filter(|parent| !parent.is_empty())
+}
+
+/// One entry of `animations` with its payload found, and what it was read from.
+/// [`Animation`] keeps the group; [`ModelAnimationGraph`] takes what it needs of
+/// all of it and keeps none.
+struct ReadGroup<'a> {
+    group: AnimationGroup<'a>,
+    /// The entry.
+    element: TagStruct<'a>,
+    /// The struct with the counts, the flags and the events of the clip:
+    /// Reach and later keep them in a nested `shared animation data[0]`,
+    /// earlier games in the entry itself.
+    metadata: TagStruct<'a>,
+    /// The field that holds its bytes.
+    data: Option<TagField<'a>>,
+}
+
+/// Every entry of a graph's `animations`, in order, joined with its payload.
+fn read_groups<'a>(
+    root: TagStruct<'a>,
+    game: Game,
+    shared_static: Option<&std::sync::Arc<SharedStaticPool>>,
+) -> Result<Vec<ReadGroup<'a>>, AnimationError> {
+    let animations_block = top_level(&root)
+        .and_then(|top| root.field_path(&format!("{top}/animations")))
+        .and_then(|f| f.as_block())
+        .ok_or(AnimationError::NotAnAnimationGraph)?;
+    let members = resource_members(&root);
+
+    let mut animations = Vec::with_capacity(animations_block.len());
+    for i in 0..animations_block.len() {
+        let anim = match animations_block.element(i) {
+            Some(a) => a,
+            None => continue,
+        };
+        let name = anim.read_string_id("name");
+
+        // Reach moved most per-animation codec metadata into a
+        // nested `shared animation data[0]` block. H3-era tags keep
+        // it on the outer `animations[i]` struct directly. Pick
+        // whichever struct actually carries the metadata fields.
+        let metadata = anim
+            .field("shared animation data")
+            .and_then(|f| f.as_block())
+            .and_then(|b| b.element(0))
+            .filter(|s| s.field("resource_group").is_some()
+                     || s.field("frame count").is_some())
+            .unwrap_or(anim);
+
+        // Older layouts (e.g. mongoose, version ~4601) call this
+        // field `type`; newer ones name it `animation type`.
+        let animation_type = metadata.read_enum_name("animation type")
+            .or_else(|| metadata.read_enum_name("type"))
+            .map(OptionName::parse);
+        let frame_info_type = metadata.read_enum_name("frame info type").map(OptionName::parse);
+        let frame_count = metadata.read_int_any("frame count").unwrap_or(0) as i16;
+        let loop_frame_index = metadata
+            .read_int_any("loop frame index")
+            .or_else(|| anim.read_int_any("loop frame index"))
+            .unwrap_or(0) as i16;
+        let node_count = metadata.read_int_any("node count").map_or(0, node_count_byte);
+        let node_list_checksum = metadata.read_int_any("node list checksum").unwrap_or(0) as i32;
+        let resource_group = metadata.read_int_any("resource_group").unwrap_or(-1) as i16;
+        let resource_group_member = metadata.read_int_any("resource_group_member").unwrap_or(-1) as i16;
+        // `internal flags / world relative`, by name. The schema's
+        // `animation type` enum has base/overlay/replacement (and
+        // `none`, read as base, from Reach on); JMW (world-relative base) is selected here, not from a
+        // type enum value. Matches Foundry's `internal_flags
+        // .TestBit("world relative")` lookup and TagTool's
+        // `GetAnimationExtension(type, frame_info, worldRelative)`
+        // boolean parameter.
+        let world_relative = flag_set(&metadata, "internal flags", "world relative");
+
+        let MemberPayload { mut checksum, mut codec_frame_count, mut movement_type, mut data_sizes, mut data } =
+            resolve_member(&members, resource_group, resource_group_member);
+
+        // Inline payload — older layouts skip the tgrc resource and
+        // store `animation data` / `data sizes` directly on each
+        // animation block element. Try inline only when the
+        // resource lookup didn't find anything.
+        if data_sizes.is_none() && data.and_then(|field| field.as_data()).is_none_or(<[u8]>::is_empty) {
+            data = read_inline_animation_data(&metadata, game).or(data);
+            // Halo 2 stores the section sizes either as an unnamed
+            // 7-field `data sizes` struct (pool-block v1/v2) or as
+            // separate inline fields (v0); both need positional/
+            // explicit-name handling rather than the H3 named lookup.
+            data_sizes = if game == Game::Halo2 {
+                read_h2_data_sizes(&metadata)
+            } else {
+                read_packed_data_sizes(&metadata)
+            };
+            if movement_type.is_none() {
+                movement_type.clone_from(&frame_info_type);
+            }
+            if checksum.is_none() {
+                checksum = metadata.read_int_any("production checksum").map(|v| v as i32);
+            }
+            if codec_frame_count.is_none() {
+                codec_frame_count = Some(frame_count);
+            }
+        }
+
+        let object_space_parents = read_object_space_parents(&metadata);
+        let blob = data.and_then(|field| field.as_data()).unwrap_or(&[]);
+
+        let group = AnimationGroup {
+            index: i,
+            name,
+            animation_type,
+            frame_info_type,
+            frame_count,
+            loop_frame_index,
+            node_count,
+            node_list_checksum,
+            resource_group,
+            resource_group_member,
+            checksum,
+            codec_frame_count,
+            movement_type,
+            data_sizes,
+            codec_byte: blob.first().copied(),
+            blob,
+            world_relative,
+            object_space_parents,
+            shared_static: shared_static.cloned(),
+        };
+        animations.push(ReadGroup { group, element: anim, metadata, data });
+    }
+    Ok(animations)
+}
+
+/// The payloads of a graph by (resource_group, resource_group_member): each of
+/// `tag resource groups[]` is a `tag_resource` field whose `as_struct()`
+/// exposes a `group_members` block, one element per animation. `None` for a
+/// group that has none.
+fn resource_members<'a>(root: &TagStruct<'a>) -> Vec<Option<Vec<TagStruct<'a>>>> {
+    let Some(groups) = root.field_path("tag resource groups").and_then(|f| f.as_block()) else {
+        return Vec::new();
+    };
+    (0..groups.len())
+        .map(|group| {
+            let resource = groups.element(group)?.field("tag_resource")?.as_resource()?;
+            let members = resource.as_struct()?.field("group_members").and_then(|f| f.as_block());
+            Some(members.map(|members| members.iter().collect()).unwrap_or_default())
+        })
+        .collect()
+}
+
 impl<'a> Animation<'a> {
     /// Walk a parsed `model_animation_graph` tag and pair each
     /// per-animation entry with its `tag resource groups[]` runtime
@@ -467,171 +651,15 @@ impl<'a> Animation<'a> {
     /// non-`None` [`Self::parent`].
     pub fn new(tag: &'a TagFile) -> Result<Self, AnimationError> {
         let root = tag.root();
-        let game = crate::game::Game::of(tag);
-
-        let top_prefix = TOP_LEVEL_NAMES.iter().copied()
-            .find(|name| root.field_path(&format!("{name}/animations")).is_some())
-            .ok_or(AnimationError::NotAnAnimationGraph)?;
-
-        let animations_block = root
-            .field_path(&format!("{top_prefix}/animations"))
-            .and_then(|f| f.as_block())
-            .ok_or(AnimationError::NotAnAnimationGraph)?;
-
-        // Pre-walk all `tag resource groups[]` entries. Each one is a
-        // `tag_resource` field; its `as_struct()` exposes a
-        // `group_members` block whose elements carry the per-animation
-        // payload. Build a (resource_group, resource_group_member) →
-        // group_member-struct lookup so the per-animation join below
-        // stays O(1) per lookup.
-        let resource_groups_block = root
-            .field_path("tag resource groups")
-            .and_then(|f| f.as_block());
-
-        let mut group_member_table: Vec<Option<Vec<TagStruct<'a>>>> = Vec::new();
-        if let Some(rg) = resource_groups_block {
-            for r in 0..rg.len() {
-                let elem = match rg.element(r) {
-                    Some(e) => e,
-                    None => { group_member_table.push(None); continue; }
-                };
-                let resource = elem.field("tag_resource").and_then(|f| f.as_resource());
-                let header = match resource.and_then(|r| r.as_struct()) {
-                    Some(h) => h,
-                    None => { group_member_table.push(None); continue; }
-                };
-                let members_block = header.field("group_members").and_then(|f| f.as_block());
-                let members = match members_block {
-                    Some(b) => (0..b.len()).filter_map(|i| b.element(i)).collect(),
-                    None => Vec::new(),
-                };
-                group_member_table.push(Some(members));
-            }
-        }
-
+        let top = top_level(&root).ok_or(AnimationError::NotAnAnimationGraph)?;
         // Halo 4 graph-level shared-static value pool (read once; shared
-        // across every animation in this tag via a cheap `Rc` clone).
+        // across every animation in this tag via a cheap `Arc` clone).
         let shared_static = read_shared_static_pool(&root).map(std::sync::Arc::new);
-
-        // Walk per-animation entries.
-        let mut animations = Vec::with_capacity(animations_block.len());
-        for i in 0..animations_block.len() {
-            let anim = match animations_block.element(i) {
-                Some(a) => a,
-                None => continue,
-            };
-            let name = anim.read_string_id("name");
-
-            // Reach moved most per-animation codec metadata into a
-            // nested `shared animation data[0]` block. H3-era tags keep
-            // it on the outer `animations[i]` struct directly. Pick
-            // whichever struct actually carries the metadata fields.
-            let metadata = anim
-                .field("shared animation data")
-                .and_then(|f| f.as_block())
-                .and_then(|b| b.element(0))
-                .filter(|s| s.field("resource_group").is_some()
-                         || s.field("frame count").is_some())
-                .unwrap_or(anim);
-
-            // Older layouts (e.g. mongoose, version ~4601) call this
-            // field `type`; newer ones name it `animation type`.
-            let animation_type = metadata.read_enum_name("animation type")
-                .or_else(|| metadata.read_enum_name("type"))
-                .map(OptionName::parse);
-            let frame_info_type = metadata.read_enum_name("frame info type").map(OptionName::parse);
-            let frame_count = metadata.read_int_any("frame count").unwrap_or(0) as i16;
-            let loop_frame_index = metadata
-                .read_int_any("loop frame index")
-                .or_else(|| anim.read_int_any("loop frame index"))
-                .unwrap_or(0) as i16;
-            let node_count = metadata.read_int_any("node count").map_or(0, node_count_byte);
-            let node_list_checksum = metadata.read_int_any("node list checksum").unwrap_or(0) as i32;
-            let resource_group = metadata.read_int_any("resource_group").unwrap_or(-1) as i16;
-            let resource_group_member = metadata.read_int_any("resource_group_member").unwrap_or(-1) as i16;
-            // `internal flags / world relative`, by name. The schema's
-            // `animation type` enum has base/overlay/replacement (and
-            // `none`, read as base, from Reach on); JMW (world-relative base) is selected here, not from a
-            // type enum value. Matches Foundry's `internal_flags
-            // .TestBit("world relative")` lookup and TagTool's
-            // `GetAnimationExtension(type, frame_info, worldRelative)`
-            // boolean parameter.
-            let world_relative = flag_set(&metadata, "internal flags", "world relative");
-
-            let MemberPayload { mut checksum, mut codec_frame_count, mut movement_type, mut data_sizes, mut codec_byte, mut blob } =
-                resolve_member(&group_member_table, resource_group, resource_group_member);
-
-            // Inline payload — older layouts skip the tgrc resource and
-            // store `animation data` / `data sizes` directly on each
-            // animation block element. Try inline only when the
-            // resource lookup didn't find anything.
-            if blob.is_empty() && data_sizes.is_none() {
-                let inline_blob = if game == crate::game::Game::Halo2 {
-                    read_h2_animation_data(&metadata)
-                } else {
-                    read_inline_animation_data(&metadata)
-                };
-                if let Some(inline_blob) = inline_blob {
-                    blob = inline_blob;
-                    codec_byte = blob.first().copied();
-                }
-                // Halo 2 stores the section sizes either as an unnamed
-                // 7-field `data sizes` struct (pool-block v1/v2) or as
-                // separate inline fields (v0); both need positional/
-                // explicit-name handling rather than the H3 named lookup.
-                data_sizes = if game == crate::game::Game::Halo2 {
-                    read_h2_data_sizes(&metadata)
-                } else {
-                    read_packed_data_sizes(&metadata)
-                };
-                if movement_type.is_none() {
-                    movement_type.clone_from(&frame_info_type);
-                }
-                if checksum.is_none() {
-                    checksum = metadata.read_int_any("production checksum").map(|v| v as i32);
-                }
-                if codec_frame_count.is_none() {
-                    codec_frame_count = Some(frame_count);
-                }
-            }
-
-            let object_space_parents = read_object_space_parents(&metadata);
-
-            animations.push(AnimationGroup {
-                index: i,
-                name,
-                animation_type,
-                frame_info_type,
-                frame_count,
-                loop_frame_index,
-                node_count,
-                node_list_checksum,
-                resource_group,
-                resource_group_member,
-                checksum,
-                codec_frame_count,
-                movement_type,
-                data_sizes,
-                codec_byte,
-                blob,
-                world_relative,
-                object_space_parents,
-                shared_static: shared_static.clone(),
-            });
-        }
-
-        // Parent reference for the inheritance case. Same prefix as
-        // the animations block.
-        let parent = root
-            .field_path(&format!("{top_prefix}/parent animation graph"))
-            .and_then(|f| f.value())
-            .and_then(|v| match v {
-                TagFieldData::TagReference(r) => r.group_tag_and_name.map(|(_, p)| p),
-                _ => None,
-            })
-            .filter(|p| !p.is_empty());
-
-        Ok(Self { animations, parent })
+        let animations = read_groups(root, Game::of(tag), shared_static.as_ref())?
+            .into_iter()
+            .map(|read| read.group)
+            .collect();
+        Ok(Self { animations, parent: read_parent(&root, top) })
     }
 
     /// Number of animations in `definitions/animations[]`. Zero on
@@ -677,62 +705,29 @@ impl<'a> Animation<'a> {
     ///
     /// Mirrors Foundry's `_get_base_animation_candidates` +
     /// `_build_animation(base).first_frame()`: parse the overlay's
-    /// `(mode, weapon_class, weapon_type, state)` scope, walk
-    /// [`base_state_candidates`] in priority order, and resolve each
-    /// against the [`AnimationGraph`]'s `actions` (which already does
-    /// Halo's per-level `any` fallback). The first base/none-type
+    /// `(mode, weapon_class, weapon_type, state)` scope, walk its base states
+    /// in priority order, and resolve each against the `actions` of `graph`,
+    /// which is this tag's (see [`GraphClip::overlay_base`]; Halo's per-level
+    /// `any` fallback included). The first base/none-type
     /// animation found is decoded and its frame 0 returned. Both TagTool
     /// and Foundry compose overlays/replacements onto this base, not the
     /// bind pose — composing onto the bind pose is what makes extracted
     /// overlays explode.
     pub fn overlay_base_pose(
         &self,
-        graph: &AnimationGraph,
+        graph: &ModelAnimationGraph,
         group: &AnimationGroup<'a>,
         skeleton: &Skeleton,
-        defaults: &[NodeTransform],
-    ) -> Option<Vec<NodeTransform>> {
-        let name = AnimationName::parse(group.name.as_deref()?);
-        if !name.valid || name.custom || name.state_type != AnimationStateType::Action {
-            return None;
-        }
-        // POSE_OVERLAY_REST_BASE_STATES — `aim_spine` pose overlays
-        // compose against rest, not a base animation. (Foundry also
-        // gates this on `is_pose_overlay`; `aim_spine` overlays are
-        // always pose overlays in practice.)
-        if name.state == "aim_spine" {
-            return None;
-        }
-
-        for state in base_state_candidates(&name.state) {
-            let Some(act) = graph.find_action(
-                &name.mode,
-                &name.weapon_class,
-                &name.weapon_type,
-                &name.set,
-                &state,
-            ) else {
-                continue;
-            };
-            if !act.is_local() || act.animation_index < 0 {
-                continue;
-            }
-            let idx = act.animation_index as usize;
-            if idx == group.index {
-                continue;
-            }
-            let Some(base_group) = self.get(idx) else { continue };
-            // Only base/none-type animations are valid composition bases
-            // (Foundry's `_resolved_base_candidates` filter).
-            if matches!(base_group.kind(), AnimationType::Overlay | AnimationType::Replacement) {
-                continue;
-            }
-            let Ok(base_clip) = base_group.decode() else { continue };
-            // Frame 0 of the base, posed against the rest defaults.
-            // Movement is irrelevant to frame 0 (it accumulates from 0).
-            return Some(base_clip.pose_frame(skeleton, Some(defaults), 0));
-        }
-        None
+        defaults: &[RealOrientation],
+    ) -> Option<Vec<RealOrientation>> {
+        // A base that does not decode is passed over for the next.
+        let base = graph
+            .overlay_bases(group.index)
+            .into_iter()
+            .find_map(|base| self.get(base)?.decode().ok())?;
+        // Frame 0 of the base, posed against the rest defaults.
+        // Movement is irrelevant to frame 0 (it accumulates from 0).
+        Some(base.pose_frame(skeleton, Some(defaults), 0))
     }
 }
 
@@ -744,8 +739,8 @@ struct MemberPayload<'a> {
     codec_frame_count: Option<i16>,
     movement_type: Option<OptionName<MovementKind>>,
     data_sizes: Option<PackedDataSizes>,
-    codec_byte: Option<u8>,
-    blob: &'a [u8],
+    /// The field that holds the bytes.
+    data: Option<TagField<'a>>,
 }
 
 fn resolve_member<'a>(
@@ -767,26 +762,39 @@ fn resolve_member<'a>(
     let codec_frame_count = member.read_int_any("frame count").map(|v| v as i16);
     let movement_type = member.read_enum_name("movement_data_type").map(OptionName::parse);
     let data_sizes = read_packed_data_sizes(member);
-    let blob = member.field("animation_data").and_then(|f| f.as_data()).unwrap_or(&[]);
-    let codec_byte = blob.first().copied();
+    let data = member.field("animation_data");
 
-    MemberPayload { checksum, codec_frame_count, movement_type, data_sizes, codec_byte, blob }
+    MemberPayload { checksum, codec_frame_count, movement_type, data_sizes, data }
 }
 
 /// Inline `animation data` field on an `animations[i]` element —
 /// the older layout's storage spot. Tries underscore and space
 /// variants of the field name.
-fn read_inline_animation_data<'a>(anim: &TagStruct<'a>) -> Option<&'a [u8]> {
-    anim.field("animation data").and_then(|f| f.as_data())
-        .or_else(|| anim.field("animation_data").and_then(|f| f.as_data()))
+///
+/// Halo 2 falls back to the element's sole `data`-typed field. The named
+/// lookup succeeds against the current definitions, but the versioned-layout
+/// generator emits the base `animation_pool_block` (pool-block v5) with this
+/// field's name NULL, and it is the only `data` field on the element. (The
+/// shipped def has the name patched back in — see the matching `data sizes`
+/// note in `read_h2_data_sizes`.)
+fn read_inline_animation_data<'a>(anim: &TagStruct<'a>, game: Game) -> Option<TagField<'a>> {
+    let is_data = |field: &TagField<'a>| field.as_data().is_some();
+    ["animation data", "animation_data"]
+        .into_iter()
+        .filter_map(|name| anim.field(name))
+        .find(is_data)
+        .or_else(|| anim.fields().find(is_data).filter(|_| game == Game::Halo2))
 }
 
 /// Parse the `object-space parent nodes` block from an animation's
 /// metadata struct (Halo 3 replacements; Reach/H4 pose overlays and
-/// replacements). Each element has a node index, Halo 3's component flags
+/// replacements). Each element has a node index, flags
 /// (which [`AnimationClip::retargeted_replacement_pose`] honours; the
 /// export reconstruction applies the full orientation), and a quantized orientation
 /// (int16 rotation x/y/z/w `/ 0x7FFF`, real translation, real scale).
+///
+/// The flags are `component flags` up to ODST and `flags` from Reach on, and
+/// with the name changes what the entry's node is: [`ObjectSpaceRule`].
 fn read_object_space_parents(metadata: &TagStruct<'_>) -> Vec<ObjectSpaceParentNode> {
     let Some(block) = metadata
         .field("object-space parent nodes")
@@ -808,32 +816,29 @@ fn read_object_space_parents(metadata: &TagStruct<'_>) -> Vec<ObjectSpaceParentN
         else {
             continue;
         };
-        let q = |name: &str| dequantize_i16(orient.read_int_any(name).unwrap_or(0) as i16);
-        let mut rotation = RealQuaternion {
-            i: q("rotation x"),
-            j: q("rotation y"),
-            k: q("rotation z"),
-            w: q("rotation w"),
+        let rotation = quantized_rotation(
+            ["rotation x", "rotation y", "rotation z", "rotation w"]
+                .map(|name| orient.read_int_any(name).unwrap_or(0) as i16),
+        );
+        let components = |flags: &str| OrientationComponents {
+            rotation: flag_set(&elem, flags, "rotation"),
+            translation: flag_set(&elem, flags, "translation"),
+            scale: flag_set(&elem, flags, "scale"),
         };
-        rotation = if rotation.length() <= 1e-6 {
-            RealQuaternion::IDENTITY
+        let rule = if elem.field("component flags").is_some() {
+            ObjectSpaceRule::Children(components("component flags"))
         } else {
-            rotation.normalized()
-        };
-        let components = elem.read_flag_names("component flags").map(|names| {
-            let set = |option: &str| names.iter().any(|(_, name)| name == option);
-            OrientationComponents {
-                rotation: set("rotation"),
-                translation: set("translation"),
-                scale: set("scale"),
+            ObjectSpaceRule::Node {
+                components: components("flags"),
+                motion_root: flag_set(&elem, "flags", "motion root"),
             }
-        });
+        };
         out.push(ObjectSpaceParentNode {
             node_index,
             translation: orient.read_point3d("default translation"),
             rotation,
             scale: orient.read_real("default scale").unwrap_or(1.0),
-            components,
+            rule,
         });
     }
     out
@@ -853,19 +858,8 @@ fn read_packed_data_sizes(member: &TagStruct<'_>) -> Option<PackedDataSizes> {
     Some(PackedDataSizes { fields })
 }
 
-/// Read a Halo 2 `animation_pool_block` element's `animation data` blob.
-/// Tries the named field first, then falls back to the element's sole
-/// `data`-typed field. The named lookup succeeds against the current
-/// definitions, but the `find_map` fallback guards against a re-dump:
-/// the versioned-layout generator emits the base `animation_pool_block`
-/// (pool-block v5) with this field's name NULL, and it is the only
-/// `data` field on the element. (The shipped def has the name patched
-/// back in — see the matching `data sizes` note in `read_h2_data_sizes`.)
-fn read_h2_animation_data<'a>(anim: &TagStruct<'a>) -> Option<&'a [u8]> {
-    anim.field("animation data").and_then(|f| f.as_data())
-        .or_else(|| anim.field("animation_data").and_then(|f| f.as_data()))
-        .or_else(|| anim.fields().find_map(|f| f.as_data()))
-}
+/// Halo 4's and Halo 2 Anniversary's [`SharedStaticPool`] in the graph.
+const SHARED_STATIC: &str = "codec data/shared_static_codec";
 
 /// Read Halo 4's graph-level shared-static value pool from
 /// `codec data/shared_static_codec/{rotations,translations,scale}`.
@@ -876,16 +870,15 @@ fn read_h2_animation_data<'a>(anim: &TagStruct<'a>) -> Option<&'a [u8]> {
 /// has not been checked against the engine. Translations are `(x,y,z)` f32,
 /// scales are f32.
 fn read_shared_static_pool(root: &TagStruct<'_>) -> Option<SharedStaticPool> {
-    let base = "codec data/shared_static_codec";
+    let base = SHARED_STATIC;
     let rotations = root
         .field_path(&format!("{base}/rotations"))
         .and_then(|f| f.as_block())?;
     let mut pool = SharedStaticPool::default();
     for i in 0..rotations.len() {
         let Some(e) = rotations.element(i) else { continue };
-        let g = |n: &str| dequantize_i16(e.read_int_any(n).unwrap_or(0) as i16);
-        let q = RealQuaternion { i: g("i"), j: g("j"), k: g("k"), w: g("w") };
-        pool.rotations.push(if q.length() <= 1e-6 { RealQuaternion::IDENTITY } else { q.normalized() });
+        let stored = ["i", "j", "k", "w"].map(|name| e.read_int_any(name).unwrap_or(0) as i16);
+        pool.rotations.push(quantized_rotation(stored));
     }
     if let Some(b) = root.field_path(&format!("{base}/translations")).and_then(|f| f.as_block()) {
         for i in 0..b.len() {
@@ -1111,6 +1104,19 @@ pub struct AnimationClip {
     /// Per-frame root-bone movement (dx/dy/dz/dyaw deltas). Empty
     /// when the animation has no movement (`frame info type = none`).
     pub movement: MovementData,
+    /// Halo 4 and Halo 2 Anniversary overlays: the nodes that are laid over in
+    /// the space of the object.
+    pub object_space_offsets: Option<ObjectSpaceOffsets>,
+}
+
+/// `object space offset nodes` of an overlay, the section
+/// `object_space_offset_data` (Halo 4 `0x14069DF20`): nodes that take the
+/// place given here whatever their parents' overlays did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectSpaceOffsets {
+    pub nodes: Box<[u16]>,
+    /// Node after node: `slot * frames + frame`.
+    pub frames: Box<[RealOrientation]>,
 }
 
 /// Per-frame root-bone movement deltas, keyed by `frame_info_type`.

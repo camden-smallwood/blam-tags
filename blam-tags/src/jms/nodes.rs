@@ -79,11 +79,12 @@ pub(super) fn ce_reorient_rest(
     world_nodes: &[JmsNode],
     skeleton_model: &TagFile,
 ) -> Vec<JmsNode> {
-    use crate::animation::pose::{NodeTransform, Skeleton};
+    use crate::animation::pose::Skeleton;
+    use crate::math::RealOrientation;
     let skeleton = Skeleton::from_tag(skeleton_model);
-    let rest: Vec<NodeTransform> = local_nodes
+    let rest: Vec<RealOrientation> = local_nodes
         .iter()
-        .map(|n| NodeTransform { rotation: n.rotation, translation: n.translation, scale: 1.0 })
+        .map(|n| RealOrientation { rotation: n.rotation, translation: n.translation, scale: 1.0 })
         .collect();
     match crate::extract::animation::halo_bone_reorientation(&skeleton, &rest) {
         Some(corr) if corr.len() == world_nodes.len() => world_nodes

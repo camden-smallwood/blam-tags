@@ -6,7 +6,7 @@
 //! `combat:any:aim_move_down`, `combat:any:s_ping:back:gut`,
 //! `combat:rifle:idle:var1`. This module ports Foundry's
 //! `utils.AnimationName` tokenizer ([`AnimationName`]) and its
-//! `_base_state_candidates` heuristic ([`base_state_candidates`]).
+//! `_base_state_candidates` heuristic (`base_state_candidates`).
 //!
 //! These drive overlay/replacement composition: an overlay stores
 //! deltas authored relative to a *base* pose (the matching locomotion
@@ -159,7 +159,7 @@ impl AnimationName {
 /// degrading to `move`, and finally `idle`. A bare aim/look overlay
 /// composes onto `idle`. This matches the in-engine layering far
 /// better than always using `idle` (TagTool's cruder choice).
-pub fn base_state_candidates(state: &str) -> Vec<String> {
+pub(super) fn base_state_candidates(state: &str) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
 
     let add = |c: &mut Vec<String>, s: &str| {

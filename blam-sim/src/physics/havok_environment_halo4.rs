@@ -1,5 +1,5 @@
-//! Halo 4's environment collision: the structure BSP's instances as Havok
-//! shapes, decoded from `Havok Data[0]/Serialized Per Collision Type Havok
+//! Halo 4's and Halo 2 Anniversary's environment collision: the structure
+//! BSP's instances as Havok shapes, decoded from `Havok Data[0]/Serialized Per Collision Type Havok
 //! Geometry[k]/Serialized Static Havok Data` (a [`crate::physics::havok_tagfile`]), and the
 //! ray cast `PhysicsRayCast` makes against them.
 //!
@@ -40,10 +40,11 @@
 //! A ray is filtered per triangle by the group filter built from
 //! `globals\collision_filter\havok_collision_filter` ([`HavokGroupFilter`]).
 //! A triangle is hit as `hkpTriangleShape::castRay` hits it (M
-//! `0x14168F410`, [`ray_triangle`]): two-sided, with the normal turned
-//! toward the ray's start. Of all the hits, the nearest is kept. The MOPP is
-//! only Havok's broad phase, so a bounding-volume tree built here stands in
-//! for it; it finds the same triangles.
+//! `0x14168F410`, `ray_triangle` below): two-sided, with the normal turned
+//! toward the ray's start. Of all the hits, the nearest is kept, and of two
+//! at one distance the first in the blob's order. The MOPP is only Havok's
+//! broad phase, so a [`BoxBvh`] stands in for it, over a mesh's triangles, a
+//! compound's instances and the placed prefabs; it finds the same triangles.
 //!
 //! Not modelled: objects with Havok physics, which the game's
 //! `PhysicsRayCast` also hits (crates, scenery). blam-sim holds no object
@@ -52,15 +53,15 @@
 // Layers are indexed as the engine's loops index them.
 #![allow(clippy::needless_range_loop)]
 
+use std::cell::RefCell;
 use std::fmt;
+use std::sync::Arc;
 
 use blam_tags::TagStruct;
+use blam_tags::math::real_math::{Aabb, cross, dot, minus as sub, quaternion_rotate};
 
+use crate::physics::box_bvh::BoxBvh;
 use crate::physics::havok_tagfile::{Object, Tagfile, TagfileError, Value};
-use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::dot;
-use blam_tags::math::real_math::minus as sub;
-use blam_tags::math::real_math::quaternion_rotate;
 
 /// The ray layer of the geometry sampler (`PhysicsRayCastInput(.., 16)`, X
 /// `0x82AFAD18` `geometry_test_vector`; M `0x140598040`): `decal`.
@@ -190,15 +191,24 @@ pub fn triangle_layer(info: u16, default_filter: u32) -> u8 {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct BvhNode {
-    min: [f32; 3],
-    max: [f32; 3],
-    /// Leaf: first triangle in `order` and count; inner: left child (right
-    /// follows the left subtree) with `count` 0.
-    first: u32,
-    count: u32,
-    right: u32,
+/// How far a box of the broad phase is grown: a triangle lying in a face of
+/// its box is still met.
+const BOX_PADDING: f32 = 1e-4;
+
+/// The broad phase over `boxes`. A box that holds nothing (a shape without
+/// triangles) becomes a point: the cast itself finds nothing there.
+fn broad_phase(boxes: impl Iterator<Item = Aabb>) -> BoxBvh {
+    let boxes: Vec<Aabb> = boxes.map(|b| if b.is_empty() { Aabb::default() } else { b }).collect();
+    BoxBvh::build(&boxes)
+}
+
+/// The part of a cast's step `d` that a hit below the fraction `max` can lie
+/// on: a hit's fraction is never above 1 either.
+fn reach(d: [f32; 3], max: f32) -> [f32; 3] {
+    // `min`/`max` (not `clamp`): a NaN limit reads as 1.
+    #[allow(clippy::manual_clamp)]
+    let t = max.min(1.0).max(0.0);
+    d.map(|x| x * t)
 }
 
 /// One subpart storage: triangles in definition space.
@@ -215,8 +225,8 @@ pub struct HavokMesh {
     pub layers: u32,
     pub min: [f32; 3],
     pub max: [f32; 3],
-    nodes: Vec<BvhNode>,
-    order: Vec<u32>,
+    /// Over `triangles`.
+    bvh: BoxBvh,
 }
 
 impl HavokMesh {
@@ -228,54 +238,28 @@ impl HavokMesh {
         self.render_triangles.get(offset..offset + count).unwrap_or(&[])
     }
 
+    /// Its box and its broad phase; every triangle's vertices exist.
     fn build(&mut self) {
-        let n = self.triangles.len();
-        self.order = (0..n as u32).collect();
-        let mut boxes = Vec::with_capacity(n);
-        let mut centres = Vec::with_capacity(n);
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for t in &self.triangles {
-            let p = t.map(|i| self.vertices[i as usize]);
-            let mn: [f32; 3] = std::array::from_fn(|k| p[0][k].min(p[1][k]).min(p[2][k]));
-            let mx: [f32; 3] = std::array::from_fn(|k| p[0][k].max(p[1][k]).max(p[2][k]));
-            for k in 0..3 {
-                lo[k] = lo[k].min(mn[k]);
-                hi[k] = hi[k].max(mx[k]);
-            }
-            boxes.push((mn, mx));
-            centres.push(std::array::from_fn::<f32, 3, _>(|k| (mn[k] + mx[k]) * 0.5));
-        }
-        (self.min, self.max) = (lo, hi);
-        self.nodes.clear();
-        if n > 0 {
-            let mut order = std::mem::take(&mut self.order);
-            build_node(&mut self.nodes, &mut order, 0, n, &boxes, &centres);
-            self.order = order;
-        }
+        let boxes: Vec<Aabb> = self.triangles.iter().map(|t| Aabb::from_points(t.map(|i| self.vertices[i as usize]))).collect();
+        let all = boxes.iter().fold(Aabb::EMPTY, |all, b| all.union(*b));
+        (self.min, self.max) = (all.min, all.max);
+        self.bvh = broad_phase(boxes.into_iter());
     }
 
     /// The nearest triangle hit along `from → to` (local space) with a
     /// fraction below `max`, among triangles whose layer is in `layers`.
     fn cast(&self, from: [f32; 3], to: [f32; 3], max: f32, layers: u32) -> Option<(u32, f32, [f32; 3])> {
-        if self.nodes.is_empty() || self.layers & layers == 0 {
+        if self.triangles.is_empty() || self.layers & layers == 0 {
             return None;
         }
-        let d = sub(to, from);
-        let inv = d.map(|c| 1.0 / c);
-        let mut best: Option<(u32, f32, [f32; 3])> = None;
-        let mut best_t = max;
-        let mut stack = vec![0u32];
-        while let Some(i) = stack.pop() {
-            let node = self.nodes[i as usize];
-            if !slab(from, inv, node.min, node.max, best_t) {
-                continue;
-            }
-            if node.count == 0 {
-                stack.push(node.right);
-                stack.push(node.first);
-                continue;
-            }
-            for &t in &self.order[node.first as usize..(node.first + node.count) as usize] {
+        thread_local! {
+            static NEAR: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        }
+        NEAR.with_borrow_mut(|near| {
+            self.bvh.segment(from, reach(sub(to, from), max), BOX_PADDING, near);
+            let mut best: Option<(u32, f32, [f32; 3])> = None;
+            let mut best_t = max;
+            for &t in near.iter() {
                 let layer = triangle_layer(self.info[t as usize], self.default_filter);
                 if layers >> layer & 1 == 0 {
                     continue;
@@ -286,57 +270,17 @@ impl HavokMesh {
                     best = Some((t, f, n));
                 }
             }
-        }
-        best
+            best
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.vertices.len() * 12 + self.triangles.len() * (12 + BVH_BYTES) + self.info.len() * 2 + self.render_mapping.len() * 4 + self.render_triangles.len() * 2
     }
 }
 
-fn build_node(nodes: &mut Vec<BvhNode>, order: &mut [u32], first: usize, count: usize, boxes: &[([f32; 3], [f32; 3])], centres: &[[f32; 3]]) -> u32 {
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for &t in &order[first..first + count] {
-        let (a, b) = boxes[t as usize];
-        for k in 0..3 {
-            lo[k] = lo[k].min(a[k]);
-            hi[k] = hi[k].max(b[k]);
-        }
-    }
-    let index = nodes.len() as u32;
-    nodes.push(BvhNode { min: lo, max: hi, first: first as u32, count: count as u32, right: 0 });
-    if count <= 4 {
-        return index;
-    }
-    let ext = sub(hi, lo);
-    let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] { 0 } else if ext[1] >= ext[2] { 1 } else { 2 };
-    let slice = &mut order[first..first + count];
-    let mid = count / 2;
-    slice.select_nth_unstable_by(mid, |a, b| centres[*a as usize][axis].total_cmp(&centres[*b as usize][axis]));
-    let left = build_node(nodes, order, first, mid, boxes, centres);
-    let right = build_node(nodes, order, first + mid, count - mid, boxes, centres);
-    nodes[index as usize] = BvhNode { min: lo, max: hi, first: left, count: 0, right };
-    index
-}
-
-fn slab(from: [f32; 3], inv: [f32; 3], min: [f32; 3], max: [f32; 3], max_t: f32) -> bool {
-    // A small margin keeps triangles lying in a box face.
-    let (mut t0, mut t1) = (0.0f32, max_t);
-    for k in 0..3 {
-        let (a, b) = ((min[k] - 1e-4 - from[k]) * inv[k], (max[k] + 1e-4 - from[k]) * inv[k]);
-        let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        if a.is_nan() || b.is_nan() {
-            // The ray runs along a face plane: inside when the start is.
-            if from[k] < min[k] - 1e-4 || from[k] > max[k] + 1e-4 {
-                return false;
-            }
-            continue;
-        }
-        t0 = t0.max(a);
-        t1 = t1.min(b);
-        if t0 > t1 {
-            return false;
-        }
-    }
-    true
-}
+/// About what a broad phase holds per box.
+pub(super) const BVH_BYTES: usize = 40;
 
 /// `hkpTriangleShape::castRay` (M `0x14168F410`): `n = (b − a) × (c − a)`,
 /// `d₀ = (from − a)·n`, `d₁ = (to − from)·n`, fraction `−d₀/d₁`. No hit when
@@ -344,7 +288,7 @@ fn slab(from: [f32; 3], inv: [f32; 3], min: [f32; 3], max: [f32; 3], max_t: f32)
 /// or the fraction is not below `max`. The point must pass all three edge
 /// tests `((a − p)×(b − p))·n ≥ −10⁻⁴·|n|²` (and the same for `b, c` and
 /// `c, a`). The normal is `n/|n|`, turned toward `from`.
-pub fn ray_triangle(t: [[f32; 3]; 3], from: [f32; 3], to: [f32; 3], max: f32) -> Option<(f32, [f32; 3])> {
+fn ray_triangle(t: [[f32; 3]; 3], from: [f32; 3], to: [f32; 3], max: f32) -> Option<(f32, [f32; 3])> {
     let [a, b, c] = t;
     let n = cross(sub(b, a), sub(c, a));
     let d = sub(to, from);
@@ -412,6 +356,14 @@ impl QsTransform {
         [r[0] / self.scale[0], r[1] / self.scale[1], r[2] / self.scale[2]]
     }
 
+    /// The box around `b`'s eight corners through the transform.
+    fn box_to_world(&self, b: &Aabb) -> Aabb {
+        if b.is_empty() {
+            return *b;
+        }
+        Aabb::from_points((0..8u32).map(|corner| self.to_world(std::array::from_fn(|k| if corner >> k & 1 != 0 { b.max[k] } else { b.min[k] }))))
+    }
+
     /// A local normal in world space (the inverse transpose: divided by the
     /// scale, then rotated), unit length.
     pub fn normal_to_world(&self, n: [f32; 3]) -> [f32; 3] {
@@ -446,6 +398,8 @@ pub struct HavokCompound {
     pub instances: Vec<HavokInstance>,
     pub shapes: Vec<HavokShape>,
     pub meshes: Vec<HavokMesh>,
+    /// Over `instances`.
+    bvh: BoxBvh,
 }
 
 /// Where a ray met the environment.
@@ -486,26 +440,32 @@ pub struct HavokPrefabPlacement {
 }
 
 /// A structure BSP's Havok environment: its own compounds, one per
-/// collision type, then its prefabs' placed shapes.
+/// collision type, then its prefabs' placed shapes. Cheap to clone.
 #[derive(Debug, Clone, Default)]
 pub struct HavokEnvironment {
-    pub compounds: Vec<HavokCompound>,
+    pub compounds: Arc<[HavokCompound]>,
     /// Per distinct prefab BSP, its compounds per collision type.
-    pub prefabs: Vec<Vec<HavokCompound>>,
-    pub placements: Vec<HavokPrefabPlacement>,
+    pub prefabs: Arc<[Arc<[HavokCompound]>]>,
+    pub placements: Arc<[HavokPrefabPlacement]>,
+    /// Over `placements`.
+    placement_bvh: Arc<BoxBvh>,
 }
 
 impl HavokEnvironment {
     /// The BSP's `Serialized Per Collision Type Havok Geometry` blobs. A
-    /// BSP without them gives an empty environment.
-    pub fn from_structure_bsp(root: TagStruct<'_>) -> Result<HavokEnvironment, HavokEnvironmentError> {
+    /// BSP without them gives an empty environment. A blob that cannot be
+    /// read is left out, the others stay; the first such error is given
+    /// beside them.
+    pub(super) fn from_structure_bsp(root: TagStruct<'_>) -> (HavokEnvironment, Option<HavokEnvironmentError>) {
         let mut out = HavokEnvironment::default();
         let Some(block) = root
             .field_path("resource interface/raw_resources[0]/raw_items/Havok Data[0]/Serialized Per Collision Type Havok Geometry")
             .and_then(|f| f.as_block())
         else {
-            return Ok(out);
+            return (out, None);
         };
+        let mut compounds = Vec::with_capacity(block.len());
+        let mut unreadable = None;
         for e in block.iter() {
             let k = e.read_int_any("collision type").unwrap_or(-1) as i32;
             // `Serialized Havok Data` (a MOPP) when present, else `Serialized
@@ -513,36 +473,33 @@ impl HavokEnvironment {
             // tests them.
             let data = |name: &str| e.field(name).and_then(|f| f.as_data()).filter(|b| !b.is_empty());
             let Some(bytes) = data("Serialized Havok Data").or_else(|| data("Serialized Static Havok Data")) else { continue };
-            out.compounds.push(HavokCompound::from_bytes(k, bytes)?);
-        }
-        Ok(out)
-    }
-
-    /// Place prefab BSP `prefab` (already in [`Self::prefabs`]) at
-    /// `transform` with first instance `user_data`.
-    pub fn place_prefab(&mut self, prefab: usize, transform: QsTransform, user_data: u32) {
-        let Some(compounds) = self.prefabs.get(prefab) else { return };
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for c in compounds {
-            for inst in &c.instances {
-                if inst.min[0] > inst.max[0] {
-                    continue;
-                }
-                for corner in 0..8 {
-                    let p = [
-                        if corner & 1 != 0 { inst.max[0] } else { inst.min[0] },
-                        if corner & 2 != 0 { inst.max[1] } else { inst.min[1] },
-                        if corner & 4 != 0 { inst.max[2] } else { inst.min[2] },
-                    ];
-                    let w = transform.to_world(p);
-                    for j in 0..3 {
-                        lo[j] = lo[j].min(w[j]);
-                        hi[j] = hi[j].max(w[j]);
-                    }
-                }
+            match HavokCompound::from_bytes(k, bytes) {
+                Ok(compound) => compounds.push(compound),
+                Err(error) => unreadable = unreadable.or(Some(error)),
             }
         }
-        self.placements.push(HavokPrefabPlacement { transform, user_data, prefab, min: lo, max: hi });
+        out.compounds = compounds.into();
+        (out, unreadable)
+    }
+
+    /// The same environment with prefab BSPs' shapes in it: `prefabs` is each
+    /// distinct prefab's compounds, a placement the index of its prefab
+    /// there, its transform and its `userData`.
+    pub(super) fn with_prefabs(&self, prefabs: Vec<Arc<[HavokCompound]>>, placements: &[(usize, QsTransform, u32)]) -> HavokEnvironment {
+        let placements: Vec<HavokPrefabPlacement> = placements
+            .iter()
+            .filter_map(|&(prefab, transform, user_data)| {
+                let instances = prefabs.get(prefab)?.iter().flat_map(|c| &c.instances);
+                let bounds = instances.fold(Aabb::EMPTY, |all, i| all.union(transform.box_to_world(&Aabb { min: i.min, max: i.max })));
+                Some(HavokPrefabPlacement { transform, user_data, prefab, min: bounds.min, max: bounds.max })
+            })
+            .collect();
+        HavokEnvironment {
+            compounds: Arc::clone(&self.compounds),
+            prefabs: prefabs.into(),
+            placement_bvh: Arc::new(broad_phase(placements.iter().map(|p| Aabb { min: p.min, max: p.max }))),
+            placements: placements.into(),
+        }
     }
 
     /// The nearest hit along `from → to` with a fraction below `max`, for a
@@ -556,35 +513,40 @@ impl HavokEnvironment {
                 best = Some(HavokHit { compound: ci, ..h });
             }
         }
+        if self.placements.is_empty() {
+            return best;
+        }
+        thread_local! {
+            static NEAR: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        }
         let d = sub(to, from);
-        let inv = d.map(|x| 1.0 / x);
-        for pl in &self.placements {
-            if !slab(from, inv, pl.min, pl.max, best_t) {
-                continue;
-            }
-            let (lf, lt) = (pl.transform.to_local(from), pl.transform.to_local(to));
-            for (ci, c) in self.prefabs[pl.prefab].iter().enumerate() {
-                if let Some(h) = c.cast(lf, lt, best_t, layers) {
-                    best_t = h.t;
-                    best = Some(HavokHit {
-                        point: [from[0] + d[0] * h.t, from[1] + d[1] * h.t, from[2] + d[2] * h.t],
-                        normal: pl.transform.normal_to_world(h.normal),
-                        instance: pl.user_data.wrapping_add(h.instance),
-                        prefab: Some(pl.prefab),
-                        compound: ci,
-                        ..h
-                    });
+        NEAR.with_borrow_mut(|near| {
+            self.placement_bvh.segment(from, reach(d, best_t), BOX_PADDING, near);
+            for pl in near.iter().filter_map(|&i| self.placements.get(i as usize)) {
+                let (lf, lt) = (pl.transform.to_local(from), pl.transform.to_local(to));
+                for (ci, c) in self.prefabs[pl.prefab].iter().enumerate() {
+                    if let Some(h) = c.cast(lf, lt, best_t, layers) {
+                        best_t = h.t;
+                        best = Some(HavokHit {
+                            point: [from[0] + d[0] * h.t, from[1] + d[1] * h.t, from[2] + d[2] * h.t],
+                            normal: pl.transform.normal_to_world(h.normal),
+                            instance: pl.user_data.wrapping_add(h.instance),
+                            prefab: Some(pl.prefab),
+                            compound: ci,
+                            ..h
+                        });
+                    }
                 }
             }
-        }
+        });
         best
     }
 
     /// The render triangles of a hit.
     pub fn render_triangles(&self, hit: &HavokHit) -> &[u16] {
         let compounds = match hit.prefab {
-            Some(p) => self.prefabs.get(p).map_or(&[][..], |v| v.as_slice()),
-            None => self.compounds.as_slice(),
+            Some(p) => self.prefabs.get(p).map_or(&[][..], |v| &v[..]),
+            None => &self.compounds[..],
         };
         compounds.get(hit.compound).and_then(|c| c.meshes.get(hit.mesh)).map_or(&[], |m| m.render_triangles_of(hit.triangle))
     }
@@ -592,48 +554,60 @@ impl HavokEnvironment {
     pub fn is_empty(&self) -> bool {
         self.compounds.iter().all(|c| c.instances.is_empty()) && self.placements.is_empty()
     }
+
+    /// The heap bytes of the BSP's own shapes; a prefab's count with its BSP.
+    pub(super) fn heap_bytes(&self) -> usize {
+        let instance = std::mem::size_of::<HavokInstance>() + BVH_BYTES;
+        self.compounds.iter().map(|c| c.instances.len() * instance + c.meshes.iter().map(HavokMesh::heap_bytes).sum::<usize>()).sum::<usize>()
+            + self.placements.len() * (std::mem::size_of::<HavokPrefabPlacement>() + BVH_BYTES)
+    }
 }
 
-fn ints(o: &Object, name: &str) -> Vec<i64> {
+fn ints<'a>(o: &'a Object, name: &str) -> &'a [i64] {
     match o.get(name) {
-        Some(Value::Ints(v)) => v.clone(),
-        _ => Vec::new(),
+        Some(Value::Ints(v)) => v,
+        _ => &[],
     }
 }
 
 impl HavokCompound {
     /// The nearest hit in this compound (its own space), `compound` 0.
     pub fn cast(&self, from: [f32; 3], to: [f32; 3], max: f32, layers: u32) -> Option<HavokHit> {
-        let mut best: Option<HavokHit> = None;
-        let mut best_t = max;
+        if self.instances.is_empty() {
+            return None;
+        }
+        thread_local! {
+            static NEAR: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        }
         let d = sub(to, from);
-        let inv = d.map(|x| 1.0 / x);
-        for inst in &self.instances {
-            if !slab(from, inv, inst.min, inst.max, best_t) {
-                continue;
-            }
-            let (lf, lt) = (inst.transform.to_local(from), inst.transform.to_local(to));
-            for &(mi, offset) in &self.shapes[inst.shape].parts {
-                let mesh = &self.meshes[mi];
-                if let Some((tri, f, n)) = mesh.cast(lf, lt, best_t, layers) {
-                    best_t = f;
-                    let info = mesh.info[tri as usize];
-                    best = Some(HavokHit {
-                        t: f,
-                        point: [from[0] + d[0] * f, from[1] + d[1] * f, from[2] + d[2] * f],
-                        normal: inst.transform.normal_to_world(n),
-                        instance: inst.user_data.wrapping_add(offset),
-                        prefab: None,
-                        compound: 0,
-                        mesh: mi,
-                        triangle: tri,
-                        material: info & 0x7FF,
-                        layer: triangle_layer(info, mesh.default_filter),
-                    });
+        NEAR.with_borrow_mut(|near| {
+            self.bvh.segment(from, reach(d, max), BOX_PADDING, near);
+            let mut best: Option<HavokHit> = None;
+            let mut best_t = max;
+            for inst in near.iter().filter_map(|&i| self.instances.get(i as usize)) {
+                let (lf, lt) = (inst.transform.to_local(from), inst.transform.to_local(to));
+                for &(mi, offset) in &self.shapes[inst.shape].parts {
+                    let mesh = &self.meshes[mi];
+                    if let Some((tri, f, n)) = mesh.cast(lf, lt, best_t, layers) {
+                        best_t = f;
+                        let info = mesh.info[tri as usize];
+                        best = Some(HavokHit {
+                            t: f,
+                            point: [from[0] + d[0] * f, from[1] + d[1] * f, from[2] + d[2] * f],
+                            normal: inst.transform.normal_to_world(n),
+                            instance: inst.user_data.wrapping_add(offset),
+                            prefab: None,
+                            compound: 0,
+                            mesh: mi,
+                            triangle: tri,
+                            material: info & 0x7FF,
+                            layer: triangle_layer(info, mesh.default_filter),
+                        });
+                    }
                 }
             }
-        }
-        best
+            best
+        })
     }
 
     /// A blob: a static compound (its instances), or a MOPP shape (one
@@ -651,9 +625,8 @@ impl HavokCompound {
             let shape = read_shape(&tf, k, 1, &mut out.meshes, &mut mesh_of)?;
             out.shapes.push(shape);
             let transform = QsTransform { translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3] };
-            let (min, max) = out.bounds_of(0, &transform);
-            out.instances.push(HavokInstance { user_data: 0, transform, shape: 0, min, max });
-            return Ok(out);
+            out.place(0, transform, 0);
+            return Ok(out.with_broad_phase());
         };
         let instances = match compound.get("instances") {
             Some(Value::Structs(v)) => v.as_slice(),
@@ -673,35 +646,22 @@ impl HavokCompound {
                     out.shapes.len() - 1
                 }
             };
-            let (min, max) = out.bounds_of(shape, &transform);
-            let user_data = inst.int("userData").unwrap_or(0) as u32;
-            out.instances.push(HavokInstance { user_data, transform, shape, min, max });
+            out.place(shape, transform, inst.int("userData").unwrap_or(0) as u32);
         }
-        Ok(out)
+        Ok(out.with_broad_phase())
     }
 
-    /// Shape `shape`'s box through `transform`.
-    fn bounds_of(&self, shape: usize, transform: &QsTransform) -> ([f32; 3], [f32; 3]) {
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for &(mi, _) in &self.shapes[shape].parts {
-            let m = &self.meshes[mi];
-            if m.triangles.is_empty() {
-                continue;
-            }
-            for corner in 0..8 {
-                let p = [
-                    if corner & 1 != 0 { m.max[0] } else { m.min[0] },
-                    if corner & 2 != 0 { m.max[1] } else { m.min[1] },
-                    if corner & 4 != 0 { m.max[2] } else { m.min[2] },
-                ];
-                let w = transform.to_world(p);
-                for j in 0..3 {
-                    lo[j] = lo[j].min(w[j]);
-                    hi[j] = hi[j].max(w[j]);
-                }
-            }
-        }
-        (lo, hi)
+    /// One more instance: shape `shape` at `transform`.
+    fn place(&mut self, shape: usize, transform: QsTransform, user_data: u32) {
+        let meshes = self.shapes[shape].parts.iter().map(|&(mesh, _)| &self.meshes[mesh]);
+        let bounds = meshes.fold(Aabb::EMPTY, |all, m| all.union(transform.box_to_world(&Aabb { min: m.min, max: m.max })));
+        self.instances.push(HavokInstance { user_data, transform, shape, min: bounds.min, max: bounds.max });
+    }
+
+    /// All instances are placed: their broad phase.
+    fn with_broad_phase(mut self) -> Self {
+        self.bvh = broad_phase(self.instances.iter().map(|i| Aabb { min: i.min, max: i.max }));
+        self
     }
 }
 
@@ -716,14 +676,14 @@ fn read_shape(tf: &Tagfile, k: i32, r: u32, meshes: &mut Vec<HavokMesh>, mesh_of
             continue;
         }
         if tf.is_a(o, "HaloCompressedMeshShape") {
-            let storages: Vec<u32> = match o.get("meshStorageDefinitions") {
-                Some(Value::Refs(v)) => v.clone(),
-                _ => Vec::new(),
+            let storages: &[u32] = match o.get("meshStorageDefinitions") {
+                Some(Value::Refs(v)) => v,
+                _ => &[],
             };
-            let subparts: Vec<Object> = match o.get("trianglesSubparts") {
-                Some(Value::Structs(v)) => v.clone(),
-                Some(Value::Struct(s)) => vec![s.clone()],
-                _ => Vec::new(),
+            let subparts: &[Object] = match o.get("trianglesSubparts") {
+                Some(Value::Structs(v)) => v,
+                Some(Value::Struct(s)) => std::slice::from_ref(s),
+                _ => &[],
             };
             if o.get("shapesSubparts").is_some_and(|v| !matches!(v, Value::Structs(s) if s.is_empty())) {
                 return Err(HavokEnvironmentError::Unsupported(k, "HaloCompressedMeshShape shapesSubparts".into()));
@@ -733,7 +693,7 @@ fn read_shape(tf: &Tagfile, k: i32, r: u32, meshes: &mut Vec<HavokMesh>, mesh_of
             }
             let default_filter = o.int("defaultCollisionFilterInfo").unwrap_or(0) as u32;
             let mut shape = HavokShape::default();
-            for sp in &subparts {
+            for sp in subparts {
                 let user = sp.int("userData").unwrap_or(0) as u64;
                 let storage = storages.get((user & 0xFFFF) as usize).copied().ok_or(HavokEnvironmentError::Malformed(k, "subpart storage"))?;
                 let index_stride = (sp.int("indexStriding").unwrap_or(8) / 2).max(4) as usize;
@@ -761,9 +721,9 @@ fn read_shape(tf: &Tagfile, k: i32, r: u32, meshes: &mut Vec<HavokMesh>, mesh_of
 }
 
 fn read_storage(st: &Object, k: i32, stride: usize, default_filter: u32) -> Result<HavokMesh, HavokEnvironmentError> {
-    let pool = match st.get("VertexPool") {
-        Some(Value::Reals(v)) => v.clone(),
-        _ => Vec::new(),
+    let pool: &[f32] = match st.get("VertexPool") {
+        Some(Value::Reals(v)) => v,
+        _ => &[],
     };
     let vertices: Vec<[f32; 3]> = pool.as_chunks::<3>().0.to_vec();
     let index = ints(st, "IndexPool");
@@ -777,8 +737,8 @@ fn read_storage(st: &Object, k: i32, stride: usize, default_filter: u32) -> Resu
         triangles.push(t);
         info.push(c[3] as u16);
     }
-    let render_mapping = ints(st, "RenderMapping").into_iter().map(|v| v as u32).collect();
-    let render_triangles = ints(st, "IORenderTriangleIndices").into_iter().map(|v| v as u16).collect();
+    let render_mapping = ints(st, "RenderMapping").iter().map(|&v| v as u32).collect();
+    let render_triangles = ints(st, "IORenderTriangleIndices").iter().map(|&v| v as u16).collect();
     let layers = info.iter().fold(0u32, |m, &i| m | 1 << triangle_layer(i, default_filter));
     let mut mesh = HavokMesh { vertices, triangles, info, render_mapping, render_triangles, default_filter, layers, ..HavokMesh::default() };
     mesh.build();
@@ -843,6 +803,67 @@ mod tests {
         assert!(m >> 1 & 1 != 0 && m >> 28 & 1 != 0 && m >> 29 & 1 != 0);
         assert!(m >> 30 & 1 == 0);
         assert!(f.mask_for(LAYER_DECAL) >> 30 & 1 != 0);
+    }
+
+    /// A floor of `n × n` squares of two triangles at height `z`, all on the
+    /// environment's default layer.
+    fn floor(n: u32, z: f32) -> HavokMesh {
+        let mut mesh = HavokMesh::default();
+        for y in 0..n {
+            for x in 0..n {
+                let first = mesh.vertices.len() as u32;
+                let (x, y) = (x as f32, y as f32);
+                mesh.vertices.extend([[x, y, z], [x + 1.0, y, z], [x, y + 1.0, z], [x + 1.0, y + 1.0, z]]);
+                mesh.triangles.extend([[first, first + 1, first + 2], [first + 1, first + 3, first + 2]]);
+                mesh.info.extend([0, 0]);
+            }
+        }
+        mesh.layers = 1 << triangle_layer(0, 0);
+        mesh.build();
+        mesh
+    }
+
+    fn at(translation: [f32; 3]) -> QsTransform {
+        QsTransform { translation, rotation: [0.0, 0.0, 0.0, 1.0], scale: [1.0; 3] }
+    }
+
+    /// The broad phases find what a scan of every instance and triangle
+    /// finds; of two instances at one place the first is hit; a placed
+    /// prefab nearer than the BSP's own shapes wins, with its own instance
+    /// numbers. Control: with the layer's bit off nothing is met.
+    #[test]
+    fn a_cast_meets_the_nearest_of_instances_and_prefabs() {
+        let mut own = HavokCompound { shapes: vec![HavokShape { parts: vec![(0, 0)] }], meshes: vec![floor(8, 0.0)], ..HavokCompound::default() };
+        for i in 0..40u32 {
+            own.place(0, at([(i % 10) as f32 * 8.0, (i / 10) as f32 * 8.0, 0.0]), i);
+        }
+        own.place(0, at([0.0; 3]), 99);
+        let own = own.with_broad_phase();
+        let env = HavokEnvironment { compounds: [own.clone()].into(), ..HavokEnvironment::default() };
+        let layers = 1u32 << 1;
+        for k in 0..400u32 {
+            let from = [(k % 20) as f32 * 4.0 + 0.3, (k / 20) as f32 * 1.6 + 0.2, 5.0];
+            let to = [from[0] + 3.0, from[1] - 1.0, -5.0];
+            let mut scan: Option<(f32, u32)> = None;
+            for inst in &own.instances {
+                let (lf, lt) = (inst.transform.to_local(from), inst.transform.to_local(to));
+                for t in &own.meshes[0].triangles {
+                    let tri = t.map(|v| own.meshes[0].vertices[v as usize]);
+                    if let Some((f, _)) = ray_triangle(tri, lf, lt, scan.map_or(1.0, |s| s.0)) {
+                        scan = Some((f, inst.user_data));
+                    }
+                }
+            }
+            assert_eq!(env.cast(from, to, 1.0, layers).map(|h| (h.t, h.instance)), scan, "cast {k}");
+        }
+        let hit = env.cast([0.4, 0.4, 5.0], [0.4, 0.4, -5.0], 1.0, layers).unwrap();
+        assert_eq!((hit.instance, hit.prefab), (0, None), "not 99, which lies in the same place");
+        assert!(env.cast([0.4, 0.4, 5.0], [0.4, 0.4, -5.0], 1.0, 1 << 30).is_none());
+
+        let placed = env.with_prefabs(vec![Arc::clone(&env.compounds)], &[(0, at([0.0, 0.0, 2.0]), 1000)]);
+        let hit = placed.cast([12.4, 0.4, 5.0], [12.4, 0.4, -5.0], 1.0, layers).unwrap();
+        assert_eq!((hit.instance, hit.prefab), (1001, Some(0)));
+        assert!((hit.point[2] - 2.0).abs() < 1e-4);
     }
 
     #[test]

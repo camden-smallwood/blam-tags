@@ -2,30 +2,21 @@
 //! weapon, as `inverse_kinematics_adjust_matrices` does, and the clips the
 //! game keeps them on through.
 
-use blam_tags::math::matrix_math::Matrix4;
+use std::sync::Arc;
 
-use crate::objects::object_markers::MarkerFrame;
-use crate::objects::object_markers::attach_point;
-use crate::objects::object_markers::attach_vector;
-use blam_tags::math::matrix_math::axis_of;
-use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::dot;
-use blam_tags::math::matrix_math::matrix_of;
-use blam_tags::math::real_math::minus;
-use blam_tags::math::matrix_math::place_of;
-use blam_tags::math::real_math::plus;
-use blam_tags::math::matrix_math::rigid_inverse;
-use blam_tags::math::real_math::scaled;
-use blam_tags::math::real_math::unit_by_reciprocal;
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::models::render_model_markers::RenderModelPreviewNode;
+use blam_tags::math::matrix_math::{Matrix4, axis_of, matrix_of, place_of, rigid_inverse};
+use blam_tags::math::real_math::{cross, dot, minus, plus, scaled, unit_by_reciprocal};
+
+use crate::animations::animation_ik::solve::{BoundSolver, carry};
+use crate::animations::animation_pose::{SkeletonCache, matrix_of_columns};
+use crate::objects::object_definitions::ModelMarker;
 
 /// Clips the game runs without weapon IK, by the last word of their names.
 /// Halo CE's rule, whose clip names are space-separated: Halo 2 and later
-/// split on `:` and go through `UnitWeapons::ik_runs_through` instead.
+/// split on `:` and go through `UnitHolds` instead.
 /// `unit_animation_weapon_ik` turns it off for an action, a soft ping, and
 /// the states of `unit_animation_set_state` these play in.
-pub const NO_WEAPON_IK: &[&str] = &[
+const NO_WEAPON_IK: &[&str] = &[
     // Actions.
     "disarm",
     "drop",
@@ -87,27 +78,65 @@ pub fn clip_runs_weapon_ik(clip: &str) -> bool {
     !NO_WEAPON_IK.contains(&last.split('%').next().unwrap_or(last))
 }
 
-/// A hand held to a marker of the weapon: an IK point of the animations.
+/// What bends a unit's limbs after its clips (`ClipPlay::weapon_ik`). The hands
+/// come first whatever their order in the list, then what the clip solves
+/// itself, in its order.
 #[derive(Debug, Clone)]
-pub struct WeaponIk {
-    /// Which clips hold it: a Halo CE weapon class, the second word of their
-    /// space-separated names. Halo 2 and later choose their clips through
-    /// `UnitWeapons::ik_runs_through`, not [`Self::runs_through`].
-    pub scope: String,
-    pub hand: usize,
-    pub elbow: usize,
-    pub shoulder: usize,
-    /// From the marker on the hand to its node.
-    pub hand_from_marker: Matrix4,
-    /// The node the weapon rides on.
-    pub weapon_node: usize,
-    /// The marker on the weapon, in bind space.
-    pub grip: Matrix4,
-    /// The nodes below the hand, which move with it.
-    pub carried: Vec<usize>,
+pub enum WeaponIk {
+    /// A hand held to the weapon, by the graph's IK points.
+    Hand(HandIk),
+    /// One of the clip's own solvers, bound to the unit
+    /// ([`clip_ik`](crate::animations::animation_ik::solve::clip_ik)).
+    Clip(Arc<dyn BoundSolver>),
 }
 
-impl WeaponIk {
+/// How a unit holds an object: rigidly on one of its nodes, a marker of the
+/// object on one of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponHold {
+    node: usize,
+    /// The object's origin, on that node.
+    place: Matrix4,
+}
+
+impl WeaponHold {
+    /// `on`: the unit's marker that holds it, `ModelMarker::node` and
+    /// `ModelMarker::local`. `by`: the object's marker it is held by; `None`:
+    /// its origin.
+    pub fn new(node: usize, on: &[f32; 12], by: Option<&ModelMarker>) -> Self {
+        let from_marker = by.map_or(Matrix4::IDENTITY, |marker| rigid_inverse(&matrix_of_columns(&marker.frame)));
+        Self { node, place: matrix_of_columns(on) * from_marker }
+    }
+
+    /// The unit's node the object rides on.
+    pub fn node(&self) -> usize {
+        self.node
+    }
+
+    /// Where a marker of the object sits on that node.
+    pub fn place(&self, marker: &ModelMarker) -> Matrix4 {
+        self.place * matrix_of_columns(&marker.frame)
+    }
+}
+
+/// A hand held to a marker of the weapon: an IK point of the animations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HandIk {
+    /// Which clips hold it: a Halo CE weapon class, the second word of their
+    /// space-separated names. Halo 2 and later choose their clips through
+    /// `UnitHolds`, not [`Self::runs_through`].
+    scope: String,
+    hand: usize,
+    elbow: usize,
+    shoulder: usize,
+    /// From the marker on the hand to its node.
+    hand_from_marker: Matrix4,
+    /// The node the weapon rides on, and where on it the weapon's marker sits.
+    weapon_node: usize,
+    grip: Matrix4,
+}
+
+impl HandIk {
     pub fn hand(&self) -> usize {
         self.hand
     }
@@ -120,20 +149,12 @@ impl WeaponIk {
             && clip_runs_weapon_ik(clip)
     }
 
-    /// Pose the arm. `worlds` holds each node's posed transform, and
-    /// `inverse_binds` what `skin` undoes of it.
-    pub fn apply(
-        &self,
-        worlds: &mut [Matrix4],
-        inverse_binds: &[Matrix4],
-    ) {
-        let (Some(weapon), Some(inverse)) = (
-            worlds.get(self.weapon_node).copied(),
-            inverse_binds.get(self.weapon_node).copied(),
-        ) else {
+    /// Pose the arm. `worlds` holds each node's posed transform.
+    pub(in crate::animations) fn apply(&self, model: &SkeletonCache, worlds: &mut [Matrix4]) {
+        let Some(&weapon) = worlds.get(self.weapon_node) else {
             return;
         };
-        let desired = weapon * inverse * self.grip * self.hand_from_marker;
+        let desired = weapon * self.grip * self.hand_from_marker;
         let mut arm = [self.shoulder, self.elbow, self.hand].map(|node| worlds.get(node).copied());
         let [Some(shoulder), Some(elbow), Some(hand)] = &mut arm else {
             return;
@@ -143,80 +164,47 @@ impl WeaponIk {
         (worlds[self.shoulder], worlds[self.elbow], worlds[self.hand]) = (*shoulder, *elbow, *hand);
         // `render_model_adjust_hand`: what it did to the hand, from there down.
         let moved = *hand * rigid_inverse(&was);
-        for node in &self.carried {
-            worlds[*node] = moved * worlds[*node];
-        }
+        carry(model, worlds, self.hand, None, &moved);
     }
 }
 
-/// A marker of a held object, where holding it puts it.
-pub fn attached_marker_frame(
-    marker: &RenderModelPreviewMarker,
-    parent: &MarkerFrame,
-    child: &MarkerFrame,
-) -> MarkerFrame {
-    MarkerFrame {
-        axes: marker.axes.map(|axis| attach_vector(parent, child, axis)),
-        position: attach_point(parent, child, marker.position),
-        node: parent.node,
-        // In the game an attached object's node is its own, posed by the
-        // parent with its turn; the preview attaches it rigidly to the
-        // parent's node, which has no bind of the child's marker to lay a
-        // world-oriented effect part out by, so such a part keeps the posed
-        // marker place (WP19-a-S4-03, owner 2026-12-05).
-        bind: None,
-    }
-}
-
-/// An IK point of a weapon held on `parent`, if both markers and the arm exist.
+/// An IK point of a held weapon: the unit's `marker` brought to the weapon's
+/// `attach_to`, each the first of its name. `None` if either is missing, or the
+/// marker's node has no arm above it. `unit` and `weapon` are the two models'
+/// markers.
 pub fn weapon_ik(
-    (markers, nodes): (&[RenderModelPreviewMarker], &[RenderModelPreviewNode]),
-    weapon_markers: &[RenderModelPreviewMarker],
+    (model, unit): (&SkeletonCache, &[ModelMarker]),
+    weapon: &[ModelMarker],
+    hold: &WeaponHold,
     scope: &str,
-    parent: MarkerFrame,
-    child: MarkerFrame,
     marker: &str,
     attach_to: &str,
 ) -> Option<WeaponIk> {
-    let named = |markers: &[RenderModelPreviewMarker], name: &str| {
-        let found = markers
-            .iter()
-            .any(|marker| marker.name.eq_ignore_ascii_case(name));
-        found.then(|| MarkerFrame::find(markers, name))
+    let named = |markers: &[ModelMarker], name: &str| {
+        markers.iter().position(|marker| marker.group.eq_ignore_ascii_case(name))
     };
-    let on_hand = named(markers, marker)?;
-    let on_weapon = named(weapon_markers, attach_to)?;
-    let hand = on_hand.node.max(0) as usize;
-    let elbow = usize::try_from(nodes.get(hand)?.parent).ok()?;
-    let shoulder = usize::try_from(nodes.get(elbow)?.parent).ok()?;
-    let rows = nodes.get(hand)?.inverse_bind;
-    let inverse_bind = Matrix4 {
-        m: [rows[0], rows[1], rows[2], [0.0, 0.0, 0.0, 1.0]],
-    };
-    let moved = on_weapon
-        .axes
-        .map(|axis| attach_vector(&parent, &child, axis));
-    let position = attach_point(&parent, &child, on_weapon.position);
-    Some(WeaponIk {
+    let on_hand = &unit[named(unit, marker)?];
+    let on_weapon = &weapon[named(weapon, attach_to)?];
+    let hand = usize::from(on_hand.node);
+    let elbow = model.parent(hand)?;
+    let shoulder = model.parent(elbow)?;
+    Some(WeaponIk::Hand(HandIk {
         scope: scope.to_owned(),
         hand,
         elbow,
         shoulder,
-        hand_from_marker: rigid_inverse(
-            &(inverse_bind * matrix_of(on_hand.axes, on_hand.position)),
-        ),
-        weapon_node: parent.node.max(0) as usize,
-        grip: matrix_of(moved, position),
-        carried: Vec::new(),
-    })
+        hand_from_marker: rigid_inverse(&matrix_of_columns(&on_hand.local)),
+        weapon_node: hold.node,
+        grip: hold.place(on_weapon),
+    }))
 }
 
 /// `inverse_kinematics_adjust_matrices` keeps the arm this much short of straight.
-pub const LONGEST_REACH: f32 = 0.98;
+const LONGEST_REACH: f32 = 0.98;
 
 /// `inverse_kinematics_adjust_matrices`: bend at the elbow, on the side it
 /// already bends, so the hand reaches `desired`.
-pub fn reach_with_arm(
+fn reach_with_arm(
     desired: Matrix4,
     shoulder: &mut Matrix4,
     elbow: &mut Matrix4,

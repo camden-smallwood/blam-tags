@@ -65,11 +65,11 @@ use serde_json::json;
 use blam_tags::animation::classic::{CeAnimation, CeAnimations};
 use blam_tags::animation::OptionName;
 use blam_tags::extract::animation::{
-    additional_node_data_is_object_space, build_defaults, halo_bone_reorientation, jma_extension_for,
+    additional_node_data_is_object_space, base_graph, build_defaults, halo_bone_reorientation, jma_extension_for,
     anim_filename, ce_skeleton, display_name, resolve_animation_inputs, resolve_ce_animation_graph,
     write_ce_group_jma, write_group_jma, JmaOutput, CE_NO_SKELETON,
 };
-use blam_tags::{Animation, AnimationGraph, AnimationGroup, JmaKind, Skeleton, TagFile};
+use blam_tags::{Animation, AnimationGroup, JmaKind, Skeleton, TagFile};
 
 use crate::context::{CliContext, CtxResolver};
 use blam_tags::paths::tag_stem;
@@ -144,7 +144,8 @@ pub fn run(
 
     // Graph tree (`content/modes[]`) drives overlay/replacement base
     // resolution — see `Animation::overlay_base_pose`.
-    let graph = AnimationGraph::from_tag(jmad_tag);
+    let graph = base_graph(jmad_tag)
+        .with_context(|| format!("failed to read the modes of {}", loaded.path.display()))?;
 
     let target = OutputTarget::from_args(output);
     let stem = tag_stem(&loaded.path, "animation");

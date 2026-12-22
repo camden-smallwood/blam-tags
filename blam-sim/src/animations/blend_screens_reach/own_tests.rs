@@ -1,13 +1,11 @@
 //! Tests of `crate::animations::blend_screens_reach`.
 
-// The imports the module these tests were written in had.
-use blam_tags::animation::Animation;
-use blam_tags::math::{RealPoint3d, RealQuaternion};
-use blam_tags::{NodeTransform, OverlayDelta, Skeleton, TagFile};
+use blam_tags::TagFile;
+use blam_tags::animation::GraphOverlayGroup;
+use blam_tags::game::GameId;
+use blam_tags::test_kits::game_kit_tags as kit_root;
 
 use crate::animations::blend_screens_reach::*;
-use blam_tags::test_kits::game_kit_tags as kit_root;
-use blam_tags::game::GameId;
 
 /// `combat:rifle:aim_still_up`'s layout: yaw 0, −55° and +73.5° by pitch
 /// ±90, ±45 and 0, and the spec's sixteen triangles.
@@ -160,9 +158,70 @@ fn a_sphere_blends_pitch_on_its_own() {
     );
 }
 
+/// The first weighted frame is the base; past a sphere's break the pitch-only
+/// frame is laid by itself and takes its part from the first, unless the
+/// screen blends piece-wise.
+#[test]
+fn a_screen_lays_its_break_frame_apart() {
+    let flat = BlendScreen { data: aim_still_up(), piecewise: false };
+    assert_eq!(flat.passes(0.0, 0.0, 0.5), [Some(Pass { base: 2, extras: [None; 2], weight: 0.5 }), None]);
+    let [Some(pass), None] = flat.passes(30f32.to_radians(), 20f32.to_radians(), 1.0) else {
+        panic!("one pass without a break")
+    };
+    assert_eq!(pass.base, 1);
+    assert_eq!(pass.extras.map(|extra| extra.map(|(frame, _)| frame)), [Some(2), Some(12)]);
+
+    let points = vec![[-0.1, 0.0], [3.0, 0.0], [1.5, 0.0], [-1.5, 0.0], [0.0, -1.5], [0.0, 1.5]];
+    let data = BlendScreenData { kind: 2, points, elements: vec![[0, 2, 5, 0xFF, 0xFF, 0xFF]] };
+    for (piecewise, first) in [(false, 0.4), (true, 0.8)] {
+        let sphere = BlendScreen { data: data.clone(), piecewise };
+        let [Some(level), Some(up)] = sphere.passes(0.0, 0.75, 0.8) else { panic!("two passes") };
+        assert!((level.weight - first).abs() < 1e-4, "{level:?}");
+        assert!((up.weight - 0.4).abs() < 1e-4 && up.base == 5, "{up:?}");
+    }
+}
+
+/// A screen that runs only with the weapon down, one that follows the unit's
+/// speed and one of a parent's clip are not run at rest; the group's mask comes
+/// with the item.
+#[test]
+fn a_unit_at_rest_runs_the_screens_that_nothing_drives() {
+    let screen = |index: i16, weight: &str| GraphBlendScreen {
+        data: BlendScreenAxes::Functions {
+            yaw: "aim yaw".to_owned(),
+            pitch: "aim pitch".to_owned(),
+            weight: weight.to_owned(),
+            value: 1.0,
+        },
+        animation: Some(AnimationId { graph: -1, index }),
+        ..GraphBlendScreen::default()
+    };
+    let mask: Arc<[bool]> = vec![true, false].into();
+    let mut graph = ModelAnimationGraph {
+        blend_screens: vec![
+            screen(4, ""),
+            GraphBlendScreen { weapon_down_only: true, ..screen(5, "") },
+            screen(6, "velocity magnitude"),
+            GraphBlendScreen { by_function: [false, false, true], ..screen(7, "shield") },
+            GraphBlendScreen { animation: Some(AnimationId { graph: 0, index: 8 }), ..screen(8, "") },
+        ],
+        overlay_groups: vec![GraphOverlayGroup {
+            screens: vec![(0, Some(0)), (1, None), (2, None), (3, None), (4, None)],
+            ..GraphOverlayGroup::default()
+        }],
+        node_masks: vec![mask.clone()],
+        data_driven: true,
+        ..ModelAnimationGraph::default()
+    };
+    let run = [(4, Some(mask)), (7, None)].map(|(animation, mask)| Screen { animation, weight: 1.0, mask });
+    assert_eq!(screens(&graph, 0), run);
+    graph.data_driven = false;
+    assert!(screens(&graph, 0).is_empty());
+}
+
 #[test]
 fn a_partial_overlay_turns_part_of_the_way() {
-    let mut transform = NodeTransform::IDENTITY;
+    let mut transform = RealOrientation::IDENTITY;
     let half_turn = RealQuaternion {
         i: 0.0,
         j: 0.0,
@@ -178,21 +237,21 @@ fn a_partial_overlay_turns_part_of_the_way() {
         }),
         scale: Some(3.0),
     };
-    lay(&mut transform, &delta, 0.5, false);
+    lay(&mut transform, &delta, 0.5);
     assert!((transform.translation.x - 1.0).abs() < 1e-6);
     assert!((transform.scale - 2.0).abs() < 1e-6);
     assert!(
         (transform.rotation.k - 0.5).abs() < 1e-6 && (transform.rotation.w - 0.5).abs() < 1e-6,
         "unnormalized"
     );
-    let mut whole = NodeTransform::IDENTITY;
-    lay(&mut whole, &delta, 1.0, true);
+    let mut whole = RealOrientation::IDENTITY;
+    lay(&mut whole, &delta, 1.0);
     assert_eq!(whole.rotation, half_turn);
 }
 
-/// With `BLAM_TEST_HREK`: the Spartan's rifle idle names overlay group 57,
-/// whose aim and look screens run at rest and its weapon-down and pain
-/// screens do not; the aim screen leaves out the `look` mask's nodes.
+/// With `BLAM_TEST_HREK`: overlay group 57 of the Spartan, which the rifle
+/// idle names, runs its aim and look screens at rest and not its weapon-down
+/// and pain screens; the aim screen leaves out the `look` mask's nodes.
 #[test]
 fn the_spartans_rifle_idle_runs_its_aim_and_look_screens() {
     let Some(root) = kit_root(GameId::HaloReach) else {
@@ -200,26 +259,24 @@ fn the_spartans_rifle_idle_runs_its_aim_and_look_screens() {
     };
     let path = std::path::Path::new(&root)
         .join("objects/characters/spartans/spartans.model_animation_graph");
-    let graph = TagFile::read(path).unwrap();
-    let animation = Animation::new(&graph).unwrap();
-    let idle = animation.find("combat:rifle:idle").unwrap().index;
-    assert_eq!(overlay_group(&graph, idle), Some(57));
-    let skeleton = Skeleton::from_tag(&graph);
-    let running = screens(&graph, idle, skeleton.nodes.len());
+    let tag = TagFile::read(path).unwrap();
+    let graph = ModelAnimationGraph::read(tag.root(), GameId::HaloReach).unwrap();
+    let running = screens(&graph, 57);
     let names: Vec<_> = running
         .iter()
-        .filter_map(|screen| animation.get(screen.animation)?.name.clone())
+        .map(|screen| graph.clips[usize::from(screen.animation)].name.as_str())
         .collect();
     assert_eq!(
         names,
         ["combat:rifle:aim_still_up", "combat:rifle:look_still_up"]
     );
-    let left_out: Vec<_> = (0..skeleton.nodes.len())
-        .filter(|node| !running[0].mask[*node])
+    let left_out: Vec<_> = running[0]
+        .mask
+        .iter()
+        .flat_map(|mask| mask.iter().enumerate())
+        .filter(|(_, moves)| !**moves)
+        .map(|(node, _)| node)
         .collect();
     assert_eq!(left_out, [27, 30, 38, 42]);
-    assert!(
-        running[1].mask.iter().all(|node| *node),
-        "no mask is every node"
-    );
+    assert_eq!(running[1].mask, None, "no mask is every node");
 }

@@ -1,5 +1,5 @@
 //! A collision BSP and its point, vector and sphere tests over its three
-//! layouts (Ares `physics/collision_bsp.cpp`). Owned by package E-C.
+//! layouts (Ares `physics/collision_bsp.cpp`).
 //!
 //! # Layouts
 //!
@@ -15,18 +15,18 @@
 //!
 //! # How the blocks are read
 //!
-//! Through blam-tags' field reader (`TagStruct::read_int_any` and friends,
-//! by field name), not through the generated definitions: a collision BSP is
-//! bulk data (a large BSP holds hundreds of thousands of elements), and its
-//! elements are split across many generated types by game and width
-//! (`CollisionSurface`, `CollisionSurface2`, `CollisionSurface3`, Halo 2's
-//! `CollisionBspV0`/`V1`, …) where the field reader serves every width with
-//! one name. Packed nodes go through `blam_tags::collision_codec`.
+//! By column ([`Column`]): a field's name is looked up once per layout, and
+//! the rows are then read at a stride. A collision BSP is bulk data (a large
+//! one holds hundreds of thousands of elements), and its elements are split
+//! across many generated types by game and width (`CollisionSurface`,
+//! `CollisionSurface2`, `CollisionSurface3`, Halo 2's `CollisionBspV0`/`V1`,
+//! …), where a column serves every width under one name. Packed nodes go
+//! through `blam_tags::collision_codec`.
 
-use blam_tags::TagStruct;
+use blam_tags::{Column, Reads, TagBlock, TagStruct, Want};
 use blam_tags::collision_codec::unpack_s15;
-use blam_tags::tag_files::tag_fields::{TagFieldData, TagFieldType};
 use blam_tags::game::GameId;
+use blam_tags::geometry::{CollisionEdge as RingEdge, collision_ring};
 use blam_tags::math::{RealPlane2d, RealPlane3d, RealPoint3d, RealVector3d};
 
 use crate::physics::bsp2d::{self, Bsp2dNode, Bsp2dRef, NONE};
@@ -44,8 +44,15 @@ pub enum Bsp3dNodes {
     Large(Vec<[i32; 3]>),
 }
 
-/// A collision BSP, owned.
-#[derive(Debug, Clone)]
+impl Default for Bsp3dNodes {
+    fn default() -> Self {
+        Bsp3dNodes::Small(Vec::new())
+    }
+}
+
+/// A collision BSP, owned. The default has no nodes: nothing hits it, and no
+/// point has a leaf in it.
+#[derive(Debug, Clone, Default)]
 pub struct CollisionBspModel {
     pub planes: Vec<RealPlane3d>,
     pub nodes: Bsp3dNodes,
@@ -260,9 +267,12 @@ impl CollisionBspModel {
     /// (5-h3 §A2, 5-odst §A.2).
     pub fn from_structure_bsp(root: TagStruct<'_>, game: GameId) -> Result<Self, CollisionError> {
         let (bsp, large) = structure_collision_bsp(root, game)?;
-        let mut model = read_collision_bsp(bsp, large)?;
-        model.facing_checked = checks_facing(game);
-        Ok(model)
+        read_collision_bsp(bsp, game, large)
+    }
+
+    /// Whether a structure BSP has a collision BSP at all.
+    pub(super) fn structure_bsp_has_one(root: TagStruct<'_>, game: GameId) -> bool {
+        structure_collision_bsp(root, game).is_ok()
     }
 
     /// An instance definition's collision: its inline `collision info`
@@ -272,7 +282,7 @@ impl CollisionBspModel {
     pub fn from_instance_definition(def: TagStruct<'_>, game: GameId) -> Result<Self, CollisionError> {
         // Halo CE has no instances; Halo 4 and Halo 2 Anniversary instance
         // definitions carry no collision BSP (their instances collide
-        // through the BSP's Havok data, not ported).
+        // through the BSP's Havok data, `havok_environment_halo4`).
         if matches!(game, GameId::HaloCe | GameId::Halo4 | GameId::Halo2Amp) {
             return Err(CollisionError::Unsupported(game));
         }
@@ -280,9 +290,7 @@ impl CollisionBspModel {
             .field("collision info")
             .and_then(|f| f.as_struct())
             .ok_or_else(|| CollisionError::Missing("collision info".into()))?;
-        let mut model = read_collision_bsp(info, false)?;
-        model.facing_checked = checks_facing(game);
-        Ok(model)
+        read_collision_bsp(info, game, false)
     }
 
     /// An instance definition's `render bsp[0]`, the BSP a render-only test
@@ -291,9 +299,7 @@ impl CollisionBspModel {
         let Some(bsp) = def.field("render bsp").and_then(|f| f.as_block()).and_then(|b| b.iter().next()) else {
             return Ok(None);
         };
-        let mut model = read_collision_bsp(bsp, false)?;
-        model.facing_checked = checks_facing(game);
-        Ok(Some(model))
+        read_collision_bsp(bsp, game, false).map(Some)
     }
 
     /// The layout the nodes were stored in.
@@ -330,17 +336,18 @@ impl CollisionBspModel {
     /// surfaces are all taken as intact, and no collision material is
     /// disabled.
     pub fn test_vector(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Option<BspHit> {
-        self.run_vector(p, v, max_t, f).hit
+        self.run_vector(p, v, max_t, f, None).hit
     }
 
     /// The leaves a vector passes through before its hit (or to its end), in
     /// order, as the game collects them (256 at most, the last slot
     /// overwritten when full).
     pub fn vector_leaves(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Vec<u32> {
-        self.run_vector(p, v, max_t, f).leaves
+        self.run_vector(p, v, max_t, f, Some(Vec::new())).leaves.unwrap_or_default()
     }
 
-    fn run_vector(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> VectorWalk<'_> {
+    /// `leaves`: where to list the leaves passed, for a caller that asks.
+    fn run_vector(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags, leaves: Option<Vec<u32>>) -> VectorWalk<'_> {
         let mut walk = VectorWalk {
             bsp: self,
             flags: f,
@@ -351,7 +358,7 @@ impl CollisionBspModel {
             plane: NONE,
             best_t: max_t.max(0.0),
             hit: None,
-            leaves: Vec::new(),
+            leaves,
         };
         if self.nodes.is_empty() {
             return walk;
@@ -459,28 +466,38 @@ impl CollisionBspModel {
     /// Surface `s`'s vertices, walked around its edge ring (the order the
     /// game's surface tests walk it); empty for a ring that does not close.
     pub fn surface_polygon(&self, s: u32) -> Vec<RealPoint3d> {
-        let mut out = Vec::new();
         let Some(surface) = self.surfaces.get(s as usize) else {
-            return out;
+            return Vec::new();
         };
-        let first = surface.first_edge;
-        let mut e = first;
-        for _ in 0..MAXIMUM_RING_EDGES {
-            let Some(edge) = self.edges.get(e as usize) else {
-                return Vec::new();
-            };
-            let right = edge.right_surface == s as i32;
-            let v = if right { edge.end_vertex } else { edge.start_vertex };
-            match self.vertices.get(v as usize) {
-                Some(&p) => out.push(p),
-                None => return Vec::new(),
-            }
-            e = if right { edge.reverse_edge } else { edge.forward_edge };
-            if e == first {
-                return out;
-            }
-        }
-        Vec::new()
+        let ring = collision_ring(s as i32, surface.first_edge as i32, MAXIMUM_RING_EDGES, |e| {
+            let edge = self.edges.get(usize::try_from(e).ok()?)?;
+            Some(RingEdge {
+                start: edge.start_vertex as i32,
+                end: edge.end_vertex as i32,
+                forward: edge.forward_edge as i32,
+                reverse: edge.reverse_edge as i32,
+                left: edge.left_surface,
+                right: edge.right_surface,
+            })
+        });
+        ring.and_then(|ring| ring.into_iter().map(|v| self.vertices.get(usize::try_from(v).ok()?).copied()).collect()).unwrap_or_default()
+    }
+
+    /// Heap bytes, for the budget of the table of runtime forms.
+    pub(super) fn heap_bytes(&self) -> usize {
+        let nodes = match &self.nodes {
+            Bsp3dNodes::Classic(n) | Bsp3dNodes::Large(n) => size_of_val(n.as_slice()),
+            Bsp3dNodes::Small(n) => size_of_val(n.as_slice()),
+        };
+        nodes
+            + size_of_val(self.planes.as_slice())
+            + self.supernodes.as_ref().map_or(0, |s| size_of_val(s.as_slice()))
+            + size_of_val(self.leaves.as_slice())
+            + size_of_val(self.bsp2d_refs.as_slice())
+            + size_of_val(self.bsp2d_nodes.as_slice())
+            + size_of_val(self.surfaces.as_slice())
+            + size_of_val(self.edges.as_slice())
+            + size_of_val(self.vertices.as_slice())
     }
 
     /// Whether the projected point `q` is inside surface `s`
@@ -596,7 +613,7 @@ struct VectorWalk<'a> {
     plane: i32,
     best_t: f32,
     hit: Option<BspHit>,
-    leaves: Vec<u32>,
+    leaves: Option<Vec<u32>>,
 }
 
 impl VectorWalk<'_> {
@@ -728,10 +745,12 @@ impl VectorWalk<'_> {
                 }
             }
         }
-        if leaf != NONE {
-            if self.leaves.len() < MAXIMUM_LEAVES_PER_TEST {
-                self.leaves.push(leaf as u32);
-            } else if let Some(last) = self.leaves.last_mut() {
+        if leaf != NONE
+            && let Some(leaves) = &mut self.leaves
+        {
+            if leaves.len() < MAXIMUM_LEAVES_PER_TEST {
+                leaves.push(leaf as u32);
+            } else if let Some(last) = leaves.last_mut() {
                 *last = leaf as u32;
             }
         }
@@ -950,36 +969,153 @@ fn structure_collision_bsp(root: TagStruct<'_>, game: GameId) -> Result<(TagStru
     }
 }
 
-/// An integer field's value at its own width, read unsigned (`0xFFFF` is
-/// 65,535, not −1): the game reads edge, vertex and reference indices as
-/// unsigned words.
-fn unsigned(elem: &TagStruct<'_>, name: &str) -> Option<u32> {
-    let field = elem.field(name)?;
-    let raw = elem.read_int_any(name)?;
-    Some(match field.field_type() {
-        TagFieldType::CharInteger | TagFieldType::ByteInteger | TagFieldType::ByteFlags => (raw as i64 & 0xFF) as u32,
-        TagFieldType::ShortInteger | TagFieldType::WordInteger | TagFieldType::WordFlags => (raw as i64 & 0xFFFF) as u32,
-        _ => raw as i64 as u32,
-    })
+/// One integer field of a block's rows, at the width the layout stores it in.
+#[derive(Clone, Copy)]
+struct Integers<'a> {
+    column: Column<'a>,
+    /// Bytes a value takes.
+    width: usize,
 }
 
-/// A signed index at its own width, widened (`-1` stays none).
-fn signed(elem: &TagStruct<'_>, name: &str) -> Option<i32> {
-    elem.read_int_any(name).map(|v| v as i64 as i32)
+impl Integers<'_> {
+    /// The value read unsigned (`0xFFFF` is 65,535, not −1): the game reads
+    /// edge, vertex and reference indices as unsigned words.
+    fn unsigned(&self, row: usize) -> u32 {
+        let value = self.column.int(row);
+        match self.width {
+            1 => u32::from(value as u8),
+            2 => u32::from(value as u16),
+            _ => value as u32,
+        }
+    }
+
+    /// A signed index, widened (`-1` stays none).
+    fn signed(&self, row: usize) -> i32 {
+        self.column.int(row) as i32
+    }
+
+    /// A flagged reference in the bit-31 convention: words through the
+    /// codec's s15 transport, longs as they are.
+    fn flagged(&self, row: usize) -> i32 {
+        let value = self.column.int(row);
+        if self.width == 2 { unpack_s15(value as i16) } else { value as i32 }
+    }
+
+    /// A flags field's bits.
+    fn bits(&self, row: usize) -> u64 {
+        self.column.bits(row)
+    }
 }
 
-/// A flagged reference at its own width, in the bit-31 convention: words
-/// through the codec's s15 transport, longs as they are.
-fn flagged(elem: &TagStruct<'_>, name: &str) -> Option<i32> {
-    let field = elem.field(name)?;
-    let raw = elem.read_int_any(name)?;
-    Some(match field.field_type() {
-        TagFieldType::ShortInteger | TagFieldType::WordInteger => unpack_s15(raw as i16),
-        _ => raw as i64 as i32,
-    })
+struct Bsp3dNodeFields;
+impl Reads for Bsp3dNodeFields {
+    const FIELDS: &'static [Want] = &[Want::new("node data designator"), Want::new("plane"), Want::new("back child"), Want::new("front child")];
 }
 
-fn block<'a>(bsp: &TagStruct<'a>, name: &str) -> Result<blam_tags::TagBlock<'a>, CollisionError> {
+struct PlaneFields;
+impl Reads for PlaneFields {
+    const FIELDS: &'static [Want] = &[Want::new("plane")];
+}
+
+/// The fifteen splits, the axes, then the sixteen children, in the order of
+/// [`KdSupernode`].
+struct SupernodeFields;
+impl Reads for SupernodeFields {
+    const FIELDS: &'static [Want] = &[
+        Want::new("plane 0"),
+        Want::new("plane 1"),
+        Want::new("plane 2"),
+        Want::new("plane 3"),
+        Want::new("plane 4"),
+        Want::new("plane 5"),
+        Want::new("plane 6"),
+        Want::new("plane 7"),
+        Want::new("plane 8"),
+        Want::new("plane 9"),
+        Want::new("plane10"),
+        Want::new("plane11"),
+        Want::new("plane12"),
+        Want::new("plane13"),
+        Want::new("plane14"),
+        Want::new("plane dimensions"),
+        Want::new("child index 0"),
+        Want::new("child index 1"),
+        Want::new("child index 2"),
+        Want::new("child index 3"),
+        Want::new("child index 4"),
+        Want::new("child index 5"),
+        Want::new("child index 6"),
+        Want::new("child index 7"),
+        Want::new("child index 8"),
+        Want::new("child index 9"),
+        Want::new("child index10"),
+        Want::new("child index11"),
+        Want::new("child index12"),
+        Want::new("child index13"),
+        Want::new("child index14"),
+        Want::new("child index15"),
+    ];
+}
+
+struct LeafFields;
+impl Reads for LeafFields {
+    const FIELDS: &'static [Want] = &[Want::new("flags"), Want::new("bsp2d reference count"), Want::new("first bsp2d reference")];
+}
+
+struct Bsp2dReferenceFields;
+impl Reads for Bsp2dReferenceFields {
+    const FIELDS: &'static [Want] = &[Want::new("plane"), Want::new("bsp2d node")];
+}
+
+struct Bsp2dNodeFields;
+impl Reads for Bsp2dNodeFields {
+    const FIELDS: &'static [Want] = &[Want::new("plane"), Want::new("left child"), Want::new("right child")];
+}
+
+struct SurfaceFields;
+impl Reads for SurfaceFields {
+    const FIELDS: &'static [Want] = &[
+        Want::new("flags"),
+        Want::new("plane index"),
+        Want::new("plane"),
+        Want::new("first edge"),
+        Want::new("breakable surface"),
+        Want::new("material"),
+    ];
+}
+
+struct EdgeFields;
+impl Reads for EdgeFields {
+    const FIELDS: &'static [Want] = &[
+        Want::new("start vertex"),
+        Want::new("end vertex"),
+        Want::new("forward edge"),
+        Want::new("reverse edge"),
+        Want::new("left surface"),
+        Want::new("right surface"),
+    ];
+}
+
+struct VertexFields;
+impl Reads for VertexFields {
+    const FIELDS: &'static [Want] = &[Want::new("point")];
+}
+
+/// The columns of `R`'s fields; `None` for a field the layout has not. The
+/// rows of a collision BSP's blocks are flat in every game, so all rows of a
+/// block have one shape and a column serves them.
+pub(super) fn columns<'a, R: Reads, const N: usize>(rows: &TagBlock<'a>) -> [Option<Column<'a>>; N] {
+    let plan = rows.plan::<R>();
+    std::array::from_fn(|field| rows.column(&plan, field))
+}
+
+/// [`columns`] as integers. Not for an empty block: the first row tells the
+/// width.
+fn integers<'a, R: Reads, const N: usize>(rows: &TagBlock<'a>) -> [Option<Integers<'a>>; N] {
+    columns::<R, N>(rows).map(|column| column.map(|column| Integers { column, width: column.bytes(0).len() }))
+}
+
+fn block<'a>(bsp: &TagStruct<'a>, name: &str) -> Result<TagBlock<'a>, CollisionError> {
     bsp.field(name).and_then(|f| f.as_block()).ok_or_else(|| CollisionError::Missing(name.into()))
 }
 
@@ -989,144 +1125,199 @@ fn need<T>(v: Option<T>, what: &str) -> Result<T, CollisionError> {
 
 /// Read a collision BSP struct in any layout. `large` picks the in-memory
 /// enum for 12-byte nodes (the large block rather than a classic one).
-pub fn read_collision_bsp(bsp: TagStruct<'_>, large: bool) -> Result<CollisionBspModel, CollisionError> {
-    let nodes = read_nodes(&bsp, large)?;
+pub(super) fn read_collision_bsp(bsp: TagStruct<'_>, game: GameId, large: bool) -> Result<CollisionBspModel, CollisionError> {
+    Ok(CollisionBspModel {
+        planes: read_planes(&bsp)?,
+        nodes: read_nodes(&bsp, large)?,
+        supernodes: read_supernodes(&bsp),
+        leaves: read_leaves(&bsp)?,
+        bsp2d_refs: read_bsp2d_references(&bsp)?,
+        bsp2d_nodes: read_bsp2d_nodes(&bsp)?,
+        surfaces: read_surfaces(&bsp)?,
+        edges: read_edges(&bsp)?,
+        vertices: read_vertices(&bsp)?,
+        facing_checked: checks_facing(game),
+    })
+}
 
-    let mut planes = Vec::new();
-    for e in block(&bsp, "planes")?.iter() {
-        planes.push(e.read_plane3d("plane"));
-    }
+fn read_planes(bsp: &TagStruct<'_>) -> Result<Vec<RealPlane3d>, CollisionError> {
+    let rows = block(bsp, "planes")?;
+    let [plane] = columns::<PlaneFields, 1>(&rows);
+    Ok((0..rows.len())
+        .map(|row| {
+            let [i, j, k, d] = plane.map_or([0.0; 4], |c| c.reals(row));
+            RealPlane3d { i, j, k, d }
+        })
+        .collect())
+}
 
-    let supernodes = bsp.field("bsp3d supernodes").and_then(|f| f.as_block()).map(|b| {
-        b.iter()
-            .map(|e| {
+/// The kd supernodes; `None` for a layout without the block.
+fn read_supernodes(bsp: &TagStruct<'_>) -> Option<Vec<KdSupernode>> {
+    let rows = bsp.field("bsp3d supernodes").and_then(|f| f.as_block())?;
+    let columns = columns::<SupernodeFields, 32>(&rows);
+    let (splits, rest) = columns.split_at(15);
+    let (dimensions, children) = rest.split_at(1);
+    Some(
+        (0..rows.len())
+            .map(|row| {
                 let mut s = KdSupernode::default();
-                for (i, plane) in s.planes.iter_mut().enumerate() {
-                    let name = if i < 10 { format!("plane {i}") } else { format!("plane{i}") };
-                    *plane = e.read_real(&name).unwrap_or(0.0);
+                for (plane, column) in s.planes.iter_mut().zip(splits) {
+                    *plane = column.map_or(0.0, |c| c.real(row));
                 }
-                s.plane_dimensions = unsigned(&e, "plane dimensions").unwrap_or(0);
-                for (i, child) in s.children.iter_mut().enumerate() {
-                    let name = if i < 10 { format!("child index {i}") } else { format!("child index{i}") };
-                    *child = signed(&e, &name).unwrap_or(NONE);
+                s.plane_dimensions = dimensions[0].map_or(0, |c| c.int(row) as u32);
+                for (child, column) in s.children.iter_mut().zip(children) {
+                    *child = column.map_or(NONE, |c| c.int(row) as i32);
                 }
                 s
             })
-            .collect()
-    });
+            .collect(),
+    )
+}
 
-    let mut leaves = Vec::new();
-    for e in block(&bsp, "leaves")?.iter() {
-        leaves.push(CollisionLeaf {
-            flags: unsigned(&e, "flags").unwrap_or(0) as u16,
-            bsp2d_reference_count: need(unsigned(&e, "bsp2d reference count"), "leaf bsp2d reference count")?,
-            first_bsp2d_reference: need(unsigned(&e, "first bsp2d reference"), "leaf first bsp2d reference")?,
-        });
+fn read_leaves(bsp: &TagStruct<'_>) -> Result<Vec<CollisionLeaf>, CollisionError> {
+    let rows = block(bsp, "leaves")?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
+    let [flags, count, first] = integers::<LeafFields, 3>(&rows);
+    let count = need(count, "leaf bsp2d reference count")?;
+    let first = need(first, "leaf first bsp2d reference")?;
+    Ok((0..rows.len())
+        .map(|row| CollisionLeaf {
+            flags: flags.map_or(0, |f| f.bits(row) as u16),
+            bsp2d_reference_count: count.unsigned(row),
+            first_bsp2d_reference: first.unsigned(row),
+        })
+        .collect())
+}
 
-    let mut bsp2d_refs = Vec::new();
-    for e in block(&bsp, "bsp2d references")?.iter() {
-        bsp2d_refs.push(Bsp2dRef {
-            plane: need(flagged(&e, "plane"), "bsp2d reference plane")?,
-            node: need(flagged(&e, "bsp2d node"), "bsp2d reference node")?,
-        });
+fn read_bsp2d_references(bsp: &TagStruct<'_>) -> Result<Vec<Bsp2dRef>, CollisionError> {
+    let rows = block(bsp, "bsp2d references")?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
+    let [plane, node] = integers::<Bsp2dReferenceFields, 2>(&rows);
+    let plane = need(plane, "bsp2d reference plane")?;
+    let node = need(node, "bsp2d reference node")?;
+    Ok((0..rows.len()).map(|row| Bsp2dRef { plane: plane.flagged(row), node: node.flagged(row) }).collect())
+}
 
-    let mut bsp2d_nodes = Vec::new();
-    for e in block(&bsp, "bsp2d nodes")?.iter() {
-        let plane = match e.field("plane").and_then(|f| f.value()) {
-            Some(TagFieldData::RealPlane2d(p)) => p,
-            _ => RealPlane2d::default(),
-        };
-        bsp2d_nodes.push(Bsp2dNode {
-            plane,
-            left: need(flagged(&e, "left child"), "bsp2d node left child")?,
-            right: need(flagged(&e, "right child"), "bsp2d node right child")?,
-        });
+fn read_bsp2d_nodes(bsp: &TagStruct<'_>) -> Result<Vec<Bsp2dNode>, CollisionError> {
+    let rows = block(bsp, "bsp2d nodes")?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
+    let [plane, left, right] = integers::<Bsp2dNodeFields, 3>(&rows);
+    let left = need(left, "bsp2d node left child")?;
+    let right = need(right, "bsp2d node right child")?;
+    Ok((0..rows.len())
+        .map(|row| {
+            let [i, j, d] = plane.map_or([0.0; 3], |p| p.column.reals(row));
+            Bsp2dNode { plane: RealPlane2d { i, j, d }, left: left.flagged(row), right: right.flagged(row) }
+        })
+        .collect())
+}
 
-    let mut surfaces = Vec::new();
-    for e in block(&bsp, "surfaces")?.iter() {
-        let flags = unsigned(&e, "flags").unwrap_or(0);
-        // Halo 2 and Halo 3 keep the facing in the plane designator's top
-        // bit. Reach and Halo 4 store a plain `plane index` and say the
-        // surface faces the plane's back with the surface flag `plane
-        // negated` (bit 7, the definitions' `surface_flags` options).
-        let plane = match unsigned(&e, "plane index") {
-            Some(index) => Some(((index & 0x7FFF_FFFF) | if flags & PLANE_NEGATED != 0 { 0x8000_0000 } else { 0 }) as i32),
-            None => flagged(&e, "plane"),
-        };
-        surfaces.push(CollisionSurface {
-            plane: need(plane, "surface plane")?,
-            first_edge: need(unsigned(&e, "first edge"), "surface first edge")?,
-            flags: flags as u8,
-            breakable_surface: signed(&e, "breakable surface").unwrap_or(-1) as i16,
-            material: signed(&e, "material").unwrap_or(-1) as i16,
-        });
+/// Halo 2 and Halo 3 keep the facing in the plane designator's top bit.
+/// Reach and Halo 4 store a plain `plane index` and say the surface faces the
+/// plane's back with the surface flag `plane negated` (bit 7, the
+/// definitions' `surface_flags` options).
+fn read_surfaces(bsp: &TagStruct<'_>) -> Result<Vec<CollisionSurface>, CollisionError> {
+    let rows = block(bsp, "surfaces")?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
+    let [flags, plane_index, plane, first_edge, breakable_surface, material] = integers::<SurfaceFields, 6>(&rows);
+    let first_edge = need(first_edge, "surface first edge")?;
+    let designator = match plane_index {
+        Some(index) => index,
+        None => need(plane, "surface plane")?,
+    };
+    Ok((0..rows.len())
+        .map(|row| {
+            let flags = flags.map_or(0, |f| f.bits(row) as u32);
+            let plane = if plane_index.is_some() {
+                ((designator.unsigned(row) & 0x7FFF_FFFF) | if flags & PLANE_NEGATED != 0 { 0x8000_0000 } else { 0 }) as i32
+            } else {
+                designator.flagged(row)
+            };
+            CollisionSurface {
+                plane,
+                first_edge: first_edge.unsigned(row),
+                flags: flags as u8,
+                breakable_surface: breakable_surface.map_or(-1, |b| b.signed(row) as i16),
+                material: material.map_or(-1, |m| m.signed(row) as i16),
+            }
+        })
+        .collect())
+}
 
-    let mut edges = Vec::new();
-    for e in block(&bsp, "edges")?.iter() {
-        edges.push(CollisionEdge {
-            start_vertex: need(unsigned(&e, "start vertex"), "edge start vertex")?,
-            end_vertex: need(unsigned(&e, "end vertex"), "edge end vertex")?,
-            forward_edge: need(unsigned(&e, "forward edge"), "edge forward edge")?,
-            reverse_edge: need(unsigned(&e, "reverse edge"), "edge reverse edge")?,
-            left_surface: need(signed(&e, "left surface"), "edge left surface")?,
-            right_surface: need(signed(&e, "right surface"), "edge right surface")?,
-        });
+fn read_edges(bsp: &TagStruct<'_>) -> Result<Vec<CollisionEdge>, CollisionError> {
+    let rows = block(bsp, "edges")?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
+    let [start_vertex, end_vertex, forward_edge, reverse_edge, left_surface, right_surface] = integers::<EdgeFields, 6>(&rows);
+    let start_vertex = need(start_vertex, "edge start vertex")?;
+    let end_vertex = need(end_vertex, "edge end vertex")?;
+    let forward_edge = need(forward_edge, "edge forward edge")?;
+    let reverse_edge = need(reverse_edge, "edge reverse edge")?;
+    let left_surface = need(left_surface, "edge left surface")?;
+    let right_surface = need(right_surface, "edge right surface")?;
+    Ok((0..rows.len())
+        .map(|row| CollisionEdge {
+            start_vertex: start_vertex.unsigned(row),
+            end_vertex: end_vertex.unsigned(row),
+            forward_edge: forward_edge.unsigned(row),
+            reverse_edge: reverse_edge.unsigned(row),
+            left_surface: left_surface.signed(row),
+            right_surface: right_surface.signed(row),
+        })
+        .collect())
+}
 
-    let mut vertices = Vec::new();
-    for e in block(&bsp, "vertices")?.iter() {
-        vertices.push(e.read_point3d("point"));
-    }
-
-    Ok(CollisionBspModel { planes, nodes, supernodes, leaves, bsp2d_refs, bsp2d_nodes, surfaces, edges, vertices, facing_checked: false })
+fn read_vertices(bsp: &TagStruct<'_>) -> Result<Vec<RealPoint3d>, CollisionError> {
+    let rows = block(bsp, "vertices")?;
+    let [point] = columns::<VertexFields, 1>(&rows);
+    Ok((0..rows.len())
+        .map(|row| {
+            let [x, y, z] = point.map_or([0.0; 3], |c| c.reals(row));
+            RealPoint3d { x, y, z }
+        })
+        .collect())
 }
 
 /// The bsp3d nodes in whichever of the four stored forms the block holds.
 fn read_nodes(bsp: &TagStruct<'_>, large: bool) -> Result<Bsp3dNodes, CollisionError> {
-    let nodes = block(bsp, "bsp3d nodes")?;
-    let Some(first) = nodes.element(0) else {
+    let rows = block(bsp, "bsp3d nodes")?;
+    if rows.is_empty() {
         return Ok(if large { Bsp3dNodes::Large(Vec::new()) } else { Bsp3dNodes::Small(Vec::new()) });
-    };
+    }
+    let [designator, plane, back, front] = integers::<Bsp3dNodeFields, 4>(&rows);
     // Halo 3 onward: the packed `node data designator`.
-    if first.field("node data designator").is_some() {
-        let mut out = Vec::with_capacity(nodes.len());
-        for e in nodes.iter() {
-            out.push(need(e.read_int_any("node data designator"), "node data designator")? as i64);
-        }
-        return Ok(Bsp3dNodes::Small(out));
+    if let Some(designator) = designator {
+        return Ok(Bsp3dNodes::Small((0..rows.len()).map(|row| designator.column.int(row)).collect()));
     }
     // Halo CE, Halo 2 version 0 and the large block: three longs. Halo 2
     // version 1: three words.
-    if let Some(back) = first.field("back child") {
-        let words = matches!(back.field_type(), TagFieldType::ShortInteger | TagFieldType::WordInteger);
-        let mut out = Vec::with_capacity(nodes.len());
-        for e in nodes.iter() {
-            let read = |name: &str| -> Result<i32, CollisionError> {
-                let v = need(e.read_int_any(name), name)? as i64;
-                Ok(if words { halo2_v1_child(v as i16) } else { v as i32 })
-            };
-            let plane = need(e.read_int_any("plane"), "node plane")? as i64;
-            let plane = if words { (plane as i16 as i32) & 0xFFFF } else { plane as i32 };
-            out.push([plane, read("back child")?, read("front child")?]);
-        }
-        return Ok(if large { Bsp3dNodes::Large(out) } else { Bsp3dNodes::Classic(out) });
+    if let Some(back) = back {
+        let plane = need(plane, "node plane")?;
+        let front = need(front, "node front child")?;
+        let child = |column: Integers<'_>, row: usize| if column.width == 2 { halo2_v1_child(column.signed(row) as i16) } else { column.signed(row) };
+        let nodes = (0..rows.len()).map(|row| [plane.unsigned(row) as i32, child(back, row), child(front, row)]).collect();
+        return Ok(if large { Bsp3dNodes::Large(nodes) } else { Bsp3dNodes::Classic(nodes) });
     }
     // Halo 2 (version 2): the node is an opaque eight bytes in the
     // definitions, the same packing as Halo 3's designator, little-endian:
     // `plane` the word at +0, `back` the signed 24 bits at +2, `front` at +5
     // (`collision_bsp_leaf_from_point` reads `*(int*)(node + 1) >> 8` and
     // `*(int*)(node + 4) >> 8`, H2 tag_test `0x4BFE90`).
-    let mut out = Vec::with_capacity(nodes.len());
-    for e in nodes.iter() {
-        let raw = e.raw();
-        let bytes: [u8; 8] = need(raw.get(..8).and_then(|b| b.try_into().ok()), "bsp3d node bytes")?;
-        out.push(i64::from_le_bytes(bytes));
+    let mut nodes = Vec::with_capacity(rows.len());
+    for row in rows.iter() {
+        let bytes: [u8; 8] = need(row.raw().get(..8).and_then(|b| b.try_into().ok()), "bsp3d node bytes")?;
+        nodes.push(i64::from_le_bytes(bytes));
     }
-    Ok(Bsp3dNodes::Small(out))
+    Ok(Bsp3dNodes::Small(nodes))
 }
 
 /// A Halo 2 version-1 node child (a word) in the codec's convention: `-1`

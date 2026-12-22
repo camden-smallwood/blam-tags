@@ -23,15 +23,19 @@
 //! `blam_tags::test_kits::kit_tags`).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use blam_sim::game::game_rules::GameRules;
 use blam_sim::physics::collision_bsp::{CollisionBspModel, CollisionLayout, CollisionSurface, CollisionTestFlags};
-use blam_sim::physics::collisions::{BspCollision, LeafLocator, LevelCollision, structure_leaf_clusters};
-use blam_sim::scenario::scenario_constants::BspMask;
-use blam_sim::tag_files::BackendTags;
+use blam_sim::physics::collisions::{BspCollision, LevelCollision, structure_leaf_clusters};
+use blam_sim::scenario::scenario_constants::{BspIndex, BspMask};
+use blam_sim::structures::structure_parts::StructurePartContext;
+use blam_sim::tag_files::{LoadReport, TagKit, Tags};
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
+use blam_tags::tag_file_backends::TagSource;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
 const SBSP: &str = "scenario_structure_bsp";
@@ -47,6 +51,22 @@ const COINCIDENT: f32 = 0.0005;
 
 /// How far off a portal plane the point tests go.
 const PORTAL_STEP: f32 = 0.05;
+
+/// The kit's tags folder and its tags; `None` when `var` is unset.
+fn kit(var: &str, game: GameId) -> Option<(PathBuf, Tags)> {
+    let root = kit_tags(var)?;
+    let definitions = definitions_root();
+    let source = TagSource::LooseFolder { root: root.clone(), game: Some(game), definitions_root: definitions.clone() };
+    Some((root, TagKit::of_source(&source, &definitions).tags()))
+}
+
+/// A structure BSP's collision as its form reads it, and what the reader left
+/// out.
+fn read_collision(root: &TagStruct<'_>, game: GameId) -> (BspCollision, Vec<Arc<str>>) {
+    let notes = LoadReport::default();
+    let collision = BspCollision::read(root, &StructurePartContext { game, rules: GameRules::of(Some(game)), clusters: &[], notes: &notes });
+    (collision, notes.notes())
+}
 
 /// Every structure BSP under the kit's tags folder, as tag paths.
 fn structure_bsps(tags: &Path) -> Vec<String> {
@@ -344,13 +364,12 @@ fn kit_gate(var: &str, game: GameId) -> Option<(Tally, BTreeMap<String, &'static
 
 /// [`kit_gate`] over the BSPs whose tag path starts with `prefix`.
 fn kit_gate_under(var: &str, game: GameId, prefix: &str) -> Option<(Tally, BTreeMap<String, &'static str>)> {
-    let tags = kit_tags(var)?;
-    let kit = BackendTags::kit_folder(game, &tags, definitions_root());
+    let (folder, tags) = kit(var, game)?;
     let mut total = Tally::default();
     let mut layouts = BTreeMap::new();
     let mut supernoded = 0usize;
-    for path in structure_bsps(&tags).into_iter().filter(|p| p.starts_with(prefix)) {
-        let tag = match kit.read_tag(SBSP, &path) {
+    for path in structure_bsps(&folder).into_iter().filter(|p| p.starts_with(prefix)) {
+        let tag = match tags.raw((SBSP, path.as_str())) {
             Ok(tag) => tag,
             Err(e) => {
                 total.unreadable.push(format!("{path}: {e}"));
@@ -358,23 +377,15 @@ fn kit_gate_under(var: &str, game: GameId, prefix: &str) -> Option<(Tally, BTree
             }
         };
         let root = tag.root();
-        let collision = match BspCollision::from_structure_bsp(0, root, game) {
-            Ok(c) => c,
-            Err(e) => {
-                total.unreadable.push(format!("{path}: {e}"));
-                continue;
-            }
-        };
+        let (collision, left_out) = read_collision(&root, game);
         let mut t = Tally { bsps: 1, ..Tally::default() };
+        t.unreadable.extend(left_out.iter().map(|note| format!("{path}: {note}")));
         let layout = layout_name(&collision.structure);
         *t.by_layout.entry(layout.to_string()).or_default() += 1;
         layouts.insert(path.clone(), layout);
         t.instances = collision.instances.instances.len();
         t.instance_definitions = collision.instances.definitions.iter().filter(|d| d.is_some()).count();
         t.render_only = collision.instances.render_only;
-        for (d, e) in &collision.instances.unreadable {
-            t.unreadable.push(format!("{path} instance definition {d}: {e}"));
-        }
         supernoded += usize::from(collision.structure.super_nodes().is_some());
         check_portals(&path, root, &collision.structure, &collision.leaf_clusters, normal_into_back(game), &mut t);
         check_rays(&path, &collision.structure, &mut t);
@@ -522,9 +533,8 @@ fn halo4_collision_answers_its_portals_and_surfaces_through_its_supernodes() {
 
 #[test]
 fn node_zero_of_040_voi_bsp_000_decodes_as_read_in_round_four() {
-    let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
-    let kit = BackendTags::kit_folder(GameId::Halo3, tags, definitions_root());
-    let tag = kit.read_tag(SBSP, "levels\\solo\\040_voi\\040_bsp_000").unwrap();
+    let Some((_, tags)) = kit("BLAM_TEST_H3EK", GameId::Halo3) else { return };
+    let tag = tags.raw((SBSP, "levels\\solo\\040_voi\\040_bsp_000")).unwrap();
     let bsp = CollisionBspModel::from_structure_bsp(tag.root(), GameId::Halo3).unwrap();
     let node = bsp.nodes.node(0).unwrap();
     eprintln!("040_bsp_000: {} nodes, {} planes, {} leaves; node 0 = {node:?}", bsp.nodes.len(), bsp.planes.len(), bsp.leaves.len());
@@ -562,15 +572,14 @@ fn port_rays() -> Vec<PortRay> {
 
 #[test]
 fn halo_ce_rays_agree_with_the_round_four_python_port() {
-    let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
-    let kit = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
+    let Some((_, tags)) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) else { return };
     let rays = port_rays();
     let mut models: BTreeMap<String, CollisionBspModel> = BTreeMap::new();
     let (mut hits, mut agree, mut misses_agree) = (0, 0, 0);
     let mut disagree = Vec::new();
     for r in &rays {
         let bsp = models.entry(r.sbsp.clone()).or_insert_with(|| {
-            let tag = kit.read_tag(SBSP, &r.sbsp).unwrap();
+            let tag = tags.raw((SBSP, r.sbsp.as_str())).unwrap();
             CollisionBspModel::from_structure_bsp(tag.root(), GameId::HaloCe).unwrap()
         });
         let ours = bsp.test_vector(pt(r.p), vec3(r.v), 1.0, CollisionTestFlags::new(r.flags));
@@ -619,8 +628,8 @@ const PLACEMENT_BLOCKS: &[&str] = &[
 ];
 
 /// A ray down from each placement of the scenario, against every BSP.
-fn placements_hit_structure(kit: &mut BackendTags, game: GameId, scenario: &str) -> (usize, usize, usize) {
-    let tag = kit.read_tag("scenario", scenario).unwrap();
+fn placements_hit_structure(tags: &Tags, game: GameId, scenario: &str) -> (usize, usize, usize) {
+    let tag = tags.raw(("scenario", scenario)).unwrap();
     let root = tag.root();
     let mut level = LevelCollision::new();
     let bsps: Vec<String> = root
@@ -629,8 +638,10 @@ fn placements_hit_structure(kit: &mut BackendTags, game: GameId, scenario: &str)
         .map(|b| b.iter().filter_map(|e| e.read_tag_ref_path("structure bsp")).collect())
         .unwrap_or_default();
     for (i, path) in bsps.iter().enumerate() {
-        let sbsp = kit.read_tag(SBSP, path).unwrap();
-        level.insert(BspCollision::from_structure_bsp(i as u8, sbsp.root(), game).unwrap());
+        let sbsp = tags.raw((SBSP, path.as_str())).unwrap();
+        let (collision, left_out) = read_collision(&sbsp.root(), game);
+        assert!(left_out.is_empty(), "{path}: {left_out:?}");
+        level.insert(i as BspIndex, Arc::new(collision));
     }
     let all = BspMask((1u64 << bsps.len()).wrapping_sub(1) as u32);
     let (mut placed, mut hit, mut instance) = (0, 0, 0);
@@ -651,7 +662,6 @@ fn placements_hit_structure(kit: &mut BackendTags, game: GameId, scenario: &str)
     let below = RealPoint3d { x: 0.0, y: 0.0, z: -10_000.0 };
     let up = level.test_vector(all, below, RealVector3d { i: 0.0, j: 0.0, k: 1.0 }, CollisionTestFlags::front_facing());
     assert!(up.is_none(), "{scenario}: a ray in the void hit {up:?}");
-    let _ = level.cluster_at(all, below);
     (placed, hit, instance)
 }
 
@@ -664,29 +674,22 @@ fn a_ray_down_from_each_placement_hits_structure() {
         ("BLAM_TEST_ODSTEK", GameId::Halo3Odst, &["levels\\atlas\\h100\\h100"]),
         ("BLAM_TEST_HREK", GameId::HaloReach, &["levels\\solo\\m50\\m50"]),
     ];
-    let mut any = false;
     for (var, game, scenarios) in levels {
-        let Some(tags) = kit_tags(var) else { continue };
-        let mut kit = BackendTags::kit_folder(*game, tags, definitions_root());
+        let Some((_, tags)) = kit(var, *game) else { continue };
         for scenario in *scenarios {
-            let (placed, hit, instance) = placements_hit_structure(&mut kit, *game, scenario);
+            let (placed, hit, instance) = placements_hit_structure(&tags, *game, scenario);
             eprintln!("{scenario}: {placed} inline placements, {hit} hit structure below ({instance} on instances)");
-            if placed > 0 {
-                any = true;
-                assert!(hit * 10 >= placed * 9, "{scenario}: only {hit} of {placed} placements have structure below");
-            }
+            assert!(hit * 10 >= placed * 9, "{scenario}: only {hit} of {placed} placements have structure below");
         }
     }
-    let _ = any;
 }
 
 #[test]
 fn every_structure_leaf_has_a_collision_leaf() {
     // Halo CE: the render and collision leaf blocks have one count (5-ce
     // §A.1); a cluster lookup indexes one by the other.
-    let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
-    let kit = BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root());
-    let tag = kit.read_tag(SBSP, "levels\\a10\\a10a").unwrap();
+    let Some((_, tags)) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) else { return };
+    let tag = tags.raw((SBSP, "levels\\a10\\a10a")).unwrap();
     let bsp = CollisionBspModel::from_structure_bsp(tag.root(), GameId::HaloCe).unwrap();
     let clusters = structure_leaf_clusters(tag.root());
     eprintln!("a10a: {} collision leaves, {} structure leaves", bsp.leaves.len(), clusters.len());

@@ -1,39 +1,39 @@
 //! The import tools' error reports a render, collision or physics model tag
 //! carries, as primitives drawn over the model (Ares draws the same reports
-//! from `render/render_debug`'s tag error reports).
+//! from `render/render_debug`'s tag error reports). They are read when they are
+//! first shown: a report can run to thousands of points.
 
 use std::sync::Arc;
 
-use crate::tag_files::tag_fields::field_name_matches;
-use crate::models::models::LoadedRenderModel;
-use crate::models::models::{MODEL_ERROR_FALLBACK_COLOR, ModelErrorPoint, ModelErrorPrimitive, ModelErrorShape, RenderModelLayer};
-use blam_tags::{TagField, TagFieldData, TagFile, TagStruct};
+use blam_tags::{TagFieldData, TagFile, TagStruct};
+
+use crate::models::models::{
+    LoadedRenderModel, MODEL_ERROR_FALLBACK_COLOR, ModelErrorPoint, ModelErrorPrimitive, ModelErrorShape,
+    RenderModelLayer,
+};
 
 /// Attach every drawable error-report primitive in `tag` to `preview`.
 ///
-/// The three model tag families share this schema (with small naming/version
-/// differences). Missing blocks and fields are intentionally tolerated: older
-/// tags and stripped shipping tags commonly retain the schema but no reports.
+/// The three model tag families share this schema, a few fields apart.
+/// Missing blocks and fields are intentionally tolerated: older tags and
+/// stripped shipping tags commonly retain the schema but no reports.
 pub fn append_model_errors(
     tag: &TagFile,
     preview: &mut LoadedRenderModel,
     layer: RenderModelLayer,
 ) {
     let root = tag.root();
-    let Some(categories) = error_field(&root, "errors").and_then(|field| field.as_block()) else {
+    let Some(categories) = root.field("errors").and_then(|field| field.as_block()) else {
         return;
     };
 
     for category in categories.iter() {
-        let category_name = read_string(&category, "name")
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| "Model error".into());
+        let category_name = Some(category.string_id("name")).filter(|name| !name.trim().is_empty());
         // One allocation per category, shared by its every primitive: a BSP
         // report runs to thousands.
-        let category_label: Arc<str> = Arc::from(category_name.as_str());
+        let category_label: Arc<str> = Arc::from(category_name.unwrap_or("Model error"));
         let category_severity = read_report_severity(&category, "report type");
-        let Some(reports) = error_field(&category, "reports").and_then(|field| field.as_block())
-        else {
+        let Some(reports) = category.field("reports").and_then(|field| field.as_block()) else {
             continue;
         };
         for report in reports.iter() {
@@ -84,7 +84,7 @@ fn append_point_block(
     layer: RenderModelLayer,
     preview: &mut LoadedRenderModel,
 ) {
-    let Some(block) = error_field(report, field_name).and_then(|field| field.as_block()) else {
+    let Some(block) = report.field(field_name).and_then(|field| field.as_block()) else {
         return;
     };
     preview.errors.extend(block.iter().filter_map(|entry| {
@@ -105,7 +105,7 @@ fn append_comment_block(
     layer: RenderModelLayer,
     preview: &mut LoadedRenderModel,
 ) {
-    let Some(block) = error_field(report, "comments").and_then(|field| field.as_block()) else {
+    let Some(block) = report.field("comments").and_then(|field| field.as_block()) else {
         return;
     };
     preview.errors.extend(block.iter().filter_map(|entry| {
@@ -130,16 +130,13 @@ fn append_vector_block(
     layer: RenderModelLayer,
     preview: &mut LoadedRenderModel,
 ) {
-    let Some(block) = error_field(report, "vectors").and_then(|field| field.as_block()) else {
+    let Some(block) = report.field("vectors").and_then(|field| field.as_block()) else {
         return;
     };
     preview.errors.extend(block.iter().filter_map(|entry| {
         let point = read_error_point(&entry)?;
         let normal = read_vector(&entry, "normal")?;
-        let length = match error_field(&entry, "screen length").and_then(|field| field.value()) {
-            Some(TagFieldData::Real(value)) if value.is_finite() && value > 0.0 => value,
-            _ => 0.1,
-        };
+        let length = Some(entry.real("screen length")).filter(|length| *length > 0.0).unwrap_or(0.1);
         Some(ModelErrorPrimitive {
             label: Arc::clone(label),
             non_critical,
@@ -163,11 +160,12 @@ fn append_point_array_block(
     layer: RenderModelLayer,
     preview: &mut LoadedRenderModel,
 ) {
-    let Some(block) = error_field(report, field_name).and_then(|field| field.as_block()) else {
+    let Some(block) = report.field(field_name).and_then(|field| field.as_block()) else {
         return;
     };
     preview.errors.extend(block.iter().filter_map(|entry| {
-        let points = error_field(&entry, "points")?
+        let points = entry
+            .field("points")?
             .as_array()?
             .iter()
             .filter_map(|element| read_error_point(&element))
@@ -194,32 +192,27 @@ fn append_point_array_block(
 fn read_error_point(value: &TagStruct<'_>) -> Option<ModelErrorPoint> {
     // Vertex/vector/comment elements contain the point definition directly;
     // line/triangle/quad arrays wrap it in a field also named `point`.
-    let point = error_field(value, "point")
-        .and_then(|field| field.as_struct())
-        .unwrap_or(*value);
-    let position = match error_field(&point, "position")?.value()? {
+    let point = value.field("point").and_then(|field| field.as_struct()).unwrap_or(*value);
+    let position = match point.field("position")?.value()? {
         TagFieldData::RealPoint3d(point) => [point.x, point.y, point.z],
         _ => return None,
     };
     let mut node_indices = [-1; 4];
-    if let Some(array) = error_field(&point, "node indices").and_then(|field| field.as_array()) {
+    if let Some(array) = point.field("node indices").and_then(|field| field.as_array()) {
         for (slot, element) in array.iter().take(4).enumerate() {
-            node_indices[slot] =
-                match error_field(&element, "node index").and_then(|field| field.value()) {
-                    Some(TagFieldData::CharInteger(index)) => index as i16,
-                    // NONE in a byte.
-                    Some(TagFieldData::ByteInteger(u8::MAX)) => -1,
-                    Some(TagFieldData::ByteInteger(index)) => index as i16,
-                    _ => -1,
-                };
+            node_indices[slot] = match element.field("node index").and_then(|field| field.value()) {
+                Some(TagFieldData::CharInteger(index)) => index as i16,
+                // NONE in a byte.
+                Some(TagFieldData::ByteInteger(u8::MAX)) => -1,
+                Some(TagFieldData::ByteInteger(index)) => index as i16,
+                _ => -1,
+            };
         }
     }
     let mut node_weights = [0.0; 4];
-    if let Some(array) = error_field(&point, "node weights").and_then(|field| field.as_array()) {
+    if let Some(array) = point.field("node weights").and_then(|field| field.as_array()) {
         for (slot, element) in array.iter().take(4).enumerate() {
-            if let Some(TagFieldData::Real(weight)) =
-                error_field(&element, "node weight").and_then(|field| field.value())
-            {
+            if let Some(TagFieldData::Real(weight)) = element.field("node weight").and_then(|field| field.value()) {
                 node_weights[slot] = weight;
             }
         }
@@ -231,16 +224,8 @@ fn read_error_point(value: &TagStruct<'_>) -> Option<ModelErrorPoint> {
     })
 }
 
-fn read_string(value: &TagStruct<'_>, field_name: &str) -> Option<String> {
-    match error_field(value, field_name)?.value()? {
-        TagFieldData::String(text) | TagFieldData::LongString(text) => Some(text),
-        TagFieldData::StringId(id) | TagFieldData::OldStringId(id) => Some(id.string),
-        _ => None,
-    }
-}
-
 fn read_data_text(value: &TagStruct<'_>, field_name: &str) -> Option<String> {
-    let bytes = error_field(value, field_name)?.as_data()?;
+    let bytes = value.field(field_name)?.as_data()?;
     let end = bytes
         .iter()
         .position(|&byte| byte == 0)
@@ -249,7 +234,7 @@ fn read_data_text(value: &TagStruct<'_>, field_name: &str) -> Option<String> {
 }
 
 fn read_vector(value: &TagStruct<'_>, field_name: &str) -> Option<[f32; 3]> {
-    match error_field(value, field_name)?.value()? {
+    match value.field(field_name)?.value()? {
         TagFieldData::RealVector3d(vector) => Some([vector.i, vector.j, vector.k]),
         _ => None,
     }
@@ -263,7 +248,7 @@ fn read_error_color(value: &TagStruct<'_>) -> [u8; 4] {
             0
         }
     };
-    match error_field(value, "color").and_then(|field| field.value()) {
+    match value.field("color").and_then(|field| field.value()) {
         Some(TagFieldData::RealArgbColor(color)) => [
             channel(color.red),
             channel(color.green),
@@ -310,13 +295,7 @@ enum ReportSeverity {
 fn read_report_severity(value: &TagStruct<'_>, field_name: &str) -> Option<ReportSeverity> {
     // By the option's name, as every game's definitions spell it
     // (`error_report_types`: silent, comment, warning, error).
-    let name = match error_field(value, field_name)?.value()? {
-        TagFieldData::CharEnum { name, .. }
-        | TagFieldData::ShortEnum { name, .. }
-        | TagFieldData::LongEnum { name, .. } => name?,
-        _ => return None,
-    };
-    let name = blam_tags::option_display_name(&name);
+    let name = value.option(field_name);
     [
         ("silent", ReportSeverity::Silent),
         ("comment", ReportSeverity::Comment),
@@ -330,15 +309,5 @@ fn read_report_severity(value: &TagStruct<'_>, field_name: &str) -> Option<Repor
 
 /// The report's `non-critical` flag, by name (`error_report_flags`).
 fn read_non_critical_flag(value: &TagStruct<'_>) -> Option<bool> {
-    Some(error_field(value, "flags")?.flag("non-critical")?.is_set())
-}
-
-/// H2A definitions retain editor annotations in field names (`errors*`,
-/// `name^*`, and similar), while classic H2 definitions use plain names.
-/// Match through the same cleaned-name rules used by the field editor so one
-/// extractor can walk both schemas.
-fn error_field<'a>(value: &TagStruct<'a>, expected: &str) -> Option<TagField<'a>> {
-    value
-        .fields()
-        .find(|field| field_name_matches(field.name(), expected))
+    Some(value.field("flags")?.flag("non-critical")?.is_set())
 }

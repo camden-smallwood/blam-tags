@@ -1,19 +1,13 @@
 //! Tests of `crate::animations::animation_ik::weapon`.
 
-// The imports the module these tests were written in had.
-use blam_tags::math::matrix_math::Matrix4;
-use crate::objects::object_markers::MarkerFrame;
-use blam_tags::math::matrix_math::axis_of;
-use blam_tags::math::real_math::dot;
-use blam_tags::math::matrix_math::matrix_of;
-use blam_tags::math::real_math::minus;
-use blam_tags::math::matrix_math::place_of;
-use blam_tags::math::real_math::unit_by_reciprocal;
+use blam_tags::math::matrix_math::{axis_of, matrix_of, place_of, translation};
+use blam_tags::math::real_math::{dot, minus, unit_by_reciprocal};
 
 use crate::animations::animation_ik::weapon::*;
+use crate::models::render_model_markers::RenderModelPreviewNode;
 
 fn at(x: f32, y: f32, z: f32) -> Matrix4 {
-    matrix_of(MarkerFrame::ORIGIN.axes, [x, y, z])
+    matrix_of([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [x, y, z])
 }
 
 fn distance(a: &Matrix4, b: &Matrix4) -> f32 {
@@ -72,19 +66,71 @@ fn ik_runs_through_idle_and_stops_for_actions() {
     assert!(clip_runs_weapon_ik("stand rifle ar chamber-1"));
 }
 
+/// A shoulder, an elbow, a hand with a finger on it, and a gun hand on the
+/// shoulder.
+fn unit() -> SkeletonCache {
+    let node = |name: &str, parent: i16| RenderModelPreviewNode {
+        name: name.to_owned(),
+        parent,
+        bind_rotation: [0.0, 0.0, 0.0, 1.0],
+        ..Default::default()
+    };
+    SkeletonCache::of(&[node("arm", -1), node("fore", 0), node("hand", 1), node("finger", 2), node("gun hand", 0)])
+}
+
+fn marker(group: &str, node: u16, frame: [f32; 3], local: [f32; 3]) -> ModelMarker {
+    ModelMarker {
+        group: group.to_owned(),
+        region: None,
+        permutation: None,
+        node,
+        frame: translation(frame),
+        local: translation(local),
+    }
+}
+
 #[test]
 fn ik_belongs_to_the_held_weapons_clips() {
-    let ik = WeaponIk {
-        scope: "rifle".to_owned(),
-        hand: 2,
-        elbow: 1,
-        shoulder: 0,
-        hand_from_marker: Matrix4::IDENTITY,
-        weapon_node: 3,
-        grip: Matrix4::IDENTITY,
-        carried: Vec::new(),
+    let model = unit();
+    let (hand, weapon) = ([marker("left hand", 2, [0.0; 3], [0.0; 3])], [marker("grip", 0, [0.0; 3], [0.0; 3])]);
+    let hold = WeaponHold::new(4, &translation([0.0; 3]), None);
+    let ik = |marker| weapon_ik((&model, &hand), &weapon, &hold, "rifle", marker, "grip");
+    let Some(WeaponIk::Hand(ik)) = ik("Left Hand") else {
+        panic!("both markers and the arm are there")
     };
     assert!(ik.runs_through("stand rifle idle"));
     assert!(!ik.runs_through("stand unarmed idle"));
     assert!(!ik.runs_through("stand rifle ar melee"));
+    assert_eq!(ik.hand(), 2);
+}
+
+/// Without a marker, or with one that rides too near the root for an arm, no
+/// hand is held.
+#[test]
+fn a_hand_without_an_arm_or_a_marker_is_not_held() {
+    let model = unit();
+    let markers = [marker("palm", 1, [0.0; 3], [0.0; 3])];
+    let hold = WeaponHold::new(4, &translation([0.0; 3]), None);
+    for name in ["palm", "left hand"] {
+        assert!(weapon_ik((&model, &markers), &markers, &hold, "rifle", name, "palm").is_none(), "{name}");
+    }
+}
+
+/// The marker on the hand comes to lie on the marker of the weapon, which rides
+/// on the hand that holds it by its own grip; the finger goes along.
+#[test]
+fn the_hands_marker_lands_on_the_weapons() {
+    let model = unit();
+    let hand = [marker("left hand", 2, [9.0; 3], [0.1, 0.0, 0.0])];
+    let weapon = [marker("handle", 0, [0.0, 0.0, 0.5], [9.0; 3]), marker("fore grip", 0, [0.3, 0.0, 0.5], [9.0; 3])];
+    let hold = WeaponHold::new(4, &translation([0.0, 0.2, 0.0]), Some(&weapon[0]));
+    let Some(WeaponIk::Hand(ik)) = weapon_ik((&model, &hand), &weapon, &hold, "rifle", "left hand", "fore grip") else {
+        panic!("both markers and the arm are there")
+    };
+    let mut worlds = [at(0.0, 0.0, 0.0), at(1.0, 0.0, 0.0), at(1.0, 1.0, 0.0), at(1.5, 1.0, 0.0), at(1.0, 0.5, 0.0)];
+    ik.apply(&model, &mut worlds);
+    // The weapon's origin is at (1, 0.7, -0.5): its handle is in the gun hand.
+    assert!(distance(&(worlds[2] * at(0.1, 0.0, 0.0)), &at(1.3, 0.7, 0.0)) < 1e-4, "{:?}", place_of(&worlds[2]));
+    assert!((distance(&worlds[3], &worlds[2]) - 0.5).abs() < 1e-4);
+    assert_eq!(worlds[4], at(1.0, 0.5, 0.0));
 }

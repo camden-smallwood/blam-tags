@@ -1,34 +1,78 @@
 //! Reach's NEW blend screens: the aim, look and other pose overlays a
 //! data-driven graph lays over an action, each a yaw and pitch turned into up
-//! to three weighted frames of an overlay. The preview holds a unit at rest,
-//! aiming and looking dead ahead. See `docs/reach-preview-research/blend_screens.md`.
+//! to three weighted frames of an overlay. A unit is held at rest, aiming and
+//! looking dead ahead ([`aim`]). See
+//! `docs/reach-preview-research/blend_screens.md`.
 
-use blam_tags::animation::{Animation, AnimationGroup};
-use blam_tags::math::{RealPoint3d, RealQuaternion};
-use blam_tags::{NodeTransform, OverlayDelta, Pose, Skeleton, TagFile, TagStruct};
+use std::sync::Arc;
 
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::has_flag;
-use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::dot;
-use blam_tags::math::real_math::minus;
-use crate::math::function_definitions::tag_function_at;
+use blam_tags::OverlayDelta;
+use blam_tags::animation::{AnimationId, BlendScreenAxes, GraphBlendScreen, ModelAnimationGraph};
+use blam_tags::math::real_math::{cross, dot, lerp, minus};
+use blam_tags::math::{RealOrientation, RealPoint3d, RealQuaternion};
+
+use crate::animations::animation_pose::Pass;
 
 /// The weights' `EPS`.
-pub const EPS: f32 = 0.0001;
+pub(super) const EPS: f32 = 0.0001;
+
+/// How the frames of an overlay lie over the aim, kept with the clip.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct BlendScreen {
+    data: BlendScreenData,
+    /// `attempt piece-wise blending`.
+    piecewise: bool,
+}
+
+impl BlendScreen {
+    /// The screen of overlay `clip` of `graph`, out of the clip's `bytes`, if
+    /// the graph mixes on the data-driven board.
+    pub(super) fn of(graph: &ModelAnimationGraph, clip: usize, bytes: &[u8]) -> Option<Self> {
+        if !graph.data_driven {
+            return None;
+        }
+        let data = BlendScreenData::parse(graph.section(clip, bytes, "blend_screen_data")?)?;
+        let plays = |screen: &&GraphBlendScreen| screen.animation.and_then(AnimationId::local) == Some(clip);
+        let piecewise = graph.blend_screens.iter().find(plays).is_some_and(|screen| screen.piecewise);
+        Some(Self { data, piecewise })
+    }
+
+    /// What is laid for an aim, `weight` of it
+    /// (`compute_node_orientations_from_blend_screen_with_object_space_override`):
+    /// the first weighted frame is the base, the others blend into it, and a
+    /// sphere's pitch-only frame past the break is laid on its own.
+    pub(super) fn passes(&self, yaw: f32, pitch: f32, weight: f32) -> [Option<Pass>; 2] {
+        let Some((weights, frames, breaks)) = self.data.weights(yaw, pitch) else { return [None; 2] };
+        let mut weighted = (0..breaks.unwrap_or(3)).filter(|&index| weights[index] > EPS);
+        let base = weighted.next().map_or(0, |index| frames[index]);
+        let mut extras = [None; 2];
+        for (extra, index) in extras.iter_mut().zip(weighted) {
+            *extra = Some((frames[index], weights[index]));
+        }
+        let pass = |base: usize, extras: [Option<(usize, f32)>; 2], weight: f32| {
+            (weight > EPS).then_some(Pass { base, extras, weight })
+        };
+        if breaks.is_none() {
+            return [pass(base, extras, weight), None];
+        }
+        let alone = if weights[2] > EPS { weights[2] } else { 0.0 };
+        let first = if self.piecewise { weight } else { weight * (1.0 - alone) };
+        [pass(base, extras, first), pass(frames[2], [None; 2], weight * alone)]
+    }
+}
 
 /// A screen's layout of frames over yaw and pitch.
 #[derive(Debug, Clone, PartialEq)]
-pub struct BlendScreenData {
-    pub kind: u8,
+struct BlendScreenData {
+    kind: u8,
     /// Yaw and pitch, radians; point i is frame i.
-    pub points: Vec<[f32; 2]>,
+    points: Vec<[f32; 2]>,
     /// Segments' two vertices and their links, or triangles' three and theirs.
-    pub elements: Vec<[u8; 6]>,
+    elements: Vec<[u8; 6]>,
 }
 
 impl BlendScreenData {
-    pub fn parse(section: &[u8]) -> Option<Self> {
+    fn parse(section: &[u8]) -> Option<Self> {
         let byte = |at: usize| section.get(at).copied();
         let word = |at: usize| {
             Some(u32::from_le_bytes(section.get(at..at + 4)?.try_into().ok()?) as usize)
@@ -75,7 +119,7 @@ impl BlendScreenData {
 
     /// `set_euler_angles`' bounds: a sphere's all the way round, the
     /// others the reach of their points.
-    pub fn clamped(&self, yaw: f32, pitch: f32) -> (f32, f32) {
+    fn clamped(&self, yaw: f32, pitch: f32) -> (f32, f32) {
         if self.kind == 2 {
             let pi = std::f32::consts::PI;
             return (yaw.clamp(-pi, pi), pitch.clamp(-pi, pi));
@@ -101,7 +145,7 @@ impl BlendScreenData {
 
     /// `compute_frame_weights_from_blend_screen_data`: interpolation weights
     /// and their frames, and the index the second blend breaks at.
-    pub fn weights(
+    fn weights(
         &self,
         yaw: f32,
         pitch: f32,
@@ -119,12 +163,12 @@ impl BlendScreenData {
         }
     }
 
-    pub fn point(&self, index: u8) -> [f32; 2] {
+    fn point(&self, index: u8) -> [f32; 2] {
         self.points.get(index as usize).copied().unwrap_or([0.0; 2])
     }
 
     /// `compute_frame_weights_from_linear_segments`.
-    pub fn segments(&self, yaw: f32, pitch: f32) -> Option<([f32; 3], [usize; 3])> {
+    fn segments(&self, yaw: f32, pitch: f32) -> Option<([f32; 3], [usize; 3])> {
         if self.points.len() == 1 {
             return Some(([1.0, 0.0, 0.0], [0; 3]));
         }
@@ -157,7 +201,7 @@ impl BlendScreenData {
 
     /// `compute_weights_from_raw_triangulation`: the first triangle holding
     /// the point, or the nearest edge of the hull.
-    pub fn triangulation(&self, yaw: f32, pitch: f32) -> Option<([f32; 3], [usize; 3])> {
+    fn triangulation(&self, yaw: f32, pitch: f32) -> Option<([f32; 3], [usize; 3])> {
         let snap = |value: f32| if value.abs() < EPS { 0.0 } else { value };
         let p = [snap(yaw), snap(pitch)];
         let frames = |triangle: &[u8; 6]| {
@@ -205,7 +249,7 @@ impl BlendScreenData {
 
     /// `compute_frame_weights_from_sample_sphere_triangulation`, its stale
     /// pitch-only vertex as both builds keep it.
-    pub fn sphere(&self, yaw: f32, pitch: f32) -> Option<([f32; 3], [usize; 3], Option<usize>)> {
+    fn sphere(&self, yaw: f32, pitch: f32) -> Option<([f32; 3], [usize; 3], Option<usize>)> {
         if self.points.len() < 4 {
             return None;
         }
@@ -290,20 +334,20 @@ impl BlendScreenData {
     }
 }
 
-pub fn sub2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+fn sub2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [a[0] - b[0], a[1] - b[1]]
 }
 
-pub fn length2_squared(a: [f32; 2]) -> f32 {
+fn length2_squared(a: [f32; 2]) -> f32 {
     a[0] * a[0] + a[1] * a[1]
 }
 
-pub fn cross2(a: [f32; 2], b: [f32; 2]) -> f32 {
+fn cross2(a: [f32; 2], b: [f32; 2]) -> f32 {
     a[0] * b[1] - a[1] * b[0]
 }
 
 /// `closest_point_on_line`: the point and how far along, pinned to the segment.
-pub fn closest_on_line2(p: [f32; 2], a: [f32; 2], d: [f32; 2]) -> ([f32; 2], f32) {
+fn closest_on_line2(p: [f32; 2], a: [f32; 2], d: [f32; 2]) -> ([f32; 2], f32) {
     let length = length2_squared(d).sqrt();
     if length <= EPS {
         return (a, 0.0);
@@ -313,7 +357,7 @@ pub fn closest_on_line2(p: [f32; 2], a: [f32; 2], d: [f32; 2]) -> ([f32; 2], f32
 }
 
 /// `point_in_triangle2d`, for counter-clockwise triangles.
-pub fn point_in_triangle2(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+fn point_in_triangle2(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
     if cross2(sub2(b, a), sub2(c, a)).abs() < EPS {
         return false;
     }
@@ -329,7 +373,7 @@ pub fn point_in_triangle2(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) ->
     })
 }
 
-pub fn barycentric2(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> (f32, f32, f32) {
+fn barycentric2(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> (f32, f32, f32) {
     let area = |x: [f32; 2], y: [f32; 2], z: [f32; 2]| 0.5 * cross2(sub2(x, z), sub2(y, z));
     let whole = area(a, b, c);
     if whole.abs() < EPS {
@@ -341,7 +385,7 @@ pub fn barycentric2(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> (f32,
 }
 
 /// `barycentric_coordinates_to_interpolation_weights`.
-pub fn to_interpolation(a: f32, b: f32, c: f32) -> [f32; 3] {
+fn to_interpolation(a: f32, b: f32, c: f32) -> [f32; 3] {
     let s = a + b;
     if s.abs() > EPS {
         [a / s, b / s, c]
@@ -351,7 +395,7 @@ pub fn to_interpolation(a: f32, b: f32, c: f32) -> [f32; 3] {
 }
 
 /// `vector3d_from_euler_angles2d`.
-pub fn direction(yaw: f32, pitch: f32) -> [f32; 3] {
+fn direction(yaw: f32, pitch: f32) -> [f32; 3] {
     [
         yaw.cos() * pitch.cos(),
         yaw.sin() * pitch.cos(),
@@ -359,7 +403,7 @@ pub fn direction(yaw: f32, pitch: f32) -> [f32; 3] {
     ]
 }
 
-pub fn closest_on_line3(p: [f32; 3], a: [f32; 3], d: [f32; 3]) -> ([f32; 3], f32) {
+fn closest_on_line3(p: [f32; 3], a: [f32; 3], d: [f32; 3]) -> ([f32; 3], f32) {
     let length = dot(d, d).sqrt();
     if length <= EPS {
         return (a, 0.0);
@@ -384,207 +428,76 @@ pub fn barycentric3(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> (f32,
     (1.0 - v - w, v, w)
 }
 
-/// One blend screen as the preview runs it.
+/// One blend screen that a unit standing at rest runs: an overlay
+/// (`OverlayPlay`) with [`aim`] for its `screen`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
-    pub animation: usize,
-    pub piecewise: bool,
+    /// In [`ModelAnimationGraph::clips`] of the graph that has the group.
+    pub animation: u16,
     pub weight: f32,
-    /// The skeleton nodes it may write.
-    pub mask: Vec<bool>,
+    /// The nodes of that graph it may move (`NodeMap::masked`). `None`: all.
+    pub mask: Option<Arc<[bool]>>,
 }
 
-/// The overlay group the state of `clip` names, most specific first: its
-/// action, then its set, type, class and mode
-/// (`find_hierarchical_property_index_and_graph`).
-pub fn overlay_group(graph: &TagFile, clip: usize) -> Option<usize> {
-    let content = graph.root().descend("content")?;
-    let group = |holder: &TagStruct<'_>| {
-        holder
-            .read_int_any("overlay group")
-            .and_then(|index| usize::try_from(index).ok())
-    };
-    let names = |entry: &TagStruct<'_>| {
-        let animation = entry.descend("animation")?;
-        let own = animation
-            .read_int_any("graph index")
-            .is_none_or(|graph| graph < 0);
-        own.then(|| animation.read_block_index("animation"))
-            .and_then(|index| usize::try_from(index).ok())
-    };
-    for mode in elements(content, "modes") {
-        for class in elements(mode, "weapon class") {
-            for kind in elements(class, "weapon type") {
-                for set in elements(kind, "sets") {
-                    for action in elements(set, "actions") {
-                        if names(&action) == Some(clip) {
-                            return group(&action)
-                                .or_else(|| group(&set))
-                                .or_else(|| group(&kind))
-                                .or_else(|| group(&class))
-                                .or_else(|| group(&mode));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// A node mask's nodes: every node but those it lists, as the `look` mask's
-/// postprocessed flags have it.
-pub fn node_mask(definitions: TagStruct<'_>, index: Option<usize>, nodes: usize) -> Vec<bool> {
-    let mut mask = vec![true; nodes];
-    let Some(entry) =
-        index.and_then(|index| elements(definitions, "node masks").get(index).copied())
-    else {
-        return mask;
-    };
-    for listed in elements(entry, "nodes") {
-        if let Some(node) = usize::try_from(listed.read_block_index("node"))
-            .ok()
-            .and_then(|node| mask.get_mut(node))
-        {
-            *node = false;
-        }
-    }
-    mask
-}
-
-/// The screens of `clip`'s overlay group a unit standing at rest runs:
-/// weapon up, so `active only when weapon down` is off, no damage, no
-/// motion, and the object functions a screen weighs by at their rest of 1.
-pub fn screens(graph: &TagFile, clip: usize, nodes: usize) -> Vec<Screen> {
-    let Some(definitions) = graph.root().descend("definitions") else {
+/// The screens of overlay group `group` of `graph` that a unit standing at
+/// rest runs, in the group's order: weapon up, so `active only when weapon
+/// down` is off, no damage, no motion, and the object functions a screen weighs
+/// by at their rest of 1. None on a graph that does not mix on the data-driven
+/// board.
+pub fn screens(graph: &ModelAnimationGraph, group: usize) -> Vec<Screen> {
+    let Some(group) = graph.overlay_groups.get(group).filter(|_| graph.data_driven) else {
         return Vec::new();
     };
-    let Some(group) = overlay_group(graph, clip)
-        .and_then(|group| elements(definitions, "overlay groups").get(group).copied())
-    else {
-        return Vec::new();
-    };
-    let all = elements(definitions, "NEW blend screens");
-    let functions = elements(definitions, "functions");
-    let mut out = Vec::new();
-    for item in elements(group, "blend screens") {
-        if has_flag(item, "flags", "disable") {
-            continue;
-        }
-        let Some(screen) = usize::try_from(item.read_block_index("blend screen"))
-            .ok()
-            .and_then(|index| all.get(index))
-        else {
-            continue;
-        };
-        if has_flag(*screen, "flags", "active only when weapon down") {
-            continue;
-        }
-        // At rest only these two read 1; every other source (speed, damage,
-        // a state function) reads 0 on a still preview.
-        let weight_source = screen.field("weight source");
-        let input = if weight_source
-            .is_some_and(|source| source.enum_is("none") || source.enum_is("object function"))
-        {
-            1.0
-        } else {
-            0.0
-        };
-        let function = usize::try_from(screen.read_block_index("weight function"))
-            .ok()
-            .and_then(|index| functions.get(index))
-            .and_then(|function| tag_function_at(&function.descend("function")?, "function"));
-        let weight = function
-            .map_or(input, |function| function.evaluate(input, 0.0))
-            .clamp(0.0, 1.0);
-        if weight <= 0.0 {
-            continue;
-        }
-        let Some(animation) = screen.descend("animation") else {
-            continue;
-        };
-        if animation
-            .read_int_any("graph index")
-            .is_some_and(|graph| graph >= 0)
-        {
-            continue;
-        }
-        let Some(animation) = usize::try_from(animation.read_block_index("animation")).ok() else {
-            continue;
-        };
-        let mask = usize::try_from(item.read_block_index("node mask")).ok();
-        out.push(Screen {
-            animation,
-            piecewise: has_flag(*screen, "flags", "attempt piece-wise blending"),
-            weight,
-            mask: node_mask(definitions, mask, nodes),
-        });
-    }
-    out
-}
-
-/// One whole overlay frame, or none.
-pub fn frame_of(deltas: &[Vec<OverlayDelta>], frame: usize) -> Option<&Vec<OverlayDelta>> {
-    deltas.get(frame.min(deltas.len().checked_sub(1)?))
-}
-
-/// `remap_and_blend_unpacked_data_to_target<1,0>`: each animated component
-/// of `into` moved toward `from`'s by `weight`.
-pub fn blend_into(into: &mut [OverlayDelta], from: &[OverlayDelta], weight: f32) {
-    for (into, from) in into.iter_mut().zip(from) {
-        if let (Some(a), Some(b)) = (into.rotation, from.rotation) {
-            into.rotation = Some(a.nlerp(b, weight));
-        }
-        if let (Some(a), Some(b)) = (into.translation, from.translation) {
-            into.translation = Some(RealPoint3d {
-                x: a.x + (b.x - a.x) * weight,
-                y: a.y + (b.y - a.y) * weight,
-                z: a.z + (b.z - a.z) * weight,
-            });
-        }
-        if let (Some(a), Some(b)) = (into.scale, from.scale) {
-            into.scale = Some(a + (b - a) * weight);
-        }
-    }
-}
-
-/// `internal_compute_node_orientations_new` for an overlay: the base frame
-/// with the others blended in turn, laid over `pose` on `mask`'s nodes, whole
-/// at full weight and scaled down below it.
-pub fn decode_and_apply(
-    deltas: &[Vec<OverlayDelta>],
-    base: usize,
-    extras: &[(usize, f32)],
-    weight: f32,
-    mask: &[bool],
-    pose: &mut Pose,
-) {
-    if weight <= EPS {
-        return;
-    }
-    let Some(mut delta) = frame_of(deltas, base).cloned() else {
-        return;
-    };
-    for (frame, share) in extras {
-        if let Some(other) = frame_of(deltas, *frame) {
-            blend_into(&mut delta, other, *share);
-        }
-    }
-    let full = weight > 1.0 - EPS;
-    for frame in &mut pose.frames {
-        for (node, (transform, delta)) in frame.iter_mut().zip(&delta).enumerate() {
-            if !mask.get(node).copied().unwrap_or(false) {
-                continue;
+    group
+        .screens
+        .iter()
+        .filter_map(|&(screen, mask)| {
+            let screen = graph.blend_screens.get(usize::from(screen))?;
+            let weight = weight_at_rest(graph, screen);
+            if screen.weapon_down_only || weight.is_nan() || weight <= 0.0 {
+                return None;
             }
-            lay(transform, delta, if full { 1.0 } else { weight }, full);
-        }
+            let animation = u16::try_from(screen.animation?.local()?).ok()?;
+            let mask = mask.and_then(|mask| graph.node_masks.get(usize::from(mask))).cloned();
+            Some(Screen { animation, weight, mask })
+        })
+        .collect()
+}
+
+fn weight_at_rest(graph: &ModelAnimationGraph, screen: &GraphBlendScreen) -> f32 {
+    // Only an object function and no source at all read 1; every other source
+    // (speed, damage, a state function) reads 0 on a unit that stands still.
+    let [_, _, by_function] = screen.by_function;
+    let input = match &screen.data {
+        BlendScreenAxes::Functions { weight, .. } if by_function || weight.is_empty() => 1.0,
+        BlendScreenAxes::Functions { .. } | BlendScreenAxes::Bounds => 0.0,
+    };
+    let function = screen.weight_function.and_then(|function| graph.functions.get(usize::from(function))?.as_ref());
+    function.map_or(input, |function| function.evaluate(input, 0.0)).clamp(0.0, 1.0)
+}
+
+/// `remap_and_blend_unpacked_data_to_target<1,0>`: each component both frames
+/// animate moved toward `from`'s by `weight`.
+pub(super) fn blend_into(into: &mut OverlayDelta, from: &OverlayDelta, weight: f32) {
+    if let (Some(a), Some(b)) = (into.rotation, from.rotation) {
+        into.rotation = Some(a.nlerp(b, weight));
+    }
+    if let (Some(a), Some(b)) = (into.translation, from.translation) {
+        into.translation =
+            Some(RealPoint3d { x: lerp(a.x, b.x, weight), y: lerp(a.y, b.y, weight), z: lerp(a.z, b.z, weight) });
+    }
+    if let (Some(a), Some(b)) = (into.scale, from.scale) {
+        into.scale = Some(lerp(a, b, weight));
     }
 }
 
 /// `rotation_blender`, `translation_blender` and `scale_blender`: modes 2
-/// (whole) and 3 (by `weight`, the turn left unnormalized as the game does).
-pub fn lay(transform: &mut NodeTransform, delta: &OverlayDelta, weight: f32, full: bool) {
+/// (whole, from nearly full weight on) and 3 (by `weight`, the turn left
+/// unnormalized as the game does).
+pub(super) fn lay(transform: &mut RealOrientation, delta: &OverlayDelta, weight: f32) {
+    let weight = if weight > 1.0 - EPS { 1.0 } else { weight };
     if let Some(turn) = delta.rotation {
-        let turn = if full {
+        let turn = if weight == 1.0 {
             turn
         } else {
             let sign = if turn.w < 0.0 { -1.0 } else { 1.0 };
@@ -598,121 +511,24 @@ pub fn lay(transform: &mut NodeTransform, delta: &OverlayDelta, weight: f32, ful
         transform.rotation = transform.rotation * turn;
     }
     if let Some(moved) = delta.translation {
-        let t = transform.translation;
-        transform.translation = RealPoint3d {
-            x: t.x + moved.x * weight,
-            y: t.y + moved.y * weight,
-            z: t.z + moved.z * weight,
-        };
+        transform.translation = transform.translation + moved.as_vector() * weight;
     }
     if let Some(scale) = delta.scale {
         transform.scale *= 1.0 + weight * (scale - 1.0);
     }
 }
 
-/// Where the preview aims and looks, yaw then pitch in radians: dead ahead.
+/// Where a unit at rest aims and looks, yaw then pitch in radians: dead ahead.
 /// `H2_SHOT_AIM=yaw,pitch` (degrees) turns a test shot's.
-pub fn aim() -> (f32, f32) {
+pub fn aim() -> [f32; 2] {
     #[cfg(any(test, feature = "test-support"))]
     if let Ok(aim) = std::env::var("H2_SHOT_AIM") {
         let mut parts = aim
             .split(',')
             .map(|part| part.trim().parse::<f32>().unwrap_or(0.0).to_radians());
-        return (parts.next().unwrap_or(0.0), parts.next().unwrap_or(0.0));
+        return [parts.next().unwrap_or(0.0), parts.next().unwrap_or(0.0)];
     }
-    (0.0, 0.0)
-}
-
-/// Lay the blend screens of `clip`'s state over its `pose`, aiming and
-/// looking as [`aim`] has it, if `graph` mixes on the data-driven board.
-pub fn lay_blend_screens(
-    graph: &TagFile,
-    animation: &Animation<'_>,
-    skeleton: &Skeleton,
-    clip: usize,
-    pose: &mut Pose,
-) {
-    let data_driven = graph
-        .root()
-        .descend("definitions")
-        .is_some_and(|definitions| has_flag(definitions, "private flags", "uses data driven animation"));
-    if !data_driven {
-        return;
-    }
-    for screen in screens(graph, clip, skeleton.nodes.len()) {
-        let Some(group) = animation.get(screen.animation) else {
-            continue;
-        };
-        if group.kind() != blam_tags::animation::AnimationType::Overlay {
-            continue;
-        }
-        let Some(data) = group
-            .data_section("blend_screen_data")
-            .and_then(BlendScreenData::parse)
-        else {
-            continue;
-        };
-        // Every source this preview runs is aim or look, or reads nothing.
-        let (yaw, pitch) = aim();
-        let Some((weights, frames, breaks)) = data.weights(yaw, pitch) else {
-            continue;
-        };
-        let Some(deltas) = overlay_deltas(group, skeleton) else {
-            continue;
-        };
-        compose(&deltas, weights, frames, breaks, &screen, pose);
-    }
-}
-
-pub fn overlay_deltas(
-    group: &AnimationGroup<'_>,
-    skeleton: &Skeleton,
-) -> Option<Vec<Vec<OverlayDelta>>> {
-    Some(group.decode().ok()?.overlay_deltas(skeleton))
-}
-
-/// `compute_node_orientations_from_blend_screen_with_object_space_override`:
-/// the first weighted frame is the base, the next two blend into it, and a
-/// sphere's pitch-only frame past the break is laid on its own.
-pub fn compose(
-    deltas: &[Vec<OverlayDelta>],
-    weights: [f32; 3],
-    frames: [usize; 3],
-    breaks: Option<usize>,
-    screen: &Screen,
-    pose: &mut Pose,
-) {
-    let (piecewise, weight, mask) = (screen.piecewise, screen.weight, screen.mask.as_slice());
-    let mut base = None;
-    let mut extras = Vec::new();
-    for index in 0..3 {
-        if Some(index) == breaks {
-            break;
-        }
-        if weights[index] > EPS {
-            if base.is_none() {
-                base = Some(frames[index]);
-            } else {
-                extras.push((frames[index], weights[index]));
-            }
-        }
-    }
-    let base = base.unwrap_or(0);
-    match breaks {
-        None => decode_and_apply(deltas, base, &extras, weight, mask, pose),
-        Some(_) => {
-            let secondary = if weights[2] > EPS { weights[2] } else { 0.0 };
-            let first = if piecewise {
-                weight
-            } else {
-                weight * (1.0 - secondary)
-            };
-            decode_and_apply(deltas, base, &extras, first, mask, pose);
-            if secondary > EPS {
-                decode_and_apply(deltas, frames[2], &[], weight * secondary, mask, pose);
-            }
-        }
-    }
+    [0.0; 2]
 }
 
 #[cfg(test)]

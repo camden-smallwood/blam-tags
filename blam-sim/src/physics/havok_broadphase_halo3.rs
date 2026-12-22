@@ -35,6 +35,7 @@
 //! before the first step).
 
 use blam_tags::TagStruct;
+use blam_tags::math::real_math::Aabb;
 
 /// A point or vector.
 pub type V3 = [f32; 3];
@@ -61,26 +62,12 @@ pub const HALO3_BROADPHASE_EXTENT: f32 = 2064.0;
 /// (`_valid_real_epsilon`).
 pub const PHYSICS_SPHERE_EPSILON: f32 = 0.001;
 
-/// An axis-aligned box.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Aabb {
-    pub min: V3,
-    pub max: V3,
-}
-
-impl Aabb {
-    /// The smallest box holding both.
-    pub fn union(&self, other: &Aabb) -> Aabb {
-        Aabb { min: std::array::from_fn(|i| self.min[i].min(other.min[i])), max: std::array::from_fn(|i| self.max[i].max(other.max[i])) }
+/// `aabb` grown by `pad` on every side.
+fn grown(aabb: Aabb, pad: f32) -> Aabb {
+    if pad == 0.0 {
+        return aabb;
     }
-
-    /// Grown by `pad` on every side.
-    pub fn grown(&self, pad: f32) -> Aabb {
-        if pad == 0.0 {
-            return *self;
-        }
-        Aabb { min: self.min.map(|v| v - pad), max: self.max.map(|v| v + pad) }
-    }
+    Aabb { min: aabb.min.map(|v| v - pad), max: aabb.max.map(|v| v + pad) }
 }
 
 /// An `hkTransform`: rotation columns (forward, left, up) and a translation.
@@ -184,7 +171,7 @@ pub fn shape_aabb(shape: &HavokShape, t: &HkTransform, tolerance: f32) -> Aabb {
         HavokShape::List(children) => {
             let mut iter = children.iter();
             let Some(first) = iter.next() else { return Aabb { min: t.translation, max: t.translation } };
-            iter.fold(shape_aabb(first, t, tolerance), |acc, c| acc.union(&shape_aabb(c, t, tolerance)))
+            iter.fold(shape_aabb(first, t, tolerance), |acc, c| acc.union(shape_aabb(c, t, tolerance)))
         }
         HavokShape::Mopp(child) => shape_aabb(child, t, tolerance),
     }
@@ -367,10 +354,6 @@ fn read_reference(root: &TagStruct<'_>, reference: &TagStruct<'_>, depth: u32) -
     read_shape(root, &kind, index, depth)
 }
 
-fn has_flag(s: &TagStruct<'_>, field: &str, flag: &str) -> bool {
-    s.read_flag_names(field).is_some_and(|names| names.iter().any(|(_, n)| n.split('#').next().unwrap_or("").trim() == flag))
-}
-
 /// The partition's and the boxes' view of a `physics_model` root.
 pub fn read_physics_model(root: &TagStruct<'_>) -> PhysicsModel {
     let block = |name: &str| root.field(name).and_then(|f| f.as_block());
@@ -393,7 +376,7 @@ pub fn read_physics_model(root: &TagStruct<'_>) -> PhysicsModel {
                     _ => MotionType::Dynamic,
                 };
                 let alt = rb.read_block_index("no phantom power alt");
-                let no_phantom_power_alt = (has_flag(&rb, "flags", "has no phantom power version") && alt >= 0 && (alt as usize) < count).then_some(alt as usize);
+                let no_phantom_power_alt = (rb.has_flag("flags", "has no phantom power version") && alt >= 0 && (alt as usize) < count).then_some(alt as usize);
                 PhysicsRigidBody {
                     node: rb.read_block_index("node"),
                     region: rb.read_block_index("region"),
@@ -414,7 +397,7 @@ pub fn read_physics_model(root: &TagStruct<'_>) -> PhysicsModel {
                     node_a: e.read_block_index("node a"),
                     node_b: e.read_block_index("node b"),
                     constraints: constraints.as_ref().map_or(0, |c| c.len()),
-                    rigid_constraint: constraints.is_some_and(|c| c.iter().any(|c| has_flag(&c, "flags", "is rigid"))),
+                    rigid_constraint: constraints.is_some_and(|c| c.iter().any(|c| c.has_flag("flags", "is rigid"))),
                 }
             })
             .collect()
@@ -566,8 +549,8 @@ pub fn physics_bounding_sphere(bodies: &[(HavokShape, HkTransform, f32)], tolera
     }
     let mut union: Option<Aabb> = None;
     for (shape, transform, pad) in bodies {
-        let aabb = sweep.round_trip(&shape_aabb(shape, transform, 0.5 * tolerance)).grown(*pad);
-        union = Some(union.map_or(aabb, |u| u.union(&aabb)));
+        let aabb = grown(sweep.round_trip(&shape_aabb(shape, transform, 0.5 * tolerance)), *pad);
+        union = Some(union.map_or(aabb, |u| u.union(aabb)));
     }
     let b = union?;
     let center: V3 = std::array::from_fn(|i| 0.5 * (b.min[i] + b.max[i]));
@@ -742,22 +725,21 @@ pub fn model_physics_permutations(model_permutations: &[String], variant_region:
     let n = model_permutations.len();
     let exact: Vec<Option<usize>> = model_permutations.iter().map(|m| physics_permutations.iter().position(|p| p == m)).collect();
     let wildcard = physics_permutations.iter().position(|p| p == WILDCARD_PERMUTATION);
-    if exact.iter().all(Option::is_some) {
-        return exact.into_iter().map(|e| PhysicsPermutation::Index(e.expect("all"))).collect();
+    if let Some(all) = exact.iter().copied().collect::<Option<Vec<usize>>>() {
+        return all.into_iter().map(PhysicsPermutation::Index).collect();
     }
     if exact.iter().all(Option::is_none) {
         return vec![wildcard.map_or(PhysicsPermutation::None, PhysicsPermutation::Index); n];
     }
-    let records = variant_sort_records(model_permutations, variant_region);
-    if records.iter().any(Option::is_none) {
+    let written: Option<Vec<(u16, u8)>> = variant_sort_records(model_permutations, variant_region).into_iter().collect();
+    let Some(records) = written else {
         // The sort reads records nothing wrote; each unmatched permutation's
         // pick then depends on undefined memory.
         return exact.into_iter().map(|e| e.map_or(PhysicsPermutation::Undefined, PhysicsPermutation::Index)).collect();
-    }
-    let key = |i: usize| records[i].expect("all written");
+    };
     let mut order: Vec<usize> = (0..n).collect();
     tool_qsort(&mut order, |a, b| {
-        let (ka, kb) = (key(a), key(b));
+        let (ka, kb) = (records[a], records[b]);
         if kb.0 == ka.0 { kb.1 <= ka.1 } else { kb.0 <= ka.0 }
     });
     let mut out = vec![PhysicsPermutation::None; n];
@@ -927,6 +909,7 @@ mod tests {
         let exact = (2.5f32 * 2.5 + 0.5 * 0.5 * 2.0).sqrt() + PHYSICS_SPHERE_EPSILON;
         assert!(r >= exact && r < exact + 0.15, "{r} vs {exact}");
     }
+
     #[test]
     fn the_tool_qsort_sorts_ascending_by_greater() {
         for n in [0usize, 1, 2, 5, 8, 9, 17, 40] {

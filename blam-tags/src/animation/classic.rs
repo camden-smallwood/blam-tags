@@ -24,6 +24,11 @@
 //! as component masks, so the existing [`AnimationClip::pose`](super::AnimationClip::pose),
 //! `overlay_pose`, `replacement_pose`, and JMA writer all work unchanged.
 //!
+//! What plays when is one block per kind of object, `UNITS` with seats and
+//! weapons, `VEHICLES`, `DEVICES` and so on, each a list of clips whose places
+//! have a fixed meaning. `read_graph` brings them into the later games' form,
+//! [`ModelAnimationGraph`].
+//!
 //! Layout RE'd from the symbolated pre-release CE Anniversary X360 build
 //! (`animation_get_node_orientations` @ 0x83796b48, `animation_get_frame_data`
 //! @ 0x838186f0, `quaternion_decompress_6byte` @ 0x837959f0, the
@@ -33,10 +38,16 @@ use crate::tag_files::single_tag_file::TagFile;
 use crate::io::Endian;
 use crate::io::slice::{f32_at, i16_at, u16_at, u32_at};
 use crate::math::{RealPoint3d, RealQuaternion};
+use crate::tag_files::tag_groups::{TagField, TagStruct};
 
+use super::graph::{
+    block_of, link, optional_index, overlay_by, read_skeleton, running_sums, screen_bounds, stored_chains, AnimationId,
+    ClipData, GraphAction, GraphBlendScreen, GraphClip, GraphDamage, GraphMarkerIk, GraphMode, GraphSet,
+    GraphSuspension, GraphWeaponClass, GraphWeaponType, ModelAnimationGraph, SharedStatic, SharedStaticPart, StoredClip,
+};
 use super::{
-    dequantize_i16, AnimatedStreamStatus, AnimationClip, AnimationTracks, AnimationType, BitArray, Codec, MovementData,
-    MovementFrame, MovementKind, NodeFlags, OptionName,
+    dequantize_i16, AnimatedStreamStatus, AnimationClip, AnimationError, AnimationTracks, AnimationType, BitArray, Codec,
+    MovementData, MovementFrame, MovementKind, NodeFlags, OptionName,
 };
 
 
@@ -92,10 +103,13 @@ impl<'a> CeAnimations<'a> {
     /// tag. Returns an empty set when the tag has no `animations` block
     /// (not a CE antr, or genuinely empty).
     pub fn new(tag: &'a TagFile) -> Self {
-        let root = tag.root();
-        // The structured-field endianness the classic decoder resolved for
-        // this tag (CE → big-endian). Uncompressed blobs follow it; the
-        // compressed block can differ (see `detect_endian`).
+        Self::read(tag.root(), tag.endian)
+    }
+
+    /// `endian`: the structured-field endianness the classic decoder resolved
+    /// for this tag (CE → big-endian). Uncompressed blobs follow it; the
+    /// compressed block can differ (see `detect_endian`).
+    fn read(root: TagStruct<'a>, endian: Endian) -> Self {
         let Some(block) = root.field_path("animations").and_then(|f| f.as_block()) else {
             return Self { animations: Vec::new() };
         };
@@ -123,7 +137,7 @@ impl<'a> CeAnimations<'a> {
                 frame_size: e.read_int_any("frame size").unwrap_or(0).max(0) as usize,
                 compressed,
                 compressed_offset,
-                endian: detect_endian(tag.endian, compressed, frame_data, compressed_offset),
+                endian: detect_endian(endian, compressed, frame_data, compressed_offset),
                 rotation_mask: read_flag_mask(&e, "node rotation flag data"),
                 translation_mask: read_flag_mask(&e, "node trans. flag data"),
                 scale_mask: read_flag_mask(&e, "node scale flag data"),
@@ -263,6 +277,7 @@ impl<'a> CeAnimation<'a> {
             animated_status: if has_animated { AnimatedStreamStatus::Decoded } else { AnimatedStreamStatus::NoAnimatedStream },
             node_flags: Some(self.node_flags()),
             movement: self.movement(),
+            object_space_offsets: None,
         }
     }
 
@@ -327,6 +342,7 @@ impl<'a> CeAnimation<'a> {
                 animated_scale: BitArray::default(),
             }),
             movement: self.movement(),
+            object_space_offsets: None,
         }
     }
 
@@ -451,7 +467,406 @@ impl<'a> CeAnimation<'a> {
                 animated_scale: BitArray::from_u64(scl.keyed_mask),
             }),
             movement: self.movement(),
+            object_space_offsets: None,
         }
+    }
+}
+
+// =============================================================================
+// The graph
+// =============================================================================
+
+/// What decoding a clip of a [`ModelAnimationGraph`] needs besides its `frame
+/// data`.
+#[derive(Debug, Clone)]
+pub(super) struct ClassicClip {
+    frame_count: u16,
+    node_count: usize,
+    frame_size: usize,
+    compressed: bool,
+    compressed_offset: usize,
+    rotation_mask: u64,
+    translation_mask: u64,
+    scale_mask: u64,
+    /// `None`: a skim passed it over.
+    pub(super) default_data: Option<Box<[u8]>>,
+    pub(super) frame_info: Option<Box<[u8]>>,
+}
+
+impl ClassicClip {
+    fn read(animation: &CeAnimation<'_>, element: &TagStruct<'_>) -> Self {
+        let masks = [animation.rotation_mask, animation.translation_mask, animation.scale_mask];
+        Self {
+            frame_count: animation.frame_count,
+            node_count: animation.node_count,
+            frame_size: frame_size(animation.node_count, masks),
+            compressed: animation.compressed,
+            compressed_offset: animation.compressed_offset,
+            rotation_mask: animation.rotation_mask,
+            translation_mask: animation.translation_mask,
+            scale_mask: animation.scale_mask,
+            default_data: held_bytes(element.field("default data")),
+            frame_info: held_bytes(element.field("frame info")),
+        }
+    }
+
+    /// [`CeAnimation::decode`] of `bytes`, the clip's `frame data`.
+    pub(super) fn decode(&self, movement: MovementKind, bytes: &[u8]) -> Result<AnimationClip, AnimationError> {
+        let (Some(default_data), Some(frame_info)) = (&self.default_data, &self.frame_info) else {
+            return Err(AnimationError::ClassicDataNotRead);
+        };
+        let animation = CeAnimation {
+            index: 0,
+            name: None,
+            animation_type: None,
+            frame_info_type: Some(OptionName::Known(movement)),
+            world_relative: false,
+            frame_rate: super::JMA_FRAME_RATE,
+            frame_count: self.frame_count,
+            loop_frame_index: 0,
+            node_count: self.node_count,
+            node_list_checksum: 0,
+            frame_size: self.frame_size,
+            compressed: self.compressed,
+            compressed_offset: self.compressed_offset,
+            endian: detect_endian(TAG_ENDIAN, self.compressed, bytes, self.compressed_offset),
+            rotation_mask: self.rotation_mask,
+            translation_mask: self.translation_mask,
+            scale_mask: self.scale_mask,
+            default_data,
+            frame_data: bytes,
+            frame_info,
+        };
+        Ok(animation.decode())
+    }
+}
+
+/// The byte order of the tags of Halo CE.
+const TAG_ENDIAN: Endian = Endian::Be;
+
+/// The bytes of one frame, which the load step works out from the node flags
+/// and writes over the stored `frame size` (`0x5A1B40`): 8 for a rotation, 12
+/// for a translation, 4 for a scale.
+fn frame_size(node_count: usize, [rotations, translations, scales]: [u64; 3]) -> usize {
+    let nodes = if node_count >= 64 { u64::MAX } else { (1u64 << node_count) - 1 };
+    let count = |mask: u64| (mask & nodes).count_ones() as usize;
+    count(rotations) * 8 + count(translations) * 12 + count(scales) * 4
+}
+
+/// The bytes of a data field, `None` where a skim passed them over.
+fn held_bytes(field: Option<TagField<'_>>) -> Option<Box<[u8]>> {
+    let Some(field) = field else { return Some(Box::default()) };
+    let bytes = field.as_data().unwrap_or_default();
+    let passed_over = bytes.is_empty() && field.data_at().is_some();
+    (!passed_over).then(|| bytes.into())
+}
+
+/// The slots of `UNITS/animations`, by place (tool `0x4A34D0`).
+const UNIT_SLOTS: [&str; 30] = [
+    "airborne-dead", "landing-dead", "acc-front-back", "acc-left-right", "acc-up-down", "push", "twist", "enter", "exit",
+    "look", "talk", "emotions", "unused", "user0", "user1", "user2", "user3", "user4", "user5", "user6", "user7", "user8",
+    "user9", "flying-front", "flying-back", "flying-left", "flying-right", "opening", "closing", "hovering",
+];
+
+/// The slots of `UNITS/weapons/animations` (tool `0x4A3510`).
+const WEAPON_CLASS_SLOTS: [&str; 55] = [
+    "idle", "gesture", "turn-left", "turn-right", "dive-front", "dive-back", "dive-left", "dive-right", "move-front",
+    "move-back", "move-left", "move-right", "slide-front", "slide-back", "slide-left", "slide-right", "airborne",
+    "land-soft", "land-hard", "unused", "throw-grenade", "disarm", "drop", "ready", "put-away", "aim-still", "aim-move",
+    "surprise-front", "surprise-back", "berserk", "evade-left", "evade-right", "signal-move", "signal-attack", "warn",
+    "stunned-front", "stunned-back", "stunned-left", "stunned-right", "melee", "celebrate", "panic", "melee-airborne",
+    "flaming", "resurrect-front", "resurrect-back", "melee-continuous", "feeding", "leap-start", "leap-airborne",
+    "leap-melee", "zapping", "unused", "unused", "unused",
+];
+
+/// The slots of `UNITS/weapons/weapon types/animations` (tool `0x4A3550`).
+const WEAPON_TYPE_SLOTS: [&str; 10] = [
+    "reload-1", "reload-2", "chamber-1", "chamber-2", "fire-1", "fire-2", "charged-1", "charged-2", "melee", "overheat",
+];
+
+/// The slots of `WEAPONS/animations` (tool `0x4A3410`).
+const WEAPON_SLOTS: [&str; 11] = [
+    "idle", "ready", "put-away", "reload-1", "reload-2", "chamber-1", "chamber-2", "charged-1", "charged-2", "fire-1",
+    "fire-2",
+];
+
+/// The slots of `VEHICLES/animations` (tool `0x4A3490`).
+const VEHICLE_SLOTS: [&str; 8] =
+    ["steering", "roll", "throttle", "velocity", "braking", "ground-speed", "occupied", "unoccupied"];
+
+/// The slots of `DEVICES/animations` (tool `0x4A3450`).
+const DEVICE_SLOTS: [&str; 2] = ["position", "power"];
+
+/// The slots of `FIRST PERSON WEAPONS/animations` (tool `0x4A3590`).
+const FIRST_PERSON_SLOTS: [&str; 30] = [
+    "idle", "posing", "fire-1", "moving", "overlays", "light-off", "light-on", "reload-empty", "reload-full",
+    "overheated", "ready", "put-away", "overcharged", "melee", "fire-2", "overcharged-jitter", "throw-grenade",
+    "ammunition", "misfire-1", "misfire-2", "throw-overheated", "overheating", "overheating-again", "enter", "exit-empty",
+    "exit-full", "o-h-exit", "o-h-s-enter", "reload-empty-2", "reload-full-2",
+];
+
+/// The kinds of hit in `UNIT DAMAGE`, soft and hard ones. A clip's place is
+/// `region + 11 x (direction + 4 x kind)`: the directions are front, left,
+/// right and back; the regions gut, chest, head, then arm, hand, leg and foot
+/// on the left and on the right. The names of the clips in the kit's graphs
+/// say so.
+const DAMAGE_KINDS: [&str; 4] = ["s-ping", "h-ping", "s-kill", "h-kill"];
+const DAMAGE_DIRECTIONS: usize = 4;
+const DAMAGE_REGIONS: usize = 11;
+
+const ANY: &str = "any";
+
+/// A Halo CE graph in the form of the later games:
+///
+/// - a seat of `UNITS` is a mode. Its weapons are the classes, a weapon's types
+///   the types. What a seat or a weapon plays itself is under `any` below it;
+/// - `WEAPONS`, `VEHICLES` and `DEVICES` are the mode `any`, and `FIRST PERSON
+///   WEAPONS` is the mode `first_person`;
+/// - a slot is an action, or an overlay where its clip is one. Slots without a
+///   clip are left out;
+/// - `UNIT DAMAGE` is the `damage` of the mode `any`.
+pub(super) fn read_graph(root: TagStruct<'_>) -> Result<ModelAnimationGraph, AnimationError> {
+    let block = root
+        .field("animations")
+        .and_then(|field| field.as_block())
+        .ok_or(AnimationError::NotAnAnimationGraph)?;
+    let animations = CeAnimations::read(root, TAG_ENDIAN);
+    let mut shared_static = SharedStatic::default();
+    let mut clips: Vec<GraphClip> = block
+        .iter()
+        .zip(animations.iter())
+        .enumerate()
+        .map(|(index, (element, animation))| {
+            let stored = ClassicClip::read(animation, &element);
+            for (unread, field, part) in [
+                (stored.default_data.is_none(), "default data", SharedStaticPart::ClassicDefaults(index)),
+                (stored.frame_info.is_none(), "frame info", SharedStaticPart::ClassicMovement(index)),
+            ] {
+                if unread && let Some(at) = element.field(field).and_then(|field| field.data_at()) {
+                    shared_static.unread.push((part, at));
+                }
+            }
+            GraphClip {
+                name: animation.name.clone().unwrap_or_default(),
+                kind: animation.kind(),
+                movement: animation.frame_info_kind(),
+                frame_count: animation.frame_count,
+                loop_frame: animation.loop_frame_index,
+                world_relative: animation.world_relative,
+                node_count: u8::try_from(animation.node_count).unwrap_or(0),
+                node_list_checksum: animation.node_list_checksum,
+                has_events: optional_index(&element, "sound").is_some(),
+                data: ClipData::of(element.field("frame data")),
+                stored: StoredClip::classic(stored),
+                ..GraphClip::default()
+            }
+        })
+        .collect();
+    link_variations(&root, &mut clips);
+
+    let mut slots = Slots { clips: &clips, screens: Vec::new() };
+    let mut modes = block_of(&root, "UNITS", |seat| (seat_mode(seat, &slots), seat_screens(seat, &slots)));
+    slots.screens = modes.iter_mut().flat_map(|(_, screens)| std::mem::take(screens)).collect();
+    let mut modes: Vec<GraphMode> = modes.into_iter().map(|(mode, _)| mode).collect();
+
+    let mut own = GraphSet { label: ANY.to_owned(), damage: unit_damage(&root), ..GraphSet::default() };
+    for (block, names) in [
+        ("WEAPONS", WEAPON_SLOTS.as_slice()),
+        ("VEHICLES", VEHICLE_SLOTS.as_slice()),
+        ("DEVICES", DEVICE_SLOTS.as_slice()),
+    ] {
+        for set in block_of(&root, block, |holder| slots.set(holder, names)) {
+            own.actions.extend(set.actions);
+            own.overlays.extend(set.overlays);
+        }
+    }
+    let steering = block_of(&root, "VEHICLES", |vehicle| slots.screen(vehicle, &VEHICLE_SLOTS, "any:any:any", "steering"));
+    slots.screens.extend(steering.into_iter().flatten());
+    modes.extend(mode_of_one_set(ANY, own));
+    let first_person = block_of(&root, "FIRST PERSON WEAPONS", |holder| slots.set(holder, &FIRST_PERSON_SLOTS));
+    modes.extend(first_person.into_iter().filter_map(|set| mode_of_one_set("first_person", set)));
+
+    let object_overlays = block_of(&root, "OBJECTS", |overlay| {
+        let animation = slot_clip(overlay);
+        let name = animation.local().and_then(|clip| clips.get(clip)).map(|clip| clip.name.clone());
+        let function = overlay.read_enum_option("function").unwrap_or_default();
+        overlay_by(overlay, name.unwrap_or_default(), animation, function)
+    });
+    let suspensions = block_of(&root, "VEHICLES", |vehicle| block_of(vehicle, "suspension animations", suspension));
+
+    let blend_screens = slots.screens;
+    for (index, screen) in blend_screens.iter().enumerate() {
+        let clip = screen.animation.and_then(AnimationId::local).and_then(|clip| clips.get_mut(clip));
+        if let Some(clip) = clip {
+            clip.blend_screen = clip.blend_screen.or(u16::try_from(index).ok());
+        }
+    }
+    Ok(ModelAnimationGraph {
+        nodes: read_skeleton(root),
+        modes,
+        clips,
+        blend_screens,
+        suspensions: suspensions.into_iter().flatten().collect(),
+        object_overlays,
+        shared_static,
+        ..ModelAnimationGraph::default()
+    })
+}
+
+/// Join the chains of `next animation` as
+/// `animation_graph_build_permutation_weights` does (`0x7D5BE0`): a clip's
+/// share is its weight without its sign, or 1 where that is next to nothing. A
+/// chain that comes back to itself is not one: its clips stand alone.
+fn link_variations(root: &TagStruct<'_>, clips: &mut [GraphClip]) {
+    let stored = block_of(root, "animations", |element| {
+        let next = optional_index(element, "next animation").map(usize::from);
+        (next, element.read_real("weight").unwrap_or(0.0))
+    });
+    apply_variations(&stored, clips);
+}
+
+fn apply_variations(stored: &[(Option<usize>, f32)], clips: &mut [GraphClip]) {
+    let next: Vec<Option<usize>> = stored.iter().map(|&(next, _)| next).collect();
+    for (chain, came_back) in stored_chains(&next) {
+        if came_back {
+            for clip in chain {
+                link(clips, &[clip], &[1.0]);
+            }
+        } else {
+            let weights = running_sums(&chain, |clip| {
+                let weight = stored[clip].1.abs();
+                if weight.is_finite() && weight >= 0.0001 { weight } else { 1.0 }
+            });
+            link(clips, &chain, &weights);
+        }
+    }
+}
+
+/// The clip of an entry of an `animations` block.
+fn slot_clip(entry: &TagStruct<'_>) -> AnimationId {
+    AnimationId { graph: -1, index: entry.read_block_index("animation") }
+}
+
+/// `UNIT DAMAGE`, without the kinds that have no clip at all.
+fn unit_damage(root: &TagStruct<'_>) -> Vec<GraphDamage> {
+    let clips = block_of(root, "UNIT DAMAGE", slot_clip);
+    DAMAGE_KINDS
+        .iter()
+        .zip(clips.chunks(DAMAGE_DIRECTIONS * DAMAGE_REGIONS))
+        .filter(|(_, clips)| clips.iter().any(|clip| clip.local().is_some()))
+        .map(|(kind, clips)| GraphDamage {
+            label: (*kind).to_owned(),
+            directions: clips.chunks(DAMAGE_REGIONS).map(<[AnimationId]>::to_vec).collect(),
+        })
+        .collect()
+}
+
+/// Reads the lists of clips.
+struct Slots<'c> {
+    clips: &'c [GraphClip],
+    screens: Vec<GraphBlendScreen>,
+}
+
+impl Slots<'_> {
+    /// The `animations` of `holder`, whose places are called `names`.
+    fn set(&self, holder: &TagStruct<'_>, names: &[&str]) -> GraphSet {
+        let mut set = GraphSet { label: ANY.to_owned(), ..GraphSet::default() };
+        for (animation, name) in block_of(holder, "animations", slot_clip).into_iter().zip(names) {
+            let Some(clip) = animation.local().and_then(|clip| self.clips.get(clip)) else { continue };
+            let slot = GraphAction { label: (*name).to_owned(), animation, ..GraphAction::default() };
+            match clip.kind {
+                AnimationType::Overlay => set.overlays.push(slot),
+                AnimationType::Base | AnimationType::Replacement => set.actions.push(slot),
+            }
+        }
+        set
+    }
+
+    /// The bounds of `holder` for its slot `name`, called `<scope>:<name>`.
+    /// `None` where the slot has no clip.
+    fn screen(&self, holder: &TagStruct<'_>, names: &[&str], scope: &str, name: &str) -> Option<GraphBlendScreen> {
+        let place = names.iter().position(|slot| *slot == name)?;
+        let animation = holder.field("animations")?.as_block()?.element(place).map(|entry| slot_clip(&entry))?;
+        self.clips.get(animation.local()?)?;
+        Some(GraphBlendScreen { animation: Some(animation), ..screen_bounds(format!("{scope}:{name}"), holder) })
+    }
+}
+
+fn text(holder: &TagStruct<'_>, name: &str) -> String {
+    holder.read_string(name).unwrap_or_default()
+}
+
+fn marker_ik(point: &TagStruct<'_>) -> GraphMarkerIk {
+    GraphMarkerIk { marker: text(point, "marker"), attach_to: text(point, "attach to marker") }
+}
+
+fn type_of_one_set(label: String, set: GraphSet) -> GraphWeaponType {
+    GraphWeaponType { label, sets: vec![set], ..GraphWeaponType::default() }
+}
+
+/// `label` with the slots `set` under `any`, `None` without slots.
+fn mode_of_one_set(label: &str, set: GraphSet) -> Option<GraphMode> {
+    if set.actions.is_empty() && set.overlays.is_empty() && set.damage.is_empty() {
+        return None;
+    }
+    let class = GraphWeaponClass {
+        label: ANY.to_owned(),
+        weapon_types: vec![type_of_one_set(ANY.to_owned(), set)],
+        ..GraphWeaponClass::default()
+    };
+    Some(GraphMode { label: label.to_owned(), weapon_classes: vec![class], ..GraphMode::default() })
+}
+
+/// One of `UNITS`. The class `any` is its last, and the type `any` the last of
+/// a class, so the others keep the numbers they have in the tag.
+fn seat_mode(seat: &TagStruct<'_>, slots: &Slots<'_>) -> GraphMode {
+    let mut weapon_classes = block_of(seat, "weapons", |weapon| {
+        let mut weapon_types = block_of(weapon, "weapon types", |kind| {
+            type_of_one_set(text(kind, "label"), slots.set(kind, &WEAPON_TYPE_SLOTS))
+        });
+        weapon_types.push(type_of_one_set(ANY.to_owned(), slots.set(weapon, &WEAPON_CLASS_SLOTS)));
+        GraphWeaponClass {
+            label: text(weapon, "name"),
+            weapon_types,
+            weapon_ik: block_of(weapon, "ik points", marker_ik),
+            hand_marker: text(weapon, "hand marker"),
+            grip_marker: text(weapon, "grip marker"),
+            ..GraphWeaponClass::default()
+        }
+    });
+    weapon_classes.push(GraphWeaponClass {
+        label: ANY.to_owned(),
+        weapon_types: vec![type_of_one_set(ANY.to_owned(), slots.set(seat, &UNIT_SLOTS))],
+        ..GraphWeaponClass::default()
+    });
+    GraphMode {
+        label: text(seat, "label"),
+        weapon_classes,
+        mode_ik: block_of(seat, "ik points", marker_ik),
+        ..GraphMode::default()
+    }
+}
+
+/// The looking screen of a seat and the two aiming screens of each weapon.
+fn seat_screens(seat: &TagStruct<'_>, slots: &Slots<'_>) -> Vec<GraphBlendScreen> {
+    let label = text(seat, "label");
+    let look = slots.screen(seat, &UNIT_SLOTS, &format!("{label}:any:any"), "look");
+    let aims = block_of(seat, "weapons", |weapon| {
+        let scope = format!("{label}:{}:any", text(weapon, "name"));
+        ["aim-still", "aim-move"].map(|name| slots.screen(weapon, &WEAPON_CLASS_SLOTS, &scope, name))
+    });
+    look.into_iter().chain(aims.into_iter().flatten().flatten()).collect()
+}
+
+/// One of `suspension animations`. It has no name, only the number of the mass
+/// point.
+fn suspension(entry: &TagStruct<'_>) -> GraphSuspension {
+    GraphSuspension {
+        label: entry.read_int_any("mass point index").map(|point| point.to_string()).unwrap_or_default(),
+        animation: slot_clip(entry),
+        full_extension: entry.read_real("full extension ground_depth").unwrap_or(0.0),
+        full_compression: entry.read_real("full compression ground_depth").unwrap_or(0.0),
+        ..GraphSuspension::default()
     }
 }
 
@@ -592,7 +1007,7 @@ fn decode_keyframe_track<T: Copy>(
 
 /// Read a CE flag array's two `long_integer`s (low dword = nodes 0–31,
 /// high dword = nodes 32–63) into a 64-bit mask.
-fn read_flag_mask(elem: &crate::tag_files::tag_groups::TagStruct<'_>, name: &str) -> u64 {
+fn read_flag_mask(elem: &TagStruct<'_>, name: &str) -> u64 {
     let Some(words) = elem.field(name).and_then(|f| f.as_array()) else { return 0 };
     let word = |i: usize| -> u64 {
         words.element(i)
@@ -701,6 +1116,17 @@ fn read_quat6(b: &[u8], o: usize, endian: Endian) -> RealQuaternion {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ce_variations_use_absolute_shares_and_stop_cycles_at_the_head() {
+        let stored = [(Some(1), -3.0), (None, 0.00001), (Some(3), 3.0), (Some(2), 2.0)];
+        let mut clips = vec![GraphClip::default(); stored.len()];
+        apply_variations(&stored, &mut clips);
+        assert_eq!(clips[0].weight, 0.75);
+        assert_eq!(clips[0].next, Some(AnimationId { graph: -1, index: 1 }));
+        assert!(clips[1..].iter().all(|clip| clip.weight == 1.0 && clip.next.is_none()));
+    }
+    use crate::tag_files::tag_fields::TagFieldData;
+
     fn lerp_f32(a: f32, b: f32, t: f32) -> f32 { (1.0 - t) * a + t * b }
 
     /// A one-node uncompressed animation over `frames` frames whose
@@ -744,6 +1170,29 @@ mod tests {
         // Whole blobs decode.
         let clip = one_node_animation(2, &defaults, &[0u8; 16]).decode();
         assert!(matches!(clip.animated_status, AnimatedStreamStatus::Decoded));
+    }
+
+    /// The place in `UNIT DAMAGE` is region, direction and kind: 121 is the one
+    /// of a dead unit laid down by a blow from behind, `s-kill back gut`. Kinds
+    /// without a clip are left out.
+    #[test]
+    fn a_hit_is_found_by_kind_direction_and_region() {
+        let mut tag = TagFile::new(crate::test_kits::definition("haloce_mcc/model_animations.json")).unwrap();
+        let mut root = tag.root_mut();
+        let mut field = root.field_mut("UNIT DAMAGE").unwrap();
+        let mut hits = field.as_block_mut().unwrap();
+        for place in 0..176 {
+            let clip = if place == 121 { 5 } else { -1 };
+            let i = hits.add_element();
+            let mut hit = hits.element_mut(i).unwrap();
+            assert!(crate::tag_writer::try_set(&mut hit, "animation", TagFieldData::ShortBlockIndex(clip)));
+        }
+        let graph = read_graph(tag.root()).unwrap();
+        let [hit] = graph.modes[0].weapon_classes[0].weapon_types[0].sets[0].damage.as_slice() else {
+            panic!("one kind has a clip");
+        };
+        assert_eq!((hit.label.as_str(), hit.directions.len()), ("s-kill", 4));
+        assert_eq!(hit.directions[3][0], AnimationId { graph: -1, index: 5 });
     }
 
     /// A block of `keys` (int16 frame indices), then their f32 values, then

@@ -19,11 +19,12 @@
 
 use crate::io::slice::{bytes, f32_at, i16_at, u16_at, u32_at, u8_at};
 use crate::io::Endian::Le;
-use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
+use crate::math::{RealOrientation, RealPoint3d, RealQuaternion, RealVector3d};
 
 use super::{
     dequantize_i16, AnimatedStreamStatus, AnimationClip, AnimationError, AnimationGroup, AnimationTracks,
-    BitArray, MovementData, MovementFrame, MovementKind, NodeFlags, PackedDataSizes, SizeLayout,
+    BitArray, MovementData, MovementFrame, MovementKind, NodeFlags, ObjectSpaceOffsets, PackedDataSizes,
+    SharedStaticPool, SizeLayout,
 };
 
 //================================================================================
@@ -161,7 +162,7 @@ impl KeyframeCodecHeader {
         })
     }
 }
-impl<'a> AnimationGroup<'a> {
+impl AnimationGroup<'_> {
     /// Decode the blob into an [`AnimationClip`] — both the static
     /// rest-pose stream and the per-frame animated stream, plus
     /// per-bone flag bitarrays and per-frame movement deltas.
@@ -177,11 +178,45 @@ impl<'a> AnimationGroup<'a> {
     /// truncated codec headers, a static codec byte ∉ 0..=11 (read only
     /// where a static section exists), no payload at all.
     pub fn decode(&self) -> Result<AnimationClip, AnimationError> {
+        self.packed().decode()
+    }
+
+    fn packed(&self) -> PackedClip<'_> {
+        PackedClip {
+            blob: self.blob,
+            codec_byte: self.codec_byte,
+            sizes: self.data_sizes.as_ref(),
+            frame_count: self.frame_count,
+            codec_frame_count: self.codec_frame_count,
+            movement: self.movement_kind(),
+            shared_static: self.shared_static.as_deref(),
+        }
+    }
+}
+
+/// A clip's blob and what it takes to read it, whoever holds them: an
+/// [`AnimationGroup`] or a [`super::ModelAnimationGraph`].
+#[derive(Clone, Copy)]
+pub(super) struct PackedClip<'b> {
+    pub(super) blob: &'b [u8],
+    /// The first byte of the blob, `None` for an empty one.
+    pub(super) codec_byte: Option<u8>,
+    pub(super) sizes: Option<&'b PackedDataSizes>,
+    pub(super) frame_count: i16,
+    /// As [`AnimationGroup::codec_frame_count`].
+    pub(super) codec_frame_count: Option<i16>,
+    pub(super) movement: MovementKind,
+    pub(super) shared_static: Option<&'b SharedStaticPool>,
+}
+
+impl PackedClip<'_> {
+    /// [`AnimationGroup::decode`].
+    pub(super) fn decode(&self) -> Result<AnimationClip, AnimationError> {
         let codec_byte = self.codec_byte.ok_or(AnimationError::NoCodecPayload)?;
         // Every size below is cast to `usize` and summed into an offset, so a
         // negative one (the field is editable) would wrap into a huge slice
         // bound. Refuse it here, once, and add the offsets saturating.
-        if let Some((field, value)) = self.data_sizes.as_ref()
+        if let Some((field, value)) = self.sizes
             .and_then(|d| d.fields.iter().find(|(_, v)| *v < 0))
         {
             return Err(AnimationError::NegativeDataSize { field: field.clone(), value: *value });
@@ -192,13 +227,13 @@ impl<'a> AnimationGroup<'a> {
         // triplets, 4 = movement, 5 = pill, 6+ = Reach-only extras.
         // H3 instead has hardcoded offsets where `default_data` is the
         // static codec stream, animated codec immediately follows.
-        let layout = self.data_sizes.as_ref().map(|d| d.layout()).unwrap_or(SizeLayout::H3);
+        let layout = self.sizes.map(|d| d.layout()).unwrap_or(SizeLayout::H3);
         // Some Reach animations have no static rest pose at all —
         // the blob starts directly with an animated codec. Detect via
         // either codec ≠ UncompressedStatic OR a zero static-codec size,
         // read from each layout's own field (H3's first field is the
         // static node flags, not the codec size).
-        let static_codec_size = self.data_sizes.as_ref()
+        let static_codec_size = self.sizes
             .map(|d| d.static_codec_size(layout) as usize)
             .unwrap_or(0);
         // In the cumulative layouts an empty static section leaves byte 0
@@ -259,7 +294,7 @@ impl<'a> AnimationGroup<'a> {
             SizeLayout::H3 => static_size,
         };
         let animated_blob_len = match layout {
-            SizeLayout::Reach | SizeLayout::Halo2 => self.data_sizes.as_ref()
+            SizeLayout::Reach | SizeLayout::Halo2 => self.sizes
                 .and_then(|d| d.fields.get(1))
                 .map(|(_, v)| *v as usize)
                 .unwrap_or(0),
@@ -298,18 +333,18 @@ impl<'a> AnimationGroup<'a> {
             // it either way, and without a size the flags were dropped
             // and movement read from inside the codec bytes.
             let size = match layout {
-                SizeLayout::Reach | SizeLayout::Halo2 => self.data_sizes.as_ref()
+                SizeLayout::Reach | SizeLayout::Halo2 => self.sizes
                     .and_then(|d| d.fields.get(1))
                     .map(|(_, v)| *v as usize),
                 SizeLayout::H3 => matches!(status, AnimatedStreamStatus::Decoded)
                     .then(|| Codec::from_byte(anim_byte).and_then(|c| animated_codec_stream_size(anim_blob, c, frame_count)))
                     .flatten()
-                    .or_else(|| self.data_sizes.as_ref().and_then(h3_recorded_animated_size)),
+                    .or_else(|| self.sizes.and_then(h3_recorded_animated_size)),
             };
             (tracks, status, size)
         };
 
-        let node_flags = self.data_sizes.as_ref().and_then(|d| {
+        let node_flags = self.sizes.and_then(|d| {
             // Reach stores flags at positional indices 2 + 3 with
             // explicit sizes; H3 places them right after the animated
             // codec with sizes carried by the named fields.
@@ -335,7 +370,7 @@ impl<'a> AnimationGroup<'a> {
         // matching TagTool's `AnimationResourceData.Read` and Foundry's
         // `_read_movement_data`. The `pill_offset_data` field tracks pill data
         // elsewhere in the blob and isn't a `blob.len() - pill - movement` anchor.
-        let movement = self.data_sizes.as_ref().map(|d| {
+        let movement = self.sizes.map(|d| {
             let (off, size) = match layout {
                 SizeLayout::Reach | SizeLayout::Halo2 => (
                     d.fields.iter().take(4).fold(0usize, |sum, (_, v)| sum.saturating_add(*v as usize)),
@@ -360,8 +395,15 @@ impl<'a> AnimationGroup<'a> {
                     (off, m)
                 }
             };
-            read_movement_at(self.blob, off, size, self.movement_kind(), frame_count as usize)
+            read_movement_at(self.blob, off, size, self.movement, frame_count as usize)
         }).unwrap_or_default();
+
+        let object_space_offsets = self
+            .sizes
+            .filter(|d| d.fields.iter().any(|(name, _)| name == "compressed_static_pose"))
+            .and_then(|d| d.section("object_space_offset_data"))
+            .and_then(|section| self.blob.get(section))
+            .and_then(|section| read_object_space_offsets(section, usize::from(frame_count)));
 
         Ok(AnimationClip {
             frame_count,
@@ -370,6 +412,7 @@ impl<'a> AnimationGroup<'a> {
             animated_status,
             node_flags,
             movement,
+            object_space_offsets,
         })
     }
 
@@ -387,7 +430,7 @@ impl<'a> AnimationGroup<'a> {
     /// (`c_shared_static_data_codec::get_node_*_index`): rotation index
     /// table at byte 32, translation at `u32@12`, scale at `u32@16`.
     fn decode_shared_static(&self) -> Result<Option<AnimationTracks>, AnimationError> {
-        let (Some(pool), Some(sizes)) = (self.shared_static.as_ref(), self.data_sizes.as_ref()) else {
+        let (Some(pool), Some(sizes)) = (self.shared_static, self.sizes) else {
             return Ok(None);
         };
         let cps = sizes.get("compressed_static_pose") as usize;
@@ -428,6 +471,37 @@ impl<'a> AnimationGroup<'a> {
         }
         Ok(Some(AnimationTracks { codec: Codec::SharedStatic, frame_count: 1, rotations, translations, scales }))
     }
+}
+
+/// The section `object_space_offset_data`: byte 0 the number of nodes, +4 the
+/// offset of their 16-bit indices, +8 that of their orientations, 32 bytes
+/// each (rotation, translation, scale), every frame of a node before the next
+/// (Halo 4 `0x14069DF20`). `None` where it does not hold what it says, and
+/// where it names no node.
+///
+/// Only Halo 4 and Halo 2 Anniversary, whose `data sizes` are the ones with a
+/// `compressed_static_pose`: Reach has the section and does not read it.
+fn read_object_space_offsets(section: &[u8], frames: usize) -> Option<ObjectSpaceOffsets> {
+    let count = usize::from(u8_at(section, 0).ok()?);
+    if count == 0 {
+        return None;
+    }
+    let nodes_at = u32_at(section, 4, Le).ok()? as usize;
+    let frames_at = u32_at(section, 8, Le).ok()? as usize;
+    let nodes = bytes(section, nodes_at, count * 2).ok()?;
+    let orientations = bytes(section, frames_at, count.checked_mul(frames)?.checked_mul(32)?).ok()?;
+    let orientation = |row: &[u8; 32]| {
+        let real = |at: usize| f32_le(row, at);
+        RealOrientation {
+            rotation: RealQuaternion { i: real(0), j: real(4), k: real(8), w: real(12) },
+            translation: RealPoint3d { x: real(16), y: real(20), z: real(24) },
+            scale: real(28),
+        }
+    };
+    Some(ObjectSpaceOffsets {
+        nodes: nodes.as_chunks::<2>().0.iter().map(|node| u16::from_le_bytes(*node)).collect(),
+        frames: orientations.as_chunks::<32>().0.iter().map(orientation).collect(),
+    })
 }
 
 /// Read per-frame root movement from `blob[offset..offset+size]`.
@@ -1839,13 +1913,39 @@ mod tests {
             object_space_parents: Vec::new(),
             shared_static: Some(std::sync::Arc::new(super::super::SharedStaticPool::default())),
         };
-        match group.decode_shared_static() {
+        match group.packed().decode_shared_static() {
             Err(AnimationError::TruncatedPayload { codec: Codec::SharedStatic, .. }) => {}
             other => panic!("a truncated section read as {:?}", other.map(|t| t.is_some())),
         }
         // With no pool there is simply no shared static.
         let none = AnimationGroup { shared_static: None, ..group };
-        assert!(matches!(none.decode_shared_static(), Ok(None)));
+        assert!(matches!(none.packed().decode_shared_static(), Ok(None)));
+    }
+
+    /// Two nodes over three frames, node after node; a section that says more
+    /// than it holds is none.
+    #[test]
+    fn object_space_offsets_are_node_by_node() {
+        let (nodes, frames) = (2usize, 3usize);
+        let mut section = vec![0u8; 16];
+        section[0] = nodes as u8;
+        section[4..8].copy_from_slice(&12u32.to_le_bytes());
+        section[8..12].copy_from_slice(&16u32.to_le_bytes());
+        section[12..14].copy_from_slice(&7u16.to_le_bytes());
+        section[14..16].copy_from_slice(&9u16.to_le_bytes());
+        for element in 0..nodes * frames {
+            for value in [0.0, 0.0, 0.0, 1.0, element as f32, 0.0, 0.0, 2.0f32] {
+                section.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let read = read_object_space_offsets(&section, frames).expect("the section is whole");
+        assert_eq!(*read.nodes, [7, 9]);
+        assert_eq!(read.frames.len(), 6);
+        let of_node_9_in_frame_1 = read.frames[frames + 1];
+        assert_eq!(of_node_9_in_frame_1.translation.x, 4.0);
+        assert_eq!((of_node_9_in_frame_1.rotation.w, of_node_9_in_frame_1.scale), (1.0, 2.0));
+        assert_eq!(read_object_space_offsets(&section, frames + 1), None);
+        assert_eq!(read_object_space_offsets(&[0; 12], frames), None);
     }
 
     /// A stored rotation stride shorter than one node's frames is refused,

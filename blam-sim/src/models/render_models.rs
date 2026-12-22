@@ -1,23 +1,31 @@
-//! A loaded render model's parts (Ares `models/render_models.cpp`): which
-//! per-vertex stream a model carries beside its vertices, and the order its
-//! meshes are drawn in; appending geometry to a loaded model (where an
-//! append's indices count from, and what each append does once the vertices
-//! no longer fit a 32-bit index); and the per-vertex streams beside the
-//! model's vertices, such as a game's PRT coefficients, kept parallel to the
-//! vertices as overlays, cloth and attached objects add to them. No Ares
-//! counterpart for the appends and streams: the game's geometry is built by
-//! the tools.
+//! A render model as one plain mesh (Ares `models/render_models.cpp`): its
+//! meshes in drawing order, its instance placements, where each part sorts,
+//! and its nodes and markers in the bind pose. The vertices are those of the
+//! tag's [`RenderGeometry`], which everything else draws from too, copied once.
+//!
+//! The rules for appending geometry (where an append's indices count from, and
+//! what happens once the vertices no longer fit a 32-bit index) have no Ares
+//! counterpart: the game's geometry is built by the tools.
 
-use blam_tags::RenderModel;
-use crate::models::models::{LoadedRenderModel, RenderModelVertex};
-use std::collections::HashMap;
-use blam_tags::TagFile;
-use blam_tags::game::GameId;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use blam_tags::game::{Game, GameId};
+use blam_tags::math::real_math::Aabb;
 use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
-use blam_tags::render_model::{Marker, Node, RenderMesh};
-use crate::models::models::{BatchSortPosition, RenderModelBatch, RenderModelLayer, RenderModelMaterial};
+use blam_tags::render_geometry::{GeometryMesh, GeometryMeshes, GeometryParams, GeometryPiece, RenderGeometry};
+use blam_tags::render_model::{GeometryPartType, Marker, Node, RenderMesh, RenderMeshPart, RenderMeshSubpart};
+use blam_tags::{RenderModel, TagFile, TagLoadError};
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::models::models::{
+    BatchSortPosition, DetailCull, LoadedRenderModel, RenderModelBatch, RenderModelInstances, RenderModelLayer,
+    RenderModelMaterial, RenderModelVertex,
+};
+use crate::models::render_model_definitions_dx9::apply_detail_level;
 use crate::models::render_model_markers::{RenderModelPreviewMarker, RenderModelPreviewNode, RenderModelPreviewRegion};
-use crate::render::render_error_report::append_model_errors;
+use crate::tag_files::Tags;
+use crate::tag_files::object_load::not_usable;
 
 /// How many nodes a skinned model may have: its skinning palette's length,
 /// three vec4 rows per node. A node index is a byte, so 256 covers every
@@ -28,18 +36,6 @@ use crate::render::render_error_report::append_model_errors;
 /// model with more nodes is not skinned; a collision or physics part bound
 /// to a node past it is left out.
 pub const SKINNING_NODE_LIMIT: usize = 256;
-
-/// Which stream: what a pipeline asks for when it draws by one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VertexStreamKind {
-    /// The dx9 `Prt` layer's clusters and weights.
-    Dx9Prt,
-    /// The gen3 shaders' baked coefficients.
-    Gen3Prt,
-    /// Halo 2's decorators' and Halo CE's detail objects' placements, for
-    /// their vertex shaders.
-    Decorator,
-}
 
 /// The meshes a loaded model holds, in the order its vertices lie: by region and
 /// permutation, which is not the tag's. Anything parallel to the vertices has
@@ -66,33 +62,7 @@ pub fn mesh_order(
     order
 }
 
-// Per-vertex streams.
-
-
-/// A stream a game's models carry beside their vertices.
-pub trait VertexStream: Sync {
-    fn kind(&self) -> VertexStreamKind;
-
-    /// Whether `preview` carries it.
-    fn present(&self, preview: &LoadedRenderModel) -> bool;
-
-    /// Stay parallel to `count` added vertices that have none of it.
-    fn pad(&self, preview: &mut LoadedRenderModel, count: usize);
-
-    /// Take on an attached object's own for its `count` vertices, or pad.
-    fn append_attached(
-        &self,
-        preview: &mut LoadedRenderModel,
-        _attached: &LoadedRenderModel,
-        count: usize,
-    ) {
-        self.pad(preview, count);
-    }
-}
-
-// Appending geometry.
-
-/// What an append does when the preview's vertices, with its own, outgrow a
+/// What an append does when a model's vertices, with its own, outgrow a
 /// `u32` index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overflow {
@@ -146,23 +116,6 @@ impl VertexBase {
     }
 }
 
-/// Append `vertices` to `preview`, growing its bounds over each, and return
-/// where their indices count from; `None`, and nothing appended, when `rule`
-/// refuses them.
-pub fn push_vertices(
-    preview: &mut LoadedRenderModel,
-    vertices: impl ExactSizeIterator<Item = RenderModelVertex>,
-    rule: Overflow,
-) -> Option<VertexBase> {
-    let base = VertexBase::of(preview.vertices.len(), vertices.len(), rule)?;
-    preview.vertices.reserve(vertices.len());
-    for vertex in vertices {
-        expand_preview_bounds_local(&mut preview.bounds_min, &mut preview.bounds_max, vertex.position);
-        preview.vertices.push(vertex);
-    }
-    Some(base)
-}
-
 /// A part's indices: `count` of them from `start`, cut at the end of
 /// `indices`; none when it starts past the end.
 pub fn part_indices(indices: &[u32], start: usize, count: usize) -> &[u32] {
@@ -186,16 +139,6 @@ pub fn valid_triangles(
         .copied()
 }
 
-/// A preview with nothing in it yet: bounds every append can only shrink
-/// onto what it adds.
-pub fn empty_preview() -> LoadedRenderModel {
-    LoadedRenderModel {
-        bounds_min: [f32::INFINITY; 3],
-        bounds_max: [f32::NEG_INFINITY; 3],
-        ..Default::default()
-    }
-}
-
 /// Bounds no append reached, still infinite, made a point at the origin.
 pub fn zero_unreached_bounds(preview: &mut LoadedRenderModel) {
     if !preview.bounds_min.iter().all(|bound| bound.is_finite()) {
@@ -215,184 +158,368 @@ pub fn expand_preview_bounds_local(
     }
 }
 
-/// What a render model's generation adds to it as it is built: Halo CE's shader
-/// permutations. Where each game's parts sort is settled as they are built
-/// (`PartSort`).
-pub fn finish_render_model(
-    generation: blam_tags::game::Game,
-    render_tag: &TagFile,
-    preview: &mut LoadedRenderModel,
-) {
-    if generation == blam_tags::game::Game::Halo1 {
-        read_shader_permutations(render_tag, preview);
+/// A plain mesh while geometry is added to it.
+pub(crate) struct PlainMesh {
+    /// What is known of the model; its vertices, indices and bounds come at
+    /// the end ([`Self::finish`]).
+    pub(crate) model: LoadedRenderModel,
+    vertices: Vec<RenderModelVertex>,
+    indices: Vec<u32>,
+    bounds: Aabb,
+}
+
+impl PlainMesh {
+    pub(crate) fn new(model: LoadedRenderModel) -> Self {
+        Self { model, vertices: Vec::new(), indices: Vec::new(), bounds: Aabb::EMPTY }
+    }
+
+    /// Adds `vertices` and says where their indices count from; `None`, and
+    /// nothing added, when they no longer fit a 32-bit index.
+    pub(crate) fn push_vertices(&mut self, vertices: impl ExactSizeIterator<Item = RenderModelVertex>) -> Option<VertexBase> {
+        let base = VertexBase::of(self.vertices.len(), vertices.len(), Overflow::RefusesAppend)?;
+        self.vertices.reserve(vertices.len());
+        for vertex in vertices {
+            self.bounds = self.bounds.with_point(vertex.position);
+            self.vertices.push(vertex);
+        }
+        Some(base)
+    }
+
+    /// Adds `triangles` of the vertices at `base` as one batch, unless there
+    /// are none. `batch` says the rest of it. The batch's number, if it was
+    /// added.
+    pub(crate) fn push_batch(
+        &mut self,
+        base: VertexBase,
+        triangles: impl Iterator<Item = [u32; 3]>,
+        batch: RenderModelBatch,
+    ) -> Option<usize> {
+        let index_start = u32::try_from(self.indices.len()).ok()?;
+        self.indices.extend(triangles.flatten().map(|index| base.offset(index)));
+        let index_count = u32::try_from(self.indices.len()).ok()? - index_start;
+        if index_count == 0 {
+            return None;
+        }
+        self.model.batches.push(RenderModelBatch { index_start, index_count, ..batch });
+        Some(self.model.batches.len() - 1)
+    }
+
+    pub(crate) fn finish(self) -> LoadedRenderModel {
+        let Aabb { min, max } = if self.bounds.is_empty() { Aabb { min: [0.0; 3], max: [0.0; 3] } } else { self.bounds };
+        LoadedRenderModel {
+            vertices: self.vertices.into(),
+            indices: self.indices.into(),
+            bounds_min: min,
+            bounds_max: max,
+            ..self.model
+        }
+    }
+
+    /// Adds one piece of a mesh, a batch for each part `rule` draws. Its
+    /// vertices stay shared by its triangles: dense meshes come from Campaign
+    /// Evolved.
+    fn append(&mut self, piece: &impl MeshPiece, region: &str, permutation: &str, rule: PartRule, sort: MeshSort) {
+        let count = piece.vertex_count();
+        let Some(base) = self.push_vertices((0..count).map(|vertex| piece.vertex(vertex))) else {
+            return;
+        };
+        for part in piece.parts() {
+            if !rule.draws(part, &self.model.materials) {
+                continue;
+            }
+            let batch = RenderModelBatch {
+                region_name: region.to_owned(),
+                permutation_name: permutation.to_owned(),
+                material_index: part.material_index,
+                layer: RenderModelLayer::Render,
+                sort_position: sort.part(piece.region_sort(), part),
+                ..RenderModelBatch::default()
+            };
+            let Some(batch) = self.push_batch(base, triangles(piece, part.index_start, part.index_count), batch) else {
+                continue;
+            };
+            if let Some(cull) = DetailCull::of_part(&part.flags) {
+                self.model.detail_culls.insert(batch, cull);
+            }
+            if part.flags.transparent_should_output_depth_for_dof {
+                self.model.dof_depth_batches.insert(batch);
+            }
+        }
+    }
+
+    /// `render_object_context_instances`: each placement draws its subpart of
+    /// the instance mesh, carried from there into the model by its own
+    /// transform and riding its node from then on. A mirrored one winds
+    /// backward.
+    fn append_instances(&mut self, model: &RenderModel, pieces: &[impl MeshPiece], rule: PartRule) {
+        let subparts = pieces.iter().flat_map(|piece| piece.subparts().iter().map(move |subpart| (piece, subpart)));
+        for (instance, (placement, (piece, subpart))) in model.instance_placements.iter().zip(subparts).enumerate() {
+            let (Some(part), Ok(node)) =
+                (piece.parts().get(subpart.part_index as usize), usize::try_from(placement.node_index))
+            else {
+                continue;
+            };
+            if !rule.draws(part, &self.model.materials) {
+                continue;
+            }
+            let scale = placement.scale;
+            let axes = [placement.forward, placement.left, placement.up].map(vector3_to_array);
+            let turned = |vector: [f32; 3]| blam_tags::math::real_math::basis_apply(&axes, vector);
+            let direction = |vector: [f32; 3]| turned(vector).map(|value| value * scale.signum());
+            let origin = point3_to_array(placement.position);
+            // Each vertex the triangles name is added once, numbered from 0 in
+            // the order they are first named.
+            let mut remapped = HashMap::new();
+            let mut vertices = Vec::new();
+            let mut placed = Vec::new();
+            for corners in triangles(piece, subpart.index_start, subpart.index_count) {
+                let mut corners = corners.map(|index| {
+                    let next = remapped.len() as u32;
+                    *remapped.entry(index).or_insert_with(|| {
+                        let vertex = piece.vertex(index);
+                        let position = turned(vertex.position);
+                        vertices.push(RenderModelVertex {
+                            position: std::array::from_fn(|axis| position[axis] * scale + origin[axis]),
+                            normal: direction(vertex.normal),
+                            texcoord: vertex.texcoord,
+                            tangent: direction(vertex.tangent),
+                            binormal: direction(vertex.binormal),
+                            node_indices: [node as f32, 0.0, 0.0, 0.0],
+                            node_weights: [1.0, 0.0, 0.0, 0.0],
+                        });
+                        next
+                    })
+                });
+                if scale < 0.0 {
+                    corners.swap(1, 2);
+                }
+                placed.push(corners);
+            }
+            let Some(base) = self.push_vertices(vertices.into_iter()) else {
+                continue;
+            };
+            let batch = RenderModelBatch { material_index: part.material_index, ..RenderModelBatch::default() };
+            if let Some(batch) = self.push_batch(base, placed.into_iter(), batch) {
+                self.model.instances.batches.insert(batch, instance);
+            }
+        }
     }
 }
 
-/// The render model's precomputed transfer, by the fields its tag has: Halo
-/// 2's `PRT info` (which Halo 2 Anniversary's self-describing tags carry
-/// too, so this does not go by generation), and the Halo 3 family's
-/// `per_mesh_prt_data`.
-pub fn read_render_prt(
-    render_tag: &TagFile,
-    render_model: &blam_tags::RenderModel,
-    render_meshes: &[blam_tags::render_model::RenderMesh],
-    preview: &mut LoadedRenderModel,
-) {
-    preview.h2.prt = crate::geometry::geometry_definitions_halo2::read_model_prt(render_tag, render_model, render_meshes)
-        .filter(|prt| prt.vertices.len() == preview.vertices.len());
-    // Instances draw `static_lighting_sh`, with no transfer of their own.
-    let instance_vertices = preview.instances.vertex_count;
-    preview.gen3.prt =
-        crate::geometry::geometry_definitions::read_gen3_prt(render_tag, render_model, render_meshes)
-            .map(|mut prt| {
-                prt.pad(instance_vertices);
-                prt
-            })
-            .filter(|prt| prt.vertices.len() == preview.vertices.len());
+/// What a plain mesh takes from a drawn mesh: its vertices, already
+/// decompressed and bound to the model's nodes, and its triangle list.
+trait MeshPiece {
+    fn vertex_count(&self) -> u32;
+    fn vertex(&self, vertex: u32) -> RenderModelVertex;
+    fn index(&self, at: u32) -> Option<u32>;
+    fn parts(&self) -> &[RenderMeshPart];
+    fn subparts(&self) -> &[RenderMeshSubpart];
+    /// Its parts sort by the number of their region, not by their own points.
+    fn region_sort(&self) -> bool;
 }
 
+/// One piece of a tag's mesh.
+struct TagPiece<'a> {
+    mesh: &'a GeometryMesh,
+    piece: &'a GeometryPiece,
+}
 
-/// A gbxmodel's `shaders` run parallel to its materials.
-pub fn read_shader_permutations(
-    render_tag: &TagFile,
-    preview: &mut LoadedRenderModel,
-) {
-    let Some(shaders) = render_tag
-        .root()
-        .field("shaders")
-        .and_then(|field| field.as_block())
-    else {
-        return;
-    };
-    for (index, material) in preview.materials.iter_mut().enumerate() {
-        let permutation = shaders
-            .element(index)
-            .and_then(|shader| shader.read_int_any("permutation"));
-        material.ce.permutation = usize::try_from(permutation.unwrap_or(0)).unwrap_or(0);
+impl MeshPiece for TagPiece<'_> {
+    fn vertex_count(&self) -> u32 {
+        self.piece.vertex_count
+    }
+
+    fn vertex(&self, vertex: u32) -> RenderModelVertex {
+        let view = self.piece.view();
+        let (mut node_indices, mut node_weights) = ([0.0; 4], [0.0; 4]);
+        let slots = node_indices.iter_mut().zip(&mut node_weights);
+        for ((index, weight), (node, share)) in slots.zip(view.influences(vertex)) {
+            (*index, *weight) = (f32::from(node), share);
+        }
+        RenderModelVertex {
+            position: view.position(vertex),
+            normal: view.normal(vertex),
+            texcoord: view.texcoord(vertex),
+            tangent: view.tangent(vertex),
+            binormal: view.binormal(vertex),
+            node_indices,
+            node_weights,
+        }
+    }
+
+    fn index(&self, at: u32) -> Option<u32> {
+        self.piece.indices.get(at)
+    }
+
+    fn parts(&self) -> &[RenderMeshPart] {
+        &self.piece.parts
+    }
+
+    fn subparts(&self) -> &[RenderMeshSubpart] {
+        &self.piece.subparts
+    }
+
+    fn region_sort(&self) -> bool {
+        self.mesh.flags.region_sort
     }
 }
 
-/// Build preview geometry from a `particle_model` (`pmdf` or Halo 2
-/// `PRTM`).
-///
-/// blam-tags does the decode — splitting the merged strip at the
-/// `m_gpu_data/m_variants` boundaries (gen3) or the `models[]` ranges
-/// (Halo 2), decompressing positions through the compression bounds, and
-/// compacting each object to its own vertex set. Each object lands as a
-/// one-permutation region so the existing region list doubles as an
-/// object toggle, which is the closest thing the tag has to structure.
-pub fn particle_model_geometry(
-    tag: &TagFile,
-    stem: &str,
-) -> Result<LoadedRenderModel, String> {
-    let meshes = blam_tags::particle_model_meshes(tag, stem).map_err(|e| e.to_string())?;
+/// A mesh no tag stores, as Campaign Evolved's is put together.
+impl MeshPiece for &RenderMesh {
+    fn vertex_count(&self) -> u32 {
+        u32::try_from(self.vertices.len()).unwrap_or(u32::MAX)
+    }
 
-    let mut preview = empty_preview();
+    fn vertex(&self, vertex: u32) -> RenderModelVertex {
+        let Some(vertex) = self.vertices.get(vertex as usize) else {
+            return RenderModelVertex::default();
+        };
+        RenderModelVertex {
+            position: point3_to_array(vertex.position),
+            normal: vector3_to_array(vertex.normal),
+            texcoord: [vertex.texcoord.x, vertex.texcoord.y],
+            tangent: vector3_to_array(vertex.tangent),
+            binormal: vector3_to_array(vertex.binormal),
+            node_indices: vertex.node_indices.map(|index| index as f32),
+            node_weights: vertex.node_weights,
+        }
+    }
 
+    fn index(&self, at: u32) -> Option<u32> {
+        self.indices.get(at as usize).copied()
+    }
+
+    fn parts(&self) -> &[RenderMeshPart] {
+        &self.parts
+    }
+
+    fn subparts(&self) -> &[RenderMeshSubpart] {
+        &self.subparts
+    }
+
+    fn region_sort(&self) -> bool {
+        self.use_region_index_for_sorting
+    }
+}
+
+/// The whole triangles of `count` indices from `start` whose corners all name
+/// a vertex of `piece`, as [`valid_triangles`] takes them.
+fn triangles<P: MeshPiece>(piece: &P, start: u32, count: u32) -> impl Iterator<Item = [u32; 3]> {
+    let vertices = piece.vertex_count();
+    (0..count / 3)
+        .map_while(move |triangle| {
+            let first = start.checked_add(triangle * 3)?;
+            Some([piece.index(first)?, piece.index(first.checked_add(1)?)?, piece.index(first.checked_add(2)?)?])
+        })
+        .filter(move |corners| corners.iter().all(|&index| index < vertices))
+}
+
+/// A `particle_model` (`pmdf`, Halo 2 `PRTM`) as a plain mesh. It carries its
+/// geometry inline, but it is not a render model: no regions, no permutations,
+/// no materials, no nodes, no tangents. Its objects are the entries of the JMI
+/// the artist imported: `blam_tags` splits them apart, and each becomes a
+/// region with its own toggle. They are named after `stem` ([`tag_stem`]).
+pub fn particle_model_geometry(tag: &TagFile, stem: &str) -> Result<LoadedRenderModel, String> {
+    let meshes = blam_tags::particle_model_meshes(tag, stem).map_err(|error| error.to_string())?;
+    let mut plain = PlainMesh::new(LoadedRenderModel::default());
     for mesh in &meshes {
         let vertices = mesh.vertices.iter().map(|vertex| RenderModelVertex {
-            position: [vertex.position.x, vertex.position.y, vertex.position.z],
-            normal: [vertex.normal.i, vertex.normal.j, vertex.normal.k],
-            // Particle models carry no tangent frame, and this path has no
-            // materials to texture with — the defaults leave it unshaded.
-            ..Default::default()
+            position: point3_to_array(vertex.position),
+            normal: vector3_to_array(vertex.normal),
+            ..RenderModelVertex::default()
         });
-        let Some(vertex_base) = push_vertices(&mut preview, vertices, Overflow::RefusesAppend) else {
+        let Some(base) = plain.push_vertices(vertices) else {
             continue;
         };
-
-        let Ok(index_start) = u32::try_from(preview.indices.len()) else {
-            continue;
-        };
-        preview
-            .indices
-            .extend(mesh.indices.iter().map(|&index| vertex_base.offset(index)));
-        let Ok(index_end) = u32::try_from(preview.indices.len()) else {
-            continue;
-        };
-        let index_count = index_end - index_start;
-        if index_count == 0 {
-            continue;
-        }
-
-        preview.regions.push(RenderModelPreviewRegion {
-            name: mesh.name.clone(),
-            permutations: vec![PARTICLE_OBJECT_PERMUTATION.to_owned()],
-        });
-        preview.batches.push(RenderModelBatch {
+        let batch = RenderModelBatch {
             region_name: mesh.name.clone(),
             permutation_name: PARTICLE_OBJECT_PERMUTATION.to_owned(),
-            material_index: 0,
-            index_start,
-            index_count,
-            flat_color: None,
-            layer: RenderModelLayer::Render,
-            outline: Default::default(),
-            sort_position: None,
-        });
+            ..RenderModelBatch::default()
+        };
+        if plain.push_batch(base, valid_triangles(&mesh.indices, mesh.vertices.len()), batch).is_some() {
+            plain.model.regions.push(RenderModelPreviewRegion {
+                name: mesh.name.clone(),
+                permutations: vec![PARTICLE_OBJECT_PERMUTATION.to_owned()],
+            });
+        }
     }
-
-    if preview.vertices.is_empty() {
-        preview.bounds_min = [0.0; 3];
-        preview.bounds_max = [0.0; 3];
+    if plain.model.batches.is_empty() {
+        return Err("This particle_model has no previewable geometry.".to_owned());
     }
-    Ok(preview)
+    Ok(plain.finish())
 }
 
 /// A particle object has no permutations; the region list still needs a
 /// selectable entry per region, so every object gets this single one.
 pub const PARTICLE_OBJECT_PERMUTATION: &str = "default";
 
-/// Build preview geometry from a render-geometry tag — a `render_model`
-/// (`mode`), a Halo CE `gbxmodel` (`mod2`), or a Halo 2 `render_model`.
+/// The plain mesh of a render model (`mode`) or a Halo CE `gbxmodel` (`mod2`).
 ///
-/// One tag→geometry path for every engine: blam-tags' `RenderModel::from_tag`
-/// / `derive_render_meshes` game-dispatch (H3 reads `render geometry`, H2 the
-/// `sections`, Halo CE the gbxmodel `geometries`), so batches carry the render
-/// model's own region/permutation names and stay in sync with the variant
-/// selection. JMS is export-only — never used for rendering.
+/// One path for every engine: `RenderModel::from_tag` dispatches on the game
+/// and [`RenderGeometry`] holds the drawn meshes, so batches carry the render
+/// model's own region and permutation names. JMS is for export, never drawn.
 ///
-/// `game` is the kit's game, where known: the tag alone does not tell Reach
-/// from Halo 4, and only Reach maps its instance placements' nodes
-/// ([`reach_instance_placement_node`]).
+/// Of a Halo CE or Halo 2 model only the level of detail drawn is read:
+/// `detail_level` by index, lowest first; `None` for the highest.
 pub fn render_model_geometry(
-    render_tag: &TagFile,
-    game: Option<GameId>,
-) -> Result<LoadedRenderModel, String> {
-    render_model_geometry_at(render_tag, game, None)
+    tag: &TagReference,
+    detail_level: Option<usize>,
+    tags: &Tags,
+) -> Result<LoadedRenderModel, TagLoadError> {
+    let file = tags.tag(tag)?;
+    let mut model = RenderModel::from_tag(&file).map_err(|error| not_usable(file.key(), error.to_string(), tags))?;
+    let mesh_count = stored_mesh_count(&file);
+    let detail_levels = apply_detail_level(&file, &mut model, mesh_count, detail_level);
+    let game = game_of(&file, tags.game());
+    // The tag alone does not tell Reach from Halo 4, and only Reach maps the
+    // nodes of its instance placements.
+    if game == Some(GameId::HaloReach) {
+        reach_map_instance_placement_nodes(&file, &mut model);
+    }
+    // Nothing here draws by a palette, so no mesh has to be cut up for one.
+    let named = GeometryMeshes::Of(named_meshes(&model, mesh_count));
+    let params = GeometryParams { meshes: named, node_slots: u8::MAX, unweighted_slot: false };
+    let geometry = tags.runtime::<RenderGeometry>(tag, &params)?;
+    let meshes: &[GeometryMesh] = &geometry.meshes;
+    let rigid: Vec<Option<i16>> = meshes.iter().map(|mesh| mesh.rigid_node).collect();
+    let sort = PartSort::of_tag(&file, &rigid);
+    let pieces = |mesh: usize| -> Vec<TagPiece<'_>> {
+        let mesh = &meshes[mesh];
+        mesh.pieces.iter().map(|piece| TagPiece { mesh, piece }).collect()
+    };
+    let loaded = assemble(&model, meshes.len(), pieces, PartRule::of_tag(&file), &sort);
+    if loaded.batches.is_empty() {
+        return Err(not_usable(file.key(), "This render tag has no previewable draw batches.", tags));
+    }
+    Ok(LoadedRenderModel { detail_levels, game, generation: Some(Game::of(&file)), ..loaded })
 }
 
-/// [`render_model_geometry`] at a Halo CE or Halo 2 level of detail, by
-/// index, lowest first; `None` for the highest.
-pub fn render_model_geometry_at(
-    render_tag: &TagFile,
-    game: Option<GameId>,
-    detail_level: Option<usize>,
-) -> Result<LoadedRenderModel, String> {
-    let mut render_model = RenderModel::from_tag(render_tag).map_err(|error| error.to_string())?;
-    let render_meshes =
-        RenderModel::derive_render_meshes(render_tag).map_err(|error| error.to_string())?;
-    let detail_levels = crate::models::render_model_definitions_dx9::apply_detail_level(
-        render_tag,
-        &mut render_model,
-        render_meshes.len(),
-        detail_level,
-    );
-    if game == Some(GameId::HaloReach) {
-        reach_map_instance_placement_nodes(render_tag, &mut render_model);
+/// The game a tag of `kit` is drawn by: Halo CE's and Halo 2's tags say it
+/// themselves; a later tag is its kit's.
+pub(crate) fn game_of(tag: &TagFile, kit: Option<GameId>) -> Option<GameId> {
+    match Game::of(tag) {
+        Game::Halo1 => Some(GameId::HaloCe),
+        Game::Halo2 => Some(GameId::Halo2),
+        Game::Halo3 => kit,
     }
-    let generation = blam_tags::game::Game::of(render_tag);
-    let mut preview = render_model_to_loaded(
-        &render_model,
-        &render_meshes,
-        PartRule::of_tag(render_tag),
-        &PartSort::of_tag(render_tag, &render_meshes),
-    );
-    preview.detail_levels = detail_levels;
-    finish_render_model(generation, render_tag, &mut preview);
-    read_render_prt(render_tag, &render_model, &render_meshes, &mut preview);
-    append_model_errors(render_tag, &mut preview, RenderModelLayer::Render);
-    Ok(preview)
+}
+
+/// How many meshes a render model or gbxmodel stores.
+fn stored_mesh_count(tag: &TagFile) -> usize {
+    let path = match Game::of(tag) {
+        Game::Halo1 => "geometries",
+        Game::Halo2 => "sections",
+        Game::Halo3 => "render geometry/meshes",
+    };
+    tag.root().field_path(path).and_then(|field| field.as_block()).map_or(0, |block| block.len())
+}
+
+/// The meshes some permutation names, and the one the instances draw from,
+/// ascending.
+fn named_meshes(model: &RenderModel, mesh_count: usize) -> Arc<[u16]> {
+    let drawn = mesh_order(model, mesh_count).into_iter().map(|(_, _, mesh)| mesh);
+    let named: BTreeSet<usize> = drawn.chain(model.instance_mesh_index.filter(|&mesh| mesh < mesh_count)).collect();
+    named.into_iter().filter_map(|mesh| u16::try_from(mesh).ok()).collect()
 }
 
 /// Reach's node an instance placement follows (`render_object_instances`,
@@ -416,7 +543,7 @@ pub fn render_model_geometry_at(
 /// inverse bind, `render_model_build_skinning_for_base_nodes` X
 /// `0x830469C8`), so a placement is authored in model space and rides its
 /// node's motion from the bind pose: a vertex at that node with weight 1
-/// ([`append_instances_to_model`]).
+/// ([`PlainMesh::append_instances`]).
 pub fn reach_instance_placement_node(render_tag: &TagFile, model: &RenderModel, node_index: i16) -> Option<i16> {
     if !model.flags.contains(blam_tags::render_model::RenderModelFlags::HasNodeMaps) {
         return Some(node_index);
@@ -456,7 +583,7 @@ fn reach_map_instance_placement_nodes(render_tag: &TagFile, model: &mut RenderMo
 /// shares their geometry, the one whose parts carry no `specialized render`
 /// (see [`parts_have_specialized_render`]).
 fn is_halo3_or_odst(render_tag: &TagFile) -> bool {
-    blam_tags::game::Game::of(render_tag) == blam_tags::game::Game::Halo3
+    Game::of(render_tag) == Game::Halo3
         && !parts_have_specialized_render(render_tag)
 }
 
@@ -480,7 +607,7 @@ fn parts_have_specialized_render(render_tag: &TagFile) -> bool {
         .any(|name| blam_tags::clean_field_name(name) == "specialized render")
 }
 
-/// Which mesh parts a preview draws.
+/// Which mesh parts a plain mesh draws.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PartRule {
     /// Every part with triangles, as Halo CE, Halo 2 and the Campaign
@@ -495,10 +622,10 @@ impl PartRule {
     /// family's geometry carries the part types and render-method indices
     /// `part_is_renderable` reads; the older generations are left as they
     /// were.
-    pub fn of(generation: blam_tags::game::Game) -> Self {
+    pub fn of(generation: Game) -> Self {
         match generation {
-            blam_tags::game::Game::Halo3 => Self::Renderable,
-            _ => Self::Every,
+            Game::Halo3 => Self::Renderable,
+            Game::Halo1 | Game::Halo2 => Self::Every,
         }
     }
 
@@ -513,15 +640,15 @@ impl PartRule {
         if is_halo3_or_odst(render_tag) {
             return Self::Renderable;
         }
-        match blam_tags::game::Game::of(render_tag) {
-            blam_tags::game::Game::Halo3 => Self::Every,
+        match Game::of(render_tag) {
+            Game::Halo3 => Self::Every,
             generation => Self::of(generation),
         }
     }
 
     fn draws(
         self,
-        part: &blam_tags::render_model::RenderMeshPart,
+        part: &RenderMeshPart,
         materials: &[RenderModelMaterial],
     ) -> bool {
         self == Self::Every || part_draws(part, materials)
@@ -551,20 +678,20 @@ pub enum PartSort {
 }
 
 impl PartSort {
-    /// How `render_tag`'s game sorts its parts; `meshes` are its derived
-    /// meshes, in the tag's order.
-    pub fn of_tag(render_tag: &TagFile, meshes: &[RenderMesh]) -> Self {
-        match blam_tags::game::Game::of(render_tag) {
-            blam_tags::game::Game::Halo1 => Self::Authored,
-            blam_tags::game::Game::Halo2 => Self::of_sections(render_tag, meshes),
-            blam_tags::game::Game::Halo3 => Self::of_regions(render_tag, meshes),
+    /// How `render_tag`'s game sorts its parts; `rigid` is the one node of
+    /// each mesh that has one, in the tag's order.
+    pub fn of_tag(render_tag: &TagFile, rigid: &[Option<i16>]) -> Self {
+        match Game::of(render_tag) {
+            Game::Halo1 => Self::Authored,
+            Game::Halo2 => Self::of_sections(render_tag, rigid),
+            Game::Halo3 => Self::of_regions(render_tag, rigid),
         }
     }
 
     /// [`Self::Node`], from a Halo 2 render model's sections.
-    fn of_sections(render_tag: &TagFile, meshes: &[RenderMesh]) -> Self {
+    fn of_sections(render_tag: &TagFile, rigid: &[Option<i16>]) -> Self {
         let root = render_tag.root();
-        let force_node_maps = crate::tag_files::tag_fields::has_flag(root, "flags", "force node maps");
+        let force_node_maps = root.has_flag("flags", "force node maps");
         let sections = root.field("sections").and_then(|field| field.as_block());
         let first_mapped = |section: usize| -> Option<u8> {
             let section = sections.as_ref()?.element(section)?;
@@ -572,16 +699,16 @@ impl PartSort {
             nodes.element(0)?.read_int_any("node index").map(|node| node as u8)
         };
         Self::Node(
-            meshes
+            rigid
                 .iter()
                 .enumerate()
-                .map(|(index, mesh)| halo2_section_node(force_node_maps, first_mapped(index), mesh.rigid_node_index))
+                .map(|(index, &node)| halo2_section_node(force_node_maps, first_mapped(index), node))
                 .collect(),
         )
     }
 
     /// [`Self::Region`], from a gen3 render model's node maps.
-    fn of_regions(render_tag: &TagFile, meshes: &[RenderMesh]) -> Self {
+    fn of_regions(render_tag: &TagFile, rigid: &[Option<i16>]) -> Self {
         let node_maps = render_tag
             .root()
             .field("render geometry")
@@ -596,12 +723,10 @@ impl PartSort {
             first.read_int_any("node index").map(|node| node as u8)
         };
         Self::Region(
-            meshes
+            rigid
                 .iter()
                 .enumerate()
-                .map(|(index, mesh)| {
-                    region_first_node(has_node_maps, first_mapped(index), mesh.rigid_node_index)
-                })
+                .map(|(index, &node)| region_first_node(has_node_maps, first_mapped(index), node))
                 .collect(),
         )
     }
@@ -656,8 +781,9 @@ enum MeshSort {
 }
 
 impl MeshSort {
-    /// Where `part`, of `mesh`, sorts.
-    fn part(self, mesh: &RenderMesh, part: &blam_tags::render_model::RenderMeshPart) -> Option<BatchSortPosition> {
+    /// Where `part` sorts; `region_sort`: its mesh sorts by the number of its
+    /// region.
+    fn part(self, region_sort: bool, part: &RenderMeshPart) -> Option<BatchSortPosition> {
         match self {
             Self::Authored => part.sort_position.map(|at| BatchSortPosition {
                 point: point3_to_array(at.position),
@@ -668,7 +794,7 @@ impl MeshSort {
             Self::Region { region_index, node } => Some(BatchSortPosition {
                 point: part
                     .sort_position
-                    .filter(|_| !mesh.use_region_index_for_sorting)
+                    .filter(|_| !region_sort)
                     .map_or([0.0; 3], |at| point3_to_array(at.position)),
                 node,
                 farther: region_index as f32 * 0.1,
@@ -677,89 +803,87 @@ impl MeshSort {
     }
 }
 
-/// Build flat preview geometry with draw batches grouped by region and
-/// permutation. Ported from blam-tags so the GUI owns its preview type; the
-/// render meshes are derived separately via `RenderModel::derive_render_meshes`.
-/// `rule` says which parts draw, and `sort` where they sort.
-pub fn render_model_to_loaded(
+/// The regions, materials, nodes and markers of `model`, and its meshes in
+/// drawing order: a batch for each part `rule` draws, sorted as `sort` says.
+/// `pieces` gives the pieces of a mesh by its number, below `mesh_count`.
+fn assemble<P: MeshPiece>(
     model: &RenderModel,
-    render_meshes: &[RenderMesh],
+    mesh_count: usize,
+    pieces: impl Fn(usize) -> Vec<P>,
     rule: PartRule,
     sort: &PartSort,
 ) -> LoadedRenderModel {
-    let node_world = node_world_transforms(&model.nodes);
-    let mut preview = LoadedRenderModel {
-        regions: model
-            .regions
-            .iter()
-            .map(|region| RenderModelPreviewRegion {
-                name: region.name.clone(),
-                permutations: region
-                    .permutations
-                    .iter()
-                    .map(|permutation| permutation.name.clone())
-                    .collect(),
-            })
-            .collect(),
-        // Index-aligned with `RenderMeshPart::material_index`, which is what
-        // the batches carry, so a batch's shader is `materials[index]`.
-        materials: model
-            .materials
-            .iter()
-            .map(|material| RenderModelMaterial {
-                shader_path: material.render_method.clone(),
-                shader_group: material.render_method_group,
-                ce: Default::default(),
-                h2: Default::default(),
-                object: 0,
-                surface: String::new(),
-            })
-            .collect(),
-        nodes: skeleton_nodes_from_world(&model.nodes, &node_world),
-        ..empty_preview()
-    };
-
-    for (region_index, permutation, mesh_index) in crate::models::render_models::mesh_order(model, render_meshes.len()) {
-        let (region, permutation) = (
-            &model.regions[region_index],
-            &model.regions[region_index].permutations[permutation],
-        );
-        append_render_mesh_to_model(
-            &mut preview,
-            &render_meshes[mesh_index],
-            &region.name,
-            &permutation.name,
-            rule,
-            sort.of_mesh(region_index, mesh_index),
-        );
-    }
-
-    append_instances_to_model(&mut preview, model, render_meshes, rule);
-
-    if preview.vertices.is_empty() {
-        preview.bounds_min = [0.0; 3];
-        preview.bounds_max = [0.0; 3];
-    }
-
-    for group in &model.marker_groups {
-        for marker in &group.markers {
-            preview.markers.push(RenderModelPreviewMarker {
-                name: group.name.clone(),
-                node_index: marker.node_index,
-                position: transform_marker_position(marker, &node_world),
-                scale: marker.scale,
-                axes: transform_marker_axes(marker, &node_world),
-                only_under: marker_permutation(model, marker),
-            });
+    let node_world = &node_world_transforms(&model.nodes);
+    let regions = model.regions.iter().map(|region| RenderModelPreviewRegion {
+        name: region.name.clone(),
+        permutations: region.permutations.iter().map(|permutation| permutation.name.clone()).collect(),
+    });
+    // By number as `RenderMeshPart::material_index` has it, which is what the
+    // batches carry.
+    let materials = model.materials.iter().map(|material| RenderModelMaterial {
+        shader_path: material.render_method.clone(),
+        shader_group: material.render_method_group,
+        ..RenderModelMaterial::default()
+    });
+    let markers = model.marker_groups.iter().flat_map(|group| {
+        group.markers.iter().map(move |marker| RenderModelPreviewMarker {
+            name: group.name.clone(),
+            node_index: marker.node_index,
+            position: transform_marker_position(marker, node_world),
+            scale: marker.scale,
+            axes: transform_marker_axes(marker, node_world),
+            only_under: marker_permutation(model, marker),
+        })
+    });
+    let mut plain = PlainMesh::new(LoadedRenderModel {
+        regions: regions.collect(),
+        materials: materials.collect(),
+        nodes: skeleton_nodes_from_world(&model.nodes, node_world),
+        markers: markers.collect(),
+        instances: instance_masks(model),
+        ..LoadedRenderModel::default()
+    });
+    for (region_index, permutation, mesh) in mesh_order(model, mesh_count) {
+        let region = &model.regions[region_index];
+        let permutation = &region.permutations[permutation].name;
+        for piece in pieces(mesh) {
+            plain.append(&piece, &region.name, permutation, rule, sort.of_mesh(region_index, mesh));
         }
     }
+    if let Some(mesh) = model.instance_mesh_index.filter(|&mesh| mesh < mesh_count) {
+        plain.append_instances(model, &pieces(mesh), rule);
+    }
+    plain.finish()
+}
 
-    preview
+/// The plain mesh of `model` over `meshes` that no tag stores.
+pub(crate) fn plain_model(model: &RenderModel, meshes: &[RenderMesh], rule: PartRule, sort: &PartSort) -> LoadedRenderModel {
+    assemble(model, meshes.len(), |mesh| meshes.get(mesh).into_iter().collect::<Vec<&RenderMesh>>(), rule, sort)
+}
+
+/// The names of `model`'s instance placements and which of them its
+/// permutations allow.
+fn instance_masks(model: &RenderModel) -> RenderModelInstances {
+    let mut instances = RenderModelInstances {
+        names: model.instance_placements.iter().map(|placement| placement.name.clone()).collect(),
+        ..RenderModelInstances::default()
+    };
+    for region in &model.regions {
+        if region.permutations.iter().all(|permutation| permutation.mesh_index < 0) {
+            instances.empty_regions.insert(region.name.clone());
+        }
+        for permutation in &region.permutations {
+            let words = permutation.instance_mask.iter().rev();
+            let mask = words.fold(0u128, |mask, word| mask << 32 | u128::from(*word));
+            instances.masks.entry(region.name.clone()).or_default().insert(permutation.name.clone(), mask);
+        }
+    }
+    instances
 }
 
 fn marker_permutation(
     model: &RenderModel,
-    marker: &blam_tags::render_model::Marker,
+    marker: &Marker,
 ) -> Option<(String, String)> {
     let region = model
         .regions
@@ -770,253 +894,7 @@ fn marker_permutation(
     Some((region.name.clone(), permutation.name.clone()))
 }
 
-/// `render_object_context_instances`: each placement draws its subpart of the
-/// instance mesh, carried from there into the model by its own transform and
-/// riding its node from then on. A mirrored one winds backward.
-fn append_instances_to_model(
-    preview: &mut LoadedRenderModel,
-    model: &RenderModel,
-    render_meshes: &[RenderMesh],
-    rule: PartRule,
-) {
-    let instances = &mut preview.instances;
-    instances.empty_regions = model
-        .regions
-        .iter()
-        .filter(|region| {
-            region
-                .permutations
-                .iter()
-                .all(|permutation| permutation.mesh_index < 0)
-        })
-        .map(|region| region.name.clone())
-        .collect();
-    for region in &model.regions {
-        for permutation in &region.permutations {
-            let mask = permutation
-                .instance_mask
-                .iter()
-                .rev()
-                .fold(0u128, |mask, word| mask << 32 | *word as u128);
-            instances
-                .masks
-                .entry(region.name.clone())
-                .or_default()
-                .insert(permutation.name.clone(), mask);
-        }
-    }
-    instances.names = model
-        .instance_placements
-        .iter()
-        .map(|placement| placement.name.clone())
-        .collect();
-    let Some(mesh) = model
-        .instance_mesh_index
-        .and_then(|mesh| render_meshes.get(mesh))
-    else {
-        return;
-    };
-    let first_vertex = preview.vertices.len();
-    for (instance, (placement, subpart)) in model
-        .instance_placements
-        .iter()
-        .zip(&mesh.subparts)
-        .enumerate()
-    {
-        let (Some(part), Ok(node)) = (
-            mesh.parts.get(subpart.part_index as usize),
-            usize::try_from(placement.node_index),
-        ) else {
-            continue;
-        };
-        if !rule.draws(part, &preview.materials) {
-            continue;
-        }
-        let start = subpart.index_start as usize;
-        let Some(source) = mesh
-            .indices
-            .get(start..start + subpart.index_count as usize)
-        else {
-            continue;
-        };
-        let scale = placement.scale;
-        let axes = [placement.forward, placement.left, placement.up].map(vector3_to_array);
-        let turned = |vector: [f32; 3]| blam_tags::math::real_math::basis_apply(&axes, vector);
-        let direction = |vector: [f32; 3]| turned(vector).map(|value| value * scale.signum());
-        let origin = point3_to_array(placement.position);
-        // Each vertex the triangles name is added once, numbered from 0 in
-        // the order they are first named.
-        let mut remapped = HashMap::new();
-        let mut vertices = Vec::new();
-        let mut indices = Vec::with_capacity(source.len());
-        for index in crate::models::render_models::valid_triangles(source, mesh.vertices.len()).flatten() {
-            let next = remapped.len() as u32;
-            let at = *remapped.entry(index).or_insert(next);
-            if at == next {
-                let vertex = &mesh.vertices[index as usize];
-                let placed = turned(point3_to_array(vertex.position));
-                vertices.push(RenderModelVertex {
-                    position: std::array::from_fn(|axis| placed[axis] * scale + origin[axis]),
-                    normal: direction(vector3_to_array(vertex.normal)),
-                    texcoord: [vertex.texcoord.x, vertex.texcoord.y],
-                    tangent: direction(vector3_to_array(vertex.tangent)),
-                    binormal: direction(vector3_to_array(vertex.binormal)),
-                    node_indices: [node as f32, 0.0, 0.0, 0.0],
-                    node_weights: [1.0, 0.0, 0.0, 0.0],
-                });
-            }
-            indices.push(at);
-        }
-        let Some(vertex_base) = crate::models::render_models::push_vertices(
-            preview,
-            vertices.into_iter(),
-            crate::models::render_models::Overflow::RefusesAppend,
-        ) else {
-            continue;
-        };
-        for index in &mut indices {
-            *index = vertex_base.offset(*index);
-        }
-        if scale < 0.0 {
-            indices
-                .as_chunks_mut::<3>().0.iter_mut()
-                .for_each(|triangle| triangle.swap(1, 2));
-        }
-        let index_start = preview.indices.len() as u32;
-        preview.indices.extend_from_slice(&indices);
-        instances_batch(
-            preview,
-            instance,
-            part.material_index,
-            index_start,
-            indices.len() as u32,
-        );
-    }
-    preview.instances.vertex_count = preview.vertices.len() - first_vertex;
-}
-
-fn instances_batch(
-    preview: &mut LoadedRenderModel,
-    instance: usize,
-    material_index: u16,
-    index_start: u32,
-    index_count: u32,
-) {
-    preview
-        .instances
-        .batches
-        .insert(preview.batches.len(), instance);
-    preview.batches.push(RenderModelBatch {
-        region_name: String::new(),
-        permutation_name: String::new(),
-        material_index,
-        index_start,
-        index_count,
-        flat_color: None,
-        layer: RenderModelLayer::Render,
-        outline: Default::default(),
-        sort_position: None,
-    });
-}
-
-/// Append one render mesh without flattening every triangle into three unique
-/// vertices. The GPU renderer consumes indexed `u32` geometry directly, so
-/// retaining the source topology is both faithful and dramatically smaller for
-/// dense Campaign Evolved Nanite previews.
-fn append_render_mesh_to_model(
-    preview: &mut LoadedRenderModel,
-    mesh: &RenderMesh,
-    region_name: &str,
-    permutation_name: &str,
-    rule: PartRule,
-    sort: MeshSort,
-) {
-    let vertices = mesh.vertices.iter().map(|vertex| RenderModelVertex {
-        position: point3_to_array(vertex.position),
-        normal: vector3_to_array(vertex.normal),
-        // Already decompressed: `derive_render_meshes` applies the mesh's
-        // compression bounds, so these are real UVs rather than the packed
-        // [0,1] the buffer stores for the UShort2N formats.
-        texcoord: [vertex.texcoord.x, vertex.texcoord.y],
-        tangent: vector3_to_array(vertex.tangent),
-        binormal: vector3_to_array(vertex.binormal),
-        // Global skeleton indices — blam-tags resolves the per-mesh
-        // palettes, and rigid meshes arrive as a single full-weight
-        // influence, so animation needs no rigid special case.
-        node_indices: vertex.node_indices.map(|index| index as f32),
-        node_weights: vertex.node_weights,
-    });
-    let first_vertex = preview.vertices.len();
-    let Some(vertex_base) =
-        crate::models::render_models::push_vertices(preview, vertices, crate::models::render_models::Overflow::DropsTriangle)
-    else {
-        return;
-    };
-    // Every mesh's raw colour red, saturated, beside its vertices: Halo 4's
-    // position w (`rasterizer_vertex_write`; `h4_vertex_alpha`).
-    let alpha = &mut preview.h4.vertex_alpha;
-    alpha.resize(first_vertex, 1.0);
-    alpha.extend(mesh.vertices.iter().map(|vertex| vertex.vert_color.i.clamp(0.0, 1.0)));
-    // And each one's second UV: Halo 4's `TEXCOORD5` (`h4_vertex_extra`).
-    let second = &mut preview.h4.texcoord1;
-    second.resize(first_vertex, [0.0; 2]);
-    second.extend(mesh.vertices.iter().map(|vertex| [vertex.texcoord1.x, vertex.texcoord1.y]));
-    // A vertex-coloured mesh's colours, beside its vertices (`mesh has vertex
-    // color`; Halo 3's sky meshes bake them, black included).
-    if mesh.has_vertex_color {
-        let colors = &mut preview.h3.vertex_colors;
-        colors.resize(first_vertex, [0.0; 3]);
-        colors.extend(mesh.vertices.iter().map(|vertex| [vertex.vert_color.i, vertex.vert_color.j, vertex.vert_color.k]));
-    }
-
-    for part in &mesh.parts {
-        if !rule.draws(part, &preview.materials) {
-            continue;
-        }
-        let source_indices = crate::models::render_models::part_indices(
-            &mesh.indices,
-            part.index_start as usize,
-            part.index_count as usize,
-        );
-        let Ok(index_start) = u32::try_from(preview.indices.len()) else {
-            continue;
-        };
-        for triangle in crate::models::render_models::valid_triangles(source_indices, mesh.vertices.len()) {
-            if let [Some(a), Some(b), Some(c)] = triangle.map(|index| vertex_base.checked_offset(index)) {
-                preview.indices.extend_from_slice(&[a, b, c]);
-            }
-        }
-        let Ok(index_end) = u32::try_from(preview.indices.len()) else {
-            continue;
-        };
-        let index_count = index_end - index_start;
-        if index_count > 0 {
-            let sort_position = sort.part(mesh, part);
-            if mesh.has_vertex_color {
-                preview.h3.vertex_color_batches.push(preview.batches.len());
-            }
-            if let Some(cull) = crate::models::models::DetailCull::of_part(&part.flags) {
-                preview.detail_culls.insert(preview.batches.len(), cull);
-            }
-            if part.flags.transparent_should_output_depth_for_dof {
-                preview.dof_depth_batches.insert(preview.batches.len());
-            }
-            preview.batches.push(RenderModelBatch {
-                region_name: region_name.to_owned(),
-                permutation_name: permutation_name.to_owned(),
-                material_index: part.material_index,
-                index_start,
-                index_count,
-                flat_color: None,
-                layer: RenderModelLayer::Render,
-                outline: Default::default(),
-                sort_position,
-            });
-        }
-    }
-}
-
-/// The preview's copy of the skeleton: parent-local bind pose plus the
+/// The loaded model's copy of the skeleton: parent-local bind pose plus the
 /// inverse of the accumulated bind world transform, ready for skinning.
 pub fn skeleton_nodes(
     nodes: &[Node],
@@ -1025,9 +903,9 @@ pub fn skeleton_nodes(
     skeleton_nodes_from_world(nodes, &world)
 }
 
-/// Build the preview skeleton from the bind world transforms already
+/// Builds the skeleton from the bind world transforms already
 /// computed for these same nodes, in node order.
-pub(crate) fn skeleton_nodes_from_world(
+fn skeleton_nodes_from_world(
     nodes: &[Node],
     world: &[(RealQuaternion, RealPoint3d)],
 ) -> Vec<RenderModelPreviewNode> {
@@ -1135,36 +1013,6 @@ pub fn vector3_to_array(v: RealVector3d) -> [f32; 3] {
     [v.i, v.j, v.k]
 }
 
-
-/// Halo CE's `gbxmodel` and a bare `render_model` opened on their own: they
-/// ARE the render geometry, with no `.model` wrapper naming them, so the tag
-/// itself loads. `game` is the kit's game, where known; `path` the tag's.
-pub fn render_model_object(
-    tag: &TagFile,
-    path: &str,
-    game: Option<GameId>,
-    detail_level: Option<usize>,
-) -> Result<crate::models::models::LoadedObject, String> {
-    let model = render_model_geometry_at(tag, game, detail_level)?;
-    if model.batches.is_empty() {
-        return Err("This render tag has no previewable draw batches.".to_owned());
-    }
-    Ok(crate::models::models::LoadedObject::new(path.to_owned(), model, Vec::new()))
-}
-
-/// A `particle_model` opened on its own. It carries its geometry inline with
-/// no wrapper, but it is not a render model: no regions, no permutations, no
-/// materials, no nodes. Its objects are the entries of the JMI the artist
-/// imported, so each becomes a region with its own toggle. `path` is the
-/// tag's; its objects are named after its stem ([`tag_stem`]).
-pub fn particle_model_object(tag: &TagFile, path: &str) -> Result<crate::models::models::LoadedObject, String> {
-    let model = particle_model_geometry(tag, &tag_stem(path))?;
-    if model.batches.is_empty() {
-        return Err("This particle_model has no previewable geometry.".to_owned());
-    }
-    Ok(crate::models::models::LoadedObject::new(path.to_owned(), model, Vec::new()))
-}
-
 /// A tag path's base name, which names gen3 particle objects (a `pmdf`
 /// stores no object names — see `blam_tags::particle_model`). Only the last
 /// extension goes, as the JMI extract's file stem drops it:
@@ -1180,9 +1028,28 @@ pub fn tag_stem(path: &str) -> String {
     if stem.is_empty() { "particle_model" } else { stem }.to_owned()
 }
 
+/// Whether the game's color passes draw `part`. Halo 3's
+/// `part_is_renderable` (halo3.dll 0x18069EB90; Ares
+/// `render/render_mesh.cpp:414-423`) refuses a lightmap-only part (the
+/// invisible surfaces baked only to feed the lightmapper), and a part whose
+/// render method is NONE or names no shader. It is the only part-type test on
+/// the structure, object and instance paths, so the not-drawn and
+/// shadow-only types still draw.
+pub fn part_draws(
+    part: &RenderMeshPart,
+    materials: &[RenderModelMaterial],
+) -> bool {
+    part.part_type != GeometryPartType::LightmapOnly
+        && materials
+            .get(usize::from(part.material_index))
+            .is_some_and(|material| !material.shader_path.trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags::math::RealPoint2d;
+    use blam_tags::render_model::RenderVertex;
 
     #[test]
     fn a_particle_model_stem_drops_only_its_last_extension() {
@@ -1229,14 +1096,17 @@ mod tests {
 
     #[test]
     fn appended_vertices_grow_the_bounds_and_count_from_those_before() {
-        let mut preview = empty_preview();
+        let mut plain = PlainMesh::new(LoadedRenderModel::default());
         let at = |position| RenderModelVertex { position, ..Default::default() };
-        let first = push_vertices(&mut preview, [at([1.0, 2.0, 3.0])].into_iter(), Overflow::RefusesAppend);
+        let first = plain.push_vertices([at([1.0, 2.0, 3.0])].into_iter());
         assert_eq!(first.map(|base| base.offset(0)), Some(0));
-        let second = push_vertices(&mut preview, [at([-1.0, 5.0, 0.0])].into_iter(), Overflow::DropsTriangle);
+        let second = plain.push_vertices([at([-1.0, 5.0, 0.0])].into_iter());
         assert_eq!(second.map(|base| base.offset(0)), Some(1));
-        assert_eq!(preview.vertices.len(), 2);
-        assert_eq!((preview.bounds_min, preview.bounds_max), ([-1.0, 2.0, 0.0], [1.0, 5.0, 3.0]));
+        let model = plain.finish();
+        assert_eq!(model.vertices.len(), 2);
+        assert_eq!((model.bounds_min, model.bounds_max), ([-1.0, 2.0, 0.0], [1.0, 5.0, 3.0]));
+        let empty = PlainMesh::new(LoadedRenderModel::default()).finish();
+        assert_eq!((empty.bounds_min, empty.bounds_max), ([0.0; 3], [0.0; 3]));
     }
 
     #[test]
@@ -1258,102 +1128,6 @@ mod tests {
         assert_eq!(base.checked_offset(2), None);
         assert_eq!(base.offset(1), u32::MAX);
     }
-}
-
-/// Whether the game's colour passes draw `part`. Halo 3's
-/// `part_is_renderable` (halo3.dll 0x18069EB90; Ares
-/// `render/render_mesh.cpp:414-423`) refuses a lightmap-only part (the
-/// invisible surfaces baked only to feed the lightmapper), and a part whose
-/// render method is NONE or names no shader. It is the only part-type test on
-/// the structure, object and instance paths, so the not-drawn and
-/// shadow-only types still draw.
-pub fn part_draws(
-    part: &blam_tags::render_model::RenderMeshPart,
-    materials: &[crate::models::models::RenderModelMaterial],
-) -> bool {
-    part.part_type != blam_tags::render_model::GeometryPartType::LightmapOnly
-        && materials
-            .get(usize::from(part.material_index))
-            .is_some_and(|material| !material.shader_path.trim().is_empty())
-}
-
-/// The gen3 shaders' baked PRT coefficients, beside the model's vertices.
-pub struct Gen3PrtStream;
-
-impl VertexStream for Gen3PrtStream {
-    fn kind(&self) -> VertexStreamKind {
-        VertexStreamKind::Gen3Prt
-    }
-
-    fn present(&self, preview: &LoadedRenderModel) -> bool {
-        preview.gen3.prt.is_some()
-    }
-
-    fn pad(&self, preview: &mut LoadedRenderModel, count: usize) {
-        if let Some(prt) = preview.gen3.prt.as_mut() {
-            prt.pad(count);
-        }
-    }
-
-    /// An attached object's own coefficients where it has them for every
-    /// vertex; else padding.
-    fn append_attached(
-        &self,
-        preview: &mut LoadedRenderModel,
-        attached: &LoadedRenderModel,
-        count: usize,
-    ) {
-        if let Some(prt) = preview.gen3.prt.as_mut() {
-            match attached
-                .gen3
-                .prt
-                .as_ref()
-                .filter(|own| own.vertices.len() == count)
-            {
-                Some(own) => prt.append(own),
-                None => prt.pad(count),
-            }
-        }
-    }
-}
-
-/// The streams the games' models carry beside their vertices, in the order
-/// the slot uploads them.
-pub fn vertex_streams() -> [&'static dyn VertexStream; 3] {
-    [
-        &crate::models::render_models_dx9::H2PrtStream,
-        &Gen3PrtStream,
-        &crate::models::render_models_dx9::DecoratorStream,
-    ]
-}
-
-/// Whether `preview` carries the stream of `kind`.
-pub fn has_vertex_stream(
-    preview: &LoadedRenderModel,
-    kind: VertexStreamKind,
-) -> bool {
-    vertex_streams()
-        .iter()
-        .any(|stream| stream.kind() == kind && stream.present(preview))
-}
-
-/// Keep every stream parallel to `count` added vertices that have none.
-pub fn pad_vertex_streams(
-    preview: &mut LoadedRenderModel,
-    count: usize,
-) {
-    for stream in vertex_streams() {
-        stream.pad(preview, count);
-    }
-}
-
-#[cfg(test)]
-mod geometry_tests {
-    use blam_tags::RenderModel;
-    use super::*;
-    use blam_tags::math::{RealPoint2d, RealPoint3d, RealVector3d};
-    use blam_tags::render_model::RenderMesh;
-    use blam_tags::render_model::{GeometryPartType, RenderMeshPart, RenderVertex};
 
     #[test]
     fn shared_bind_world_preserves_preview_skeleton_and_marker_bits() {
@@ -1395,10 +1169,9 @@ mod geometry_tests {
             ..Default::default()
         };
 
-        // Before sharing, construction derived these two inputs separately.
         let world = node_world_transforms(&model.nodes);
         let skeleton = skeleton_nodes(&model.nodes);
-        let preview = render_model_to_loaded(&model, &[], PartRule::Every, &PartSort::Authored);
+        let preview = plain_model(&model, &[], PartRule::Every, &PartSort::Authored);
         assert_eq!(preview.nodes.len(), skeleton.len());
         for (actual, expected) in preview.nodes.iter().zip(&skeleton) {
             assert_eq!(actual.name, expected.name);
@@ -1474,12 +1247,12 @@ mod geometry_tests {
             has_vertex_color: false,
             vertex_type: Default::default(),
         };
-        let mut preview = empty_preview();
-
-        append_render_mesh_to_model(&mut preview, &mesh, "body", "default", PartRule::Every, MeshSort::Authored);
+        let mut plain = PlainMesh::new(LoadedRenderModel::default());
+        plain.append(&&mesh, "body", "default", PartRule::Every, MeshSort::Authored);
+        let preview = plain.finish();
 
         assert_eq!(preview.vertices.len(), 4);
-        assert_eq!(preview.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(&preview.indices[..], [0, 1, 2, 0, 2, 3]);
         assert_eq!(preview.batches.len(), 2);
         assert_eq!(
             (
@@ -1497,7 +1270,7 @@ mod geometry_tests {
         );
     }
 
-    /// WP16a-S2-04: Halo 3 sorts a transparent part by its positioning point
+    /// Halo 3 sorts a transparent part by its positioning point
     /// through its region's first skinning matrix, a tenth farther per region
     /// (Ares `render/render_objects.cpp` 541-551, 661-700); the point is the
     /// origin when the part has none or its mesh sorts by region index.
@@ -1541,9 +1314,9 @@ mod geometry_tests {
             mesh
         };
         let sorts = |mesh: &RenderMesh, sort| {
-            let mut preview = empty_preview();
-            append_render_mesh_to_model(&mut preview, mesh, "body", "default", PartRule::Every, sort);
-            preview.batches.iter().map(|batch| batch.sort_position).collect::<Vec<_>>()
+            let mut plain = PlainMesh::new(LoadedRenderModel::default());
+            plain.append(&mesh, "body", "default", PartRule::Every, sort);
+            plain.model.batches.iter().map(|batch| batch.sort_position).collect::<Vec<_>>()
         };
         let at = |point, node, farther| Some(BatchSortPosition { point, node, farther });
         let region = MeshSort::Region { region_index: 2, node: 5 };
@@ -1579,11 +1352,10 @@ mod geometry_tests {
     #[test]
     fn every_later_games_render_model_sorts_by_region() {
         use blam_tags::TagFieldData;
-        let mesh = || RenderMesh::new(Vec::new(), Vec::new(), Vec::new(), Some(3));
         for game in ["halo3_mcc", "halo3odst_mcc", "haloreach_mcc", "halo4_mcc", "halo2amp_mcc"] {
             let schema = blam_tags::test_kits::definition(&format!("{game}/render_model.json"));
             let mut tag = TagFile::new(schema).unwrap();
-            assert_eq!(PartSort::of_tag(&tag, &[mesh()]), PartSort::Region(vec![3]), "{game}: its rigid node");
+            assert_eq!(PartSort::of_tag(&tag, &[Some(3)]), PartSort::Region(vec![3]), "{game}: its rigid node");
             {
                 let mut root = tag.root_mut();
                 let mut maps = root.field_path_mut("render geometry/per mesh node map").unwrap();
@@ -1601,7 +1373,7 @@ mod geometry_tests {
                 }
             }
             assert_eq!(
-                PartSort::of_tag(&tag, &[mesh(), mesh()]),
+                PartSort::of_tag(&tag, &[Some(3), Some(3)]),
                 PartSort::Region(vec![7, 0]),
                 "{game}: its first mapped node, and node 0 for a mesh with no map"
             );
@@ -1634,10 +1406,10 @@ mod geometry_tests {
             }
         }
         // Two sections on node 3, the second with no node map, then a skinned one.
-        let meshes = [Some(3), Some(3), None].map(|rigid| RenderMesh::new(Vec::new(), Vec::new(), Vec::new(), rigid));
-        assert_eq!(PartSort::of_sections(&tag, &meshes), PartSort::Node(vec![3, 3, 0]));
+        let rigid = [Some(3), Some(3), None];
+        assert_eq!(PartSort::of_sections(&tag, &rigid), PartSort::Node(vec![3, 3, 0]));
         tag.root_mut().field_mut("flags").unwrap().flag_mut("force node maps").unwrap().set(true).unwrap();
-        assert_eq!(PartSort::of_sections(&tag, &meshes), PartSort::Node(vec![7, 0, 0]));
+        assert_eq!(PartSort::of_sections(&tag, &rigid), PartSort::Node(vec![7, 0, 0]));
     }
 
     /// The node a Halo 3 region's first skinning matrix poses: the mesh's
@@ -1652,7 +1424,7 @@ mod geometry_tests {
     }
 
     #[test]
-    fn halo_3_parts_the_colour_passes_skip_are_not_drawn() {
+    fn halo_3_parts_the_color_passes_skip_are_not_drawn() {
         let part = |part_type, material_index| RenderMeshPart {
             material_index,
             index_start: 0,
@@ -1676,9 +1448,9 @@ mod geometry_tests {
         assert!(part_draws(&part(GeometryPartType::Transparent, 0), &materials));
         // Only the Halo 3 family goes by it.
         let lightmap = part(GeometryPartType::LightmapOnly, 0);
-        assert!(!PartRule::of(blam_tags::game::Game::Halo3).draws(&lightmap, &materials));
-        assert!(PartRule::of(blam_tags::game::Game::Halo2).draws(&lightmap, &materials));
-        assert!(PartRule::of(blam_tags::game::Game::Halo1).draws(&lightmap, &materials));
+        assert!(!PartRule::of(Game::Halo3).draws(&lightmap, &materials));
+        assert!(PartRule::of(Game::Halo2).draws(&lightmap, &materials));
+        assert!(PartRule::of(Game::Halo1).draws(&lightmap, &materials));
     }
 
     #[test]
@@ -1702,8 +1474,54 @@ mod geometry_tests {
             ..Default::default()
         };
         assert_eq!(
-            crate::models::render_models::mesh_order(&model, 3),
+            mesh_order(&model, 3),
             [(0, 0, 0), (2, 0, 1), (2, 0, 2)]
         );
+    }
+
+    /// A placement draws its own subpart where its transform puts it, on its
+    /// node alone; a mirrored one winds backward.
+    #[test]
+    fn an_instance_carries_its_subpart_to_its_node() {
+        let vertex = |x, y| RenderVertex { position: RealPoint3d { x, y, z: 0.0 }, ..Default::default() };
+        let mesh = RenderMesh {
+            subparts: [0, 3].map(|index_start| RenderMeshSubpart { part_index: 0, index_start, index_count: 3 }).into(),
+            ..RenderMesh::new(
+                vec![vertex(0.0, 0.0), vertex(1.0, 0.0), vertex(1.0, 1.0), vertex(0.0, 1.0)],
+                vec![0, 1, 2, 0, 2, 3],
+                vec![RenderMeshPart {
+                    material_index: 0,
+                    index_start: 0,
+                    index_count: 6,
+                    part_type: GeometryPartType::OpaqueShadowCasting,
+                    sort_position: None,
+                    flags: Default::default(),
+                }],
+                None,
+            )
+        };
+        let axis = |i, j, k| RealVector3d { i, j, k };
+        let placement = |name: &str, node_index, scale| blam_tags::render_model::InstancePlacement {
+            name: name.to_owned(),
+            node_index,
+            scale,
+            forward: axis(1.0, 0.0, 0.0),
+            left: axis(0.0, 1.0, 0.0),
+            up: axis(0.0, 0.0, 1.0),
+            position: RealPoint3d { x: 10.0, y: 0.0, z: 0.0 },
+        };
+        let model = RenderModel {
+            instance_placements: vec![placement("near", 2, 1.0), placement("mirrored", 5, -1.0)],
+            instance_mesh_index: Some(0),
+            ..Default::default()
+        };
+        let loaded = plain_model(&model, &[mesh], PartRule::Every, &PartSort::Authored);
+        assert_eq!(loaded.instances.names, ["near", "mirrored"]);
+        assert_eq!(loaded.instances.batches, std::collections::BTreeMap::from([(0, 0), (1, 1)]));
+        assert_eq!(&loaded.indices[..], [0, 1, 2, 3, 5, 4]);
+        assert_eq!(loaded.vertices[2].position, [11.0, 1.0, 0.0]);
+        assert_eq!(loaded.vertices[4].position, [9.0, -1.0, 0.0]);
+        assert_eq!((loaded.vertices[0].node_indices[0], loaded.vertices[3].node_indices[0]), (2.0, 5.0));
+        assert_eq!(loaded.vertices[3].node_weights, [1.0, 0.0, 0.0, 0.0]);
     }
 }

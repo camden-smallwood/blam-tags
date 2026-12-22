@@ -1,5 +1,5 @@
 //! The 2D BSP inside a leaf, which finds a point's surface (Ares
-//! `physics/bsp2d.cpp`). Owned by package E-C.
+//! `physics/bsp2d.cpp`).
 //!
 //! A leaf names its surfaces through *bsp2d references*: one per plane the
 //! leaf has surfaces on, each the root of a 2D BSP over the surfaces'

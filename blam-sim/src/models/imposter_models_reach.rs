@@ -1,309 +1,243 @@
-//! Reach's and Halo 2 Anniversary's imposters: the low, untextured model the
-//! game swaps in far away, its look baked into each vertex.
+//! Imposters of Reach, Halo 4 and Halo 2 Anniversary: the low, untextured
+//! model the game swaps in far away, its look baked into each vertex.
 
-use crate::models::render_models::{
-    Overflow, empty_preview, part_indices, point3_to_array, push_vertices, valid_triangles, vector3_to_array,
-};
-use crate::models::models::{LoadedRenderModel, RenderModelBatch, RenderModelLayer, RenderModelMaterial, RenderModelVertex};
-use crate::models::render_model_markers::RenderModelPreviewRegion;
-use crate::models::model_definitions::StandIn;
-use crate::models::render_models_merge::merge_model_append;
-use crate::tag_files::tag_loader::TagLoader;
-use blam_tags::{TagFieldData, TagFile};
-use blam_tags::render_model::{RenderMesh, extract_render_geometry_meshes_at};
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
 
-/// Where an imposter keeps its render geometry.
-const GEOMETRY: &str = "geometry";
+use blam_tags::TagFile;
+use blam_tags::math::real_math::Aabb;
+use blam_tags::render_model::extract_render_geometry_meshes_at;
+use blam_tags_definitions::runtime::TagReference;
 
-/// Levels each colour channel is rounded to, so triangles of near colours
+use crate::models::models::{LoadedRenderModel, RenderModelBatch, RenderModelMaterial, RenderModelVertex};
+use crate::models::render_model_markers::RenderModelPreviewRegion;
+use crate::models::render_models::{
+    Overflow, PlainMesh, VertexBase, part_indices, point3_to_array, valid_triangles, vector3_to_array,
+};
+
+/// Levels each color channel is rounded to, so triangles of near colors
 /// share a batch.
 const COLOR_LEVELS: f32 = 24.0;
 
-/// Append the imposter `model_tag` names to `preview` on the Imposter layer.
-/// `None` when the `.model` names none, or its game draws none: Reach and
-/// Halo 2 Anniversary only, though Halo 4's models have the field too.
-pub fn append_imposter(
-    model_tag: &TagFile,
-    reader: Option<&TagLoader>,
-    preview: &mut LoadedRenderModel,
-) -> Option<StandIn> {
-    use blam_tags::game::GameId;
-    let game = reader.and_then(|reader| reader.game());
-    if !matches!(game, Some(GameId::HaloReach | GameId::Halo2Amp)) {
-        return None;
-    }
-    let (_, path) = model_tag.root().read_tag_ref_with_group("imposter model")?;
-    let path = path.trim().to_owned();
-    if path.is_empty() {
-        return None;
-    }
-    let mut found = StandIn {
-        path,
-        missing: None,
-        vertices: 0,
-        triangles: 0,
-    };
-    let read = reader
-        .ok_or_else(|| "The imposter needs a loaded editing kit.".to_owned())
-        .and_then(|reader| {
-            reader
-                .load(&found.path, "imposter_model", *b"impo")
-                .map_err(|error| format!("Could not load {}.imposter_model: {error}", found.path))
-        })
-        .and_then(|tag| imposter_model_geometry(&tag));
-    match read {
-        Ok(mut imposter) => match take_model_names(&mut imposter, &preview.regions) {
-            Ok(()) => {
-                found.vertices = imposter.vertices.len();
-                found.triangles = imposter.indices.len() / 3;
-                for batch in &mut imposter.batches {
-                    batch.layer = RenderModelLayer::Imposter;
-                }
-                // Its regions are now the model's, which the sidebar lists.
-                imposter.regions.clear();
-                merge_model_append(preview, &imposter);
-            }
-            Err(error) => found.missing = Some(error),
-        },
-        Err(error) => found.missing = Some(error),
-    }
-    Some(found)
+/// An `imposter_model` (`impo`) with its own vertices. Its regions and
+/// permutations name `meshes` by number.
+#[derive(Debug, Clone)]
+pub struct ImposterGeometry {
+    pub tag: TagReference,
+    pub vertices: Arc<[ObjectImposterVertex]>,
+    pub indices: Arc<[u32]>,
+    /// By the tag's mesh, what of `indices` its first part draws, which is all
+    /// the game draws of it. `None`: no vertices or no triangles.
+    pub meshes: Vec<Option<Range<u32>>>,
+    pub bounds: Aabb,
+    /// At most one node map: every vertex follows its object's one matrix.
+    pub rigid: bool,
+    /// `brightness adjustment` + 1.
+    pub brightness: f32,
 }
 
-/// Give the imposter's batches the render model's region and permutation
-/// names. Tool names an imposter's parts by position (`region_00`,
-/// `permutation_00`…), and the game matches them to the render model's the
-/// same way: when the two layouts differ it reports a "render model
-/// region/permutation mismatch" and unloads the imposter, which then needs
-/// generating again.
-pub fn take_model_names(
-    imposter: &mut LoadedRenderModel,
-    model: &[RenderModelPreviewRegion],
-) -> Result<(), String> {
-    let same_layout = imposter.regions.len() == model.len()
-        && imposter
-            .regions
-            .iter()
-            .zip(model)
-            .all(|(own, model)| own.permutations.len() == model.permutations.len());
-    if !same_layout {
-        return Err("Its regions and permutations no longer line up with the render \
-                    model's, so the game unloads it. It needs generating again."
-            .to_owned());
-    }
-    let mut names = std::collections::HashMap::new();
-    for (own, model) in imposter.regions.iter().zip(model) {
-        for (own_permutation, model_permutation) in own.permutations.iter().zip(&model.permutations)
-        {
-            names.insert(
-                (own.name.as_str(), own_permutation.as_str()),
-                (model.name.clone(), model_permutation.clone()),
-            );
-        }
-    }
-    for batch in &mut imposter.batches {
-        let key = (batch.region_name.as_str(), batch.permutation_name.as_str());
-        if let Some((region, permutation)) = names.get(&key).cloned() {
-            batch.region_name = region;
-            batch.permutation_name = permutation;
-        }
-    }
-    Ok(())
+/// One vertex of an [`ImposterGeometry`], with its `raw imposter data`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectImposterVertex {
+    pub position: [f32; 3],
+    pub node: u8,
+    pub normal: [f32; 3],
+    pub diffuse: [f32; 3],
+    pub ambient: [f32; 3],
+    pub specular: [f32; 3],
+    pub shininess: f32,
+    /// The change color's share of `diffuse`; alpha last.
+    pub change_diffuse: [f32; 4],
+    /// The change color's share of `specular`; alpha last.
+    pub change_specular: [f32; 4],
 }
 
-/// An imposter's geometry, each triangle drawn in the colour baked into its
-/// vertices. Its regions are its own (`region_00`…), not its model's, and it
-/// is not posed: its vertices draw where the tag puts them.
-pub fn imposter_model_geometry(
-    tag: &TagFile,
-) -> Result<LoadedRenderModel, String> {
-    let root = tag.root();
-    let meshes =
-        extract_render_geometry_meshes_at(&root, GEOMETRY).map_err(|error| error.to_string())?;
-    let colors = baked_colors(tag, &meshes);
-    // One material of its own, which every batch names: merged into its
-    // model, the batches then point at a slot of theirs, not at the next
-    // object attached after them.
-    let mut preview = LoadedRenderModel {
-        materials: vec![RenderModelMaterial::default()],
-        ..empty_preview()
-    };
-    let regions = root.field("regions").and_then(|field| field.as_block());
-    for region_index in 0..regions.as_ref().map_or(0, |regions| regions.len()) {
-        let Some(region) = regions.as_ref().and_then(|regions| regions.element(region_index))
-        else {
+/// The geometry of `impo`, the imposter `tag` names. Fails when none of its
+/// meshes draws anything, as the game's own load step says of such a tag.
+pub fn read_imposter(tag: &TagReference, impo: &TagFile) -> Result<ImposterGeometry, String> {
+    let root = impo.root();
+    let stored = extract_render_geometry_meshes_at(&root, "geometry").map_err(|error| error.to_string())?;
+    let baked = root.elements("geometry/per mesh temporary");
+    let mut vertices: Vec<ObjectImposterVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut meshes = Vec::with_capacity(stored.len());
+    for (number, mesh) in stored.iter().enumerate() {
+        let base = VertexBase::of(vertices.len(), mesh.vertices.len(), Overflow::RefusesAppend);
+        let (Some(part), Some(base)) = (mesh.parts.first(), base) else {
+            meshes.push(None);
             continue;
         };
-        let region_name = region.read_string_id("name").unwrap_or_default();
-        let mut entry = RenderModelPreviewRegion {
-            name: region_name.clone(),
-            permutations: Vec::new(),
-        };
-        let permutations = region.field("permutations").and_then(|field| field.as_block());
-        for permutation_index in 0..permutations.as_ref().map_or(0, |block| block.len()) {
-            let Some(permutation) = permutations
-                .as_ref()
-                .and_then(|block| block.element(permutation_index))
-            else {
+        let looks = baked.get(number).map(|mesh| mesh.elements("raw imposter data")).unwrap_or_default();
+        vertices.extend(mesh.vertices.iter().enumerate().map(|(vertex, stored)| {
+            let look = looks.get(vertex);
+            let rgb = |name| look.map_or([0.0; 3], |look| look.rgb(name));
+            let argb = |name| look.map_or([0.0; 4], |look| look.argb(name));
+            ObjectImposterVertex {
+                position: point3_to_array(stored.position),
+                node: stored.node_indices[0],
+                normal: vector3_to_array(stored.normal),
+                diffuse: rgb("diffuse"),
+                ambient: rgb("ambient"),
+                specular: rgb("specular"),
+                shininess: look.map_or(0.0, |look| look.real("shininess")),
+                change_diffuse: argb("change color tint of diffuse"),
+                change_specular: argb("change color tint of specular"),
+            }
+        }));
+        let start = indices.len() as u32;
+        let own = part_indices(&mesh.indices, part.index_start as usize, part.index_count as usize);
+        let whole = valid_triangles(own, mesh.vertices.len()).filter(|[a, b, c]| a != b && b != c && a != c);
+        indices.extend(whole.flatten().map(|index| base.offset(index)));
+        let end = indices.len() as u32;
+        meshes.push((end > start).then_some(start..end));
+    }
+    if meshes.iter().all(Option::is_none) {
+        return Err("all vertex or index buffers are empty".to_owned());
+    }
+    Ok(ImposterGeometry {
+        tag: tag.clone(),
+        bounds: Aabb::from_points(vertices.iter().map(|vertex| vertex.position)),
+        vertices: vertices.into(),
+        indices: indices.into(),
+        meshes,
+        rigid: root.elements("node maps").len() <= 1,
+        brightness: root.real("brightness adjustment") + 1.0,
+    })
+}
+
+/// The plain mesh of an imposter opened on its own, each triangle drawn in the
+/// color baked into its vertices. Its regions are its own (`region_00`…), not
+/// its model's, and it is not posed: its vertices draw where the tag puts them.
+pub fn imposter_model_geometry(tag: &TagReference, impo: &TagFile) -> Result<LoadedRenderModel, String> {
+    let geometry = read_imposter(tag, impo)?;
+    let mut plain = PlainMesh::new(LoadedRenderModel {
+        materials: vec![RenderModelMaterial::default()],
+        ..LoadedRenderModel::default()
+    });
+    // No weight: a vertex draws at its bind position.
+    let vertices = geometry.vertices.iter().map(|vertex| RenderModelVertex {
+        position: vertex.position,
+        normal: vertex.normal,
+        ..RenderModelVertex::default()
+    });
+    let Some(base) = plain.push_vertices(vertices) else {
+        return Err("This imposter has more vertices than can be shown.".to_owned());
+    };
+    let bright = brightest(&geometry.vertices);
+    let batches: Vec<_> = geometry.meshes.iter().map(|mesh| triangles_by_color(&geometry, mesh.clone(), bright)).collect();
+    let mut regions = Vec::new();
+    for region in impo.root().elements("regions") {
+        let mut entry = RenderModelPreviewRegion { name: region.string_id("name").to_owned(), permutations: Vec::new() };
+        for permutation in region.elements("permutations") {
+            let name = permutation.string_id("name");
+            entry.permutations.push(name.to_owned());
+            let Some(first) = permutation.index("mesh index") else {
                 continue;
             };
-            let permutation_name = permutation.read_string_id("name").unwrap_or_default();
-            entry.permutations.push(permutation_name.clone());
-            let first = permutation.read_int_any("mesh index").unwrap_or(-1);
-            let count = permutation.read_int_any("mesh count").unwrap_or(1).max(1);
-            let Ok(first) = usize::try_from(first) else {
-                continue;
-            };
-            for mesh_index in first..first.saturating_add(count as usize) {
-                if let Some(mesh) = meshes.get(mesh_index) {
-                    append_mesh(
-                        &mut preview,
-                        mesh,
-                        colors.get(mesh_index).map_or(&[][..], Vec::as_slice),
-                        &region_name,
-                        &permutation_name,
-                    );
-                }
+            let count = usize::try_from(permutation.int_or("mesh count", 1)).unwrap_or(1).max(1);
+            for (color, triangles) in batches.iter().skip(first).take(count).flatten() {
+                let batch = RenderModelBatch {
+                    region_name: entry.name.clone(),
+                    permutation_name: name.to_owned(),
+                    flat_color: Some(*color),
+                    ..RenderModelBatch::default()
+                };
+                plain.push_batch(base, triangles.iter().copied(), batch);
             }
         }
-        preview.regions.push(entry);
+        regions.push(entry);
     }
-    if preview.batches.is_empty() {
+    if plain.model.batches.is_empty() {
         return Err("This imposter has no previewable geometry.".to_owned());
     }
-    Ok(preview)
+    plain.model.regions = regions;
+    Ok(plain.finish())
 }
 
-/// Each mesh's vertex colours, from its `raw imposter data` diffuse, in
-/// display colour. The game lights them in HDR, so they are scaled for the
-/// brightest to sit near the middle, as lit albedo would. Empty for a mesh
-/// whose colours do not line up with its vertices.
-fn baked_colors(tag: &TagFile, meshes: &[RenderMesh]) -> Vec<Vec<[f32; 3]>> {
-    let root = tag.root();
-    let raw = root
-        .field_path(&format!("{GEOMETRY}/per mesh temporary"))
-        .and_then(|field| field.as_block());
-    let mut colors: Vec<Vec<[f32; 3]>> = meshes
-        .iter()
-        .enumerate()
-        .map(|(mesh_index, mesh)| {
-            let Some(brdf) = raw
-                .as_ref()
-                .and_then(|raw| raw.element(mesh_index))
-                .and_then(|mesh| mesh.field("raw imposter data")?.as_block())
-            else {
-                return Vec::new();
-            };
-            if brdf.len() != mesh.vertices.len() {
-                return Vec::new();
-            }
-            (0..brdf.len())
-                .map(|vertex| {
-                    match brdf
-                        .element(vertex)
-                        .and_then(|vertex| vertex.field("diffuse")?.value())
-                    {
-                        Some(TagFieldData::RealRgbColor(color)) => {
-                            [color.red, color.green, color.blue].map(|channel| channel.max(0.0))
-                        }
-                        _ => [0.0; 3],
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    // The brightest vertex but for a few: one hot vertex should not darken
-    // the rest.
-    let mut brightness: Vec<f32> = colors
-        .iter()
-        .flatten()
-        .map(|color| color.iter().copied().fold(0.0, f32::max))
-        .collect();
-    brightness.sort_by(f32::total_cmp);
-    let bright = brightness
-        .get(brightness.len().saturating_sub(1) * 95 / 100)
-        .copied()
-        .filter(|bright| *bright > 0.0)
-        .unwrap_or(1.0);
-    for color in colors.iter_mut().flatten() {
-        *color = color.map(|channel| (channel / bright * 0.55).clamp(0.0, 1.0));
-    }
-    colors
-}
-
-/// Add `mesh` to `preview`, its triangles batched by baked colour.
-fn append_mesh(
-    preview: &mut LoadedRenderModel,
-    mesh: &RenderMesh,
-    colors: &[[f32; 3]],
-    region_name: &str,
-    permutation_name: &str,
-) {
-    let vertices = mesh.vertices.iter().map(|vertex| RenderModelVertex {
-        position: point3_to_array(vertex.position),
-        normal: vector3_to_array(vertex.normal),
-        texcoord: [vertex.texcoord.x, vertex.texcoord.y],
-        tangent: vector3_to_array(vertex.tangent),
-        binormal: vector3_to_array(vertex.binormal),
-        // Not posed: no weight draws it at its bind position.
-        node_indices: [0.0; 4],
-        node_weights: [0.0; 4],
-    });
-    let Some(base) = push_vertices(preview, vertices, Overflow::DropsTriangle) else {
-        return;
+/// The triangles `mesh` draws, by the color each is shown in; `bright` as
+/// [`display_color`] has it.
+fn triangles_by_color(
+    geometry: &ImposterGeometry,
+    mesh: Option<Range<u32>>,
+    bright: f32,
+) -> BTreeMap<[u8; 3], Vec<[u32; 3]>> {
+    let mut by_color: BTreeMap<[u8; 3], Vec<[u32; 3]>> = BTreeMap::new();
+    let Some(mesh) = mesh else {
+        return by_color;
     };
-    let mut by_color: BTreeMap<[u8; 3], Vec<u32>> = BTreeMap::new();
-    for part in &mesh.parts {
-        let indices = part_indices(&mesh.indices, part.index_start as usize, part.index_count as usize);
-        for corners in valid_triangles(indices, mesh.vertices.len()) {
-            let [Some(a), Some(b), Some(c)] = corners.map(|index| base.checked_offset(index)) else {
-                continue;
-            };
-            by_color
-                .entry(triangle_color(colors, corners))
-                .or_default()
-                .extend([a, b, c]);
-        }
+    let indices = part_indices(&geometry.indices, mesh.start as usize, mesh.len());
+    let diffuse = |corner: u32| geometry.vertices[corner as usize].diffuse;
+    // A mesh without baked data reads as black everywhere.
+    let baked = indices.iter().any(|&corner| diffuse(corner) != [0.0; 3]);
+    for corners in valid_triangles(indices, geometry.vertices.len()) {
+        let colors = baked.then(|| corners.map(|corner| display_color(diffuse(corner), bright)));
+        by_color.entry(triangle_color(colors)).or_default().push(corners);
     }
-    for (color, indices) in by_color {
-        let Ok(index_start) = u32::try_from(preview.indices.len()) else {
-            return;
-        };
-        preview.indices.extend_from_slice(&indices);
-        preview.batches.push(RenderModelBatch {
-            region_name: region_name.to_owned(),
-            permutation_name: permutation_name.to_owned(),
-            material_index: 0,
-            index_start,
-            index_count: indices.len() as u32,
-            flat_color: Some(color),
-            layer: RenderModelLayer::Render,
-            outline: Default::default(),
-            sort_position: None,
-        });
-    }
+    by_color
 }
 
-/// A triangle's colour, its corners' averaged and rounded; mid grey when the
-/// mesh has none.
-pub fn triangle_color(colors: &[[f32; 3]], corners: [u32; 3]) -> [u8; 3] {
-    let mut sum = [0.0_f32; 3];
-    for corner in corners {
-        let Some(color) = colors.get(corner as usize) else {
-            return [128; 3];
-        };
-        for channel in 0..3 {
-            sum[channel] += color[channel] / 3.0;
-        }
-    }
-    sum.map(|channel| {
-        let rounded = (channel * COLOR_LEVELS).round() / COLOR_LEVELS;
+/// The brightest baked channel of `vertices` but for a few: one hot vertex
+/// should not darken the rest. 1 where nothing is baked.
+fn brightest(vertices: &[ObjectImposterVertex]) -> f32 {
+    let mut channels: Vec<f32> = vertices.iter().map(|vertex| vertex.diffuse.into_iter().fold(0.0, f32::max)).collect();
+    channels.sort_by(f32::total_cmp);
+    let at = channels.len().saturating_sub(1) * 95 / 100;
+    channels.get(at).copied().filter(|bright| *bright > 0.0).unwrap_or(1.0)
+}
+
+/// A baked diffuse as a display color. The game lights it in HDR, so it is
+/// scaled for the `bright` ones to sit near the middle, as lit albedo would.
+fn display_color(diffuse: [f32; 3], bright: f32) -> [f32; 3] {
+    diffuse.map(|channel| (channel.max(0.0) / bright * 0.55).clamp(0.0, 1.0))
+}
+
+/// A triangle's color, its corners' averaged and rounded; mid gray for one
+/// whose mesh has none.
+fn triangle_color(corners: Option<[[f32; 3]; 3]>) -> [u8; 3] {
+    let Some(corners) = corners else {
+        return [128; 3];
+    };
+    std::array::from_fn(|channel| {
+        let mean: f32 = corners.iter().map(|corner| corner[channel] / 3.0).sum();
+        let rounded = (mean * COLOR_LEVELS).round() / COLOR_LEVELS;
         (rounded * 255.0).round().clamp(0.0, 255.0) as u8
     })
 }
 
-/// An `.imposter_model` opened on its own, at `path`.
-pub fn imposter_model_object(tag: &TagFile, path: &str) -> Result<crate::models::models::LoadedObject, String> {
-    Ok(crate::models::models::LoadedObject::new(path.to_owned(), imposter_model_geometry(tag)?, Vec::new()))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_triangle_takes_its_corners_rounded_color() {
+        let [red, green, blue] = triangle_color(Some([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]));
+        assert!(red > 160 && red < 180, "{red}");
+        assert_eq!(green, 0);
+        assert!(blue > 75 && blue < 95, "{blue}");
+        assert_eq!(triangle_color(None), [128; 3]);
+    }
+
+    /// One hot vertex does not set the scale, and what does sits near the
+    /// middle.
+    #[test]
+    fn baked_colors_are_scaled_by_their_bright_end() {
+        let vertex = |diffuse| ObjectImposterVertex {
+            position: [0.0; 3],
+            node: 0,
+            normal: [0.0, 0.0, 1.0],
+            diffuse,
+            ambient: [0.0; 3],
+            specular: [0.0; 3],
+            shininess: 0.0,
+            change_diffuse: [0.0; 4],
+            change_specular: [0.0; 4],
+        };
+        let mut vertices = vec![vertex([0.5, 2.0, 0.0]); 99];
+        vertices.push(vertex([90.0; 3]));
+        let bright = brightest(&vertices);
+        assert_eq!(bright, 2.0);
+        assert_eq!(display_color([2.0, 90.0, -1.0], bright), [0.55, 1.0, 0.0]);
+        assert_eq!(brightest(&[]), 1.0);
+    }
 }

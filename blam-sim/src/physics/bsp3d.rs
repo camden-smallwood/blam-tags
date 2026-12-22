@@ -1,5 +1,5 @@
 //! Point tests through a 3D BSP over its three node encodings, and Halo 4's
-//! kd supernodes (Ares `physics/bsp3d.cpp`). Owned by package E-C.
+//! kd supernodes (Ares `physics/bsp3d.cpp`).
 //!
 //! # The three node encodings
 //!
@@ -35,10 +35,10 @@ pub const MAXIMUM_BSP3D_WALK: usize = 1024;
 /// the splits from dwords 0–14, the sixteen children from dwords 15–30 and
 /// the 2-bit axes from dword 31 (Reach MCC `bsp3d_test_point` `[read
 /// reach_tag_test 0x140123650]`: `axis = (dword[31] >> 2n) & 3`, child =
-/// `dword[n]` for `n` in 15..30; Halo 4 360 `0x82A2C220`, read by package
-/// E-D). So the tag's `plane dimensions` is child 0, its `child index 0..14`
-/// are children 1..15, and its `child index15` is the axis word. Read them
-/// through [`KdSupernode::child`] and [`KdSupernode::axis_word`].
+/// `dword[n]` for `n` in 15..30; Halo 4 360 `0x82A2C220`). So the tag's
+/// `plane dimensions` is child 0, its `child index 0..14` are children 1..15,
+/// and its `child index15` is the axis word. Read them through
+/// [`KdSupernode::child`] and [`KdSupernode::axis_word`].
 #[derive(Debug, Clone, Default)]
 pub struct KdSupernode {
     /// The fifteen splits, heap order.

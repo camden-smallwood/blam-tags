@@ -20,12 +20,12 @@ use std::path::{Path, PathBuf};
 
 use crate::animation::classic::{CeAnimation, CeAnimations};
 use crate::animation::SizeLayout;
-use crate::game::Game;
-use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
+use crate::game::{Game, GameId};
+use crate::math::{RealOrientation, RealPoint3d, RealQuaternion, RealVector3d};
 use crate::paths::tag_ref_path;
 use crate::{
-    Animation, AnimationClip, AnimationGraph, AnimationGroup, JmaKind, NodeTransform, Pose,
-    Skeleton, TagFieldData, TagFile,
+    Animation, AnimationClip, AnimationError, AnimationGroup, JmaKind, ModelAnimationGraph, Pose, Skeleton,
+    TagFieldData, TagFile,
 };
 use crate::animation::{JmaHeader, JMA_FRAME_RATE};
 
@@ -121,7 +121,7 @@ pub fn animations_to_dir(
         .campaign_evolved
         .then(|| halo_bone_reorientation(&skeleton, &defaults))
         .flatten();
-    let graph = AnimationGraph::from_tag(jmad_tag);
+    let graph = base_graph(jmad_tag)?;
 
     let dir = out_dir.join(actor_name).join("animations");
     let mut summary = AnimSummary { warnings: resolved.warnings, ..AnimSummary::default() };
@@ -171,6 +171,19 @@ pub fn animations_to_dir(
     }
 
     Ok(summary)
+}
+
+/// The graph that [`Animation::overlay_base_pose`] looks an overlay's base up
+/// in. An export has the tag alone, which tells the generation of its game and
+/// not the game; the tree of modes and the names of the clips, all that lookup
+/// takes, are read alike in every game of a generation.
+pub fn base_graph(jmad: &TagFile) -> Result<ModelAnimationGraph, AnimationError> {
+    let game = match Game::of(jmad) {
+        Game::Halo1 => GameId::HaloCe,
+        Game::Halo2 => GameId::Halo2,
+        Game::Halo3 => GameId::Halo3,
+    };
+    ModelAnimationGraph::read(jmad.root(), game)
 }
 
 /// Halo CE `model_animations` (antr) directory export. CE stores each
@@ -413,7 +426,7 @@ pub fn build_defaults(
     jmad: &TagFile,
     render_model: Option<&TagFile>,
     object_space_anim_data: bool,
-) -> Vec<NodeTransform> {
+) -> Vec<RealOrientation> {
     // Lower priority: jmad's `additional node data`, indexed per skeleton
     // node. Reach/H4 store these in object/model space; H2/H3 store them
     // parent-local. Build the per-node table first so we can convert the
@@ -423,14 +436,14 @@ pub fn build_defaults(
         "node name",
         |elem| elem.read_real("default scale").unwrap_or(1.0),
     );
-    let mut anim: Vec<NodeTransform> = skeleton
+    let mut anim: Vec<RealOrientation> = skeleton
         .nodes
         .iter()
         .map(|n| {
             anim_by_name
                 .get(&n.name)
                 .copied()
-                .unwrap_or(NodeTransform::IDENTITY)
+                .unwrap_or(RealOrientation::IDENTITY)
         })
         .collect();
     // Reach/H4 `additional node data` is object-space → convert to local
@@ -464,7 +477,7 @@ fn transforms_by_name(
     block: Option<crate::tag_files::tag_groups::TagBlock<'_>>,
     name_field: &str,
     scale: impl Fn(&crate::tag_files::tag_groups::TagStruct<'_>) -> f32,
-) -> HashMap<String, NodeTransform> {
+) -> HashMap<String, RealOrientation> {
     let mut by_name = HashMap::new();
     let Some(block) = block else { return by_name };
     for i in 0..block.len() {
@@ -479,7 +492,7 @@ fn transforms_by_name(
         }
         by_name.insert(
             name,
-            NodeTransform {
+            RealOrientation {
                 translation: elem.read_point3d("default translation"),
                 rotation: elem.read_quat("default rotation"),
                 scale: scale(&elem),
@@ -493,7 +506,7 @@ fn transforms_by_name(
 /// of parent-local transforms.
 fn forward_kinematics(
     skeleton: &Skeleton,
-    local: &[NodeTransform],
+    local: &[RealOrientation],
 ) -> (Vec<RealQuaternion>, Vec<RealVector3d>) {
     let n = skeleton.nodes.len();
     let mut oq = vec![RealQuaternion::IDENTITY; n];
@@ -538,7 +551,7 @@ fn forward_kinematics(
 /// POSITION (and therefore the skinned result) exactly.
 pub fn halo_bone_reorientation(
     skeleton: &Skeleton,
-    rest: &[NodeTransform],
+    rest: &[RealOrientation],
 ) -> Option<Vec<RealQuaternion>> {
     let n = skeleton.nodes.len();
     if n == 0 || rest.len() != n {
@@ -589,7 +602,7 @@ pub fn halo_bone_reorientation(
 /// parent-local transforms in place: `L'_i = C_parent⁻¹ · L_i · C_i`, with the
 /// local translation rotated by `C_parent⁻¹`. World transforms are unchanged.
 pub fn apply_reorientation(
-    frame: &mut [NodeTransform],
+    frame: &mut [RealOrientation],
     skeleton: &Skeleton,
     corr: &[RealQuaternion],
 ) {
@@ -646,7 +659,7 @@ impl<'a> JmaOutput<'a> {
 /// tail every JMA export shares.
 fn finish_jma(
     pose: &Pose,
-    leading: &[NodeTransform],
+    leading: &[RealOrientation],
     skeleton: &Skeleton,
     header: &JmaHeader<'_>,
     clip: &AnimationClip,
@@ -662,9 +675,9 @@ pub fn write_group_jma(
     group: &AnimationGroup<'_>,
     clip: &AnimationClip,
     animation: &Animation<'_>,
-    graph: &AnimationGraph,
+    graph: &ModelAnimationGraph,
     skeleton: &Skeleton,
-    defaults: &[NodeTransform],
+    defaults: &[RealOrientation],
     reorient: Option<&[RealQuaternion]>,
     out: JmaOutput<'_>,
 ) -> Result<(), ExtractError> {
@@ -673,12 +686,12 @@ pub fn write_group_jma(
     // *base* pose (the matching stance), not the bind pose. Resolve that
     // base's first frame; fall back to the rest pose when none is found.
     // Only those two kinds need it, so only they resolve (and copy) it.
-    let base = || -> Cow<'_, [NodeTransform]> {
+    let base = || -> Cow<'_, [RealOrientation]> {
         animation
             .overlay_base_pose(graph, group, skeleton, defaults)
             .map_or(Cow::Borrowed(defaults), Cow::Owned)
     };
-    let (mut pose, mut leading): (Pose, Vec<NodeTransform>) = match kind {
+    let (mut pose, mut leading): (Pose, Vec<RealOrientation>) = match kind {
         JmaKind::Jmo => {
             let base = base();
             let (mut reference, mut body) = clip.overlay_pose(skeleton, &base);
@@ -726,7 +739,7 @@ pub fn write_ce_group_jma(
     group: &CeAnimation<'_>,
     clip: &AnimationClip,
     skeleton: &Skeleton,
-    defaults: &[NodeTransform],
+    defaults: &[RealOrientation],
     out: JmaOutput<'_>,
 ) -> Result<(), ExtractError> {
     let kind = JmaKind::from_kinds(group.kind(), group.frame_info_kind(), group.world_relative);
@@ -780,15 +793,15 @@ pub fn sanitize(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{anim_filename, apply_reorientation, forward_kinematics, halo_bone_reorientation};
-    use crate::math::{RealPoint3d, RealQuaternion, RealVector3d};
-    use crate::{NodeTransform, Skeleton, SkeletonNode};
+    use crate::math::{RealOrientation, RealPoint3d, RealQuaternion, RealVector3d};
+    use crate::{Skeleton, SkeletonNode};
 
     fn node(name: &str, first_child: i16, next_sibling: i16, parent: i16) -> SkeletonNode {
         SkeletonNode { name: name.to_owned(), first_child, next_sibling, parent }
     }
 
-    fn at(x: f32, y: f32, z: f32, rotation: RealQuaternion) -> NodeTransform {
-        NodeTransform { rotation, translation: RealPoint3d { x, y, z }, scale: 1.0 }
+    fn at(x: f32, y: f32, z: f32, rotation: RealQuaternion) -> RealOrientation {
+        RealOrientation { rotation, translation: RealPoint3d { x, y, z }, scale: 1.0 }
     }
 
     fn close(a: RealVector3d, b: RealVector3d) -> bool {

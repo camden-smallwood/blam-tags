@@ -1,13 +1,29 @@
-//! A loaded model as the renderer takes it (Ares `models/render_model_instances.h`
-//! is the nearest: the instance's parts and their placements): its vertices,
-//! batches and materials, instance placements, import-tool error markers and
-//! resolved variants. No Ares type holds all of it; the load builds it from
-//! the render model and what the object adds.
+//! A model as the load leaves it: the plain mesh of a render model with its
+//! batches and materials (Ares `models/render_model_instances.h` is the
+//! nearest: the instance's parts and their placements), what a `.model` says
+//! of its variants, and an object opened on its own.
 
-use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+use blam_tags::game::{Game, GameId};
+use blam_tags::math::real_math::Aabb;
+use blam_tags::{JmsFile, JmsNode, TagFile, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::animations::animation_pose_solver::read_joint_limits;
+use crate::animations::clip_poses::ObjectClips;
+use crate::animations::model_animations::{AnimationGraphChain, PreviewAnimationEntry};
+use crate::geometry::derived_geometry::{collision_model_geometry, physics_model_geometry};
+use crate::models::model_definitions_halo2::region_sort_distance;
+use crate::models::render_model_markers::RenderModelPreviewRegion;
+use crate::models::render_models::{Overflow, VertexBase};
+use crate::objects::object_attachments::CarriedThings;
+use crate::objects::object_placement::{LevelObjects, ObjectIndex};
+use crate::render::render_error_report::append_model_errors;
+use crate::tag_files::Tags;
 use crate::tag_files::tag_fields::read_named_string_exact;
-use blam_tags::{TagFile, TagStruct};
-use crate::models::render_model_markers::{ModelRegionSelection, RenderModelPreviewRegion};
+use crate::units::units::UnitHolds;
+use crate::units::vehicle_type_human_jeep::JeepEngine;
 
 /// A render model's instance placements: pieces the instance mesh draws one
 /// subpart at a time, which a variant chooses by group rather than by region.
@@ -16,14 +32,11 @@ pub struct RenderModelInstances {
     /// Placement names, which instance groups match against.
     pub names: Vec<String>,
     /// Which placement each of its batches draws. Ordered maps here and
-    /// below only so the loader's snapshot reads the same every run.
+    /// below, so that every run reads the same.
     pub batches: std::collections::BTreeMap<usize, usize>,
-    pub vertex_count: usize,
     /// Each permutation's `instance mask`, by region and then permutation
     /// name, so a frame looks one up by borrowing the names.
     pub masks: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u128>>,
-    /// The placements each variant's instance group chooses.
-    pub variants: Vec<u128>,
     /// Regions with no mesh of their own in any permutation.
     pub empty_regions: std::collections::BTreeSet<String>,
 }
@@ -75,11 +88,11 @@ pub struct RenderModelVertex {
     pub texcoord: [f32; 2],
     pub tangent: [f32; 3],
     pub binormal: [f32; 3],
-    /// Skeleton node influences, as FLOATS: GLSL 100 (the GLES fallback
-    /// dialect) has no integer vertex attributes, so the indices ride as
-    /// floats and the shader casts. All zeros — weights included — on
-    /// geometry that has no skeleton (derived previews, particles, chimp);
-    /// the shader's animated path treats zero total weight as rigid-to-bind.
+    /// Skeleton node influences, as floats beside the rest: the plain
+    /// shader's one vertex layout is all floats, and it casts them. All
+    /// zeros, weights included, on geometry that has no skeleton (collision,
+    /// particles, a mesh without a tag); zero total weight draws the vertex
+    /// where it is.
     pub node_indices: [f32; 4],
     pub node_weights: [f32; 4],
 }
@@ -99,8 +112,6 @@ pub struct RenderModelMaterial {
     /// Decides which extension the path resolves with, and which resolver
     /// understands the tag behind it.
     pub shader_group: u32,
-    /// Halo CE's: an overlay, and which image of each bitmap it draws.
-    pub ce: crate::render::render_method_resolve_halo1::CeMaterialLook,
     /// Halo 2's: which shield shader it is.
     pub h2: crate::render_methods::render_method_definitions_halo2::H2MaterialLook,
     /// Which object owns it, for its function outputs and change colors: 0
@@ -109,20 +120,6 @@ pub struct RenderModelMaterial {
     /// A collision model's material, by name (`cyborg_armor`), for a
     /// collision batch's faces; empty otherwise.
     pub surface: String,
-}
-
-impl RenderModelMaterial {
-    /// Whether it is drawn over the whole of its object from no batch of its
-    /// own: Halo CE's `modifier shader`.
-    pub fn overlays_object(&self) -> bool {
-        self.ce.overlay
-    }
-
-    /// The shield layer a model's damage or hologram shader draws in, from
-    /// no batch of its own: Halo 2's.
-    pub fn shield_layer(&self) -> Option<crate::render::render_layers_dx9::Dx9Layer> {
-        self.h2.shield
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -159,9 +156,8 @@ pub struct BatchSortPosition {
     /// and later games' `region_index * 0.1`
     /// (`c_object_renderer::add_transparent_mesh_part`, Ares
     /// `render/render_objects.cpp:695`), which keeps one object's regions in
-    /// a fixed order where their points meet. 0 for Halo CE, and for Halo 2
-    /// until its variant is known
-    /// ([`region_sort_orders`](crate::models::model_definitions_halo2::region_sort_orders)).
+    /// a fixed order where their points meet. 0 for Halo CE, and for Halo 2,
+    /// whose variant says it ([`VariantRegion::sort`]).
     pub farther: f32,
 }
 
@@ -232,45 +228,95 @@ pub enum ModelErrorShape {
     Face(Vec<ModelErrorPoint>),
 }
 
-#[derive(Debug, Clone)]
-/// Resolved model variant with an explicit removed-vs-inherited region boundary.
+/// One variant of a `.model`, its parents' choices already merged in.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelVariant {
     pub name: String,
-    /// Region name → the permutation this variant draws it with. A name the
-    /// render model lacks draws nothing, as the game resolves it to none.
-    pub regions: HashMap<String, String>,
-    /// Regions the variant gives an entry naming no permutation, which is how
-    /// a tag leaves one undrawn. A region in neither map is not this variant's
-    /// to choose, and takes an ordinary permutation.
-    pub hidden_regions: std::collections::HashSet<String>,
+    /// The regions the variant names, in the tag's order.
+    pub regions: Vec<VariantRegion>,
     /// Halo 4's `muted nodes`: each, and everything under it, held at its
     /// bind pose while an animation plays.
     pub muted_nodes: Vec<String>,
 }
 
-/// What loading a model (or any tag drawn as one) produces: its geometry,
-/// materials, markers, nodes and levels of detail, and every feature its
-/// object brings, read for its game. The renderer draws it; nothing in it is
-/// a compiled pass.
+/// What a variant says of one region.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VariantRegion {
+    pub name: String,
+    /// Empty: the variant names the region and leaves the choice open, as if
+    /// it did not name it.
+    pub choices: Vec<VariantChoice>,
+    /// Halo 2's `sort order` as a distance, `(option - 5) x 0.001`; 0
+    /// elsewhere. The model's `region sort` is another thing:
+    /// [`ObjectDefinition::region_sort`](crate::objects::object_definitions::ObjectDefinition::region_sort).
+    pub sort: f32,
+}
+
+/// One of the permutations a variant's region may take.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VariantChoice {
+    /// `None`: the region draws nothing.
+    pub permutation: Option<String>,
+    /// Halo 2: as stored. Later games: its share of the region's sum.
+    pub probability: f32,
+    /// The states it may start in: permutation name and `initial
+    /// probability`.
+    pub states: Vec<(Option<String>, f32)>,
+}
+
+impl ModelVariant {
+    /// What the variant says of the region `name`, letter case aside, as
+    /// names are string ids.
+    pub fn region(&self, name: &str) -> Option<&VariantRegion> {
+        self.regions.iter().find(|region| region.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// One roll per object, chosen when it is created and stored on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariantRoll {
+    /// The likeliest entry, the earliest of equals: a definition opened
+    /// alone.
+    Likeliest,
+    /// The game's draw from this seed: the placement's unique id mixed as
+    /// `permutation_seed` does, never its index or its place, so that adding,
+    /// removing or moving another object changes nothing. Halo CE has no id:
+    /// the placement's index at load. The object keeps its roll through an
+    /// edit; only Halo 2 rolls again at one
+    /// ([`LevelObjects::roll_again`]).
+    Seeded(u32),
+}
+
+impl VariantRoll {
+    /// The next roll of the same object: one step of
+    /// [`Random`](crate::math::random_math::Random) from the seed, so the same
+    /// edits give the same looks. `Likeliest` stays.
+    pub fn again(self) -> Self {
+        match self {
+            Self::Likeliest => Self::Likeliest,
+            Self::Seeded(seed) => Self::Seeded(crate::math::random_math::lcg_step(seed)),
+        }
+    }
+}
+
+/// A model as one plain mesh: for export, picking, the collision and physics
+/// views, Campaign Evolved and the plain look. What an object brings beside
+/// it is in its
+/// [`ObjectDefinition`](crate::objects::object_definitions::ObjectDefinition)
+/// and [`CarriedThings`].
 #[derive(Debug, Clone, Default)]
 pub struct LoadedRenderModel {
     /// Halo CE's and Halo 2's levels of detail, and the one drawn.
     pub detail_levels: Option<crate::models::render_model_definitions_dx9::DetailLevels>,
-    /// Halo 3's and ODST's LOD render model, which the Other menu's LOD Model
-    /// swaps in for the render model.
-    pub lod_model: Option<crate::models::model_definitions::StandIn>,
-    /// Reach's and Halo 2 Anniversary's imposter, which the Imposter toggle
-    /// shows where the model is.
-    pub imposter: Option<crate::models::model_definitions::StandIn>,
     /// The game the opened tag is from: the tag's own generation for Halo CE
     /// and Halo 2, else its kit's. None for geometry no game's tag gave.
-    pub game: Option<blam_tags::game::GameId>,
+    pub game: Option<GameId>,
     /// The opened tag's engine generation, which a preview of no game is
     /// drawn by. None for geometry no tag gave.
-    pub generation: Option<blam_tags::game::Game>,
-    pub regions: Vec<crate::models::render_model_markers::RenderModelPreviewRegion>,
-    pub vertices: Vec<RenderModelVertex>,
-    pub indices: Vec<u32>,
+    pub generation: Option<Game>,
+    pub regions: Vec<RenderModelPreviewRegion>,
+    pub vertices: Arc<[RenderModelVertex]>,
+    pub indices: Arc<[u32]>,
     pub batches: Vec<RenderModelBatch>,
     /// One entry per `RenderModelBatch::material_index`, naming the
     /// shader tag that batch draws with. Kept as the raw reference rather than
@@ -287,19 +333,13 @@ pub struct LoadedRenderModel {
     pub errors: Vec<ModelErrorPrimitive>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
-    /// Where a held weapon pulls the unit's hands, in every game that holds
-    /// weapons.
-    pub weapon_ik: Vec<crate::animations::animation_ik::weapon::WeaponIk>,
     /// The physics model's joint limits, which posing by hand keeps to.
     pub joint_limits: Vec<crate::animations::animation_pose_solver::JointLimit>,
-    pub particles: Vec<std::sync::Arc<crate::effects::particles::ParticleSystem>>,
-    pub cloth: Vec<crate::objects::cloth::ClothAt>,
     pub instances: RenderModelInstances,
     /// The batches whose part carries Reach's (and Halo 4's) `draw cull
     /// distance medium` or `close` flag, by batch index: the object
     /// renderer leaves such a part out once the object's midrange or close
-    /// detail alpha's byte is 0
-    /// ([`crate::render::render_objects_reach::reach_detail_part_draws`]).
+    /// detail alpha's byte is 0.
     pub detail_culls: std::collections::BTreeMap<usize, DetailCull>,
     /// The batches whose part carries Halo 4's and H2AMP's `transparent
     /// should output depth for DoF` flag, by batch index: such a blended
@@ -307,268 +347,275 @@ pub struct LoadedRenderModel {
     /// `Transparent Shadow Policy` (`c_object_renderer::add_transparent_mesh_part`,
     /// X360 `0x83B211B0`, H2AMP tag_test `0x1408F1B90`).
     pub dof_depth_batches: std::collections::BTreeSet<usize>,
-    /// Antennas, on the markers of the opened object.
-    pub antennas: Vec<crate::objects::antennas::Antenna>,
-    /// An opened decorator set, whose placements its batches bake.
-    pub decorators: Option<std::sync::Arc<crate::decorators::decorator_tag_definitions::DecoratorSet>>,
     /// A Halo 2 decorator set's or Halo CE detail object collection's
     /// placements, a vertex each beside `vertices`, for their vertex
     /// shaders; empty for anything else.
     pub decorator_stream: Vec<crate::models::render_models_dx9::DecoratorStreamVertex>,
-    /// Halo 2's own features.
-    pub h2: crate::objects::object_features_halo2::H2Features,
-    /// What more than one gen3 game shares.
-    pub gen3: crate::objects::object_features_gen3::Gen3Features,
-    /// Halo 3's and ODST's own features.
-    pub h3: crate::objects::object_features::H3Features,
-    /// Reach's own features.
-    pub reach: crate::objects::object_features_reach::ReachFeatures,
-    /// Halo 4's own features.
-    pub h4: crate::objects::object_features_halo4::H4Features,
-    /// Halo CE's own features. Last, as its fields were: the load gate's
-    /// lines for a group read as if its fields were inline here.
-    pub ce: crate::objects::object_features_halo1::CeFeatures,
 }
 
-/// What loading a tag as an object produces, whatever its group: the loaded
-/// model, the variants it can be drawn in and the one it starts in, and what
-/// the object's own tags say of it (change colours, functions, shield), with
-/// what was left out and why. No Ares type holds all of it (the nearest is
-/// an object's datum beside its `render_model_instance`); the host keeps it
-/// with its own state per open tag.
-#[derive(Debug, Clone, Default)]
+/// An opened object, CPU side: its objects (the opened one first, then what
+/// its variant and its hands hold) and what they carry. Whoever draws it makes
+/// its meshes from `objects`.
+#[derive(Clone)]
 pub struct LoadedObject {
-    /// The render model's path (or the tag's own, for a tag drawn as its own
-    /// geometry), as shown.
-    pub render_model_path: String,
-    /// Shared, so a frame on another thread can keep the immutable geometry
-    /// without copying dense vertex and index buffers.
-    pub model: std::sync::Arc<LoadedRenderModel>,
-    pub variants: Vec<ModelVariant>,
-    /// The variant an object tag starts in, when it names one.
-    pub default_variant: Option<String>,
-    /// The object beside this model's change colours; empty otherwise.
-    pub change_colors: crate::objects::object_functions::ChangeColors,
-    /// Halo 2 and later: the functions of an opened object.
-    pub object_functions: Option<crate::objects::object_functions::ObjectFunctions>,
-    /// Halo 3 and ODST: what the object's model says of its shield, which a
-    /// play of its shield effects runs.
-    pub shield: Option<crate::objects::object_functions::ShieldRules>,
-    /// Scenario tags only: the `structure bsps` block's references (one per
-    /// element, `None` where the reference is empty). Empty for every other
-    /// tag group.
-    pub scenario_bsps: Vec<Option<String>>,
-    /// Halo 2 and later units: what they can hold.
-    pub weapons: Option<crate::units::units::UnitWeapons>,
-    /// Halo 2 and later: the objects attached to this one (what a unit
-    /// holds, what its variants attach).
-    pub attached: Vec<crate::objects::objects::AttachedObject>,
-    /// An opened Halo CE object's own: its functions, what it brings with it
-    /// and what it can hold ([`load_ce_object`](crate::objects::objects_halo1::load_ce_object)).
-    pub ce: crate::objects::objects_halo1::CeObjectData,
-    /// What the load left out, and why: a feature whose tags would not read,
-    /// a weapon that would not attach. The geometry is still there.
-    pub notes: Vec<String>,
+    pub objects: Arc<LevelObjects>,
+    pub carried: Arc<CarriedThings>,
+    /// The root's animation graphs; decoding is asked for later
+    /// (`ObjectClips::load`).
+    pub clips: ObjectClips,
+    pub chain: Option<Arc<AnimationGraphChain>>,
+    pub entries: Arc<[PreviewAnimationEntry]>,
+    /// Units: weapons and equipment it can take, and how it holds them.
+    pub holds: Option<Arc<UnitHolds>>,
+    pub jeep: Option<JeepEngine>,
+    /// What is drawn where no object's model says it: Campaign Evolved's
+    /// Unreal mesh, a mesh without a tag, and the tags that are a mesh of
+    /// their own (a particle model, an imposter, collision, physics, a BSP).
+    pub mesh: Option<Arc<LoadedRenderModel>>,
+    /// Standalone classic render tags draw a selected detail level as a mesh.
+    /// Keep the reference for detail changes and deferred error reports.
+    pub(crate) render_mesh_source: Option<TagReference>,
+    /// Collision, physics and error meshes: empty until [`load_helpers`] makes
+    /// them, when one of them is first shown.
+    pub helpers: Arc<OnceLock<Arc<LoadedRenderModel>>>,
 }
 
-impl LoadedObject {
-    /// `model`, loaded from `render_model_path`, in `variants`; nothing of
-    /// an object's own yet.
-    pub fn new(render_model_path: String, model: LoadedRenderModel, variants: Vec<ModelVariant>) -> Self {
-        Self { render_model_path, model: std::sync::Arc::new(model), variants, ..Self::default() }
+/// The collision and physics shapes of an opened object and the import tools'
+/// error reports, posed as its render model rests, as one mesh. Made the first
+/// time one of them is shown and kept with the object.
+///
+/// Its regions are the render model's, in their order, then the shapes' own:
+/// the permutations an object draws
+/// ([`LevelObject::permutations`](crate::objects::object_placement::LevelObject::permutations))
+/// choose here as they do for its model.
+pub fn load_helpers(loaded: &LoadedObject, tags: &Tags) -> Arc<LoadedRenderModel> {
+    if let Some(helpers) = loaded.helpers.get() {
+        return Arc::clone(helpers);
     }
-
-    /// The variant shown first: the one the object is made as with no name
-    /// asked for, by the game's one rule ([`choose_variant_index`] with an
-    /// empty name: the object's `default model variant`, else the model's
-    /// first; Ares `objects.cpp:3804`, `models.cpp:141`). A default the
-    /// model lacks finds none (the Reach / Halo 4 / H2AMP retry repeats that
-    /// same default); none without variants. A variant merely named
-    /// `default` is not preferred: the game never looks for that name.
-    pub fn default_variant_index(&self) -> Option<usize> {
-        choose_variant_index(self.variants.iter().map(|v| v.name.as_str()), "", self.default_variant.as_deref().unwrap_or_default(), false)
+    let built = Arc::new(helper_mesh(loaded, tags));
+    // A load that was given up is not the object's mesh.
+    if tags.is_cancelled() {
+        return built;
     }
+    Arc::clone(loaded.helpers.get_or_init(|| built))
 }
 
-// Reading a model's variants and instance groups off its tags.
-/// One permutation a variant's region may take. `None` names nothing, which
-/// leaves the region undrawn.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RawVariantEntry {
-    pub permutation: Option<String>,
-    pub probability: f32,
-}
-
-pub struct RawVariantRegion {
-    pub entries: Vec<RawVariantEntry>,
-    /// The `parent variant`, an index into the tag's variants; `None` for
-    /// none (the tag's -1).
-    pub parent: Option<usize>,
-}
-
-pub struct RawVariant {
-    pub name: String,
-    pub regions: Vec<(String, RawVariantRegion)>,
-    pub muted_nodes: Vec<String>,
-}
-
-/// The entries of a region in variant `vi`, with those of its `parent
-/// variant` it doesn't name itself, as `model_postprocess_variant_inheritance`
-/// merges them. `None` when the variant doesn't list the region.
-pub fn variant_region_entries(
-    raw: &[RawVariant],
-    vi: usize,
-    region: &str,
-    seen: &mut Vec<usize>,
-) -> Option<Vec<RawVariantEntry>> {
-    let own = raw
-        .get(vi)?
-        .regions
-        .iter()
-        .find(|(name, _)| name == region)
-        .map(|(_, own)| own)?;
-    let mut entries = own.entries.clone();
-    seen.push(vi);
-    if let Some(parent) = own.parent
-        && !seen.contains(&parent)
-    {
-        for entry in variant_region_entries(raw, parent, region, seen).unwrap_or_default() {
-            if !entries
-                .iter()
-                .any(|known| known.permutation == entry.permutation)
-            {
-                entries.push(entry);
-            }
-        }
+/// The meshes of [`load_helpers`]. A tag that does not load or has no shapes is
+/// noted, and the others are still there.
+fn helper_mesh(loaded: &LoadedObject, tags: &Tags) -> LoadedRenderModel {
+    let root = ObjectIndex(0);
+    let definition = loaded.objects.definition_of(root);
+    let model = loaded.objects.model_of(root);
+    let render = model.map(|model| &model.render_model).or(loaded.render_mesh_source.as_ref());
+    let render = render.and_then(|render| tags.noted(tags.tag(render)));
+    // The nodes the shapes hang on. Without them they come out where their
+    // own tags put them.
+    let nodes = render
+        .as_ref()
+        .and_then(|render| blam_tags::jms::render_model_skeleton(render).ok())
+        .or_else(|| skeleton_model_pose(&definition?.tag, tags));
+    let nodes = nodes.as_deref();
+    let mut layers = Vec::new();
+    if let Some(render) = &render {
+        let mut reports = LoadedRenderModel::default();
+        append_model_errors(render, &mut reports, RenderModelLayer::Render);
+        layers.push(reports);
     }
-    Some(entries)
-}
-
-/// The game draws one of these at random by probability. A preview keeps to
-/// the likeliest, the earliest of equals, so a variant always looks the same.
-fn likeliest_entry(entries: &[RawVariantEntry]) -> Option<&RawVariantEntry> {
-    entries
-        .iter()
-        .rev()
-        .max_by(|a, b| a.probability.total_cmp(&b.probability))
-}
-
-/// What a permutation entry draws: a state it starts in if it has any likely
-/// ones, otherwise its own permutation.
-fn read_variant_entry(permutation: &TagStruct<'_>) -> RawVariantEntry {
-    let state = permutation
-        .field("states")
-        .and_then(|field| field.as_block())
-        .and_then(|states| {
-            (0..states.len())
-                .filter_map(|index| states.element(index))
-                .map(|state| (state.read_real("initial probability").unwrap_or(0.0), state))
-                .filter(|(probability, _)| *probability > 0.0)
-                .rev()
-                .max_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, state)| state)
-        });
-    RawVariantEntry {
-        permutation: read_named_string_exact(
-            state.as_ref().unwrap_or(permutation),
-            "permutation name",
-        ),
-        probability: permutation.read_real("probability").unwrap_or(0.0),
-    }
-}
-
-pub fn read_model_variants(
-    tag: &TagFile,
-) -> Vec<ModelVariant> {
-    let Some(variants) = tag.root().field_path("variants").and_then(|f| f.as_block()) else {
-        return Vec::new();
+    let mut keep = |tag: &TagReference, built: Result<LoadedRenderModel, String>| match built {
+        Ok(layer) => layers.push(layer),
+        Err(error) => tags.note(format!("{}: {error}", tag.path)),
     };
-    // Pass 1: read each variant's raw region entries (own perm + parent index).
-    let mut raw: Vec<RawVariant> = Vec::with_capacity(variants.len());
-    for index in 0..variants.len() {
-        let name_of = || format!("variant {index}");
-        // A placeholder for an element that will not read, so every index
-        // after it (parents here, the panel's Update and Delete) stays the
-        // tag's own.
-        let Some(variant) = variants.element(index) else {
-            raw.push(RawVariant {
-                name: name_of(),
-                regions: Vec::new(),
-                muted_nodes: Vec::new(),
-            });
+    if let Some(reference) = definition.and_then(|definition| definition.collision.as_ref())
+        && let Some(collision) = tags.noted(tags.tag(reference))
+    {
+        keep(reference, collision_model_geometry(&collision, nodes));
+    }
+    // Halo CE's and Halo 2's `physics` (`phys`) has no shapes to draw.
+    let physics = definition.and_then(|definition| definition.physics.as_ref());
+    if let Some(reference) = physics.filter(|reference| reference.group == Some(u32::from_be_bytes(*b"phmo")))
+        && let Some(physics) = tags.noted(tags.tag(reference))
+    {
+        let limits = read_joint_limits(&physics, tags.game());
+        keep(reference, physics_model_geometry(&physics, nodes).map(|layer| LoadedRenderModel { joint_limits: limits, ..layer }));
+    }
+    let regions = match model {
+        Some(model) => model.regions.iter().map(|region| RenderModelPreviewRegion {
+            name: region.name.clone(),
+            permutations: region.permutations.iter().map(|permutation| permutation.name.clone()).collect(),
+        }).collect(),
+        None => loaded.mesh.as_ref().map_or_else(Vec::new, |mesh| mesh.regions.clone()),
+    };
+    joined(regions, layers)
+}
+
+/// The rest pose of a Campaign Evolved object or `.model`, which has a
+/// `skeleton model` where every other game has a render model.
+fn skeleton_model_pose(opened: &TagReference, tags: &Tags) -> Option<Vec<JmsNode>> {
+    let opened = tags.tag(opened).ok()?;
+    let named = opened.root().holder_of("model").and_then(|object| object.reference("model")).map(|model| tags.tag(model));
+    let model = match named {
+        Some(model) => model.ok()?,
+        None => opened,
+    };
+    let skeleton = tags.tag(model.root().reference("skeleton model")?).ok()?;
+    JmsFile::skeleton_rest_pose(&skeleton).ok()
+}
+
+/// `layers` as one mesh over `regions`, each with its own materials. A region
+/// the list has keeps its permutations: another layer's names would show as
+/// choices that hide the render geometry. A layer whose vertices or materials
+/// no longer fit their indices is left out.
+fn joined(regions: Vec<RenderModelPreviewRegion>, layers: Vec<LoadedRenderModel>) -> LoadedRenderModel {
+    let mut whole = LoadedRenderModel { regions, ..LoadedRenderModel::default() };
+    let mut bounds = Aabb::EMPTY;
+    let mut vertices: Vec<RenderModelVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    for layer in layers {
+        whole.errors.extend(layer.errors);
+        whole.joint_limits.extend(layer.joint_limits);
+        let base = VertexBase::of(vertices.len(), layer.vertices.len(), Overflow::RefusesAppend);
+        let materials = whole.materials.len();
+        let (Some(base), Ok(first_index), true) =
+            (base, u32::try_from(indices.len()), materials + layer.materials.len() <= usize::from(u16::MAX))
+        else {
             continue;
         };
-        let name = read_named_string_exact(&variant, "name").unwrap_or_else(name_of);
-        let mut regions = Vec::new();
-        if let Some(region_block) = variant.field("regions").and_then(|f| f.as_block()) {
-            for region_index in 0..region_block.len() {
-                let Some(region) = region_block.element(region_index) else {
-                    continue;
-                };
-                let Some(region_name) = read_named_string_exact(&region, "region name") else {
-                    continue;
-                };
-                let entries = region
-                    .field("permutations")
-                    .and_then(|f| f.as_block())
-                    .map(|block| {
-                        (0..block.len())
-                            .filter_map(|index| block.element(index))
-                            .map(|entry| read_variant_entry(&entry))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let parent = region
-                    .read_int_any("parent variant")
-                    .and_then(|parent| usize::try_from(parent).ok());
-                regions.push((region_name, RawVariantRegion { entries, parent }));
+        if !layer.vertices.is_empty() {
+            bounds = bounds.union(Aabb { min: layer.bounds_min, max: layer.bounds_max });
+        }
+        vertices.extend_from_slice(&layer.vertices);
+        indices.extend(layer.indices.iter().map(|&index| base.offset(index)));
+        whole.batches.extend(layer.batches.into_iter().map(|batch| RenderModelBatch {
+            material_index: batch.material_index.saturating_add(materials as u16),
+            index_start: batch.index_start + first_index,
+            ..batch
+        }));
+        whole.materials.extend(layer.materials);
+        for region in layer.regions {
+            if !whole.regions.iter().any(|known| known.name == region.name) {
+                whole.regions.push(region);
             }
         }
-        // Halo 4's; no earlier game has the block.
-        let muted_nodes = variant
-            .field("muted nodes")
-            .and_then(|field| field.as_block())
-            .map(|block| {
-                (0..block.len())
-                    .filter_map(|index| block.element(index))
-                    .filter_map(|entry| entry.read_string_id("node name"))
-                    .filter(|name| !name.is_empty())
-                    .collect()
+    }
+    if !bounds.is_empty() {
+        (whole.bounds_min, whole.bounds_max) = (bounds.min, bounds.max);
+    }
+    whole.vertices = vertices.into();
+    whole.indices = indices.into();
+    whole
+}
+
+/// One variant as the tag has it: each region beside its `parent variant`, an
+/// index into the tag's variants (`None` for the tag's -1).
+struct StoredVariant {
+    name: String,
+    regions: Vec<(VariantRegion, Option<usize>)>,
+    muted_nodes: Vec<String>,
+}
+
+/// The choices of `region` in variant `index`, with those of its `parent
+/// variant` it does not name itself, as `model_postprocess_variant_inheritance`
+/// merges them. `None` when the variant does not list the region.
+fn inherited_choices(stored: &[StoredVariant], index: usize, region: &str, seen: &mut Vec<usize>) -> Option<Vec<VariantChoice>> {
+    let (own, parent) = stored.get(index)?.regions.iter().find(|(own, _)| own.name == region)?;
+    let mut choices = own.choices.clone();
+    seen.push(index);
+    if let Some(parent) = *parent
+        && !seen.contains(&parent)
+    {
+        for choice in inherited_choices(stored, parent, region, seen).unwrap_or_default() {
+            if !choices.iter().any(|known| known.permutation == choice.permutation) {
+                choices.push(choice);
+            }
+        }
+    }
+    Some(choices)
+}
+
+/// Divides the choices' probabilities by their sum, as the games since Halo 3
+/// do when they load a `.model` (ODST 0x14063BBC0, H2A 0x1406BC390). One that
+/// is negative or no number counts as 0; where all are 0 each gets the same
+/// share.
+fn share_probabilities(choices: &mut [VariantChoice]) {
+    for choice in choices.iter_mut() {
+        if !(choice.probability.is_finite() && choice.probability >= 0.0) {
+            choice.probability = 0.0;
+        }
+    }
+    let sum: f32 = choices.iter().map(|choice| choice.probability).sum();
+    let equal = 1.0 / choices.len().max(1) as f32;
+    for choice in choices {
+        choice.probability = if sum > 0.0 { choice.probability / sum } else { equal };
+    }
+}
+
+fn read_choice(permutation: &TagStruct<'_>) -> VariantChoice {
+    let state = |state: &TagStruct<'_>| (read_named_string_exact(state, "permutation name"), state.real("initial probability"));
+    VariantChoice {
+        permutation: read_named_string_exact(permutation, "permutation name"),
+        probability: permutation.real("probability"),
+        states: permutation.elements("states").iter().map(state).collect(),
+    }
+}
+
+fn read_variant(variant: &TagStruct<'_>, index: usize, game: Game) -> StoredVariant {
+    let region = |region: &TagStruct<'_>| {
+        let stored = VariantRegion {
+            name: read_named_string_exact(region, "region name")?,
+            choices: region.elements("permutations").iter().map(read_choice).collect(),
+            // Later games have the field and sort by the model's own list.
+            sort: if game == Game::Halo2 { region_sort_distance(region) } else { 0.0 },
+        };
+        Some((stored, region.index("parent variant")))
+    };
+    // Halo 4's; no earlier game has the block.
+    let muted = variant.elements("muted nodes");
+    let muted = muted.iter().map(|entry| entry.string_id("node name")).filter(|name| !name.is_empty());
+    StoredVariant {
+        name: read_named_string_exact(variant, "name").unwrap_or_else(|| unnamed_variant(index)),
+        regions: variant.elements("regions").iter().filter_map(region).collect(),
+        muted_nodes: muted.map(str::to_owned).collect(),
+    }
+}
+
+fn unnamed_variant(index: usize) -> String {
+    format!("variant {index}")
+}
+
+/// The variants of a `.model`, in the tag's order, each region with its
+/// parents' choices.
+pub fn read_model_variants(tag: &TagFile) -> Vec<ModelVariant> {
+    let Some(variants) = tag.root().field("variants").and_then(|field| field.as_block()) else {
+        return Vec::new();
+    };
+    let game = Game::of(tag);
+    // An element that will not read keeps its place, so that every index after
+    // it (a parent here, the panel's Update and Delete) stays the tag's own.
+    let stored: Vec<StoredVariant> = (0..variants.len())
+        .map(|index| match variants.element(index) {
+            Some(variant) => read_variant(&variant, index, game),
+            None => StoredVariant { name: unnamed_variant(index), regions: Vec::new(), muted_nodes: Vec::new() },
+        })
+        .collect();
+    // Halo 2 stores the probabilities as they are and takes the first of a
+    // region whose are all 0 (Sapien 0x61EF80).
+    let shares = game == Game::Halo3;
+    let finished = |(index, variant): (usize, &StoredVariant)| ModelVariant {
+        name: variant.name.clone(),
+        regions: variant
+            .regions
+            .iter()
+            .map(|(region, _)| {
+                let mut choices = inherited_choices(&stored, index, &region.name, &mut Vec::new()).unwrap_or_default();
+                if shares {
+                    share_probabilities(&mut choices);
+                }
+                VariantRegion { name: region.name.clone(), choices, sort: region.sort }
             })
-            .unwrap_or_default();
-        raw.push(RawVariant {
-            name,
-            regions,
-            muted_nodes,
-        });
-    }
-    // Pass 2: resolve each region through the parent chain into a flat map.
-    let mut out = Vec::with_capacity(raw.len());
-    for vi in 0..raw.len() {
-        let mut regions = HashMap::new();
-        let mut hidden_regions = std::collections::HashSet::new();
-        for (region_name, _) in &raw[vi].regions {
-            let entries =
-                variant_region_entries(&raw, vi, region_name, &mut Vec::new()).unwrap_or_default();
-            // A region with no entries at all is not this variant's to choose.
-            match likeliest_entry(&entries).map(|entry| entry.permutation.clone()) {
-                Some(Some(permutation)) => {
-                    regions.insert(region_name.clone(), permutation);
-                }
-                Some(None) => {
-                    hidden_regions.insert(region_name.clone());
-                }
-                None => {}
-            }
-        }
-        out.push(ModelVariant {
-            name: raw[vi].name.clone(),
-            regions,
-            hidden_regions,
-            muted_nodes: raw[vi].muted_nodes.clone(),
-        });
-    }
-    out
+            .collect(),
+        muted_nodes: variant.muted_nodes.clone(),
+    };
+    stored.iter().enumerate().map(finished).collect()
 }
 
 /// One `instance groups` entry of a `.model`.
@@ -715,31 +762,29 @@ fn variant_instance_mask(
 /// ([`postprocess_instance_groups`]).
 fn read_instance_groups(tag: &TagFile) -> Vec<InstanceGroup> {
     let root = tag.root();
-    let mut groups: Vec<InstanceGroup> =
-        crate::tag_files::tag_fields::elements(root, "instance groups")
-            .iter()
-            .map(|group| InstanceGroup {
-                choose_all: group
-                    .field("choice")
-                    .is_some_and(|choice| choice.enum_is("choose all members")),
-                members: crate::tag_files::tag_fields::elements(*group, "member list")
-                    .iter()
-                    .map(|member| InstanceGroupMember {
-                        subgroup: usize::try_from(member.read_int_any("subgroup").unwrap_or(-1))
-                            .ok(),
-                        instances: member.read_string_id("instances").unwrap_or_default(),
-                        probability: member.read_real("probability").unwrap_or(0.0),
-                    })
-                    .collect(),
-                total_probability: 0.0,
-            })
-            .collect();
+    let mut groups: Vec<InstanceGroup> = root
+        .elements("instance groups")
+        .iter()
+        .map(|group| InstanceGroup {
+            choose_all: group.field("choice").is_some_and(|choice| choice.enum_is("choose all members")),
+            members: group
+                .elements("member list")
+                .iter()
+                .map(|member| InstanceGroupMember {
+                    subgroup: member.index("subgroup"),
+                    instances: member.string_id("instances").to_owned(),
+                    probability: member.real_or("probability", 0.0),
+                })
+                .collect(),
+            total_probability: 0.0,
+        })
+        .collect();
     postprocess_instance_groups(&mut groups);
     groups
 }
 
 /// What each variant chooses of `placements`, in the tag's order; a NONE
-/// group takes them all where `takes_all` (`GameRules::none_instance_takes_all`).
+/// group takes them all where `takes_all` (`ObjectRules::none_instance_takes_all`).
 pub fn read_variant_instances(
     tag: &TagFile,
     placements: &[String],
@@ -755,379 +800,90 @@ pub fn read_variant_instances(
     let groups = read_instance_groups(tag);
     (0..variants.len())
         .map(|index| {
-            let group = variants
-                .element(index)
-                .and_then(|variant| variant.read_int_any("instance group"));
-            let group = group.and_then(|group| usize::try_from(group).ok());
+            let group = variants.element(index).and_then(|variant| variant.index("instance group"));
             variant_instance_mask(&groups, group, placements, takes_all)
         })
         .collect()
-}
-
-/// The region selection `selected_variant` (`None` = base) gives
-/// `preview`; an attached object's own, when it chooses its instances as it
-/// joins its parent (`render_models_merge::AttachedVariant`).
-pub fn selection_of(
-    preview: &LoadedRenderModel,
-    selected_variant: Option<&ModelVariant>,
-) -> HashMap<String, ModelRegionSelection> {
-    let mut selections = HashMap::new();
-    for region in &preview.regions {
-        let (enabled, permutation) = region_choice(preview, selected_variant, region);
-        selections.insert(
-            region.name.clone(),
-            ModelRegionSelection {
-                enabled,
-                permutation: permutation.to_owned(),
-            },
-        );
-    }
-    selections
-}
-
-/// Whether `region` draws under `selected_variant`, and in which
-/// permutation.
-pub fn region_choice<'a>(
-    preview: &LoadedRenderModel,
-    selected_variant: Option<&'a ModelVariant>,
-    region: &'a RenderModelPreviewRegion,
-) -> (bool, &'a str) {
-    let named = selected_variant.and_then(|variant| variant.regions.get(&region.name));
-    let hidden =
-        selected_variant.is_some_and(|variant| variant.hidden_regions.contains(&region.name));
-    match named {
-        Some(name) if region.permutations.contains(name) => (true, name.as_str()),
-        // The game resolves a name the render model lacks to no permutation.
-        Some(_) => (false, default_permutation_of(region)),
-        None => {
-            let empty = preview.instances.empty_regions.contains(&region.name);
-            (
-                !hidden && !empty && !region.permutations.is_empty(),
-                default_permutation_of(region),
-            )
-        }
-    }
-}
-
-/// The permutation a region draws by default: its first not starting with
-/// `~`, else its first.
-pub fn default_permutation_of(region: &RenderModelPreviewRegion) -> &str {
-    region
-        .permutations
-        .iter()
-        .find(|permutation| !permutation.starts_with('~'))
-        .or(region.permutations.first())
-        .map_or("", String::as_str)
-}
-
-// A model variant's child objects, `model_variant_create_children`'s list,
-// attached at their markers, and the variant an object is made as.
-
-use crate::objects::objects::{AttachedObject, AttachedTags, ObjectReader, fold_attached};
-use crate::tag_files::tag_loader::TagLoader;
-use crate::tag_files::tag_fields::{elements, holder_of};
-use crate::objects::object_markers::MarkerFrame;
-use std::sync::Arc;
-
-/// The first owner a variant's child object takes, after the two hands.
-const FIRST_CHILD_OWNER: u8 = 3;
-
-/// One entry of a variant's `objects`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct VariantObject {
-    parent_marker: String,
-    child_marker: String,
-    child_variant: String,
-    group: u32,
-    path: String,
-}
-
-/// Each variant's `objects`, `model_variant_create_children`'s list.
-fn variant_objects(model: &TagFile) -> Vec<Vec<VariantObject>> {
-    let name = |entry: TagStruct<'_>, field: &str| entry.read_string_id(field).unwrap_or_default();
-    elements(model.root(), "variants")
-        .iter()
-        .map(|variant| {
-            let read = |entry: &TagStruct<'_>| {
-                let (group, path) = entry.read_tag_ref_with_group("child object")?;
-                (!path.is_empty()).then(|| VariantObject {
-                    parent_marker: name(*entry, "parent marker"),
-                    child_marker: name(*entry, "child marker"),
-                    child_variant: name(*entry, "child variant name"),
-                    group,
-                    path,
-                })
-            };
-            elements(*variant, "objects")
-                .iter()
-                .filter_map(read)
-                .collect()
-        })
-        .collect()
-}
-
-/// A child object's `.model`, and its variant by name, else its own default.
-fn child_model<R: ObjectReader + ?Sized>(
-    reader: &R,
-    entry: &VariantObject,
-) -> Option<(Arc<TagFile>, Arc<TagFile>, Option<ModelVariant>)> {
-    let extension = blam_tags::paths::group_tag_to_extension(entry.group)?;
-    let loader: &TagLoader = reader.borrow();
-    let object = loader
-        .load(&entry.path, extension, entry.group.to_be_bytes())
-        .ok()?;
-    let model = holder_of(object.root(), "model")?.read_tag_ref_path("model")?;
-    let model = loader.load(&model, "model", *b"hlmt").ok()?;
-    let chosen = object_variant(&object, &model, &entry.child_variant, loader.game());
-    Some((object, model, chosen))
-}
-
-/// The variant of `model` an object is made as, by [`choose_variant_index`]
-/// (the one rule the drawing and the sound plan share, the sound plan
-/// through [`crate::objects::object_definitions::Halo3ObjectDefinition::variant_index`]):
-/// `wanted`, else the object's `default model variant`; no name at all is
-/// the first variant; an unknown name is none (the base: every region at
-/// its default permutation) on Halo 2 and Halo 3 / ODST, and retries the
-/// default on Reach, Halo 4 and H2AMP (`game`; [`unknown_variant_takes_default`]).
-pub fn object_variant(
-    object: &TagFile,
-    model: &TagFile,
-    wanted: &str,
-    game: Option<blam_tags::game::GameId>,
-) -> Option<ModelVariant> {
-    let variants = read_model_variants(model);
-    let default = crate::tag_files::tag_fields::object_default_variant(object).unwrap_or_default();
-    let index = choose_variant_index(variants.iter().map(|variant| variant.name.as_str()), wanted, &default, unknown_variant_takes_default(game));
-    index.and_then(|index| variants.get(index)).cloned()
-}
-
-/// Whether a variant name the model lacks retries the object's `default
-/// model variant` ([`choose_variant_index`]): Reach, Halo 4 and H2AMP
-/// (H4 X `object_definition_lookup_variant_index_from_name`; Reach
-/// `reach_tag_test` `0x140D44CD0` / `object_choose_variant` `0x140D3F070`
-/// repeat `model_find_variant_by_name` `0x140460280` with the default);
-/// Halo 2 and Halo 3 / ODST leave it none (Ares
-/// `object_lookup_variant_index_from_name`, `objects.cpp:3804`).
-pub fn unknown_variant_takes_default(game: Option<blam_tags::game::GameId>) -> bool {
-    use blam_tags::game::GameId;
-    matches!(game, Some(GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp))
-}
-
-/// The model variant an object is made as, by index into `names` (the
-/// model's `variants`, tag order): the game's one rule, which the drawing
-/// ([`object_variant`], [`placed_variant_index`]) and the sound plan
-/// ([`crate::objects::object_definitions::Halo3ObjectDefinition::variant_index`])
-/// all take. `object_lookup_variant_index_from_name` (Ares
-/// `objects.cpp:3804`; Halo 2 MCC Sapien `0x9C76D0`): an empty `wanted`
-/// takes the object's `default model variant`; then
-/// `model_find_variant_by_name` (Ares `models.cpp:141`; Halo 2 MCC Sapien
-/// `0x61E300`): an empty name is the first variant, or none when the model
-/// has none (`(count > 0) - 1`), any other name its variant or none. With
-/// `unknown_takes_default` (Reach, Halo 4, H2AMP:
-/// [`unknown_variant_takes_default`]) a non-empty name that finds none
-/// repeats the search with the default (an empty default then being the
-/// first variant). Letter case is ignored, as names are string ids.
-pub fn choose_variant_index<'n>(
-    names: impl IntoIterator<Item = &'n str>,
-    wanted: &str,
-    object_default: &str,
-    unknown_takes_default: bool,
-) -> Option<usize> {
-    let names: Vec<&str> = names.into_iter().collect();
-    let find = |name: &str| {
-        if name.is_empty() {
-            (!names.is_empty()).then_some(0)
-        } else {
-            names.iter().position(|n| n.eq_ignore_ascii_case(name))
-        }
-    };
-    let name = if wanted.is_empty() { object_default } else { wanted };
-    find(name).or_else(|| (unknown_takes_default && !name.is_empty()).then(|| find(object_default)).flatten())
-}
-
-/// The variant a placed object is made as, by index into `variants`, as
-/// Halo 2 MCC Sapien picks it ([`choose_variant_index`] without the retry):
-/// the placement's name, else the object's `default model variant`
-/// (`0x9C76D0`); a name finds its variant or none ("unknown variant
-/// name"), and no name at all is the first variant, or none when the model
-/// has no variants (`model_find_variant`, `0x61E300`: `(count > 0) - 1`).
-/// Halo 3 is the same (Ares `object_lookup_variant_index_from_name`,
-/// `model_find_variant_by_name`); Reach and Halo 4 retry the object's
-/// default for an unknown name, which their level objects do themselves
-/// (`Halo3ObjectDefinition::variant_index`), not through this.
-pub fn placed_variant_index(variants: &[ModelVariant], wanted: &str, object_default: Option<&str>) -> Option<usize> {
-    choose_variant_index(variants.iter().map(|variant| variant.name.as_str()), wanted, object_default.unwrap_or_default(), false)
-}
-
-/// What a `.model`'s variants attach, such as the warthog's turret. With
-/// `only` (a placed object's variant, [`placed_variant_index`]) that
-/// variant's alone, as the game creates only the chosen variant's children
-/// (`model_variant_create_children`; H2-HOLO: 05a's `holo_gen_static`, made
-/// as `default`, gained the `texture_camera` variant's `holo_cam`). With
-/// none, every one goes in once, drawn only under the variants that name it
-/// (the object view's variant picker).
-pub fn attach_variant_objects<R: ObjectReader + ?Sized>(
-    reader: &R,
-    model: &TagFile,
-    variants: &mut [ModelVariant],
-    preview: &mut LoadedRenderModel,
-    only: Option<Option<usize>>,
-) -> Vec<AttachedObject> {
-    let loader: &TagLoader = reader.borrow();
-    let mut per_variant = variant_objects(model);
-    if let Some(chosen) = only {
-        for (index, listed) in per_variant.iter_mut().enumerate() {
-            if Some(index) != chosen {
-                listed.clear();
-            }
-        }
-    }
-    let mut objects: Vec<VariantObject> = Vec::new();
-    for entry in per_variant.iter().flatten() {
-        if !objects.contains(entry) {
-            objects.push(entry.clone());
-        }
-    }
-    let mut attached_objects = Vec::new();
-    let mut names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (index, entry) in objects.iter().enumerate() {
-        let Ok(owner) = u8::try_from(index + usize::from(FIRST_CHILD_OWNER)) else {
-            break;
-        };
-        let Some((object, child_tag, chosen)) = child_model(reader, entry) else {
-            continue;
-        };
-        let render = child_tag.root().read_tag_ref_path("render model");
-        let render = render.and_then(|path| loader.load(&path, "render_model", *b"mode").ok());
-        let Some(attached) =
-            render.and_then(|render| crate::models::render_models::render_model_geometry(&render, loader.game()).ok())
-        else {
-            continue;
-        };
-        let parent = MarkerFrame::find(&preview.markers, &entry.parent_marker);
-        let child = MarkerFrame::find(&attached.markers, &entry.child_marker);
-        // Two children of one name (a tag on two markers, or two tags in
-        // different folders) keep their regions and effects apart.
-        let base = blam_tags::paths::name(&entry.path);
-        let seen = names.entry(base.to_owned()).or_insert(0);
-        *seen += 1;
-        let name = if *seen == 1 {
-            base.to_owned()
-        } else {
-            format!("{base} {seen}")
-        };
-        let choices: Vec<(String, String)> = attached
-            .regions
-            .iter()
-            .map(|region| {
-                let named = chosen
-                    .as_ref()
-                    .and_then(|variant| variant.regions.get(&region.name));
-                let permutation = named
-                    .cloned()
-                    .or_else(|| region.permutations.first().cloned());
-                (
-                    format!("{name}: {}", region.name),
-                    permutation.unwrap_or_default(),
-                )
-            })
-            .collect();
-        let variant = chosen.as_ref().map_or("", |variant| variant.name.as_str());
-        let tags = AttachedTags {
-            object: &object,
-            model: &child_tag,
-            variant,
-            name: &name,
-        };
-        let folded = fold_attached(reader, tags, attached, parent, child, owner, preview);
-        attached_objects.extend(folded);
-        for (region, permutation) in choices {
-            // With no variant chosen, no child shows.
-            preview.instances.empty_regions.insert(region.clone());
-            for (variant, listed) in variants.iter_mut().zip(&per_variant) {
-                if listed.contains(entry) {
-                    variant.regions.insert(region.clone(), permutation.clone());
-                }
-            }
-        }
-    }
-    attached_objects
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `object_lookup_variant_index_from_name` → `model_find_variant_by_name`
-    /// (Ares `objects.cpp:3804`, `models.cpp:141`): the one variant choice
-    /// the drawing and the sound plan share.
-    #[test]
-    fn one_variant_choice_follows_the_game() {
-        let names = ["blue", "default", "red"];
-        let choose = |wanted: &str, default: &str, retry: bool| choose_variant_index(names, wanted, default, retry);
-        assert_eq!(choose("red", "blue", false), Some(2), "a named variant");
-        assert_eq!(choose("RED", "", false), Some(2), "names are string ids: case is ignored");
-        assert_eq!(choose("", "red", false), Some(2), "no name: the object's default");
-        assert_eq!(choose("", "", false), Some(0), "no name and no default: the first, not one named `default`");
-        assert_eq!(choose("green", "red", false), None, "Halo 2 / Halo 3: an unknown name is none");
-        assert_eq!(choose("green", "red", true), Some(2), "Reach / Halo 4 / H2AMP: an unknown name retries the default");
-        assert_eq!(choose("green", "", true), Some(0), "the retry with an empty default is the first");
-        assert_eq!(choose("", "purple", true), None, "an unknown default finds none, retried or not");
-        assert_eq!(choose_variant_index(std::iter::empty(), "", "", true), None, "a model with no variants has none");
-        assert!(unknown_variant_takes_default(Some(blam_tags::game::GameId::HaloReach)));
-        assert!(unknown_variant_takes_default(Some(blam_tags::game::GameId::Halo4)));
-        assert!(unknown_variant_takes_default(Some(blam_tags::game::GameId::Halo2Amp)));
-        assert!(!unknown_variant_takes_default(Some(blam_tags::game::GameId::Halo2)));
-        assert!(!unknown_variant_takes_default(Some(blam_tags::game::GameId::Halo3)));
-        assert!(!unknown_variant_takes_default(None));
+    fn choice(permutation: Option<&str>, probability: f32) -> VariantChoice {
+        VariantChoice { permutation: permutation.map(str::to_owned), probability, states: Vec::new() }
     }
 
-    /// The placed-object picker is the shared rule without the retry.
-    #[test]
-    fn placed_variant_index_is_the_shared_rule() {
-        let variant = |name: &str| ModelVariant { name: name.to_owned(), regions: HashMap::new(), hidden_regions: std::collections::HashSet::new(), muted_nodes: Vec::new() };
-        let variants = [variant("blue"), variant("default"), variant("red")];
-        assert_eq!(placed_variant_index(&variants, "", None), Some(0));
-        assert_eq!(placed_variant_index(&variants, "", Some("red")), Some(2));
-        assert_eq!(placed_variant_index(&variants, "green", Some("red")), None);
-    }
-
-    fn entry(permutation: Option<&str>, probability: f32) -> RawVariantEntry {
-        RawVariantEntry {
-            permutation: permutation.map(str::to_owned),
-            probability,
-        }
-    }
-
-    fn variant(region: &str, entries: Vec<RawVariantEntry>, parent: Option<usize>) -> RawVariant {
-        RawVariant {
-            name: String::new(),
-            regions: vec![(region.to_owned(), RawVariantRegion { entries, parent })],
-            muted_nodes: Vec::new(),
-        }
+    fn variant(region: &str, choices: Vec<VariantChoice>, parent: Option<usize>) -> StoredVariant {
+        let region = VariantRegion { name: region.to_owned(), choices, sort: 0.0 };
+        StoredVariant { name: String::new(), regions: vec![(region, parent)], muted_nodes: Vec::new() }
     }
 
     #[test]
-    fn a_child_keeps_its_entries_and_gains_what_its_parent_adds() {
-        let raw = [
-            variant(
-                "hull",
-                vec![entry(Some("base"), 1.0), entry(Some("rust"), 3.0)],
-                None,
-            ),
-            variant("hull", vec![entry(Some("base"), 2.0)], Some(0)),
+    fn a_child_keeps_its_choices_and_gains_what_its_parent_adds() {
+        let stored = [
+            variant("hull", vec![choice(Some("base"), 1.0), choice(Some("rust"), 3.0)], None),
+            variant("hull", vec![choice(Some("base"), 2.0)], Some(0)),
             variant("hull", Vec::new(), Some(2)),
         ];
         assert_eq!(
-            variant_region_entries(&raw, 1, "hull", &mut Vec::new()).unwrap(),
-            vec![entry(Some("base"), 2.0), entry(Some("rust"), 3.0)],
+            inherited_choices(&stored, 1, "hull", &mut Vec::new()).unwrap(),
+            vec![choice(Some("base"), 2.0), choice(Some("rust"), 3.0)],
         );
-        assert!(variant_region_entries(&raw, 1, "wing", &mut Vec::new()).is_none());
-        assert_eq!(
-            variant_region_entries(&raw, 2, "hull", &mut Vec::new()),
-            Some(Vec::new()),
-            "a cycle ends"
-        );
+        assert!(inherited_choices(&stored, 1, "wing", &mut Vec::new()).is_none());
+        assert_eq!(inherited_choices(&stored, 2, "hull", &mut Vec::new()), Some(Vec::new()), "a cycle ends");
+    }
+
+    #[test]
+    fn probabilities_become_shares_of_their_sum() {
+        let mut choices = [choice(Some("a"), 1.0), choice(None, 3.0), choice(Some("b"), -2.0), choice(Some("c"), f32::NAN)];
+        share_probabilities(&mut choices);
+        assert_eq!(choices.map(|choice| choice.probability), [0.25, 0.75, 0.0, 0.0]);
+        let mut choices = [choice(Some("a"), 0.0), choice(Some("b"), 0.0)];
+        share_probabilities(&mut choices);
+        assert_eq!(choices.map(|choice| choice.probability), [0.5, 0.5]);
+        share_probabilities(&mut []);
+    }
+
+    /// The same edits give the same looks, and a definition opened alone never
+    /// rolls.
+    #[test]
+    fn a_roll_steps_the_game_generator() {
+        let next = crate::math::random_math::lcg_step(7);
+        assert_eq!(VariantRoll::Seeded(7).again(), VariantRoll::Seeded(next));
+        assert_eq!(VariantRoll::Likeliest.again(), VariantRoll::Likeliest);
+    }
+
+    /// Layers keep their batches' triangles and materials when they are put
+    /// together, and the render model's regions keep their permutations.
+    #[test]
+    fn joined_layers_keep_their_triangles_and_materials() {
+        let region = |name: &str, permutation: &str| RenderModelPreviewRegion {
+            name: name.to_owned(),
+            permutations: vec![permutation.to_owned()],
+        };
+        let layer = |place: f32, surface: &str, regions: Vec<RenderModelPreviewRegion>| LoadedRenderModel {
+            vertices: vec![RenderModelVertex { position: [place; 3], ..Default::default() }; 3].into(),
+            indices: vec![0, 1, 2].into(),
+            batches: vec![RenderModelBatch { index_count: 3, ..Default::default() }],
+            materials: vec![RenderModelMaterial { surface: surface.to_owned(), ..Default::default() }],
+            regions,
+            bounds_min: [place; 3],
+            bounds_max: [place; 3],
+            ..Default::default()
+        };
+        let layers = vec![
+            LoadedRenderModel::default(),
+            layer(1.0, "armor", vec![region("hull", "__base")]),
+            layer(2.0, "glass", vec![region("physics", "default")]),
+        ];
+        let whole = joined(vec![region("hull", "minor")], layers);
+        assert_eq!(&whole.indices[..], [0, 1, 2, 3, 4, 5]);
+        let batches: Vec<(u32, u16)> = whole.batches.iter().map(|batch| (batch.index_start, batch.material_index)).collect();
+        assert_eq!(batches, [(0, 0), (3, 1)]);
+        assert_eq!(whole.materials[1].surface, "glass");
+        assert_eq!(whole.regions, [region("hull", "minor"), region("physics", "default")]);
+        assert_eq!((whole.bounds_min, whole.bounds_max), ([1.0; 3], [2.0; 3]));
     }
 
     #[test]
@@ -1323,7 +1079,7 @@ mod tests {
     /// Kit (Halo 3 brute; Reach's kit has no `choose one` group a variant
     /// uses, and Halo 3's `model_instance_group_choose_instances`, MCC
     /// halo3.dll `sub_180247D50`, is Reach's): the `jumppack` variant's
-    /// group 16 takes all of the knee armour, the jump pack and one roll of
+    /// group 16 takes all of the knee armor, the jump pack and one roll of
     /// group 4's three shin guards. Over many seeds each guard is rolled; the
     /// stand-in seed's second draw, 0.279 · 0.9, is below the first's 0.3.
     #[test]
@@ -1333,9 +1089,11 @@ mod tests {
             TagFile::read(tags.join(format!("objects/characters/brute/brute.{extension}"))).expect("the brute reads")
         };
         let (model, render) = (brute("model"), brute("render_model"));
-        let placements: Vec<String> = crate::tag_files::tag_fields::elements(render.root(), "instance placements")
+        let placements: Vec<String> = render
+            .root()
+            .elements("instance placements")
             .iter()
-            .map(|placement| placement.read_string_id("name").unwrap_or_default())
+            .map(|placement| placement.string_id("name").to_owned())
             .collect();
         let bit = |name: &str| 1u128 << placements.iter().position(|found| found == name).expect(name);
         let always = ["%knee_armor_minor_right", "%knee_armor_minor_left", "%jumppack_brace_left", "%jumppack_brace_right", "%jumppack_rear_flaps_left", "%jumppack_rear_flaps_right"]
@@ -1357,16 +1115,5 @@ mod tests {
             seen[member] = true;
         }
         assert_eq!(seen, [true; 3]);
-    }
-
-    #[test]
-    fn the_likeliest_entry_wins_and_the_first_breaks_a_tie() {
-        let entries = [
-            entry(Some("a"), 1.0),
-            entry(Some("b"), 2.0),
-            entry(Some("c"), 2.0),
-        ];
-        assert_eq!(likeliest_entry(&entries), Some(&entries[1]));
-        assert_eq!(likeliest_entry(&[]), None);
     }
 }
