@@ -547,7 +547,15 @@ impl Emitter {
         };
         let turn = match blend {
             DirectionBlend::Around => along(self.direction.around(state)),
-            DirectionBlend::Straight => along(self.direction.vector(state)),
+            DirectionBlend::Straight => {
+                // Reach calc_matrix (0x1409661E0) calls 0x140436E10 with
+                // zero roll. Pitch tilts forward before yaw turns the frame.
+                // The same basis rotates the offset and the launch velocity.
+                let [x, y, z] = clamped_unit(self.direction.vector(state));
+                let (sy, cy) = y.atan2(x).sin_cos();
+                let (sp, cp) = z.clamp(-1.0, 1.0).asin().sin_cos();
+                [[cy * cp, sy * cp, sp], [-sy, cy, 0.0], [-cy * sp, -sy * sp, cp]]
+            }
             DirectionBlend::Turns => {
                 let [from, to] = self.direction.ends.map(|[yaw, pitch, _]| {
                     let [i, j, k, w] = matrix3x3_rotation_to_quaternion(turn_of(yaw, pitch));
@@ -627,6 +635,22 @@ mod tests {
         let constant = |value: f32| ParticleProperty::fixed(value).expect("a constant");
         let direction = ParticleProperty { ends, ..constant(share) };
         Emitter { direction, ..Emitter::for_test() }
+    }
+
+    /// m10's first river crest points past vertical, so reconstructing the
+    /// direction gives a half-turn of yaw and a pitch of -85 degrees.
+    #[test]
+    fn reach_m10_crest_offset_and_launch_follow_the_same_turn() {
+        let (sp, cp) = (-95.0_f32).to_radians().sin_cos();
+        let mut emitter = emitter_pointing([[cp, 0.0, sp]; 2], 0.0);
+        emitter.offset.ends = [[-1.6, 0.0, -0.4]; 2];
+        let (s, c) = 15.0_f32.to_radians().sin_cos();
+        let marker = ([166.78473, 91.93161, 6.500116], [[0.0, 0.0, 1.0], [c, -s, 0.0], [s, c, 0.0]]);
+        let (origin, axes) = emitter.frame(DirectionBlend::Straight, marker, &ParticleState::default());
+        let velocity = axes[0].map(|v| v * 3.5);
+        let near = |got: [f32; 3], want: [f32; 3]| got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-4);
+        assert!(near(origin, [167.18824, 93.43754, 7.03804]), "{origin:?}");
+        assert!(near(velocity, [-0.90242, -3.36788, -0.30505]), "{velocity:?}");
     }
 
     /// Two opposite angles meet halfway in the turn between them, where two
