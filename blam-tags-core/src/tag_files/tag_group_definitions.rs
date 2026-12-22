@@ -20,7 +20,7 @@ impl TagFile {
     /// Schema facade — navigate the definitions tree without touching
     /// the underlying [`TagLayout`] tables directly.
     pub fn definitions(&self) -> TagDefinitions<'_> {
-        TagDefinitions { layout: &self.tag_stream.layout }
+        TagDefinitions { layout: &self.main_stream().layout }
     }
 }
 
@@ -111,7 +111,7 @@ impl<'a> TagStructDefinition<'a> {
 /// by its position.
 #[derive(Clone, Copy)]
 pub struct TagFieldDefinition<'a> {
-    layout: &'a TagLayout,
+    pub(in crate::tag_files) layout: &'a TagLayout,
     field_index: usize,
 }
 

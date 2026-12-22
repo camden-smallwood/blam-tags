@@ -187,6 +187,67 @@ impl GameFamily {
     }
 }
 
+/// A set of games: a bit per [`GameId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameSet(u32);
+
+impl GameSet {
+    const fn bit(game: GameId) -> u32 {
+        1 << (game as u32)
+    }
+
+    pub const NONE: GameSet = GameSet(0);
+    /// The seven MCC games.
+    pub const ALL: GameSet = GameSet::from_games(&[
+        GameId::HaloCe,
+        GameId::Halo2,
+        GameId::Halo2Amp,
+        GameId::Halo3,
+        GameId::Halo3Odst,
+        GameId::HaloReach,
+        GameId::Halo4,
+    ]);
+    /// Halo 4 and Halo 2 Anniversary Multiplayer, which runs on its engine.
+    pub const H4: GameSet = GameSet::from_games(&[GameId::Halo4, GameId::Halo2Amp]);
+    /// Every MCC game but Halo CE.
+    pub const H2_ON: GameSet = GameSet::ALL.without(GameId::HaloCe);
+    /// Halo 3 and its descendants (ODST, Reach, Halo 4, Halo 2 Anniversary
+    /// Multiplayer).
+    pub const H3_ON: GameSet = GameSet::H2_ON.without(GameId::Halo2);
+
+    pub const fn from_games(games: &[GameId]) -> GameSet {
+        let mut mask = 0;
+        let mut i = 0;
+        while i < games.len() {
+            mask |= GameSet::bit(games[i]);
+            i += 1;
+        }
+        GameSet(mask)
+    }
+
+    pub const fn with(self, game: GameId) -> GameSet {
+        GameSet(self.0 | GameSet::bit(game))
+    }
+
+    pub const fn without(self, game: GameId) -> GameSet {
+        GameSet(self.0 & !GameSet::bit(game))
+    }
+
+    pub const fn contains(self, game: GameId) -> bool {
+        self.0 & GameSet::bit(game) != 0
+    }
+
+    /// Whether something made for these games is there for tags of `game`.
+    /// Tags whose game is not known get only what all of [`GameSet::ALL`]
+    /// have.
+    pub fn admits(self, game: Option<GameId>) -> bool {
+        match game {
+            Some(game) => self.contains(game),
+            None => self.0 & GameSet::ALL.0 == GameSet::ALL.0,
+        }
+    }
+}
+
 impl std::fmt::Display for GameId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
@@ -312,6 +373,16 @@ mod tests {
         assert_eq!(GameId::CampaignEvolved.generation(), Game::Halo3);
         assert!(GameId::CampaignEvolved.is_campaign_evolved());
         assert!(!GameId::HaloCe.is_campaign_evolved());
+    }
+
+    #[test]
+    fn a_set_admits_its_games_and_an_unknown_game_only_if_it_has_all() {
+        assert!(GameSet::H4.contains(GameId::Halo2Amp) && !GameSet::H4.contains(GameId::HaloReach));
+        assert!(GameSet::H3_ON.contains(GameId::Halo3Odst) && !GameSet::H3_ON.contains(GameId::Halo2));
+        assert!(!GameSet::ALL.contains(GameId::CampaignEvolved) && !GameSet::ALL.contains(GameId::Halo5));
+        assert_eq!(GameSet::NONE.with(GameId::Halo4).without(GameId::Halo4), GameSet::NONE);
+        assert!(GameSet::ALL.with(GameId::CampaignEvolved).admits(None) && !GameSet::H2_ON.admits(None));
+        assert!(GameSet::H2_ON.admits(Some(GameId::Halo2)) && !GameSet::H2_ON.admits(Some(GameId::HaloCe)));
     }
 
     #[test]

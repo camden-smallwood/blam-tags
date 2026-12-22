@@ -112,7 +112,7 @@ impl Policy {
 
     /// The rule for a module path: the longest key that is the path itself
     /// or one of its ancestors (`tag_files` covers
-    /// `tag_files::tag_groups::observers`), with that key.
+    /// `tag_files::tag_groups::tag_instances`), with that key.
     pub fn rule_for_module(&self, module: &str) -> Option<(&str, &ModuleRule)> {
         self.module
             .iter()

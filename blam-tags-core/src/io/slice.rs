@@ -1,7 +1,12 @@
 //! Checked reads from a byte slice at an offset, for formats read whole
-//! into memory rather than streamed.
+//! into memory rather than streamed. [`Cursor`] is the reader of tag files:
+//! chunks, bounds and byte order are its methods.
 
-use super::Endian;
+use std::ops::Range;
+
+use super::limits::check_available;
+use super::{Endian, TagChunkHeader};
+use crate::error::TagReadError;
 
 /// A read from a byte slice that runs past its end: `size` bytes at
 /// `offset` in data `length` bytes long. A size or offset too large to add
@@ -34,7 +39,7 @@ impl From<OutOfBounds> for String {
 
 /// The range of `size` bytes at `offset`, if it lies within `length` bytes.
 #[inline]
-pub(crate) fn range(offset: usize, size: usize, length: usize) -> Result<std::ops::Range<usize>, OutOfBounds> {
+pub(crate) fn range(offset: usize, size: usize, length: usize) -> Result<Range<usize>, OutOfBounds> {
     match offset.checked_add(size) {
         Some(end) if end <= length => Ok(offset..end),
         _ => Err(OutOfBounds { offset, size, length }),
@@ -163,13 +168,20 @@ pub fn bytes_at_zero_filled<const N: usize>(data: &[u8], offset: usize) -> [u8; 
 pub struct Cursor<'a> {
     data: &'a [u8],
     at: usize,
+    /// Where it was made, for [`Self::finish`].
+    start: usize,
     endian: Endian,
 }
 
 impl<'a> Cursor<'a> {
     /// A cursor at `at` in `data`, reading scalars in `endian`.
     pub fn new(data: &'a [u8], at: usize, endian: Endian) -> Self {
-        Self { data, at, endian }
+        Self { data, at, start: at, endian }
+    }
+
+    /// The byte order scalars are read in.
+    pub fn endian(&self) -> Endian {
+        self.endian
     }
 
     /// The whole buffer the cursor reads, for a decoder that takes a
@@ -186,6 +198,13 @@ impl<'a> Cursor<'a> {
     /// How many bytes are left after the position.
     pub fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.at)
+    }
+
+    /// Go to another place in the same bytes. Past the end is an error; the
+    /// end itself is not.
+    pub fn seek(&mut self, at: usize) -> Result<(), OutOfBounds> {
+        self.at = range(at, 0, self.data.len())?.start;
+        Ok(())
     }
 
     /// The next `size` bytes.
@@ -278,11 +297,111 @@ impl<'a> Cursor<'a> {
         })?;
         i32_at(self.data, at, self.endian)
     }
+
+    /// The next 16-byte GUID, in the byte order the reading side means it.
+    ///
+    /// A GUID is four 32-bit words, not sixteen loose bytes, so a big-endian
+    /// tag stores each of them the other way round. Read as raw bytes it never
+    /// equals the same struct's GUID in a little-endian tag, and it is the
+    /// identity key by which the converter decides that two structs are the
+    /// same type.
+    pub fn guid(&mut self) -> Result<[u8; 16], OutOfBounds> {
+        let mut guid: [u8; 16] = self.array()?;
+        if self.endian == Endian::Be {
+            for word in guid.as_chunks_mut::<4>().0 {
+                word.reverse();
+            }
+        }
+        Ok(guid)
+    }
+
+    /// The next chunk header: signature, version, size. Nothing is checked, so
+    /// a caller can look at a chunk before it decides what to do with it.
+    #[inline]
+    pub fn chunk_header(&mut self) -> Result<TagChunkHeader, TagReadError> {
+        // Taken as one run, so a header cut short leaves the position.
+        let mut header = Cursor::new(self.take(12)?, 0, self.endian);
+        Ok(TagChunkHeader { signature: header.u32()?, version: header.u32()?, size: header.u32()? })
+    }
+
+    /// The next chunk header, which must have this signature (packed as the
+    /// chunk constants are, `u32::from_be_bytes(*b"....")`) and version. Errors
+    /// name the chunk as `chunk`.
+    ///
+    /// Most chunks of the format are version 0; `blay`, `tgly` and `bdat` are
+    /// not.
+    #[inline]
+    pub fn expect_chunk(
+        &mut self,
+        signature: u32,
+        version: u32,
+        chunk: &'static str,
+    ) -> Result<TagChunkHeader, TagReadError> {
+        let offset = self.at as u64;
+        let header = self.chunk_header()?;
+        if header.signature != signature {
+            return Err(TagReadError::BadChunkSignature {
+                offset,
+                expected: signature.to_be_bytes(),
+                got: header.signature.to_be_bytes(),
+            });
+        }
+        if header.version != version {
+            return Err(TagReadError::BadChunkVersion { chunk, version: header.version });
+        }
+        Ok(header)
+    }
+
+    /// A cursor over the next `size` bytes, a chunk's content, that cannot read
+    /// past them. This one moves behind them. Positions of both count from the
+    /// start of the same bytes.
+    ///
+    /// Every size read from a file is checked like this before anything is
+    /// allocated for it: a tiny file can claim gigabytes, and an allocation
+    /// that large ends the process instead of giving an error.
+    #[inline]
+    pub fn within(&mut self, size: u32, chunk: &'static str) -> Result<Cursor<'a>, TagReadError> {
+        check_available(self.remaining(), u64::from(size), chunk)?;
+        let start = self.at;
+        let end = range(start, size as usize, self.data.len())?.end;
+        let data = &self.data[..end];
+        self.at = end;
+        Ok(Cursor { data, at: start, start, endian: self.endian })
+    }
+
+    /// Step over a version-0 chunk whose content is carried as it is, and give
+    /// the place of that content.
+    pub(crate) fn leaf_chunk(&mut self, signature: [u8; 4], chunk: &'static str) -> Result<Range<usize>, TagReadError> {
+        let header = self.expect_chunk(u32::from_be_bytes(signature), 0, chunk)?;
+        let content = self.within(header.size, chunk)?;
+        Ok(content.at..content.data.len())
+    }
+
+    /// Say that `chunk`, which this cursor is [`Self::within`], was read:
+    /// [`TagReadError::ChunkSizeMismatch`] unless that was all of it.
+    pub fn finish(self, chunk: &'static str) -> Result<(), TagReadError> {
+        if self.at != self.data.len() {
+            return Err(TagReadError::ChunkSizeMismatch {
+                chunk,
+                started_at: self.start as u64,
+                ended_at: self.at as u64,
+                expected_end: self.data.len() as u64,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn even_an_empty_chunk_requires_a_position_inside_the_buffer() {
+        let mut input = Cursor::new(&[0], 2, Endian::Le);
+        assert!(input.within(0, "empty").is_err());
+        assert_eq!(input.position(), 2);
+    }
 
     #[test]
     fn slice_reads_take_the_bytes_at_the_offset_in_either_order() {
@@ -348,5 +467,66 @@ mod tests {
         assert!(cursor.u8().is_err() && cursor.skip(1).is_err());
         assert!(cursor.peek_i32(usize::MAX).is_err());
         assert_eq!(cursor.skip(0), Ok(()));
+        assert_eq!(cursor.seek(22), Err(OutOfBounds { offset: 22, size: 0, length: 21 }));
+        assert_eq!((cursor.seek(21), cursor.remaining()), (Ok(()), 0));
+        assert_eq!((cursor.seek(1), cursor.u16()), (Ok(()), Ok(0x1234)));
+    }
+
+    /// A chunk header in `endian`.
+    fn header(signature: &[u8; 4], version: u32, size: u32, endian: Endian) -> Vec<u8> {
+        let words = [u32::from_be_bytes(*signature), version, size];
+        words
+            .iter()
+            .flat_map(|word| match endian {
+                Endian::Le => word.to_le_bytes(),
+                Endian::Be => word.to_be_bytes(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_chunk_is_read_within_its_size_and_to_its_end() {
+        for endian in [Endian::Le, Endian::Be] {
+            let mut data = vec![0u8; 3];
+            data.extend(header(b"tgda", 0, 6, endian));
+            data.extend([1, 2, 3, 4, 5, 6]);
+            data.extend(header(b"tgda", 7, 0, endian));
+            let mut input = Cursor::new(&data, 3, endian);
+            let chunk = input.expect_chunk(u32::from_be_bytes(*b"tgda"), 0, "tgda").expect("the chunk");
+            let mut content = input.within(chunk.size, "tgda").expect("its content");
+            assert_eq!((content.position(), content.remaining(), input.position()), (15, 6, 21));
+            assert_eq!(content.array(), Ok([1u8, 2, 3, 4]));
+            assert!(content.u32().is_err(), "two bytes are left of the chunk, though more of the data");
+            assert!(matches!(
+                content.clone().finish("tgda"),
+                Err(TagReadError::ChunkSizeMismatch { chunk: "tgda", started_at: 15, ended_at: 19, expected_end: 21 })
+            ));
+            assert_eq!(content.skip(2), Ok(()));
+            assert!(content.finish("tgda").is_ok());
+
+            assert!(matches!(
+                input.clone().expect_chunk(u32::from_be_bytes(*b"tgbl"), 0, "tgbl"),
+                Err(TagReadError::BadChunkSignature { offset: 21, got, .. }) if got == *b"tgda"
+            ));
+            assert!(matches!(
+                input.leaf_chunk(*b"tgda", "tgda"),
+                Err(TagReadError::BadChunkVersion { chunk: "tgda", version: 7 })
+            ));
+            input.seek(3).expect("back");
+            assert!(matches!(input.leaf_chunk(*b"tgda", "tgda"), Ok(content) if content == (15..21)));
+            assert!(matches!(
+                input.within(13, "tgst"),
+                Err(TagReadError::SizeExceedsInput { chunk: "tgst", size: 13, available: 12 })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_guid_reads_the_same_from_either_byte_order() {
+        let little: Vec<u8> = (0..16).collect();
+        let big: Vec<u8> = little.chunks(4).flat_map(|word| word.iter().rev().copied()).collect();
+        let guid = Cursor::new(&little, 0, Endian::Le).guid();
+        assert_eq!(guid.map(|guid| guid.to_vec()), Ok(little.clone()));
+        assert_eq!(Cursor::new(&big, 0, Endian::Be).guid(), guid);
     }
 }

@@ -35,10 +35,14 @@
 //! transparently.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use super::DEFINITIONS_LOOK;
+use crate::tag_files::single_tag_file_layout::locked;
 use crate::tag_files::tag_fields::{RegistryKind, TagFieldType};
 use crate::tag_files::tag_group_layout::{
     TagArrayLayout, TagBlockLayout, TagFieldLayout, TagFieldTypeLayout, TagInteropLayout,
@@ -333,7 +337,8 @@ impl TagLayout {
     /// definition's path and checked against the size and modification time
     /// of it, `_meta.json` and every ancestor definition it merges (see
     /// `definition_stamp`), so reading many tags of one group builds its layout
-    /// once. A cache hit is a copy with a fresh layout guid, as every build
+    /// once, and looks at those files every two seconds at most rather than for
+    /// each tag. A cache hit is a copy with a fresh layout guid, as every build
     /// gets one (see `new_layout_guid`): use this for a layout a tag will
     /// write as its `blay`. [`TagLayout::from_json_shared`] hands out the
     /// cached layout itself, without the copy.
@@ -355,24 +360,54 @@ impl TagLayout {
     /// a comparison. A tag that will write the layout as its own `blay`
     /// wants the fresh guid [`TagLayout::from_json_with_meta`] gives, as the
     /// engine's writer gives every layout it authors one.
-    pub fn from_json_shared(
-        path: impl AsRef<Path>,
-    ) -> Result<(std::sync::Arc<Self>, TagGroupMeta), TagSchemaError> {
-        let path = path.as_ref();
+    pub fn from_json_shared(path: impl AsRef<Path>) -> Result<(Arc<Self>, TagGroupMeta), TagSchemaError> {
+        Self::shared_build(path.as_ref(), DEFINITIONS_LOOK)
+    }
+
+    /// [`Self::from_json_shared`], with the definition's files looked at again
+    /// once the last look is `look_again` old.
+    ///
+    /// The files are read under the definition's own lock: the readers of one
+    /// group wait for its one build, those of another group do not.
+    fn shared_build(path: &Path, look_again: Duration) -> Result<(Arc<Self>, TagGroupMeta), TagSchemaError> {
+        let asked = locked(&LAYOUT_CACHE).asked.get(path).cloned();
+        if let Some((slot, resolved)) = asked
+            && resolved.elapsed() < look_again
+        {
+            let slot = locked(&slot);
+            if let Some(built) = slot.as_ref()
+                && built.looked.elapsed() < look_again
+            {
+                return Ok(built.shared());
+            }
+        }
+
         let key = std::fs::canonicalize(path)?;
-        if let Some(hit) = cached_layout(&key) {
-            return Ok(hit);
+        let slot = {
+            let mut cache = locked(&LAYOUT_CACHE);
+            let slot = Arc::clone(cache.by_file.entry(key.clone()).or_default());
+            cache.asked.insert(path.to_path_buf(), (Arc::clone(&slot), Instant::now()));
+            slot
+        };
+        let mut slot = locked(&slot);
+        if let Some(built) = slot.as_mut() {
+            if built.looked.elapsed() < look_again {
+                return Ok(built.shared());
+            }
+            if built.stamp.is_current() {
+                built.looked = Instant::now();
+                return Ok(built.shared());
+            }
         }
         // Taken before the build, so a file edited during it reads as stale
         // next time rather than as the version that was built.
+        let looked = Instant::now();
         let stamp = definition_stamp(&key);
         let (layout, meta) = Self::build_from_json_with_meta(path)?;
-        let layout = std::sync::Arc::new(layout);
-        LAYOUT_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, (stamp, std::sync::Arc::clone(&layout), meta.clone()));
-        Ok((layout, meta))
+        let built = BuiltLayout { stamp, looked, layout: Arc::new(layout), meta };
+        let shared = built.shared();
+        *slot = Some(built);
+        Ok(shared)
     }
 
     fn build_from_json_with_meta(path: &Path) -> Result<(Self, TagGroupMeta), TagSchemaError> {
@@ -418,7 +453,7 @@ impl TagLayout {
 /// one metadata read per file and parses nothing. A changed `parent_tag` is
 /// an edit to a file already on the list, so it is caught as well.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DefinitionStamp(Vec<(std::path::PathBuf, Option<(u64, std::time::SystemTime)>)>);
+pub struct DefinitionStamp(Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>);
 
 impl DefinitionStamp {
     /// Whether every stamped file still has the size and modification time
@@ -475,7 +510,7 @@ pub fn definition_stamp(path: &Path) -> DefinitionStamp {
 /// JSON: `parent_tag` is looked up in the `_meta.json` beside it, and so on up
 /// the chain. A missing or unparseable link ends the walk, the same posture as
 /// [`merge_parent_schemas`].
-pub fn ancestor_definitions(path: &Path) -> Vec<(std::path::PathBuf, serde_json::Value)> {
+pub fn ancestor_definitions(path: &Path) -> Vec<(PathBuf, serde_json::Value)> {
     use serde_json::Value;
     let Some(dir) = path.parent() else { return Vec::new() };
     let Ok(meta_bytes) = std::fs::read(dir.join("_meta.json")) else { return Vec::new() };
@@ -521,7 +556,7 @@ fn template_group_tags(value: &serde_json::Value) -> Vec<String> {
 /// The definition files of each template group in `templates` and of every
 /// group above it, as `template_ancestor_schemas` and `DefinitionsDir::group_root`
 /// read them: looked up through `dir`'s `_meta.json`, missing links skipped.
-fn template_definition_files(dir: &Path, templates: &[String]) -> Vec<std::path::PathBuf> {
+fn template_definition_files(dir: &Path, templates: &[String]) -> Vec<PathBuf> {
     use serde_json::Value;
     if templates.is_empty() {
         return Vec::new();
@@ -548,16 +583,34 @@ fn template_definition_files(dir: &Path, templates: &[String]) -> Vec<std::path:
     out
 }
 
-type CachedLayout = (DefinitionStamp, std::sync::Arc<TagLayout>, TagGroupMeta);
-
-static LAYOUT_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<std::path::PathBuf, CachedLayout>>> =
-    std::sync::LazyLock::new(Default::default);
-
-fn cached_layout(key: &Path) -> Option<(std::sync::Arc<TagLayout>, TagGroupMeta)> {
-    let cache = LAYOUT_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (cached_stamp, layout, meta) = cache.get(key)?;
-    cached_stamp.is_current().then(|| (std::sync::Arc::clone(layout), meta.clone()))
+/// A definition's layout as it was last built.
+struct BuiltLayout {
+    stamp: DefinitionStamp,
+    /// When the files were last compared with `stamp`.
+    looked: Instant,
+    layout: Arc<TagLayout>,
+    meta: TagGroupMeta,
 }
+
+impl BuiltLayout {
+    fn shared(&self) -> (Arc<TagLayout>, TagGroupMeta) {
+        (Arc::clone(&self.layout), self.meta.clone())
+    }
+}
+
+/// One definition file's place in the cache, locked while its files are looked
+/// at or its layout is built.
+type LayoutSlot = Arc<Mutex<Option<BuiltLayout>>>;
+
+#[derive(Default)]
+struct LayoutCache {
+    /// By the file's canonical path, so two spellings of one path share a layout.
+    by_file: HashMap<PathBuf, LayoutSlot>,
+    /// By the path as it was asked for, with when it was resolved.
+    asked: HashMap<PathBuf, (LayoutSlot, Instant)>,
+}
+
+static LAYOUT_CACHE: LazyLock<Mutex<LayoutCache>> = LazyLock::new(Default::default);
 
 /// A definitions folder as one layout build reads it: its `_meta.json`
 /// parsed once (the group tag → file name index and the game), and each
@@ -1339,7 +1392,7 @@ fn build_layout_from_schema(
         struct_version_table,
         tmpl_holes: Vec::new(),
         has_versioned_structs,
-        name_index: Default::default(),
+        tables: Default::default(),
     };
     result.header = result.counted_header();
 
@@ -1608,7 +1661,7 @@ fn resolve_field_definition(
 const TAG_STRING_DELIMITERS: &[u8] = b":*#^|!{}&~";
 
 /// A string as the engine persists it: everything before the first delimiter.
-fn persisted_string(name: &str) -> &str {
+pub(in crate::tag_files) fn persisted_string(name: &str) -> &str {
     match name.bytes().position(|b| TAG_STRING_DELIMITERS.contains(&b)) {
         Some(end) => &name[..end],
         None => name,
@@ -2359,14 +2412,17 @@ mod tests {
         let path = crate::test_kits::definition("halo3_mcc/collision_model.json");
         let (first, _) = TagLayout::from_json_shared(&path).unwrap();
         let (second, _) = TagLayout::from_json_shared(&path).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&first, &second), "the cache built or copied the layout again");
+        assert!(Arc::ptr_eq(&first, &second), "the cache built or copied the layout again");
+        let respelled = path.parent().unwrap().join("../halo3_mcc/collision_model.json");
+        let (third, _) = TagLayout::from_json_shared(&respelled).unwrap();
+        assert!(Arc::ptr_eq(&first, &third), "another spelling of the path is the same file");
         let owned = TagLayout::from_json(&path).unwrap();
         assert_ne!(owned.guid, first.guid, "an owned layout carries a fresh identifier");
 
         let tag = crate::TagFile::new(&path).unwrap();
         let copy = tag.clone();
         assert!(
-            std::sync::Arc::ptr_eq(&tag.tag_stream.layout, &copy.tag_stream.layout),
+            Arc::ptr_eq(&tag.main_stream().layout, &copy.main_stream().layout),
             "a clone copied its layout"
         );
     }
@@ -2450,7 +2506,8 @@ mod tests {
         }
     }
 
-    /// A cached layout is rebuilt once its definition changes on disk.
+    /// A cached layout is rebuilt once its definition has changed on disk and is
+    /// looked at again; until then the cached one answers without a look.
     #[test]
     fn an_edited_definition_is_not_served_from_the_layout_cache() {
         let dir = crate::test_kits::TempDir::new("blam_layout_cache");
@@ -2459,11 +2516,15 @@ mod tests {
         let path = dir.join("color_table.json");
 
         std::fs::write(&path, &source).unwrap();
-        let (_, before) = TagLayout::from_json_with_meta(&path).unwrap();
+        let (built, before) = TagLayout::shared_build(&path, Duration::ZERO).unwrap();
+        let (again, _) = TagLayout::shared_build(&path, Duration::ZERO).unwrap();
+        assert!(Arc::ptr_eq(&built, &again), "a look that finds the files unchanged keeps the layout");
         std::fs::write(&path, source.replacen("\"version\": 1,", "\"version\": 22,", 1)).unwrap();
-        let (_, after) = TagLayout::from_json_with_meta(&path).unwrap();
+        let (_, unseen) = TagLayout::shared_build(&path, Duration::MAX).unwrap();
+        let (_, after) = TagLayout::shared_build(&path, Duration::ZERO).unwrap();
 
         assert_eq!(before.version, 1);
+        assert_eq!(unseen.version, 1);
         assert_eq!(after.version, 22, "the edit (and its size change) is seen");
     }
 
@@ -2581,7 +2642,7 @@ mod tests {
             .collect();
         assert_eq!(pads, [24, 12, 60]);
 
-        let Some(kit) = std::env::var_os("BLAM_TEST_H2EK").map(std::path::PathBuf::from) else {
+        let Some(kit) = std::env::var_os("BLAM_TEST_H2EK").map(PathBuf::from) else {
             eprintln!("skipped the kit half: no BLAM_TEST_H2EK");
             return;
         };

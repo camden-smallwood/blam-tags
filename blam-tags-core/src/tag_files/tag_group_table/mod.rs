@@ -14,9 +14,20 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::game::GameId;
 use crate::tag_files::tag_fields::parse_group_tag;
+
+/// How long the files of a definition count as unchanged after they were
+/// looked at.
+///
+/// A classic or Halo 5 tag has no layout of its own, so each one read asks for
+/// its group's, and to look at the files behind it (the definition, its
+/// `_meta.json`, its parents and templates) takes longer than to read a small
+/// tag. A load of thousands of tags of one group looks once in this time, and
+/// an edited definition is seen this long after the last look.
+const DEFINITIONS_LOOK: Duration = Duration::from_secs(2);
 
 /// The tables read so far, by definitions folder and game.
 type TableCache = HashMap<(PathBuf, GameId), Arc<TagGroupTable>>;

@@ -8,14 +8,20 @@
 //! [`TagFieldData`] is the typed, per-field value representation
 //! produced by `deserialize_field` and consumed by `serialize_field`.
 //! It sits on top of the raw-data + sub-chunks roundtrip path in
-//! [`crate::tag_files::tag_data`] — sub-chunk payloads come in as `Vec<u8>` and already
+//! [`crate::tag_files::tag_data`] — sub-chunk payloads come in already
 //! stripped of their outer chunk header, so the parse functions here
 //! operate on payload bytes rather than readers.
+//!
+//! `read_number`, `read_text` and `read_reference` are the short way for a
+//! field that holds one number, a text or a reference: its value without a
+//! [`TagFieldData`], the text borrowed from the tag. `FieldNumber` also says
+//! what a number is for a reader that asks for another type.
 
 use crate::tag_files::tag_data::TagSubChunkContent;
 use crate::io::Endian;
 use crate::io::slice;
 use crate::tag_files::tag_group_layout::{TagFieldLayout, TagLayout};
+use crate::tag_files::tag_payload::TagPayload;
 use crate::math;
 
 /// Resolved type of a layout field.
@@ -352,6 +358,16 @@ impl TagFieldType {
     /// A block-flags field.
     pub(crate) fn is_block_flags(self) -> bool {
         matches!(self, Self::ByteBlockFlags | Self::WordBlockFlags | Self::LongBlockFlags)
+    }
+
+    /// A field whose value is in a sub-chunk of its struct rather than in the
+    /// element's own bytes. (A legacy classic `old string id` is the one
+    /// exception of its type: it is inline and has no sub-chunk.)
+    pub(crate) fn value_in_sub_chunk(self) -> bool {
+        matches!(
+            self,
+            Self::StringId | Self::OldStringId | Self::TagReference | Self::Data | Self::ApiInterop
+        )
     }
 
     /// A field a path segment can descend into: its value holds structs.
@@ -887,6 +903,17 @@ fn decode_null_padded_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
+/// The text stored in `bytes`, borrowed: up to the first NUL, and no further
+/// than the bytes are UTF-8.
+fn stored_text(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let text = &bytes[..end];
+    match std::str::from_utf8(text) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&text[..error.valid_up_to()]).unwrap_or(""),
+    }
+}
+
 /// Write `s` into a fixed-size buffer, truncating to fit and zero-padding
 /// the tail.
 ///
@@ -960,13 +987,17 @@ fn resolve_enum_name(layout: &TagLayout, field: &TagFieldLayout, value: i64) -> 
 /// name ([`crate::tag_files::tag_field_names::option_display_name`]: markup such as
 /// `#help` or a trailing `!` left out) or its `{alias}`, which is how one
 /// game's name for an option reaches another's (ODST's
-/// `first person{first person only}`), unless two options match. `None` if
-/// the field has no string list or no option matches.
+/// `first person{first person only}`), unless two options match. Last, an
+/// option the game has renamed since the tag was saved answers to its name of
+/// today ([`TagLayout::old_option_index`]). `None` if the field has no string
+/// list or no option matches.
 pub(crate) fn find_option_index(layout: &TagLayout, field: &TagFieldLayout, name: &str) -> Option<u32> {
     let offsets = checked_string_list_offsets(layout, field)?;
     let names = offsets.iter().map(|&offset| layout.get_string(offset).unwrap_or(""));
-    let (bit, _) = crate::tag_files::tag_field_names::find_option(names, name, crate::tag_files::tag_field_names::NameTier::LOOKUP)?;
-    u32::try_from(bit).ok()
+    match crate::tag_files::tag_field_names::find_option(names, name, crate::tag_files::tag_field_names::NameTier::LOOKUP) {
+        Some((bit, _)) => u32::try_from(bit).ok(),
+        None => layout.old_option_index(field.definition, name),
+    }
 }
 
 impl TagFieldData {
@@ -1230,6 +1261,165 @@ pub(crate) fn read_option_value(
     })
 }
 
+/// The one number a field stores, sorted by the classes in which Sapien turns
+/// the number of a file's field into the type a reader asks for (Reach
+/// 0x1409E0AC0, classes 0x1403E3470): an integer and a real convert into each
+/// other, an integer and a block index too, and everything else is only read
+/// as what it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FieldNumber {
+    /// An integer of up to 32 bits.
+    Integer(i64),
+    /// A 64-bit integer, which converts into nothing.
+    Wide(i128),
+    /// A block index, declared or custom; -1 is NONE.
+    BlockIndex(i64),
+    /// An enum's stored number, or the bits of flags or block flags.
+    Options(i64),
+    /// A real, slider or fraction.
+    Real(f32),
+    /// An angle, in radians, which converts into nothing.
+    Angle(f32),
+}
+
+impl FieldNumber {
+    /// The number for a reader of a real.
+    pub(crate) fn as_real(self) -> Option<f32> {
+        match self {
+            Self::Real(value) | Self::Angle(value) => Some(value),
+            Self::Integer(value) => Some(value as f32),
+            Self::Wide(_) | Self::BlockIndex(_) | Self::Options(_) => None,
+        }
+    }
+
+    /// The number for a reader of an integer, an enum or flags; a real is cut
+    /// toward 0. A 64-bit unsigned one keeps its bits.
+    pub(crate) fn as_integer(self) -> Option<i64> {
+        match self {
+            Self::Integer(value) | Self::BlockIndex(value) | Self::Options(value) => Some(value),
+            Self::Wide(value) => Some(value as i64),
+            Self::Real(value) => Some(value as i64),
+            Self::Angle(_) => None,
+        }
+    }
+
+    /// The number for a reader of a block index; NONE is still -1.
+    pub(crate) fn as_block_index(self) -> Option<i64> {
+        match self {
+            Self::BlockIndex(value) | Self::Integer(value) => Some(value),
+            Self::Wide(_) | Self::Options(_) | Self::Real(_) | Self::Angle(_) => None,
+        }
+    }
+}
+
+/// The number of a field that stores one, read from the element's bytes.
+/// `None` for any other field type, and when the field's bytes are not in
+/// `raw_struct`, exactly where [`deserialize_field`] would read the field as
+/// absent.
+pub(crate) fn read_number(
+    layout: &TagLayout,
+    field: &TagFieldLayout,
+    raw_struct: &[u8],
+    endian: Endian,
+) -> Option<FieldNumber> {
+    use FieldNumber as N;
+    if !field_bytes_present(layout, field, raw_struct) {
+        return None;
+    }
+    let offset = field.offset as usize;
+    Some(match field.field_type {
+        TagFieldType::Real | TagFieldType::RealSlider | TagFieldType::RealFraction => {
+            N::Real(read_f32(raw_struct, offset, endian)?)
+        }
+        TagFieldType::Angle => N::Angle(read_f32(raw_struct, offset, endian)?),
+
+        TagFieldType::CharInteger => N::Integer(i64::from(read_i8(raw_struct, offset)?)),
+        TagFieldType::ShortInteger => N::Integer(i64::from(read_i16(raw_struct, offset, endian)?)),
+        TagFieldType::LongInteger => N::Integer(i64::from(read_i32(raw_struct, offset, endian)?)),
+        TagFieldType::ByteInteger => N::Integer(i64::from(read_u8(raw_struct, offset)?)),
+        TagFieldType::WordInteger => N::Integer(i64::from(read_u16(raw_struct, offset, endian)?)),
+        TagFieldType::DwordInteger => N::Integer(i64::from(read_u32(raw_struct, offset, endian)?)),
+        TagFieldType::Int64Integer => N::Wide(i128::from(read_i64(raw_struct, offset, endian)?)),
+        TagFieldType::QwordInteger => N::Wide(i128::from(read_u64(raw_struct, offset, endian)?)),
+
+        TagFieldType::CharBlockIndex | TagFieldType::CustomCharBlockIndex => {
+            N::BlockIndex(i64::from(read_i8(raw_struct, offset)?))
+        }
+        TagFieldType::ShortBlockIndex | TagFieldType::CustomShortBlockIndex => {
+            N::BlockIndex(i64::from(read_i16(raw_struct, offset, endian)?))
+        }
+        TagFieldType::LongBlockIndex | TagFieldType::CustomLongBlockIndex => {
+            N::BlockIndex(i64::from(read_i32(raw_struct, offset, endian)?))
+        }
+
+        TagFieldType::CharEnum => N::Options(i64::from(read_i8(raw_struct, offset)?)),
+        TagFieldType::ShortEnum => N::Options(i64::from(read_i16(raw_struct, offset, endian)?)),
+        TagFieldType::LongEnum => N::Options(i64::from(read_i32(raw_struct, offset, endian)?)),
+        TagFieldType::ByteFlags | TagFieldType::ByteBlockFlags => {
+            N::Options(i64::from(read_u8(raw_struct, offset)?))
+        }
+        TagFieldType::WordFlags | TagFieldType::WordBlockFlags => {
+            N::Options(i64::from(read_u16(raw_struct, offset, endian)?))
+        }
+        TagFieldType::LongFlags | TagFieldType::LongBlockFlags => {
+            N::Options(i64::from(read_u32(raw_struct, offset, endian)?))
+        }
+
+        _ => return None,
+    })
+}
+
+/// The text of a string, long string, string id or old string id field,
+/// borrowed from the tag. `None` for any other field type, and where
+/// [`deserialize_field`] would read the field as absent.
+pub(crate) fn read_text<'a>(
+    layout: &TagLayout,
+    field: &TagFieldLayout,
+    raw_struct: &'a [u8],
+    sub_chunk: Option<&'a TagSubChunkContent>,
+) -> Option<&'a str> {
+    if !field_bytes_present(layout, field, raw_struct) {
+        return None;
+    }
+    let inline = |width: usize| slice::bytes(raw_struct, field.offset as usize, width).ok().map(stored_text);
+    match field.field_type {
+        TagFieldType::String => inline(32),
+        TagFieldType::LongString => inline(256),
+        // The legacy classic engines keep it in the element's bytes; see
+        // `deserialize_field`.
+        TagFieldType::OldStringId if layout.field_types[field.type_index as usize].size == 32 => inline(32),
+        TagFieldType::StringId | TagFieldType::OldStringId => match sub_chunk? {
+            TagSubChunkContent::StringId(payload) | TagSubChunkContent::OldStringId(payload) => {
+                Some(stored_text(payload))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The group tag and path of a tag reference field, the path borrowed from the
+/// tag. `None` for any other field type, where [`deserialize_field`] would read
+/// the field as absent, and for a reference without a path, whatever group it
+/// was saved with: it points at nothing.
+pub(crate) fn read_reference<'a>(
+    layout: &TagLayout,
+    field: &TagFieldLayout,
+    raw_struct: &[u8],
+    sub_chunk: Option<&'a TagSubChunkContent>,
+    endian: Endian,
+) -> Option<(u32, &'a str)> {
+    if field.field_type != TagFieldType::TagReference || !field_bytes_present(layout, field, raw_struct) {
+        return None;
+    }
+    let TagSubChunkContent::TagReference(payload) = sub_chunk? else {
+        return None;
+    };
+    let group = slice::u32_at(payload, 0, endian).ok()?;
+    let path = stored_text(payload.get(4..)?);
+    (!path.is_empty()).then_some((group, path))
+}
+
 //================================================================================
 // deserialize_field / serialize_field
 //================================================================================
@@ -1475,7 +1665,7 @@ pub(crate) fn deserialize_field(
             _ => None,
         }),
         TagFieldType::Data => sub_chunk.and_then(|c| match c {
-            TagSubChunkContent::Data(payload) => Some(TagFieldData::Data(payload.clone())),
+            TagSubChunkContent::Data(payload) => Some(TagFieldData::Data(payload.as_slice().to_vec())),
             _ => None,
         }),
         TagFieldType::ApiInterop => sub_chunk.and_then(|c| match c {
@@ -1509,7 +1699,7 @@ pub(crate) fn serialize_field(
     // A data blob can be megabytes; it moves into its sub-chunk rather than
     // being copied there.
     let value = match value {
-        TagFieldData::Data(bytes) => return Some(TagSubChunkContent::Data(bytes)),
+        TagFieldData::Data(bytes) => return Some(TagSubChunkContent::Data(TagPayload::Own(bytes))),
         value => value,
     };
     let offset = field.offset as usize;
@@ -1595,7 +1785,7 @@ pub(crate) fn serialize_field(
             Some(TagSubChunkContent::TagReference(r.to_bytes(endian)))
         }
         // Moved out above; kept so the match stays exhaustive.
-        TagFieldData::Data(bytes) => Some(TagSubChunkContent::Data(bytes.clone())),
+        TagFieldData::Data(bytes) => Some(TagSubChunkContent::Data(TagPayload::Own(bytes.clone()))),
         TagFieldData::ApiInterop(i) => Some(TagSubChunkContent::ApiInterop(i.to_bytes())),
     }
 }
@@ -1756,6 +1946,7 @@ mod tests {
                     for endian in [crate::io::Endian::Le, crate::io::Endian::Be] {
                         let full = format!("{:?}", deserialize_field(&layout, field, &whole, None, endian));
                         let option = read_option_value(&layout, field, &whole, endian);
+                        number_agrees_with_value(&layout, field, &whole, endian);
                         for length in 0..=size {
                             let cut = &whole[..length];
                             let present = field_bytes_present(&layout, field, cut);
@@ -1766,6 +1957,7 @@ mod tests {
                             } else {
                                 assert!(read.is_none(), "{schema} {:?} at {length}", field.field_type);
                                 assert_eq!(read_option_value(&layout, field, cut, endian), None);
+                                assert_eq!(read_number(&layout, field, cut, endian), None);
                             }
                         }
                         checked += 1;
@@ -1774,6 +1966,59 @@ mod tests {
             }
         }
         assert!(checked > 1000, "{checked}");
+    }
+
+    /// The short read of a number and the whole value say the same: every
+    /// integer-shaped type, every real, and nothing else.
+    fn number_agrees_with_value(layout: &TagLayout, field: &TagFieldLayout, raw: &[u8], endian: Endian) {
+        let number = read_number(layout, field, raw, endian);
+        let (integer, real) = match deserialize_field(layout, field, raw, None, endian) {
+            Some(
+                TagFieldData::Real(value)
+                | TagFieldData::RealSlider(value)
+                | TagFieldData::RealFraction(value)
+                | TagFieldData::Angle(value),
+            ) => (None, Some(value.to_bits())),
+            Some(value) => (value.int_any(), None),
+            None => (None, None),
+        };
+        let (read_integer, read_real) = match number {
+            Some(FieldNumber::Real(value) | FieldNumber::Angle(value)) => (None, Some(value.to_bits())),
+            Some(FieldNumber::Wide(value)) => (Some(value), None),
+            Some(FieldNumber::Integer(value) | FieldNumber::BlockIndex(value) | FieldNumber::Options(value)) => {
+                (Some(i128::from(value)), None)
+            }
+            None => (None, None),
+        };
+        assert_eq!((read_integer, read_real), (integer, real), "{:?}", field.field_type);
+    }
+
+    /// The conversions of Sapien's type table (Reach 0x1409E0AC0): integer and
+    /// real, integer and block index, and no others.
+    #[test]
+    fn a_number_converts_only_between_the_classes_sapien_converts() {
+        use FieldNumber as N;
+        assert_eq!(N::Integer(7).as_real(), Some(7.0));
+        assert_eq!(N::Real(-2.75).as_integer(), Some(-2), "a real is cut, not rounded");
+        assert_eq!(N::Integer(3).as_block_index(), Some(3));
+        assert_eq!(N::BlockIndex(-1).as_integer(), Some(-1));
+        assert_eq!(N::Wide(7).as_real(), None);
+        assert_eq!(N::Wide(i128::from(u64::MAX)).as_integer(), Some(-1), "the bits stay");
+        assert_eq!(N::Wide(7).as_block_index(), None);
+        assert_eq!(N::Angle(1.0).as_integer(), None);
+        assert_eq!(N::Angle(1.0).as_real(), Some(1.0));
+        assert_eq!(N::BlockIndex(2).as_real(), None);
+        assert_eq!(N::Options(2).as_real(), None);
+        assert_eq!(N::Options(2).as_block_index(), None);
+        assert_eq!(N::Real(2.0).as_block_index(), None);
+    }
+
+    #[test]
+    fn stored_text_stops_at_the_first_nul_and_at_bytes_that_are_no_text() {
+        assert_eq!(stored_text(b"objects\\x\\x\0\0"), "objects\\x\\x");
+        assert_eq!(stored_text(b"no end"), "no end");
+        assert_eq!(stored_text(b"\0left over"), "");
+        assert_eq!(stored_text(b"caf\xe9 x"), "caf");
     }
 
     #[test]

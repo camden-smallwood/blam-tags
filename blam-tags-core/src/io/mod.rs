@@ -1,15 +1,11 @@
-//! Low-level readers/writers shared across every module: primitive
-//! fixed-width integers, fixed-size byte arrays, and the 12-byte tag chunk
-//! header plus its content helper. Everything on the tag-file wire is
-//! either a primitive, a fixed-width array, or a `TagChunkHeader` + payload,
-//! so callers never touch `read_exact` directly.
+//! Low-level reading and writing shared across every module: the 12-byte tag
+//! chunk header, byte order, and the writers of chunks. Reading is
+//! [`slice::Cursor`]'s: a tag file is read whole into memory and taken apart
+//! from there.
 //!
 //! **Byte order:** integers can be either little-endian (PC / MCC, the
-//! common case) or big-endian (Xbox 360 / legacy builds). The
-//! [`Endian`] enum + dispatching readers ([`read_u16`], [`read_u32`],
-//! [`read_u64`]) pick the right byte order at runtime; the
-//! `_le` and `_be` variants are the internal implementations and only
-//! get called directly from the dispatchers + endian detection.
+//! common case) or big-endian (Xbox 360 / legacy builds). A cursor carries the
+//! [`Endian`] of what it reads.
 //!
 //! **Chunk signatures** are 4 ASCII bytes packed into a `u32` as if
 //! read big-endian (e.g. `u32::from_be_bytes(*b"tgst")` is the canonical
@@ -27,126 +23,22 @@
 pub mod atomic;
 pub mod limits;
 
-use std::io::{self, BufReader, Read, Seek, Write};
+use std::io::Write;
 
 use crate::error::TagReadError;
 
-/// Wire byte order. Carried at the top of every read function so the
-/// dispatching primitive helpers ([`read_u16`], [`read_u32`], etc.)
-/// pick the right `from_le_bytes` / `from_be_bytes` path.
+/// Wire byte order, carried by every [`slice::Cursor`].
 ///
 /// Detected once per file in [`crate::TagFile::read`] by peeking the
-/// fixed `BLAM` signature in both orientations, then threaded through
-/// the entire read tree. The value is also stored on the parsed
-/// [`crate::TagFile`]: the classic writers keep it, while the MCC writer
-/// emits little-endian only and refuses a big-endian tag.
+/// fixed `BLAM` signature in both orientations. The value is also stored on
+/// the parsed [`crate::TagFile`]: the classic writers keep it, while the MCC
+/// writer emits little-endian only and refuses a big-endian tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endian {
     /// Little-endian (PC / MCC). The common case.
     Le,
     /// Big-endian (Xbox 360 / legacy debug builds).
     Be,
-}
-
-/// Read a 2-byte big-endian `u16`. Prefer the dispatching [`read_u16`].
-fn read_u16_be<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u16> {
-    let mut buffer = [0u8; size_of::<u16>()];
-    reader.read_exact(&mut buffer)?;
-    Ok(u16::from_be_bytes(buffer))
-}
-
-/// Read a 2-byte little-endian `u16`. Prefer the dispatching [`read_u16`].
-fn read_u16_le<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u16> {
-    let mut buffer = [0u8; size_of::<u16>()];
-    reader.read_exact(&mut buffer)?;
-    Ok(u16::from_le_bytes(buffer))
-}
-
-/// Read a 4-byte big-endian `u32`. Prefer the dispatching [`read_u32`].
-fn read_u32_be<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u32> {
-    let mut buffer = [0u8; size_of::<u32>()];
-    reader.read_exact(&mut buffer)?;
-    Ok(u32::from_be_bytes(buffer))
-}
-
-/// Read a 4-byte little-endian `u32`. Prefer the dispatching [`read_u32`].
-fn read_u32_le<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u32> {
-    let mut buffer = [0u8; size_of::<u32>()];
-    reader.read_exact(&mut buffer)?;
-    Ok(u32::from_le_bytes(buffer))
-}
-
-/// Read an 8-byte big-endian `u64`. Prefer the dispatching [`read_u64`].
-fn read_u64_be<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u64> {
-    let mut buffer = [0u8; size_of::<u64>()];
-    reader.read_exact(&mut buffer)?;
-    Ok(u64::from_be_bytes(buffer))
-}
-
-/// Read an 8-byte little-endian `u64`. Prefer the dispatching [`read_u64`].
-fn read_u64_le<R: Read>(reader: &mut std::io::BufReader<R>) -> io::Result<u64> {
-    let mut buffer = [0u8; size_of::<u64>()];
-    reader.read_exact(&mut buffer)?;
-    Ok(u64::from_le_bytes(buffer))
-}
-
-/// Read a 2-byte `u16` in the file's wire endian.
-#[inline]
-pub fn read_u16<R: Read>(reader: &mut BufReader<R>, endian: Endian) -> io::Result<u16> {
-    match endian {
-        Endian::Le => read_u16_le(reader),
-        Endian::Be => read_u16_be(reader),
-    }
-}
-
-/// Read a 4-byte `u32` in the file's wire endian.
-#[inline]
-pub fn read_u32<R: Read>(reader: &mut BufReader<R>, endian: Endian) -> io::Result<u32> {
-    match endian {
-        Endian::Le => read_u32_le(reader),
-        Endian::Be => read_u32_be(reader),
-    }
-}
-
-/// Read an 8-byte `u64` in the file's wire endian.
-#[inline]
-pub fn read_u64<R: Read>(reader: &mut BufReader<R>, endian: Endian) -> io::Result<u64> {
-    match endian {
-        Endian::Le => read_u64_le(reader),
-        Endian::Be => read_u64_be(reader),
-    }
-}
-
-/// Read exactly `N` bytes into a fixed-size array. Used for
-/// byte-string fields (guids, inline pads, ascii buffers) where byte
-/// order isn't meaningful.
-pub fn read_u8_array<R: Read, const N: usize>(
-    reader: &mut std::io::BufReader<R>,
-) -> io::Result<[u8; N]> {
-    let mut buffer = [0u8; N];
-    reader.read_exact(&mut buffer)?;
-    Ok(buffer)
-}
-
-/// Read a 16-byte struct GUID, in the byte order the reading side means it.
-///
-/// A GUID is four 32-bit words, not sixteen loose bytes, so a big-endian tag
-/// stores each of them the other way round. Read as raw bytes it never equals
-/// the same struct's GUID in a little-endian tag, and a GUID that never matches
-/// is worse than no GUID at all: it is the identity key the converter uses to
-/// decide two structs are the same type, and every big-endian struct was
-/// failing that test against its own PC counterpart.
-pub fn read_guid<R: Read>(
-    reader: &mut std::io::BufReader<R>,
-    endian: crate::Endian,
-) -> io::Result<[u8; 16]> {
-    let mut guid: [u8; 16] = read_u8_array(reader)?;
-    if endian == crate::Endian::Be {
-        for word in guid.as_chunks_mut::<4>().0.iter_mut() {
-            word.reverse();
-        }
-    }
-    Ok(guid)
 }
 
 /// Parse a struct GUID written as 32 hex digits, as the definitions JSON
@@ -188,7 +80,7 @@ pub struct TagChunkHeader {
 }
 
 /// Write a 12-byte chunk header: signature (4 bytes LE) + version (4 bytes LE) +
-/// size (4 bytes LE). Mirrors `read_chunk_header`.
+/// size (4 bytes LE). Mirrors [`slice::Cursor::chunk_header`].
 pub fn write_tag_chunk_header<W: Write>(
     writer: &mut W,
     signature: u32,
@@ -202,8 +94,7 @@ pub fn write_tag_chunk_header<W: Write>(
 }
 
 /// Write a chunk header followed by its payload bytes. Size is taken from
-/// `content.len()`. The read side is `read_leaf_chunk`, for chunks whose
-/// payload is carried verbatim.
+/// `content.len()`. The read side is [`slice::Cursor::expect_chunk`].
 pub fn write_tag_chunk_content<W: Write>(
     writer: &mut W,
     signature: u32,
@@ -238,154 +129,6 @@ pub(crate) fn end_tag_chunk(out: &mut [u8], start: usize) -> u32 {
     size
 }
 
-/// Read a version-0 chunk whose payload is carried verbatim, checking its
-/// signature (`expected_sig`) and version, and return the payload.
-///
-/// `end` is the offset the payload must finish by — the end of the enclosing
-/// chunk, or of the input — so a size field larger than what is left is an
-/// error rather than an allocation.
-pub(crate) fn read_leaf_chunk<R: Read + Seek>(
-    reader: &mut std::io::BufReader<R>,
-    expected_sig: [u8; 4],
-    chunk: &'static str,
-    endian: Endian,
-    end: u64,
-) -> Result<Vec<u8>, TagReadError> {
-    let header = read_validated_chunk_header(reader, expected_sig, chunk, endian)?;
-    read_bounded_bytes(reader, header.size as u64, end, chunk)
-}
-
-/// Fail with [`TagReadError::SizeExceedsInput`] unless `size` bytes fit
-/// between the reader's position and `end`. Every count or size read from a
-/// file passes through here (or [`bounded_chunk_end`]) before anything is
-/// allocated for it: a tiny file can claim gigabytes, and an allocation that
-/// large aborts the process instead of returning an error.
-pub fn ensure_available<R: Seek>(
-    reader: &mut R,
-    size: u64,
-    end: u64,
-    chunk: &'static str,
-) -> Result<(), TagReadError> {
-    let available = end.saturating_sub(reader.stream_position()?);
-    if size > available {
-        return Err(TagReadError::SizeExceedsInput { chunk, size, available });
-    }
-    Ok(())
-}
-
-/// Read `size` bytes, after checking with [`ensure_available`] that they are
-/// there.
-pub fn read_bounded_bytes<R: Read + Seek>(
-    reader: &mut R,
-    size: u64,
-    end: u64,
-    chunk: &'static str,
-) -> Result<Vec<u8>, TagReadError> {
-    ensure_available(reader, size, end, chunk)?;
-    let mut content = vec![0u8; size as usize];
-    reader.read_exact(&mut content)?;
-    Ok(content)
-}
-
-/// The end offset of a chunk whose payload starts at `start` and runs
-/// `size` bytes, checked to lie within `end` (the enclosing chunk's end or
-/// the input's).
-pub fn bounded_chunk_end(
-    start: u64,
-    size: u32,
-    end: u64,
-    chunk: &'static str,
-) -> Result<u64, TagReadError> {
-    let chunk_end = start + size as u64;
-    if chunk_end > end {
-        return Err(TagReadError::SizeExceedsInput {
-            chunk,
-            size: size as u64,
-            available: end.saturating_sub(start),
-        });
-    }
-    Ok(chunk_end)
-}
-
-/// The length of everything `reader` holds, leaving it at offset 0.
-pub fn stream_len<R: Seek>(reader: &mut R) -> io::Result<u64> {
-    let position = reader.stream_position()?;
-    let len = reader.seek(io::SeekFrom::End(0))?;
-    reader.seek(io::SeekFrom::Start(position))?;
-    Ok(len)
-}
-
-//================================================================================
-// Typed-error chunk-header readers. These return
-// `Result<_, TagReadError>` so the read-side modules can propagate
-// `?` cleanly into their own typed-error returns.
-//================================================================================
-
-/// Read a 12-byte chunk header without any signature/version validation.
-/// Lower-level than [`read_validated_chunk_header`]; used by callers
-/// that need to peek a chunk before deciding how to dispatch.
-pub fn read_chunk_header<R: Read>(
-    reader: &mut BufReader<R>,
-    endian: Endian,
-) -> Result<TagChunkHeader, TagReadError> {
-    let mut buf = [0u8; 12];
-    reader.read_exact(&mut buf)?;
-    let (sig, ver, sz) = match endian {
-        Endian::Le => (
-            u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
-            u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
-            u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
-        ),
-        Endian::Be => (
-            u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]),
-            u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
-            u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
-        ),
-    };
-    Ok(TagChunkHeader { signature: sig, version: ver, size: sz })
-}
-
-/// Read a 12-byte chunk header, validate that its signature matches
-/// `expected_sig` and that its version is `0`. Returns the parsed
-/// header on success.
-///
-/// Most chunks in the format use version 0; for the few that don't
-/// (`blay`, `tgly`, `bdat`) or whose signature is only known at run time
-/// (the outer stream chunk), use [`read_expected_chunk_header`].
-pub(crate) fn read_validated_chunk_header<R: Read + Seek>(
-    reader: &mut BufReader<R>,
-    expected_sig: [u8; 4],
-    chunk: &'static str,
-    endian: Endian,
-) -> Result<TagChunkHeader, TagReadError> {
-    read_expected_chunk_header(reader, u32::from_be_bytes(expected_sig), 0, chunk, endian)
-}
-
-/// Read a 12-byte chunk header and validate its signature (packed as the
-/// chunk constants are, `u32::from_be_bytes(*b"....")`) and its version.
-/// Errors name the chunk as `chunk`.
-pub(crate) fn read_expected_chunk_header<R: Read + Seek>(
-    reader: &mut BufReader<R>,
-    signature: u32,
-    version: u32,
-    chunk: &'static str,
-    endian: Endian,
-) -> Result<TagChunkHeader, TagReadError> {
-    let offset = reader.stream_position()?;
-    let header = read_chunk_header(reader, endian)?;
-    if header.signature != signature {
-        return Err(TagReadError::BadChunkSignature {
-            offset,
-            expected: signature.to_be_bytes(),
-            got: header.signature.to_be_bytes(),
-        });
-    }
-    if header.version != version {
-        return Err(TagReadError::BadChunkVersion { chunk, version: header.version });
-    }
-    Ok(header)
-}
-
 /// Validate that a header's count field matches the count derived
 /// from `payload_size / entry_size`. Returns
 /// [`TagReadError::CountMismatch`] when they disagree.
@@ -401,27 +144,6 @@ pub(crate) fn check_count_matches_size(
             chunk,
             header_count,
             derived_count: derived,
-        });
-    }
-    Ok(())
-}
-
-/// Validate that a chunk read finished at exactly the offset its
-/// header's size field implied.
-pub(crate) fn check_chunk_end<R: Seek>(
-    reader: &mut R,
-    chunk: &'static str,
-    started_at: u64,
-    expected_size: u32,
-) -> Result<(), TagReadError> {
-    let ended_at = reader.stream_position()?;
-    let expected_end = started_at + expected_size as u64;
-    if ended_at != expected_end {
-        return Err(TagReadError::ChunkSizeMismatch {
-            chunk,
-            started_at,
-            ended_at,
-            expected_end,
         });
     }
     Ok(())

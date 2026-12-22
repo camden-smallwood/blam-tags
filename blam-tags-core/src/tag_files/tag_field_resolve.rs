@@ -28,13 +28,22 @@
 //! (struct/block/array/resource); a same-named non-container leaf is
 //! skipped on descent.
 //!
+//! A plain name asks the layout's index, which holds both answers per name:
+//! the first field of that name for a last segment, the first that can be
+//! entered for every other one. Only a `Type:` filter or an `#ordinal` walks
+//! the struct's fields. Both answers also know the names a field had in older
+//! tags ([`crate::tag_files::old_names`]).
+//!
 //! Lookups return a `TagFieldCursor` / `TagFieldCursorMut` bundling the
 //! enclosing block's `raw_data` slice, the containing
 //! `crate::tag_files::tag_data::TagStructData`, and the final field's index. Read
 //! primitives via `TagFieldCursor::parse`; write via
 //! `TagFieldCursorMut::set`.
 
+use std::sync::Arc;
+
 use crate::tag_files::tag_data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent};
+use crate::tag_files::tag_field_names::clean_field_name;
 use crate::tag_files::tag_fields::TagFieldType;
 use crate::tag_files::tag_group_layout::TagLayout;
 
@@ -78,7 +87,7 @@ fn split_path(path: &str) -> Option<(impl Iterator<Item = &str>, &str)> {
 /// Resolve `path` against a starting struct + raw slice and return a
 /// [`TagFieldCursor`] at the final field. Used by the facade's
 /// [`crate::tag_files::tag_groups::TagStruct::field_path`]; callers at the tag root
-/// pass `tag.tag_stream.data.elements[0]` and `element_raw(0)`.
+/// pass the root block's first element and its bytes.
 pub(crate) fn lookup_from_struct<'a>(
     layout: &'a TagLayout,
     start_struct: &'a TagStructData,
@@ -87,7 +96,22 @@ pub(crate) fn lookup_from_struct<'a>(
 ) -> Option<TagFieldCursor<'a>> {
     let (preceding, final_segment) = split_path(path)?;
     let (struct_data, struct_raw) = descend_segments(layout, start_struct, start_raw, preceding)?;
-    let field_index = final_field(layout, struct_data, final_segment)?;
+    let field_index = final_field(layout, struct_data, final_segment, false)?;
+    Some(TagFieldCursor { struct_raw, struct_data, field_index })
+}
+
+/// [`lookup_from_struct`] for a path whose last segment is to be entered, by a
+/// caller that wants the elements there: a leaf of the same name ahead of the
+/// container is passed over, as it is in the segments before.
+pub(crate) fn lookup_container_from_struct<'a>(
+    layout: &'a TagLayout,
+    start_struct: &'a TagStructData,
+    start_raw: &'a [u8],
+    path: &str,
+) -> Option<TagFieldCursor<'a>> {
+    let (preceding, final_segment) = split_path(path)?;
+    let (struct_data, struct_raw) = descend_segments(layout, start_struct, start_raw, preceding)?;
+    let field_index = final_field(layout, struct_data, final_segment, true)?;
     Some(TagFieldCursor { struct_raw, struct_data, field_index })
 }
 
@@ -110,7 +134,8 @@ pub(crate) fn descend_from_struct<'a>(
 /// Mutable counterpart to [`lookup_from_struct`]. Descends through
 /// disjoint field splits to maintain simultaneous `&mut` access to
 /// the enclosing block's `raw_data` slice and the containing
-/// `TagStructData`.
+/// `TagStructData`. Every block on the way that another version of the tag
+/// still shares is copied (see [`crate::TagFieldMut::as_block_mut`]).
 pub(crate) fn lookup_mut_from_struct<'a>(
     layout: &'a TagLayout,
     start_struct: &'a mut TagStructData,
@@ -124,17 +149,17 @@ pub(crate) fn lookup_mut_from_struct<'a>(
     for segment in preceding {
         match plan_step(layout, current_struct, current_raw.len(), segment)? {
             Step::Struct { field_index, range } => {
-                let new_struct = descend_struct_mut(current_struct, field_index)?;
+                let new_struct = descend_struct_mut(layout, current_struct, field_index)?;
                 current_raw = &mut current_raw[range];
                 current_struct = new_struct;
             }
             Step::Block { field_index, element, range } => {
-                let block = descend_block_data_mut(current_struct, field_index)?;
-                current_raw = &mut block.raw_data[range];
+                let block = descend_block_data_mut(layout, current_struct, field_index)?;
+                current_raw = block.raw_data.to_mut().get_mut(range)?;
                 current_struct = block.elements.get_mut(element)?;
             }
             Step::Array { field_index, element, range } => {
-                let elements = descend_array_mut(current_struct, field_index)?;
+                let elements = descend_array_mut(layout, current_struct, field_index)?;
                 current_raw = &mut current_raw[range];
                 current_struct = elements.get_mut(element)?;
             }
@@ -146,7 +171,7 @@ pub(crate) fn lookup_mut_from_struct<'a>(
         }
     }
 
-    let field_index = final_field(layout, current_struct, final_segment)?;
+    let field_index = final_field(layout, current_struct, final_segment, false)?;
     Some(TagFieldCursorMut { struct_raw: current_raw, struct_data: current_struct, field_index })
 }
 
@@ -164,16 +189,17 @@ fn descend_segments<'a, 's>(
         match plan_step(layout, current_struct, current_raw.len(), segment)? {
             Step::Struct { field_index, range } => {
                 current_raw = &current_raw[range];
-                current_struct = descend_struct(current_struct, field_index)?;
+                current_struct = descend_struct(layout, current_struct, field_index)?;
             }
             Step::Block { field_index, element, range } => {
-                let block = descend_block_data(current_struct, field_index)?;
-                current_raw = &block.raw_data[range];
+                let block = descend_block_data(layout, current_struct, field_index)?;
+                // The rows of a skimmed tag's payload are not there.
+                current_raw = block.raw_data.as_slice().get(range).unwrap_or(&[]);
                 current_struct = block.elements.get(element)?;
             }
             Step::Array { field_index, element, range } => {
                 current_raw = &current_raw[range];
-                current_struct = descend_array(current_struct, field_index)?.get(element)?;
+                current_struct = descend_array(layout, current_struct, field_index)?.get(element)?;
             }
             Step::Resource { field_index } => {
                 (current_struct, current_raw) = descend_resource(layout, current_struct, field_index)?;
@@ -219,17 +245,14 @@ fn plan_step(
             if offset >= raw_len {
                 return None;
             }
-            let nested = current_struct.sub_chunks.iter().find_map(|entry| match &entry.content {
-                TagSubChunkContent::Struct(nested) if entry.field_index == Some(field_index as u32) => Some(nested),
-                _ => None,
-            });
+            let nested = descend_struct(layout, current_struct, field_index);
             let size = nested.map_or(layout.struct_layouts[field.definition as usize].size, |nested| {
                 nested.stored_size(layout)
             });
             Step::Struct { field_index, range: offset..(offset + size).min(raw_len) }
         }
         TagFieldType::Block => {
-            let block = descend_block_data(current_struct, field_index)?;
+            let block = descend_block_data(layout, current_struct, field_index)?;
             // Use the VERSION-AWARE element size (`raw_data / count`), not the
             // base struct size: H2 has versioned classic blocks whose on-disk
             // element is a different size than their base/latest struct (e.g.
@@ -263,10 +286,22 @@ fn plan_step(
     })
 }
 
-/// Resolve a path's final segment to a field of `struct_data`.
-fn final_field(layout: &TagLayout, struct_data: &TagStructData, segment: &str) -> Option<usize> {
+/// Resolve a path's final segment to a field of `struct_data`, one that can be
+/// entered if `require_container`.
+fn final_field(
+    layout: &TagLayout,
+    struct_data: &TagStructData,
+    segment: &str,
+    require_container: bool,
+) -> Option<usize> {
     let (type_filter, name, ordinal, _index) = parse_segment(segment);
-    find_field_in_struct(layout, struct_data, name, type_filter, ordinal, false)
+    find_field_in_struct(layout, struct_data, name, type_filter, ordinal, require_container)
+}
+
+/// The first field of `struct_data` that `name` names, markup in it aside: what
+/// every lookup of a field by name goes through.
+pub(crate) fn find_field(layout: &TagLayout, struct_data: &TagStructData, name: &str) -> Option<usize> {
+    layout.find_field(struct_data.struct_index as usize, &clean_field_name(name))
 }
 
 //================================================================================
@@ -407,8 +442,9 @@ fn find_field_in_struct(
         // picks out one field: an unnamed field (whose segment is just `#N`)
         // or a name the struct repeats would otherwise resolve to the first
         // of them, and a write would edit a different field than the path
-        // was built for.
-        let clean_name = crate::tag_files::tag_field_names::clean_field_name(name);
+        // was built for. A name no stored field has is left to the index,
+        // which finds the one field that used to have it, or nothing.
+        let clean_name = clean_field_name(name);
         let candidates = (first_field_index..layout.fields.len())
             .take_while(|&index| layout.fields[index].field_type != TagFieldType::Terminator)
             .filter(|&index| {
@@ -419,90 +455,137 @@ fn find_field_in_struct(
             })
             .take(2)
             .count();
-        if clean_name.is_empty() || candidates != 1 {
+        if clean_name.is_empty() || candidates > 1 {
             return None;
         }
     }
 
-    // Fast path: unfiltered final-segment lookup → first name match.
-    if type_filter.is_none() && !require_container {
-        return struct_data.find_field_by_name(layout, name);
-    }
-
-    // Walk the fields, accepting the first name match that also satisfies the
-    // `Type:name` filter (if any) and, for intermediate segments, is a
-    // container. `require_container` matters when a name is ambiguous: the H2
+    // `require_container` matters when a name is ambiguous: the H2
     // particle/effect schemas place a `custom` placeholder field *before* the
     // real struct of the same name (e.g. two "Mapping" fields), so an
     // intermediate segment must skip the leaf and resolve to the struct —
     // otherwise the descent hits a non-container and the whole path fails.
-    let clean_name = crate::tag_files::tag_field_names::clean_field_name(name);
-    let mut field_index = first_field_index;
+    // The index keeps the two answers apart.
+    let clean_name = clean_field_name(name);
+    let struct_index = struct_data.struct_index as usize;
+    let named = if require_container {
+        layout.find_enterable(struct_index, &clean_name)
+    } else {
+        layout.find_field(struct_index, &clean_name)
+    };
+    let Some(filter) = type_filter else {
+        return named;
+    };
 
-    loop {
-        let field = &layout.fields[field_index];
-        if field.field_type == TagFieldType::Terminator {
-            return None;
-        }
-        if crate::tag_files::tag_data::layout_field_name_matches(layout, field.name_offset, &clean_name) {
-            let type_ok = type_filter.is_none_or(|filter| field_type_is(layout, field, filter));
-            if type_ok && (!require_container || field.field_type.is_container()) {
-                return Some(field_index);
-            }
-        }
-        field_index += 1;
-    }
+    // A `Type:name` filter can ask for a later field of the name than the
+    // index holds: walk the fields for the first match of that type.
+    (first_field_index..layout.fields.len())
+        .take_while(|&index| layout.fields[index].field_type != TagFieldType::Terminator)
+        .find(|&index| {
+            let field = &layout.fields[index];
+            crate::tag_files::tag_data::layout_field_name_matches(layout, field.name_offset, &clean_name)
+                && field_type_is(layout, field, filter)
+                && (!require_container || field.field_type.is_container())
+        })
+        .or_else(|| named.filter(|&index| field_type_is(layout, &layout.fields[index], filter)))
+}
+
+/// Where in `struct_data`'s entries the one of layout field `field_index` is.
+/// The layout knows the place in a struct that has all its entries; an element
+/// that lacks one, or carries a placeholder, is searched.
+fn sub_chunk_position(layout: &TagLayout, struct_data: &TagStructData, field_index: usize) -> Option<usize> {
+    let owner = Some(field_index as u32);
+    let entries = &struct_data.sub_chunks;
+    layout
+        .sub_chunk_slot(struct_data.struct_index as usize, field_index)
+        .filter(|&slot| entries.get(slot).is_some_and(|entry| entry.field_index == owner))
+        .or_else(|| entries.iter().position(|entry| entry.field_index == owner))
 }
 
 /// The sub-chunk entry content for layout field `field_index`, if the struct
 /// holds one.
-fn sub_chunk(struct_data: &TagStructData, field_index: usize) -> Option<&TagSubChunkContent> {
-    let field_index = Some(field_index as u32);
-    struct_data.sub_chunks.iter().find(|entry| entry.field_index == field_index).map(|entry| &entry.content)
+pub(crate) fn sub_chunk<'a>(
+    layout: &TagLayout,
+    struct_data: &'a TagStructData,
+    field_index: usize,
+) -> Option<&'a TagSubChunkContent> {
+    let position = sub_chunk_position(layout, struct_data, field_index)?;
+    struct_data.sub_chunks.get(position).map(|entry| &entry.content)
 }
 
-fn sub_chunk_mut(struct_data: &mut TagStructData, field_index: usize) -> Option<&mut TagSubChunkContent> {
-    let field_index = Some(field_index as u32);
-    struct_data.sub_chunks.iter_mut().find(|entry| entry.field_index == field_index).map(|entry| &mut entry.content)
+/// Mutable counterpart of [`sub_chunk`].
+pub(crate) fn sub_chunk_mut<'a>(
+    layout: &TagLayout,
+    struct_data: &'a mut TagStructData,
+    field_index: usize,
+) -> Option<&'a mut TagSubChunkContent> {
+    let position = sub_chunk_position(layout, struct_data, field_index)?;
+    struct_data.sub_chunks.get_mut(position).map(|entry| &mut entry.content)
 }
 
-fn descend_struct(struct_data: &TagStructData, field_index: usize) -> Option<&TagStructData> {
-    match sub_chunk(struct_data, field_index)? {
+fn descend_struct<'a>(
+    layout: &TagLayout,
+    struct_data: &'a TagStructData,
+    field_index: usize,
+) -> Option<&'a TagStructData> {
+    match sub_chunk(layout, struct_data, field_index)? {
         TagSubChunkContent::Struct(nested) => Some(nested),
         _ => None,
     }
 }
 
-fn descend_struct_mut(struct_data: &mut TagStructData, field_index: usize) -> Option<&mut TagStructData> {
-    match sub_chunk_mut(struct_data, field_index)? {
+fn descend_struct_mut<'a>(
+    layout: &TagLayout,
+    struct_data: &'a mut TagStructData,
+    field_index: usize,
+) -> Option<&'a mut TagStructData> {
+    match sub_chunk_mut(layout, struct_data, field_index)? {
         TagSubChunkContent::Struct(nested) => Some(nested),
         _ => None,
     }
 }
 
-fn descend_block_data(struct_data: &TagStructData, field_index: usize) -> Option<&TagBlockData> {
-    match sub_chunk(struct_data, field_index)? {
+/// The block at a field. A field without elements
+/// ([`TagSubChunkContent::EmptyBlock`]) has nothing to descend into.
+fn descend_block_data<'a>(
+    layout: &TagLayout,
+    struct_data: &'a TagStructData,
+    field_index: usize,
+) -> Option<&'a TagBlockData> {
+    match sub_chunk(layout, struct_data, field_index)? {
         TagSubChunkContent::Block(block) => Some(block),
         _ => None,
     }
 }
 
-fn descend_block_data_mut(struct_data: &mut TagStructData, field_index: usize) -> Option<&mut TagBlockData> {
-    match sub_chunk_mut(struct_data, field_index)? {
-        TagSubChunkContent::Block(block) => Some(block),
+fn descend_block_data_mut<'a>(
+    layout: &TagLayout,
+    struct_data: &'a mut TagStructData,
+    field_index: usize,
+) -> Option<&'a mut TagBlockData> {
+    match sub_chunk_mut(layout, struct_data, field_index)? {
+        TagSubChunkContent::Block(block) => Some(Arc::make_mut(block)),
         _ => None,
     }
 }
 
-fn descend_array(struct_data: &TagStructData, field_index: usize) -> Option<&[TagStructData]> {
-    match sub_chunk(struct_data, field_index)? {
+fn descend_array<'a>(
+    layout: &TagLayout,
+    struct_data: &'a TagStructData,
+    field_index: usize,
+) -> Option<&'a [TagStructData]> {
+    match sub_chunk(layout, struct_data, field_index)? {
         TagSubChunkContent::Array(elements) => Some(elements),
         _ => None,
     }
 }
 
-fn descend_array_mut(struct_data: &mut TagStructData, field_index: usize) -> Option<&mut [TagStructData]> {
-    match sub_chunk_mut(struct_data, field_index)? {
+fn descend_array_mut<'a>(
+    layout: &TagLayout,
+    struct_data: &'a mut TagStructData,
+    field_index: usize,
+) -> Option<&'a mut [TagStructData]> {
+    match sub_chunk_mut(layout, struct_data, field_index)? {
         TagSubChunkContent::Array(elements) => Some(elements),
         _ => None,
     }
@@ -519,14 +602,14 @@ fn descend_resource<'a>(
 ) -> Option<(&'a TagStructData, &'a [u8])> {
     // A resource hydrated from a monolithic cache (with an xsync state) holds
     // a raw buffer, not a header struct.
-    let TagSubChunkContent::Resource(resource) = sub_chunk(struct_data, field_index)? else {
+    let TagSubChunkContent::Resource(resource) = sub_chunk(layout, struct_data, field_index)? else {
         return None;
     };
     let TagResourceChunk::Exploded { struct_data, exploded, xsync_state: None } = &**resource else {
         return None;
     };
     let struct_size = layout.struct_layouts[struct_data.struct_index as usize].size;
-    let header_raw = exploded.get(..struct_size)?;
+    let header_raw = exploded.as_slice().get(..struct_size)?;
     Some((struct_data, header_raw))
 }
 
@@ -535,14 +618,18 @@ fn descend_resource_mut<'a>(
     struct_data: &'a mut TagStructData,
     field_index: usize,
 ) -> Option<(&'a mut TagStructData, &'a mut [u8])> {
-    let TagSubChunkContent::Resource(resource) = sub_chunk_mut(struct_data, field_index)? else {
+    let TagSubChunkContent::Resource(resource) = sub_chunk_mut(layout, struct_data, field_index)? else {
         return None;
     };
     let TagResourceChunk::Exploded { struct_data, exploded, xsync_state: None } = &mut **resource else {
         return None;
     };
     let struct_size = layout.struct_layouts[struct_data.struct_index as usize].size;
-    let header_raw = exploded.get_mut(..struct_size)?;
+    // Asked before the payload is made this tag's own, which copies it.
+    if exploded.len() < struct_size {
+        return None;
+    }
+    let header_raw = exploded.to_mut().get_mut(..struct_size)?;
     Some((struct_data, header_raw))
 }
 

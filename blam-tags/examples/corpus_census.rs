@@ -33,13 +33,13 @@
 //!   `material_shader` parameters of type `real` with `register count >= 2`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufReader, Cursor, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use blam_tags::convert::{
     analyze, clean_field_key, collect_reference_values, read_tag_for_conversion, ConversionIssueKind,
     ConversionOptions, GameTagIndex, LossPolicy, NativeTemplateIndex, ReferenceValue,
 };
+use blam_tags::io::slice::Cursor;
 use blam_tags::tag_files::tag_fields::{TagFieldData, TagFieldType};
 use blam_tags::tag_files::files::{walk_files, WalkOptions};
 use blam_tags::material::{MaterialParameterType, MaterialShader};
@@ -276,9 +276,7 @@ fn census_tag(bytes: &[u8], bits: &mut BTreeMap<String, BlockBits>) -> Result<bo
         _ => return Ok(false),
     };
     let blay = 76u64;
-    let mut reader = BufReader::new(Cursor::new(bytes));
-    reader.seek(SeekFrom::Start(blay)).map_err(|error| format!("seek: {error}"))?;
-    let layout = TagLayout::read(&mut reader, endian).map_err(|error| format!("layout: {error}"))?;
+    let layout = TagLayout::read(&mut Cursor::new(bytes, blay as usize, endian)).map_err(|error| format!("layout: {error}"))?;
     let mut walk = ChunkWalk { bytes, endian, layout: &layout, bits };
     let (signature, _, blay_size) = walk.header(blay)?;
     if &signature != b"blay" {

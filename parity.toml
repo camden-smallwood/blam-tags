@@ -363,7 +363,7 @@ python_gap = "Modules `iostore` and `jms` are not bound."
 # --- sound -------------------------------------------------------------------
 
 [engine.sound-banks]
-symbols = ["blam_tags::audio::SoundBanks::open_pc", "blam_tags::audio::SoundBanks::resolve", "blam_tags::audio::fsb5::Fsb5::open as fn(&'static str) -> _", "blam_tags::audio::fsb5::fmod_bank_subsound_id_hash", "blam_tags::audio::bank_path_from_tags_root", "blam_tags::audio::WwiseBanks::open_pc", "blam_tags::audio::WwiseBanks::open_pc_language"]
+symbols = ["blam_tags::audio::SoundBanks::open_pc", "blam_tags::audio::SoundBanks::resolve", "blam_tags::audio::fsb5::Fsb5::open as fn(&'static str) -> _", "blam_tags::audio::fsb5::fmod_bank_subsound_id_hash", "blam_tags::audio::bank_path_from_tags_root"]
 features = ["audio"]
 shell_gap = "No command resolves or plays a sound, from FMOD or Wwise banks."
 python_gap = "Module `audio` is not bound."
@@ -389,7 +389,7 @@ shell_gap = "No command resolves a shader's parameters."
 python_gap = "Module `render_method` is not bound."
 
 [engine.render-method-bake]
-symbols = ["blam_tags::render_method::RenderMethod::bake as fn(&mut _, &_, &_, fn(&str) -> Option<_>, blam_tags::render_method::dialect::RenderMethodDialect, f32) -> _", "blam_tags::render_method::resolve_pixel_user_cbuffer", "blam_tags::render_method::rebuild_cbuffer_bytes_at_time", "blam_tags::render_method::BakeError"]
+symbols = ["blam_tags::render_method::RenderMethod::bake as fn(&mut _, &_, &_, fn(&str) -> Option<_>, blam_tags::render_method::dialect::Gen3Dialect, f32) -> _", "blam_tags::render_method::resolve_pixel_user_cbuffer", "blam_tags::render_method::rebuild_cbuffer_bytes_at_time", "blam_tags::render_method::BakeError"]
 shell_gap = "No command bakes a shader's constant buffers."
 python_gap = "Module `render_method` is not bound."
 
@@ -436,7 +436,7 @@ python_gap = "Module `render_geometry` is not bound."
 # --- animation ---------------------------------------------------------------
 
 [engine.animation-graphs]
-symbols = ["blam_tags::AnimationGraph::from_tag", "blam_tags::Animation::new", "blam_tags::animation::classic::CeAnimations::new"]
+symbols = ["blam_tags::ModelAnimationGraph::read", "blam_tags::Animation::new", "blam_tags::animation::classic::CeAnimations::new"]
 shell = ["list-animations"]
 python_gap = "Module `animation` is not bound."
 

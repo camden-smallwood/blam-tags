@@ -142,9 +142,8 @@ pub use ass::{
     AssObjectPayload, AssTriangle, AssVertex,
 };
 pub use render_model::{
-    extract_per_instance_lightmap_uvs, Geometry, Marker, MarkerGroup, Material, MaterialProperty,
-    Mesh, Node, Part, PerInstanceLightmapUvs, Permutation, Region, RenderMesh, RenderMeshPart, RenderMeshSubpart,
-    RenderModel, RenderModelError, RenderVertex, Subpart,
+    Geometry, Marker, MarkerGroup, Material, MaterialProperty, Mesh, Node, Part, Permutation, Region,
+    RenderMesh, RenderMeshPart, RenderMeshSubpart, RenderModel, RenderModelError, RenderVertex, Subpart,
 };
 pub use tag_function::curve::{CurvePointMode, CurveSegmentType};
 pub use tag_function::editor::{
@@ -152,8 +151,10 @@ pub use tag_function::editor::{
     TransitionParams, PERIODIC_FUNCTIONS, TRANSITION_FUNCTIONS,
 };
 pub use animation::{
-    Animation, AnimationClip, AnimationError, AnimationGraph, AnimationGroup, AnimationName,
-    AnimationStateType, AnimationTracks, AnimatedStreamStatus, BitArray, Codec, JmaKind,
-    MovementData, MovementFrame, MovementKind, NodeFlags, NodeTransform, ObjectSpaceParentNode,
-    OrientationComponents, OverlayDelta, PackedDataSizes, Pose, SizeLayout, Skeleton, SkeletonNode,
+    Animation, AnimationClip, AnimationError, AnimationGroup, AnimationName, AnimationStateType,
+    AnimationTracks, AnimatedStreamStatus, BitArray, Codec, JmaKind, MovementData, MovementFrame,
+    MovementKind, NodeFlags, ObjectSpaceParentNode, OrientationComponents, OverlayDelta,
+    PackedDataSizes, Pose, SizeLayout, Skeleton, SkeletonNode,
 };
+pub use animation::graph::ModelAnimationGraph;
+pub use math::RealOrientation;

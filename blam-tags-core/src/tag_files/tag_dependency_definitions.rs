@@ -8,16 +8,29 @@
 //! [`tag_group_dependencies`](crate::tag_files::tag_group_dependencies).
 
 use std::error::Error;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::error::TagReadError;
-use crate::io::*;
-use crate::tag_files::single_tag_file::{TagFile, TagFileHeader, detect_endian};
-use crate::tag_files::tag_group_layout::TagLayout;
+use crate::io::slice::Cursor;
+use crate::io::{Endian, TagChunkHeader};
+use crate::tag_files::single_tag_file::{detect_endian, file_bytes, TagFile};
 use crate::tag_files::tag_group_stream_runtime::TagStream;
+use crate::tag_files::tag_groups::{stream_root, stream_root_mut, TagStruct, TagStructMut};
 
 impl TagFile {
+    /// Root element of the `want` stream — the dependency list — if
+    /// this tag has one that reads. Most tags do.
+    pub fn dependency_list(&self) -> Option<TagStruct<'_>> {
+        stream_root(self.side_stream(b"want")?)
+    }
+
+    /// Mutable counterpart of [`TagFile::dependency_list`].
+    pub fn dependency_list_mut(&mut self) -> Option<TagStructMut<'_>> {
+        stream_root_mut(self.side_stream_mut(b"want")?)
+    }
+
     /// Read only the optional dependency-list (`want`) stream from a tag file.
     /// Returns `Ok(None)` when the tag has no dependency-list stream.
     ///
@@ -26,15 +39,12 @@ impl TagFile {
     pub fn read_dependency_references<P: AsRef<Path>>(
         path: P,
     ) -> Result<Option<Vec<(u32, String)>>, TagReadError> {
-        let mut reader = std::io::BufReader::with_capacity(64 * 1024, std::fs::File::open(path)?);
-        reader.seek(SeekFrom::End(0))?;
-        let tag_file_size = reader.stream_position()?;
-        reader.seek(SeekFrom::Start(0))?;
-
-        let mut fixed_header = [0u8; 64];
-        if tag_file_size >= fixed_header.len() as u64 {
-            reader.read_exact(&mut fixed_header)?;
-            reader.seek(SeekFrom::Start(0))?;
+        let mut file = File::open(path)?;
+        let file_size = file.seek(SeekFrom::End(0))?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut fixed_header = Vec::with_capacity(64);
+        file.by_ref().take(64).read_to_end(&mut fixed_header)?;
+        if fixed_header.len() == 64 {
             if crate::tag_files::tag_files_dx9::ClassicHeader::parse(&fixed_header).is_some() {
                 return Ok(None);
             }
@@ -47,60 +57,36 @@ impl TagFile {
                 return Ok(None);
             }
         }
+        let endian = detect_endian(&fixed_header)?;
 
-        let endian = detect_endian(&mut reader, tag_file_size)?;
-        let _header = TagFileHeader::read(&mut reader, endian)?;
-
-        let tag_chunk_header = read_chunk_header(&mut reader, endian)?;
-        if tag_chunk_header.signature != u32::from_be_bytes(*b"tag!") {
+        let mut at = 64;
+        let main_stream = chunk_header_at(&mut file, at, endian)?;
+        if main_stream.signature != u32::from_be_bytes(*b"tag!") {
             return Ok(None);
         }
-        if tag_chunk_header.version != 0 {
-            return Err(TagReadError::BadChunkVersion {
-                chunk: "tag stream",
-                version: tag_chunk_header.version,
-            });
+        if main_stream.version != 0 {
+            return Err(TagReadError::BadChunkVersion { chunk: "tag stream", version: main_stream.version });
         }
-        // Skip the tag stream by its INNER chunk sizes, not the outer size:
-        // MCC's current tool.exe leaves recompiled render_method_definitions
-        // with an outer size short of the content it wrote (see the tolerant
-        // check in `TagStream::read`), and a stale-size seek here lands
-        // mid-`tgst` and misreads the next stream's signature.
-        for expected in [*b"blay", *b"bdat"] {
-            let offset = reader.stream_position()?;
-            let header = read_chunk_header(&mut reader, endian)?;
-            if header.signature != u32::from_be_bytes(expected) {
-                return Err(TagReadError::BadChunkSignature {
-                    offset,
-                    expected,
-                    got: header.signature.to_be_bytes(),
-                });
-            }
-            let payload = reader.stream_position()?;
-            reader.seek(SeekFrom::Start(payload + u64::from(header.size)))?;
-        }
+        at = stream_end(&mut file, at, endian)?;
 
-        while reader.stream_position()? != tag_file_size {
-            let chunk_header_offset = reader.stream_position()?;
-            let chunk_signature = read_u32(&mut reader, endian)?;
-            reader.seek(SeekFrom::Start(chunk_header_offset))?;
-            match &chunk_signature.to_be_bytes() {
+        while at != file_size {
+            let signature = chunk_header_at(&mut file, at, endian)?.signature;
+            match &signature.to_be_bytes() {
                 b"want" => {
-                    let stream = TagStream::read(chunk_signature, &mut reader, endian, tag_file_size)?;
-                    let Some(root) = crate::tag_files::tag_groups::stream_root(&stream) else {
-                        return Ok(Some(Vec::new()));
-                    };
+                    let end = stream_end(&mut file, at, endian)?;
+                    file.seek(SeekFrom::Start(at))?;
+                    let mut bytes = Vec::new();
+                    file.by_ref().take(end - at).read_to_end(&mut bytes)?;
+                    let bytes = file_bytes(bytes)?;
+                    let stream = TagStream::read(signature, &mut Cursor::new(&bytes, 0, endian), &bytes, false)
+                        .map_err(|error| error.at_base(at))?;
                     let mut refs = Vec::new();
-                    collect_tag_references(&root, &mut refs);
+                    if let Some(root) = stream_root(&stream) {
+                        collect_tag_references(&root, &mut refs);
+                    }
                     return Ok(Some(refs));
                 }
-                b"info" | b"assd" => {
-                    let chunk_header = read_chunk_header(&mut reader, endian)?;
-                    let payload_start = reader.stream_position()?;
-                    reader.seek(SeekFrom::Start(
-                        payload_start + u64::from(chunk_header.size),
-                    ))?;
-                }
+                b"info" | b"assd" => at = stream_end(&mut file, at, endian)?,
                 signature => {
                     return Err(TagReadError::UnknownSubChunkSignature {
                         context: "tag-file top-level",
@@ -121,17 +107,12 @@ impl TagFile {
         &mut self,
         schema_path: P,
     ) -> Result<(), Box<dyn Error>> {
-        if self.dependency_list_stream.is_some() {
-            return Ok(());
-        }
-        let layout = TagLayout::from_json(schema_path)?;
-        self.dependency_list_stream = Some(TagStream::new_default(layout));
-        Ok(())
+        self.attach_side_stream(*b"want", schema_path.as_ref())
     }
 
     /// Drop the `want` stream if present.
     pub fn remove_dependency_list(&mut self) {
-        self.dependency_list_stream = None;
+        self.detach_side_stream(b"want");
     }
 
     /// Rebuild the `want` stream's dependency list from this tag's
@@ -140,6 +121,10 @@ impl TagFile {
     /// order), filters out `impo`-group references, and writes one
     /// dependency entry per remaining ref (flags=0). Creates the
     /// stream first via `schema_path` if missing.
+    ///
+    /// A damaged list is replaced, since nothing of it is kept anyway. Only
+    /// where its end cannot be found, and other streams may be behind it, is
+    /// that an error: [`Self::remove_dependency_list`] drops all of it.
     ///
     /// Matches 98.8% of observed tag bytes exactly; the rest are
     /// covered by the `impo` filter (measured by a corpus-wide
@@ -154,15 +139,16 @@ impl TagFile {
         collect_tag_references(&self.root(), &mut refs);
         refs.retain(|(g, _)| *g != impo);
 
-        // 2. Ensure the stream exists.
-        if self.dependency_list_stream.is_none() {
-            self.add_dependency_list(schema_path)?;
+        // 2. Ensure the stream exists and can be changed.
+        if !self.drop_damaged_side_stream(b"want") {
+            return Err("the tag's dependency list is damaged and where it ends is not known, so it cannot be rebuilt".into());
         }
+        self.add_dependency_list(schema_path)?;
 
         // 3. Populate its dependencies block.
         let mut root = self
             .dependency_list_mut()
-            .ok_or("dependency_list_stream missing after add")?;
+            .ok_or("no dependency list after adding one")?;
         let mut dep_field = root
             .field_path_mut("dependencies")
             .ok_or("want root missing `dependencies` field")?;
@@ -187,6 +173,35 @@ impl TagFile {
     }
 }
 
+/// The chunk header at `at` in `file`, read on its own.
+fn chunk_header_at(file: &mut File, at: u64, endian: Endian) -> Result<TagChunkHeader, TagReadError> {
+    let mut bytes = [0u8; 12];
+    file.seek(SeekFrom::Start(at))?;
+    file.read_exact(&mut bytes)?;
+    Cursor::new(&bytes, 0, endian).chunk_header()
+}
+
+/// Where the stream at `at` in `file` ends, by the sizes of the two chunks
+/// inside it, not by the stream's own: MCC's current tool.exe leaves
+/// recompiled render_method_definitions with an outer size short of the
+/// content it wrote (see [`TagStream::read`]), and a seek by it lands
+/// mid-`tgst` and misreads the next stream's signature.
+fn stream_end(file: &mut File, at: u64, endian: Endian) -> Result<u64, TagReadError> {
+    let mut at = at + 12;
+    for expected in [*b"blay", *b"bdat"] {
+        let header = chunk_header_at(file, at, endian)?;
+        if header.signature != u32::from_be_bytes(expected) {
+            return Err(TagReadError::BadChunkSignature {
+                offset: at,
+                expected,
+                got: header.signature.to_be_bytes(),
+            });
+        }
+        at += 12 + u64::from(header.size);
+    }
+    Ok(at)
+}
+
 //
 // Private walker — collects every non-null tag_reference in a tag's
 // data tree. Recurses into struct / block / array fields. Resources
@@ -194,7 +209,7 @@ impl TagFile {
 // exact match without them (the rest accounted for by the `impo`
 // filter applied by the caller).
 //
-fn collect_tag_references(st: &crate::TagStruct<'_>, out: &mut Vec<(u32, String)>) {
+fn collect_tag_references(st: &TagStruct<'_>, out: &mut Vec<(u32, String)>) {
     for f in st.fields() {
         collect_from_field(&f, out);
     }
@@ -223,5 +238,40 @@ fn collect_from_field(f: &crate::TagField<'_>, out: &mut Vec<(u32, String)>) {
         && let Some(crate::TagFieldData::TagReference(r)) = f.value()
         && let Some((g, p)) = r.group_tag_and_name {
             out.push((g, p));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_kits::{definition, TempDir};
+    use crate::{TagFieldData, TagReferenceData};
+
+    /// The list read on its own, past the main stream, is the list the tag
+    /// holds; a stale size in the main stream's own header does not matter, and
+    /// a tag without one has none.
+    #[test]
+    fn the_dependency_list_reads_without_the_rest_of_the_tag() {
+        let dir = TempDir::new("blam-tags-dependency-references");
+        let path = dir.join("list.scenery");
+        let mut tag = TagFile::new(definition("halo3_mcc/scenery.json")).expect("a new Halo 3 scenery");
+        tag.write(&path).unwrap();
+        assert!(matches!(TagFile::read_dependency_references(&path), Ok(None)));
+
+        let model = (u32::from_be_bytes(*b"hlmt"), "objects\\crate".to_owned());
+        tag.root_mut()
+            .field_path_mut("object/model")
+            .expect("a scenery names its model")
+            .set(TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some(model.clone()) }))
+            .expect("set the model");
+        tag.rebuild_dependency_list(definition("halo3_mcc/tag_dependency_list.json")).expect("the list is made");
+        let mut file = tag.write_to_bytes().unwrap();
+        file[64 + 8..64 + 12].copy_from_slice(&16u32.to_le_bytes());
+        std::fs::write(&path, &file).unwrap();
+        assert_eq!(TagFile::read_dependency_references(&path).unwrap(), Some(vec![model]));
+
+        file.truncate(file.len() - 1);
+        std::fs::write(&path, &file).unwrap();
+        assert!(TagFile::read_dependency_references(&path).is_err(), "a list cut short is an error");
     }
 }

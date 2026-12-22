@@ -7,11 +7,18 @@
 //! [`crate::tag_files::tag_data`], which dispatches on the [`TagFieldType`] resolved on
 //! each [`TagFieldLayout`] during layout read.
 
-use std::io::{Read, Seek, Write};
+use std::io::Write;
+use std::sync::Arc;
 
 use crate::error::TagReadError;
+use crate::io::limits::check_available;
+use crate::io::slice::{Cursor, OutOfBounds};
+use crate::io::{check_count_matches_size, write_tag_chunk_content, write_tag_chunk_header};
+use crate::tag_files::old_names::OldNames;
+use crate::tag_files::read_plan::{ReadPlan, Want};
+use crate::tag_files::single_tag_file_layout::{LayoutTables, SingleTagFileLayoutIdentifier};
 use crate::tag_files::tag_fields::TagFieldType;
-use crate::io::*;
+use crate::tag_files::tag_files_dx9::ClassicEngine;
 
 /// An `sz[]` entry: a named list of strings, represented as a slice
 /// into [`TagLayout::string_offsets`]. Used for enum/flags value names.
@@ -203,10 +210,14 @@ pub struct TagLayoutHeader {
 /// offset; use [`Self::get_string`] to resolve.
 #[derive(Debug, Clone)]
 pub struct TagLayout {
-    /// Raw-data size of the root struct (one element of the root
-    /// block). Schema-level sanity check; preserved for roundtrip.
+    /// The number of the build that wrote the layout, `u32::MAX` for an
+    /// untracked one. With [`Self::guid`] it is the layout's identifier
+    /// ([`SingleTagFileLayoutIdentifier`]), which differs from tag to tag
+    /// though the rest is the same: a layout that several tags share holds 0
+    /// here, and each tag keeps its own beside it.
     pub root_data_size: u32,
-    /// Stable identifier for the tag group / root block type.
+    /// The second half of the identifier: a guid made when the layout was
+    /// written, zero where the build number says it all.
     pub guid: [u8; 16],
     /// Layout payload version (1, 2, 3, or 4). Distinct from the
     /// outer `blay` chunk-header version (always 2).
@@ -285,11 +296,22 @@ pub struct TagLayout {
     /// the walk that measures inline structs. Computed where the layout is
     /// built from `struct_tags`, which nothing changes afterwards.
     pub has_versioned_structs: bool,
-    /// Field names by struct, for lookups by name; built as they are asked
-    /// for, and empty in a copy ([`crate::tag_files::single_tag_file_layout::NameIndex`]). A
-    /// layout changed in place after a lookup must not be looked up again:
-    /// change a copy (`Arc::make_mut` of a shared layout makes one).
-    pub name_index: crate::tag_files::single_tag_file_layout::NameIndex,
+    /// What was worked out from the fields above, as it was asked for: names,
+    /// child slots, plans, adjusted forms. A copy starts without it, so a
+    /// layout that is to be changed is copied first ([`Self::adjusted`]).
+    pub(crate) tables: LayoutTables,
+}
+
+/// Which changed form of a layout [`TagLayout::adjusted`] is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdjustKey {
+    /// The field offsets and widths of a Halo 2 engine older than `BLM!`.
+    Engine(ClassicEngine),
+    /// The same engine's sound root with the 44-byte playback struct.
+    CompactSound(ClassicEngine),
+    /// Today's names of fields and options that the layout stores under old
+    /// ones: the address of the [`OldNames`], which the form keeps alive.
+    OldNames(usize),
 }
 
 /// One `tmpl` custom hole: where it sits, what template fills it, how wide.
@@ -392,24 +414,108 @@ impl TagLayout {
     /// pageable/api_interop). Matches `_calculate_structure_expected_children_by_entry`
     /// in Blam-Creation-Suite (tag_file_reader.cpp).
     pub fn get_struct_expected_children(&self, struct_index: usize) -> u32 {
-        let mut count = 0;
-        let mut field_index = self.struct_layouts[struct_index].first_field_index as usize;
+        self.tables.shape(self, struct_index).map_or(0, |shape| shape.expected_children)
+    }
 
-        loop {
-            let field = &self.fields[field_index];
+    /// The first field of a struct whose clean name
+    /// ([`crate::tag_files::tag_field_names::clean_field_name`]) is `clean`.
+    pub(crate) fn find_field(&self, struct_index: usize, clean: &str) -> Option<usize> {
+        self.tables.named(self, struct_index, clean)?.first()
+    }
 
-            if field.field_type == TagFieldType::Terminator {
-                return count;
-            }
+    /// The first field of that name which can be entered: a struct, block,
+    /// array or resource. A path step asks this, as Halo 2's definitions put a
+    /// `custom` marker of the same name ahead of some structs.
+    pub(crate) fn find_enterable(&self, struct_index: usize, clean: &str) -> Option<usize> {
+        self.tables.named(self, struct_index, clean)?.enterable()
+    }
 
-            let field_type = &self.field_types[field.type_index as usize];
+    /// The option of string list `list` that is called `name` today and is
+    /// stored under an old name. Asked after the stored names.
+    pub(crate) fn old_option_index(&self, list: u32, name: &str) -> Option<u32> {
+        self.tables.old_names()?.stored_option(self, list as usize, name)
+    }
 
-            if field_type.needs_sub_chunk != 0 {
-                count += 1;
-            }
+    /// Where the entry of layout field `field` is in the `sub_chunks` of a
+    /// struct that has an entry for each of its fields and no placeholder.
+    /// Whoever asks checks the entry it finds there: an element cut short or
+    /// one with a placeholder has to be searched.
+    pub(crate) fn sub_chunk_slot(&self, struct_index: usize, field: usize) -> Option<usize> {
+        let first = self.struct_layouts.get(struct_index)?.first_field_index as usize;
+        self.tables.shape(self, struct_index)?.slot(field.checked_sub(first)?)
+    }
 
-            field_index += 1;
+    /// Whether anything can follow a struct's fixed bytes in a classic file:
+    /// a block, data, a reference, a string id, or an inline struct with a
+    /// header of its own.
+    pub(crate) fn has_trailing(&self, struct_index: usize) -> bool {
+        self.tables.shape(self, struct_index).is_some_and(|shape| shape.trailing)
+    }
+
+    /// Whether a field can take another size in a tag than here, so that every
+    /// field after it lies elsewhere: an inline struct whose version, and with
+    /// it its size, is in a header of its own, or one that holds such a struct.
+    pub(crate) fn field_can_change_size(&self, field: &TagFieldLayout) -> bool {
+        if !self.has_versioned_structs {
+            return false;
         }
+        let inner = match field.field_type {
+            TagFieldType::Struct if self.struct_is_tagged(field.definition) => return true,
+            TagFieldType::Struct => field.definition as usize,
+            TagFieldType::Array => match self.array_layouts.get(field.definition as usize) {
+                Some(array) => array.struct_index as usize,
+                None => return false,
+            },
+            _ => return false,
+        };
+        self.tables.shape(self, inner).is_some_and(|shape| shape.changes_size)
+    }
+
+    /// Whether an inline struct carries a header with its version
+    /// ([`Self::struct_tags`]).
+    pub(crate) fn struct_is_tagged(&self, struct_index: u32) -> bool {
+        self.struct_tags.get(struct_index as usize).is_some_and(|tag| *tag != 0)
+    }
+
+    /// Where `reader` finds `fields` in one struct: worked out on the first
+    /// question and kept.
+    pub(crate) fn plan(&self, struct_index: usize, reader: std::any::TypeId, fields: &'static [Want]) -> Arc<ReadPlan> {
+        self.tables.plan(self, struct_index, reader, fields)
+    }
+
+    /// `base` changed by `make`, made once for each `key` and kept on `base`
+    /// for as long as it lives: every tag of that form shares it, and with it
+    /// what is worked out from it.
+    pub(crate) fn adjusted(base: &Arc<TagLayout>, key: AdjustKey, make: impl FnOnce(&mut TagLayout)) -> Arc<TagLayout> {
+        base.tables
+            .adjusted(key, None, || {
+                let mut copy = TagLayout::clone(base);
+                make(&mut copy);
+                Some(copy)
+            })
+            .unwrap_or_else(|| Arc::clone(base))
+    }
+
+    /// `base` with `names` asked wherever a stored name is not found. `None`
+    /// if that would change nothing: no field and no option of the layout has
+    /// an old name.
+    pub(crate) fn with_old_names(base: &Arc<TagLayout>, names: &Arc<OldNames>) -> Option<Arc<TagLayout>> {
+        if names.is_empty() || base.tables.old_names().is_some() {
+            return None;
+        }
+        let key = AdjustKey::OldNames(Arc::as_ptr(names) as usize);
+        base.tables.adjusted(key, Some(names), || {
+            names.applies_to(base).then(|| {
+                let mut copy = TagLayout::clone(base);
+                copy.tables = LayoutTables::with_old_names(Arc::clone(names));
+                copy
+            })
+        })
+    }
+
+    /// The identifier in front of this layout, as [`Self::write`] writes it.
+    pub(crate) fn identifier(&self) -> SingleTagFileLayoutIdentifier {
+        SingleTagFileLayoutIdentifier { build_number: self.root_data_size, unique_identifier: self.guid }
     }
 
     /// Compute [`TagStructLayout::size`] and each
@@ -478,95 +584,69 @@ impl TagLayout {
     /// The layout is validated before it is used (see
     /// [`TagReadError::InvalidLayout`]), and no table is allocated for more
     /// entries than the input has bytes left to hold.
-    pub fn read<R: Seek + Read>(
-        reader: &mut std::io::BufReader<R>,
-        endian: Endian,
-    ) -> Result<Self, TagReadError> {
-        let end = stream_len(reader)?;
-        Self::read_within(reader, endian, end)
-    }
-
-    /// [`Self::read`], with the input known to end at offset `end`.
-    pub fn read_within<R: Seek + Read>(
-        reader: &mut std::io::BufReader<R>,
-        endian: Endian,
-        end: u64,
-    ) -> Result<Self, TagReadError> {
+    ///
+    /// Reads from the cursor's place, which is left behind the chunk.
+    pub fn read(input: &mut Cursor<'_>) -> Result<TagLayout, TagReadError> {
         //================================================================================
         // Outer blay chunk header + 24-byte payload header.
         //
         // The blay chunk-header version is always 2 (a wire-format
         // version distinct from the payload version we read below).
-        // Use the unvalidated header reader because
-        // `read_validated_chunk_header` checks for version == 0, which
-        // doesn't apply here.
         //================================================================================
 
-        let blay_header =
-            read_expected_chunk_header(reader, u32::from_be_bytes(*b"blay"), 2, "blay", endian)?;
-
-        let blay_offset = reader.stream_position()?;
+        let blay_header = input.expect_chunk(u32::from_be_bytes(*b"blay"), 2, "blay")?;
         // Every table below lies inside the blay chunk, so nothing may claim
         // more bytes than it has left.
-        let blay_end = bounded_chunk_end(blay_offset, blay_header.size, end, "blay")?;
+        let mut blay = input.within(blay_header.size, "blay")?;
 
-        let root_data_size = read_u32(reader, endian)?;
-        let guid = read_guid(reader, endian)?;
-        let version = read_u32(reader, endian)?;
-        let block_layout_version = version;
+        let root_data_size = blay.u32()?;
+        let guid = blay.guid()?;
+        let version = blay.u32()?;
 
-        if !matches!(block_layout_version, 1..=4) {
-            return Err(TagReadError::UnsupportedLayoutVersion(block_layout_version));
+        if !matches!(version, 1..=4) {
+            return Err(TagReadError::UnsupportedLayoutVersion(version));
         }
 
-        
         //================================================================================
         // Read the tag layout header
         //================================================================================
 
+        let sectioned = version > 1;
         let header = TagLayoutHeader {
-            tag_group_block_index: if matches!(block_layout_version, 2..=4) { read_u32(reader, endian)? } else { 0 },
-            string_data_size: read_u32(reader, endian)?,
-            string_offset_count: read_u32(reader, endian)?,
-            string_list_count: read_u32(reader, endian)?,
-            custom_block_index_search_names_count: read_u32(reader, endian)?,
-            data_definition_name_count: read_u32(reader, endian)?,
-            array_layout_count: read_u32(reader, endian)?,
-            field_type_count: read_u32(reader, endian)?,
-            field_count: read_u32(reader, endian)?,
-            aggregate_layout_count: if block_layout_version == 1 { read_u32(reader, endian)? } else { 0 },
-            struct_layout_count: if matches!(block_layout_version, 2..=4) { read_u32(reader, endian)? } else { 0 },
-            block_layout_count: if matches!(block_layout_version, 2..=4) { read_u32(reader, endian)? } else { 0 },
-            resource_layout_count: if matches!(block_layout_version, 2..=4) { read_u32(reader, endian)? } else { 0 },
-            interop_layout_count: if matches!(block_layout_version, 3 | 4) { read_u32(reader, endian)? } else { 0 },
+            tag_group_block_index: if sectioned { blay.u32()? } else { 0 },
+            string_data_size: blay.u32()?,
+            string_offset_count: blay.u32()?,
+            string_list_count: blay.u32()?,
+            custom_block_index_search_names_count: blay.u32()?,
+            data_definition_name_count: blay.u32()?,
+            array_layout_count: blay.u32()?,
+            field_type_count: blay.u32()?,
+            field_count: blay.u32()?,
+            aggregate_layout_count: if sectioned { 0 } else { blay.u32()? },
+            struct_layout_count: if sectioned { blay.u32()? } else { 0 },
+            block_layout_count: if sectioned { blay.u32()? } else { 0 },
+            resource_layout_count: if sectioned { blay.u32()? } else { 0 },
+            interop_layout_count: if matches!(version, 3 | 4) { blay.u32()? } else { 0 },
         };
 
         //================================================================================
-        // Read the tag layout chunk header (if present).
-        //
-        // tgly's chunk-header version field carries the layout version
-        // (2/3/4), not 0, so we can't use `read_validated_chunk_header`.
+        // The tables: inside a tgly chunk, whose chunk-header version is the
+        // layout version (2/3/4), or in v1 bare.
         //================================================================================
 
-        let tag_layout_header_and_offset = if block_layout_version > 1 {
-            let tag_layout_header = read_expected_chunk_header(
-                reader,
-                u32::from_be_bytes(*b"tgly"),
-                block_layout_version,
-                "tgly",
-                endian,
-            )?;
-            Some((tag_layout_header, reader.stream_position()?))
+        let mut body = if sectioned {
+            let tgly_header = blay.expect_chunk(u32::from_be_bytes(*b"tgly"), version, "tgly")?;
+            blay.within(tgly_header.size, "tgly")?
         } else {
-            None
+            blay.clone()
         };
 
         //================================================================================
         // Read the string data
         //================================================================================
 
-        if block_layout_version > 1 {
-            let string_data_header = read_validated_chunk_header(reader, *b"str*", "str*", endian)?;
+        if sectioned {
+            let string_data_header = body.expect_chunk(u32::from_be_bytes(*b"str*"), 0, "str*")?;
             if header.string_data_size != string_data_header.size {
                 return Err(TagReadError::CountMismatch {
                     chunk: "str*",
@@ -576,33 +656,34 @@ impl TagLayout {
             }
         }
 
-        let string_data = read_bounded_bytes(reader, header.string_data_size as u64, blay_end, "str*")?;
+        check_available(body.remaining(), u64::from(header.string_data_size), "str*")?;
+        let string_data = body.take(header.string_data_size as usize)?.to_vec();
 
         //================================================================================
         // Read the tables. v2/v3/v4 put each in a section chunk whose size
         // must agree with the header's count; v1 has the records bare.
         //================================================================================
 
-        let mut sections = SectionReader { reader: &mut *reader, endian, end: blay_end, wrapped: block_layout_version > 1 };
+        let mut sections = SectionReader { input: &mut body, wrapped: sectioned };
         let string_offsets: Vec<u32> = sections.section("sz+x", header.string_offset_count)?;
         let string_lists = sections.section("sz[]", header.string_list_count)?;
         let custom_block_index_search_names_offsets: Vec<u32> =
             sections.section("csbn", header.custom_block_index_search_names_count)?;
         let data_definition_name_offsets: Vec<u32> = sections.section("dtnm", header.data_definition_name_count)?;
         let array_layouts = sections.section("arr!", header.array_layout_count)?;
-        let field_types = sections.section("tgft", header.field_type_count)?;
+        let field_types: Vec<TagFieldTypeLayout> = sections.section("tgft", header.field_type_count)?;
         let field_layouts = sections.section("gras", header.field_count)?;
         let mut block_layouts: Vec<TagBlockLayout>;
         let mut struct_layouts: Vec<TagStructLayout>;
         let resource_layouts: Vec<TagResourceLayout>;
         let interop_layouts: Vec<TagInteropLayout>;
 
-        if block_layout_version == 1 {
+        if !sectioned {
             //================================================================================
             // Read the aggregate definitions
             //================================================================================
 
-            ensure_available(reader, header.aggregate_layout_count as u64 * 28, blay_end, "agro")?;
+            check_available(sections.input.remaining(), u64::from(header.aggregate_layout_count) * 28, "agro")?;
             block_layouts = Vec::with_capacity(header.aggregate_layout_count as usize);
             struct_layouts = Vec::with_capacity(header.aggregate_layout_count as usize);
 
@@ -610,10 +691,10 @@ impl TagLayout {
                 // Convert v1 agro records (28 bytes: guid[16] + name_offset + max_count + first_field_index)
                 // into stv2 (24 bytes: guid[16] + name_offset + first_field_index)
                 // and blv2 (12 bytes: name_offset + max_count + struct_index) format.
-                let guid = read_guid(reader, endian)?;
-                let name_offset = read_u32(reader, endian)?;
-                let max_count = read_u32(reader, endian)?;
-                let first_field_index = read_u32(reader, endian)?;
+                let guid = sections.input.guid()?;
+                let name_offset = sections.input.u32()?;
+                let max_count = sections.input.u32()?;
+                let first_field_index = sections.input.u32()?;
 
                 struct_layouts.push(TagStructLayout {
                     index: i,
@@ -628,7 +709,7 @@ impl TagLayout {
                     index: i,
                     name_offset,
                     max_count,
-                    struct_index: i as _,
+                    struct_index: i,
                 });
             }
 
@@ -639,7 +720,7 @@ impl TagLayout {
             block_layouts = sections.section("blv2", header.block_layout_count)?;
             resource_layouts = sections.section("rcv2", header.resource_layout_count)?;
             // Interop definitions: not present in V2; present in V3 and V4.
-            interop_layouts = if matches!(block_layout_version, 3 | 4) {
+            interop_layouts = if matches!(version, 3 | 4) {
                 sections.section("]==[", header.interop_layout_count)?
             } else {
                 vec![]
@@ -651,13 +732,12 @@ impl TagLayout {
             // stv2 is 24 bytes.
             //================================================================================
 
-            let (struct_chunk_name, struct_record_size) =
-                if block_layout_version == 4 { ("stv4", 28) } else { ("stv2", 24) };
-            struct_layouts = sections.records(struct_chunk_name, header.struct_layout_count, struct_record_size, |reader, endian, index| {
-                let guid = read_guid(reader, endian)?;
-                let name_offset = read_u32(reader, endian)?;
-                let first_field_index = read_u32(reader, endian)?;
-                let version = if block_layout_version == 4 { read_u32(reader, endian)? } else { 0 };
+            let (struct_chunk_name, struct_record_size) = if version == 4 { ("stv4", 28) } else { ("stv2", 24) };
+            struct_layouts = sections.records(struct_chunk_name, header.struct_layout_count, struct_record_size, |input, index| {
+                let guid = input.guid()?;
+                let name_offset = input.u32()?;
+                let first_field_index = input.u32()?;
+                let version = if version == 4 { input.u32()? } else { 0 };
                 Ok(TagStructLayout { index, guid, name_offset, first_field_index, size: 0, version })
             })?;
         }
@@ -666,12 +746,12 @@ impl TagLayout {
         // Finished reading the tag layout chunk
         //================================================================================
 
-        if let Some((tag_layout_header, tag_layout_offset)) = tag_layout_header_and_offset {
-            check_chunk_end(reader, "tgly", tag_layout_offset, tag_layout_header.size)?;
+        if sectioned {
+            body.finish("tgly")?;
+        } else {
+            blay = body;
         }
-
-        check_chunk_end(reader, "blay", blay_offset, blay_header.size)?;
-        let _ = blay_end;
+        blay.finish("blay")?;
 
         let mut result = Self {
             root_data_size,
@@ -698,7 +778,7 @@ impl TagLayout {
             // MCC tags are single-version (no on-disk FieldSet selection).
             struct_version_table: Vec::new(),
             has_versioned_structs: false,
-            name_index: Default::default(),
+            tables: LayoutTables::default(),
         };
 
         //================================================================================
@@ -707,23 +787,28 @@ impl TagLayout {
         // string_data and comparing strings for every field read.
         //================================================================================
 
-        for (i, field) in result.fields.iter().enumerate() {
-            if field.type_index as usize >= result.field_types.len() {
-                return Err(TagReadError::InvalidLayout {
-                    reason: format!(
-                        "field {i} has type {} of {}",
-                        field.type_index,
-                        result.field_types.len()
-                    ),
-                });
-            }
-        }
+        // A layout has up to 2,171 fields of 29 to 44 types, so each type's
+        // name is looked up once.
+        let mut kinds: Vec<Option<TagFieldType>> = vec![None; result.field_types.len()];
         for i in 0..result.fields.len() {
-            let type_name_offset = result.field_types[result.fields[i].type_index as usize].name_offset;
-            let name = result.get_string(type_name_offset).ok_or(TagReadError::InvalidUtf8 {
-                context: "layout field type name",
-            })?;
-            result.fields[i].field_type = TagFieldType::from_name(name);
+            let type_index = result.fields[i].type_index as usize;
+            let Some(known) = kinds.get(type_index).copied() else {
+                return Err(TagReadError::InvalidLayout {
+                    reason: format!("field {i} has type {type_index} of {}", result.field_types.len()),
+                });
+            };
+            let kind = match known {
+                Some(kind) => kind,
+                None => {
+                    let name = result.get_string(result.field_types[type_index].name_offset).ok_or(
+                        TagReadError::InvalidUtf8 { context: "layout field type name" },
+                    )?;
+                    let kind = TagFieldType::from_name(name);
+                    kinds[type_index] = Some(kind);
+                    kind
+                }
+            };
+            result.fields[i].field_type = kind;
         }
 
         // `compute_struct_layout` and the data reader index these tables
@@ -890,11 +975,21 @@ impl TagLayout {
     /// `csbn`, `dtnm`, `arr!`, `tgft`, `gras`, `blv2`, `rcv2`, optional
     /// `]==[`, and `stv2` for v2/v3 / `stv4` for v4).
     pub fn write<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        self.write_as(&self.identifier(), writer)
+    }
+
+    /// [`Self::write`] with a tag's own identifier in place of the layout's:
+    /// a layout that tags share does not hold any one tag's.
+    pub(crate) fn write_as<W: Write>(
+        &self,
+        identifier: &SingleTagFileLayoutIdentifier,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
         // Buffer the blay body into a Vec so we can emit the outer
         // chunk header with the correct size without pre-computing.
         let mut body = Vec::new();
-        body.extend_from_slice(&self.root_data_size.to_le_bytes());
-        body.extend_from_slice(&self.guid);
+        body.extend_from_slice(&identifier.build_number.to_le_bytes());
+        body.extend_from_slice(&identifier.unique_identifier);
         body.extend_from_slice(&self.version.to_le_bytes());
 
         self.write_body(&mut body)?;
@@ -902,9 +997,6 @@ impl TagLayout {
         write_tag_chunk_content(writer, u32::from_be_bytes(*b"blay"), 2, &body)
     }
 
-    /// Write the layout body (everything after the 24-byte payload
-    /// header). Private — [`TagLayout::write`] owns the outer chunk
-    /// wrapping. Uses `self.version` to drive the conditional shape.
     /// The header the tables actually describe: every count read off its
     /// table, only the root block index kept from [`Self::header`]. Writing
     /// this rather than the stored header means an edit to a table that
@@ -930,6 +1022,9 @@ impl TagLayout {
         }
     }
 
+    /// Write the layout body (everything after the 24-byte payload
+    /// header). Private — [`TagLayout::write_as`] owns the outer chunk
+    /// wrapping. Uses `self.version` to drive the conditional shape.
     fn write_body<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
         let block_layout_version = self.version;
         let header = self.counted_header();
@@ -1110,7 +1205,7 @@ trait Record: Sized {
     /// Bytes per record on disk.
     const SIZE: u32;
     /// Read one record; `index` is its position in its table.
-    fn read<R: Read>(reader: &mut std::io::BufReader<R>, endian: Endian, index: u32) -> std::io::Result<Self>;
+    fn read(input: &mut Cursor<'_>, index: u32) -> Result<Self, OutOfBounds>;
     /// Write one record. A layout is always written little-endian.
     fn write<W: Write>(&self, writer: &mut W) -> std::io::Result<()>;
 }
@@ -1118,8 +1213,8 @@ trait Record: Sized {
 /// `sz+x`, `csbn` and `dtnm` entries: a bare offset into the string data.
 impl Record for u32 {
     const SIZE: u32 = 4;
-    fn read<R: Read>(reader: &mut std::io::BufReader<R>, endian: Endian, _index: u32) -> std::io::Result<Self> {
-        read_u32(reader, endian)
+    fn read(input: &mut Cursor<'_>, _index: u32) -> Result<Self, OutOfBounds> {
+        input.u32()
     }
     fn write<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
         writer.write_all(&self.to_le_bytes())
@@ -1133,13 +1228,13 @@ macro_rules! three_u32_record {
     ($record:ident { $a:ident, $b:ident, $c:ident } $(index: $index:ident)? $(extra { $($extra:ident: $value:expr),+ })?) => {
         impl Record for $record {
             const SIZE: u32 = 12;
-            fn read<R: Read>(reader: &mut std::io::BufReader<R>, endian: Endian, index: u32) -> std::io::Result<Self> {
+            fn read(input: &mut Cursor<'_>, index: u32) -> Result<Self, OutOfBounds> {
                 let _ = index;
                 Ok(Self {
                     $($index: index,)?
-                    $a: read_u32(reader, endian)?,
-                    $b: read_u32(reader, endian)?,
-                    $c: read_u32(reader, endian)?,
+                    $a: input.u32()?,
+                    $b: input.u32()?,
+                    $c: input.u32()?,
                     $($($extra: $value,)+)?
                 })
             }
@@ -1162,8 +1257,8 @@ three_u32_record!(TagResourceLayout { name_offset, unknown, struct_index });
 
 impl Record for TagInteropLayout {
     const SIZE: u32 = 24;
-    fn read<R: Read>(reader: &mut std::io::BufReader<R>, endian: Endian, _index: u32) -> std::io::Result<Self> {
-        Ok(Self { name_offset: read_u32(reader, endian)?, struct_index: read_u32(reader, endian)?, guid: read_guid(reader, endian)? })
+    fn read(input: &mut Cursor<'_>, _index: u32) -> Result<Self, OutOfBounds> {
+        Ok(Self { name_offset: input.u32()?, struct_index: input.u32()?, guid: input.guid()? })
     }
     fn write<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
         writer.write_all(&self.name_offset.to_le_bytes())?;
@@ -1181,14 +1276,12 @@ fn section_signature(name: &'static str) -> [u8; 4] {
 /// section chunk whose size must agree with the header's count, and in a v1
 /// layout the records are bare. Nothing is allocated for more records than
 /// the input has bytes left to hold.
-struct SectionReader<'r, R> {
-    reader: &'r mut std::io::BufReader<R>,
-    endian: Endian,
-    end: u64,
+struct SectionReader<'r, 'a> {
+    input: &'r mut Cursor<'a>,
     wrapped: bool,
 }
 
-impl<R: Read + Seek> SectionReader<'_, R> {
+impl<'a> SectionReader<'_, 'a> {
     /// The `count` records of section `name`.
     fn section<T: Record>(&mut self, name: &'static str, count: u32) -> Result<Vec<T>, TagReadError> {
         self.records(name, count, T::SIZE, T::read)
@@ -1201,16 +1294,16 @@ impl<R: Read + Seek> SectionReader<'_, R> {
         name: &'static str,
         count: u32,
         size: u32,
-        mut read_one: impl FnMut(&mut std::io::BufReader<R>, Endian, u32) -> std::io::Result<T>,
+        mut read_one: impl FnMut(&mut Cursor<'a>, u32) -> Result<T, OutOfBounds>,
     ) -> Result<Vec<T>, TagReadError> {
         if self.wrapped {
-            let header = read_validated_chunk_header(self.reader, section_signature(name), name, self.endian)?;
+            let header = self.input.expect_chunk(u32::from_be_bytes(section_signature(name)), 0, name)?;
             check_count_matches_size(name, count, header.size, size)?;
         }
-        ensure_available(self.reader, u64::from(count) * u64::from(size), self.end, name)?;
+        check_available(self.input.remaining(), u64::from(count) * u64::from(size), name)?;
         let mut records = Vec::with_capacity(count as usize);
         for index in 0..count {
-            records.push(read_one(self.reader, self.endian, index)?);
+            records.push(read_one(self.input, index)?);
         }
         Ok(records)
     }
@@ -1244,6 +1337,8 @@ fn write_records<W: Write, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::Endian;
+    use crate::tag_files::tag_data::TagStructData;
 
     /// E01-a-S6-01: the Halo 3 block definitions the census found always
     /// stored complex although none of their fields writes a sub-chunk. Each
@@ -1311,8 +1406,7 @@ mod tests {
         layout.header.string_offset_count += 7;
         let mut bytes = Vec::new();
         layout.write(&mut bytes).expect("write");
-        let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
-        let read = TagLayout::read(&mut reader, Endian::Le).expect("the written layout reads back");
+        let read = TagLayout::read(&mut Cursor::new(&bytes, 0, Endian::Le)).expect("the written layout reads back");
         assert_eq!(read.fields.len(), fields);
         assert_eq!(read.header.field_count as usize, fields);
     }
@@ -1331,8 +1425,9 @@ mod tests {
             layout.version = version;
             let mut bytes = Vec::new();
             layout.write(&mut bytes).expect("write");
-            let mut reader = std::io::BufReader::new(std::io::Cursor::new(&bytes));
-            let read = TagLayout::read(&mut reader, Endian::Le).expect("the written layout reads back");
+            let mut input = Cursor::new(&bytes, 0, Endian::Le);
+            let read = TagLayout::read(&mut input).expect("the written layout reads back");
+            assert_eq!(input.remaining(), 0, "the cursor is left behind the chunk");
             let mut again = Vec::new();
             read.write(&mut again).expect("rewrite");
             assert_eq!(again, bytes, "v{version} rewrites byte for byte");
@@ -1383,8 +1478,7 @@ mod tests {
         assert!(!mcc.has_versioned_structs);
         let mut bytes = Vec::new();
         mcc.write(&mut bytes).expect("write");
-        let mut reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
-        let read = TagLayout::read(&mut reader, Endian::Le).expect("the written layout reads back");
+        let read = TagLayout::read(&mut Cursor::new(&bytes, 0, Endian::Le)).expect("the written layout reads back");
         assert!(!read.has_versioned_structs);
 
         let h2 = TagLayout::from_json(crate::test_kits::definition("halo2_mcc/damage_effect.json"))
@@ -1395,5 +1489,41 @@ mod tests {
         let untagged = TagLayout::from_json(crate::test_kits::definition("halo2_mcc/color_table.json"))
             .expect("H2 color_table layout");
         assert!(!untagged.has_versioned_structs);
+    }
+
+    /// The slot a layout gives a field is where a full element's entry for it
+    /// is, for every field of every struct: a Halo 3 scenario, a Reach model, and
+    /// a Halo 2 scenario with its versions of structs.
+    #[test]
+    fn a_fields_slot_is_where_a_full_elements_entry_is() {
+        for definition in ["halo3_mcc/scenario.json", "haloreach_mcc/render_model.json", "halo2_mcc/scenario.json"] {
+            let (layout, _) = TagLayout::from_json_shared(crate::test_kits::definition(definition)).expect(definition);
+            for (struct_index, struct_layout) in layout.struct_layouts.iter().enumerate() {
+                let element = TagStructData::new_default(&layout, struct_index, Endian::Le);
+                let mut field = struct_layout.first_field_index as usize;
+                while layout.fields[field].field_type != TagFieldType::Terminator {
+                    let entry = element.sub_chunks.iter().position(|entry| entry.field_index == Some(field as u32));
+                    assert_eq!(layout.sub_chunk_slot(struct_index, field), entry, "{definition}: struct {struct_index}, field {field}");
+                    field += 1;
+                }
+            }
+        }
+    }
+
+    /// Every asker of one form gets the same layout, each form is its own, and
+    /// the layout they come from stays as it was.
+    #[test]
+    fn an_adjusted_layout_is_made_once_for_each_form() {
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo2_mcc/color_table.json")).expect("H2 color_table layout");
+        let base = Arc::new(layout);
+        let form = |engine: ClassicEngine| {
+            TagLayout::adjusted(&base, AdjustKey::Engine(engine), |layout| layout.version += 40)
+        };
+        let first = form(ClassicEngine::Halo2V1);
+        assert_eq!(first.version, base.version + 40);
+        assert!(Arc::ptr_eq(&first, &form(ClassicEngine::Halo2V1)));
+        assert!(!Arc::ptr_eq(&first, &form(ClassicEngine::Halo2V2)));
+        let sound = TagLayout::adjusted(&base, AdjustKey::CompactSound(ClassicEngine::Halo2V2), |_| {});
+        assert!(!Arc::ptr_eq(&sound, &form(ClassicEngine::Halo2V2)), "the sound form is a form of its own");
     }
 }

@@ -4,6 +4,8 @@
 //! `tag_files_set_backend`).
 
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,6 +13,8 @@ use anyhow::{Context, Result, anyhow};
 use walkdir::WalkDir;
 
 use crate::iostore::{IoStoreArchive, parse_ublock_stem};
+use crate::tag_files::tag_key::MountId;
+use crate::tag_files::tag_skim::SkimmedFile;
 use crate::text::TagNameIndex;
 use crate::{TagFile, format_group_tag};
 
@@ -234,26 +238,27 @@ impl TagSource {
     /// tag. Errors for non-container sources or an unresolved reference. This is
     /// the same read the browser performs for a `TagEntryLocation::Container`.
     pub fn read_container_tag_by_ref(&self, group_tag: u32, reference: &str) -> Result<TagFile> {
-        let TagSource::IoStoreContainerSet {
-            containers, index, ..
-        } = self
-        else {
+        if !self.is_container_set() {
             anyhow::bail!("tag-reference resolution requires a container source");
-        };
-        let (container, rel_path) = index.lookup(group_tag, reference).ok_or_else(|| {
+        }
+        let (mounted, rel_path) = self.container_member(group_tag, reference).ok_or_else(|| {
             anyhow!(
                 "{reference} ({}) not found in mounted containers",
                 format_group_tag(group_tag)
             )
         })?;
-        let mounted = containers
-            .get(container)
-            .context("container index out of range")?;
-        let bytes = mounted
-            .archive
-            .read(rel_path)
-            .map_err(|e| anyhow!("failed to read {rel_path} from container: {e}"))?;
-        parse_container_tag(&bytes, rel_path)
+        mounted.read_tag(rel_path, rel_path)
+    }
+
+    /// The pack a tag reference is read from, and the payload's path in it.
+    /// `None` for a source that is not a container set, or a tag no pack
+    /// carries.
+    pub(super) fn container_member(&self, group_tag: u32, reference: &str) -> Option<(&MountedContainer, &str)> {
+        let TagSource::IoStoreContainerSet { containers, index, .. } = self else {
+            return None;
+        };
+        let (container, rel_path) = index.lookup(group_tag, reference)?;
+        Some((containers.get(container)?, rel_path))
     }
 }
 
@@ -560,17 +565,95 @@ impl MountedContainer {
             .map_err(|e| anyhow!("failed to read {rel_path} from {}: {e}", self.chunk_label))
     }
 
+    /// The bytes `range` of the payload at `rel_path` in this pack: only the
+    /// compressed blocks that cover them are decoded.
+    pub fn read_range(&self, rel_path: &str, range: Range<u64>) -> Result<Vec<u8>> {
+        self.archive
+            .read_range(rel_path, range)
+            .map_err(|e| anyhow!("failed to read {rel_path} from {}: {e}", self.chunk_label))
+    }
+
     /// The tag at `rel_path` in this pack: [`Self::read_bytes`], parsed, a
     /// parse error naming the tag as `label`.
     pub fn read_tag(&self, rel_path: &str, label: &str) -> Result<TagFile> {
-        parse_container_tag(&self.read_bytes(rel_path)?, label)
+        parse_container_tag(self.read_bytes(rel_path)?, label)
+    }
+
+    /// The tag at `rel_path` in this pack without its big payloads
+    /// ([`SkimmedFile`]): the blocks that hold nothing else are not decoded.
+    pub fn skim_tag(&self, rel_path: &str, label: &str) -> Result<SkimmedFile> {
+        let len = self
+            .archive
+            .uncompressed_len(rel_path)
+            .map_err(|e| anyhow!("failed to read {rel_path} from {}: {e}", self.chunk_label))?;
+        let payload =
+            PackedFile { archive: &self.archive, rel_path, len, position: 0, window: Vec::new(), window_at: 0 };
+        SkimmedFile::read(payload).map_err(|e| anyhow!("failed to parse {label}: {e}"))
+    }
+
+    /// Which file, in which state, this pack is read from. It follows
+    /// [`Self::archive`] and not the disk: a pack somebody rewrote keeps its id
+    /// until it is reopened, as it is the old contents that are read until
+    /// then.
+    pub fn mount_id(&self) -> MountId {
+        MountId::of(&self.utoc_path, self.archive.stamp())
+    }
+}
+
+/// A payload of a pack as a file to read and seek in, for a reader that passes
+/// over most of it. A pack is decoded by the block and a read starts anywhere,
+/// so the piece that was decoded last is kept for the read after it.
+struct PackedFile<'a> {
+    archive: &'a IoStoreArchive,
+    rel_path: &'a str,
+    len: u64,
+    position: u64,
+    /// The piece decoded last, and where in the payload it starts.
+    window: Vec<u8>,
+    window_at: u64,
+}
+
+impl PackedFile<'_> {
+    /// The size Unreal gives a compressed block.
+    const WINDOW: u64 = 64 * 1024;
+}
+
+impl Read for PackedFile<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() || self.position >= self.len {
+            return Ok(0);
+        }
+        let held = self.window_at..self.window_at + self.window.len() as u64;
+        if !held.contains(&self.position) {
+            let start = self.position - self.position % Self::WINDOW;
+            let end = (start + Self::WINDOW).min(self.len);
+            self.window = self.archive.read_range(self.rel_path, start..end).map_err(std::io::Error::other)?;
+            self.window_at = start;
+        }
+        let bytes = self.window.get((self.position - self.window_at) as usize..).unwrap_or_default();
+        let count = bytes.len().min(out.len());
+        out[..count].copy_from_slice(&bytes[..count]);
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for PackedFile<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let position = match to {
+            SeekFrom::Start(at) => Some(at),
+            SeekFrom::End(by) => self.len.checked_add_signed(by),
+            SeekFrom::Current(by) => self.position.checked_add_signed(by),
+        };
+        self.position = position.ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
     }
 }
 
 /// Parse a container tag's payload, a byte-complete self-describing tag (no
 /// external layout needed), its error naming the tag as `label`.
-pub fn parse_container_tag(bytes: &[u8], label: &str) -> Result<TagFile> {
-    TagFile::read_from_bytes(bytes).map_err(|e| anyhow!("failed to parse {label}: {e}"))
+pub fn parse_container_tag(bytes: Vec<u8>, label: &str) -> Result<TagFile> {
+    TagFile::read_from_vec(bytes).map_err(|e| anyhow!("failed to parse {label}: {e}"))
 }
 
 /// Read a container tag as the **game's own packs** have it, ignoring any mod
@@ -584,7 +667,7 @@ pub fn read_shipped_entry(source: &TagSource, entry: &TagEntry) -> Result<Option
     let Some(bytes) = read_shipped_entry_bytes(source, entry)? else {
         return Ok(None);
     };
-    parse_container_tag(&bytes, &entry.display_path).map(Some)
+    parse_container_tag(bytes, &entry.display_path).map(Some)
 }
 
 /// The mounted containers an export to `out_utoc` would overwrite.
@@ -954,6 +1037,55 @@ impl TagSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::iostore::CHUNK_TYPE_BULK_DATA;
+    use crate::iostore::container::writer::{make_chunk_id, OverrideContainerWriter};
+    use crate::iostore::test_support::TempDir;
+    use crate::{TagFileName, TagFilesBackend};
+
+    #[test]
+    fn mounting_an_override_changes_only_the_version_it_shadows() {
+        let dir = TempDir::new("tag-mount-versions");
+        let base_path = dir.path().join("base.utoc");
+        let mod_path = dir.path().join("mod_P.utoc");
+        let mut writer = OverrideContainerWriter::new();
+        writer.add_chunk(make_chunk_id(7, 0, CHUNK_TYPE_BULK_DATA), vec![3; 64]);
+        writer.write(&base_path).unwrap();
+        writer.write(&mod_path).unwrap();
+
+        let open = |path: &Path, is_mod| MountedContainer {
+            utoc_path: path.to_owned(),
+            chunk_label: container_chunk_label(path),
+            is_mod,
+            archive: Arc::new(IoStoreArchive::open(path).unwrap()),
+        };
+        let base = open(&base_path, false);
+        assert_eq!(base.mount_id(), open(&base_path, false).mount_id());
+
+        let mut index = ContainerTagIndex::default();
+        let group = u32::from_be_bytes(*b"bitm");
+        let overridden = TagFileName::new(group, "bitmap", "overridden");
+        let untouched = TagFileName::new(group, "bitmap", "untouched");
+        for name in [&overridden, &untouched] {
+            index.insert(container_ref_key(group, &name.name), 0, format!("{}.ubulk", name.name));
+        }
+        let source = |containers, index| TagSource::IoStoreContainerSet {
+            root: dir.path().to_owned(),
+            containers,
+            index: Arc::new(index),
+            packages: Arc::default(),
+            shipped: Arc::default(),
+        };
+        let shipped = source(vec![base.clone()], index.clone());
+        index.insert(container_ref_key(group, &overridden.name), 1, "overridden.ubulk".to_owned());
+        let mounted = source(vec![base, open(&mod_path, true)], index);
+        assert_eq!(shipped.store_id(), mounted.store_id());
+        assert!(!shipped.tag_version(&overridden).same(&mounted.tag_version(&overridden)));
+        assert!(shipped.tag_version(&untouched).same(&mounted.tag_version(&untouched)));
+        // The fixture index names a member without a directory entry. The
+        // delegated read must preserve that error even for an empty range.
+        let range = mounted.read_range(&overridden, &mounted.tag_version(&overridden), 0..0);
+        assert!(matches!(range, Some(Err(error)) if error.to_string().contains("overridden.ubulk")));
+    }
 
     /// A mod's directory index can name anything; a multi-byte character
     /// across the prefix length is left alone rather than sliced through.

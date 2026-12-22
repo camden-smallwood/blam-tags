@@ -31,7 +31,21 @@ use flate2::read::ZlibDecoder;
 
 use crate::io::atomic::{create_parent_dir, replace_file, Commit};
 use crate::paths::{contained_path, UnsafePath};
+use crate::tag_files::tag_groups::{stream_root, stream_root_mut, TagStructMut};
 use crate::{TagFieldData, TagFile, TagStruct};
+
+impl TagFile {
+    /// Root element of the `info` stream — import / source metadata —
+    /// if this tag has one that reads.
+    pub fn import_info(&self) -> Option<TagStruct<'_>> {
+        stream_root(self.side_stream(b"info")?)
+    }
+
+    /// Mutable counterpart of [`TagFile::import_info`].
+    pub fn import_info_mut(&mut self) -> Option<TagStructMut<'_>> {
+        stream_root_mut(self.side_stream_mut(b"info")?)
+    }
+}
 
 /// The struct holding a tag's import info: the gen3+ `info` stream, or a
 /// classic tag's first root `import info` block element. `None` when the

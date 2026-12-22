@@ -38,13 +38,21 @@
 //! every byte verbatim (fixed bytes in `raw_data`, blobs/paths/children
 //! in `sub_chunks`), so read→write is byte-exact by construction.
 
-use crate::tag_files::tag_data::{ClassicStructHeader, TagBlockData, TagStructData, TagSubChunkContent, TagSubChunkEntry};
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::tag_files::tag_data::{
+    ClassicBlockData, ClassicStructHeader, TagBlockData, TagBlockElements, TagStructData, TagSubChunkContent,
+    TagSubChunkEntry,
+};
 use crate::tag_files::tag_fields::TagFieldType;
-use crate::tag_files::single_tag_file::{TagContainer, TagFile, TagFileHeader};
+use crate::tag_files::single_tag_file::{file_bytes, TagContainer, TagFile, TagFileHeader};
 use crate::io::Endian;
 use crate::io::slice::{self, OutOfBounds};
-use crate::tag_files::tag_group_layout::{TagFieldLayout, TagLayout};
+use crate::tag_files::single_tag_file_layout::SingleTagFileLayoutIdentifier;
+use crate::tag_files::tag_group_layout::{AdjustKey, TagFieldLayout, TagLayout};
 use crate::tag_files::tag_group_stream_runtime::TagStream;
+use crate::tag_files::tag_payload::{TagBytes, TagPayload};
 
 /// Which classic engine a tag belongs to. Selects signature byte order
 /// and a family of per-field encoding quirks. The four Halo 2 variants
@@ -163,6 +171,8 @@ pub enum ClassicError {
     /// A Halo 2 tag whose root block header declares no element, so there is
     /// no root struct to read.
     EmptyRootBlock,
+    /// A file of 4 GB or more, which no size or count in a tag can describe.
+    FileTooLarge { total: usize },
 }
 
 /// A fixed-region read past the end of the bytes it was given.
@@ -182,6 +192,9 @@ impl std::fmt::Display for ClassicError {
             ClassicError::ShortHeader => write!(f, "file shorter than 64-byte classic header"),
             ClassicError::NotClassic => write!(f, "not a classic (CE/H2) tag header"),
             ClassicError::EmptyRootBlock => write!(f, "the tag's root block has no element"),
+            ClassicError::FileTooLarge { total } => {
+                write!(f, "a tag file of 4 GB or more cannot be read (this one is {total} bytes)")
+            }
             ClassicError::UnexpectedEof { context, need, have } => {
                 write!(f, "unexpected EOF reading {context}: need {need} bytes, have {have}")
             }
@@ -276,21 +289,37 @@ impl ClassicHeader {
     }
 }
 
+/// The size of the header in front of a classic tag's body.
+const HEADER_SIZE: usize = 64;
+
 /// A forward-only cursor over the classic tag body: an [`slice::Cursor`]
-/// whose short reads name what was being read.
+/// whose short reads name what was being read. Positions are counted from the
+/// start of the body.
 struct Cursor<'a> {
+    /// The body.
     data: &'a [u8],
     inner: slice::Cursor<'a>,
+    /// The bytes the body ends, for the payloads that stay in them.
+    file: &'a TagBytes,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Cursor { data, inner: slice::Cursor::new(data, 0, Endian::Le) }
+    /// A cursor over the body that starts at `body_at` in `file`; an empty one
+    /// if the file ends before that.
+    fn new(file: &'a TagBytes, body_at: usize) -> Self {
+        let data = file.get(body_at..).unwrap_or_default();
+        Cursor { data, inner: slice::Cursor::new(data, 0, Endian::Le), file }
     }
 
     /// Where the next read starts.
     fn pos(&self) -> usize {
         self.inner.position()
+    }
+
+    /// A range of the body, as a payload: a large one stays in the file.
+    fn payload(&self, range: Range<usize>) -> TagPayload {
+        let body_at = self.file.len() - self.data.len();
+        TagPayload::of_file(self.file, body_at + range.start..body_at + range.end)
     }
 
     fn take(&mut self, n: usize, context: &'static str) -> Result<&'a [u8], ClassicError> {
@@ -510,9 +539,10 @@ fn classic_struct_size(layout: &TagLayout, struct_index: u32, engine: ClassicEng
 
 /// Some LAMB sound roots (including the Warthog's in/out sounds) stamp
 /// `snpl` version 1 on both 44- and 60-byte playback parameters. Use the
-/// compact variant only when the root and first inline header agree. Fix
-/// the tag's private layout before computing offsets so reads, edits and
-/// saves all put pitch ranges at the same address. Preserve both headers.
+/// compact variant only when the root and first inline header agree. Such a
+/// tag reads through a layout whose playback field is the compact struct, set
+/// before its offsets are computed, so reads, edits and saves all put pitch
+/// ranges at the same address. Both headers are preserved.
 ///
 /// The root sizes that hold the compact struct, as the sum of its fields:
 ///
@@ -525,36 +555,69 @@ fn classic_struct_size(layout: &TagLayout, struct_index: u32, engine: ClassicEng
 /// The 28-byte promotion struct has no `snpr` header, which is how the decoder
 /// knows it, and [`TagStructData::field_offset`] places what follows by the
 /// size it was decoded at. Only the playback struct's header is ambiguous.
-fn resolve_compact_sound_playback(layout: &mut std::sync::Arc<TagLayout>, body: &[u8]) {
+fn holds_compact_sound_playback(layout: &TagLayout, mut cursor: Cursor<'_>) -> bool {
     let engine = ClassicEngine::Halo2V2;
-    let mut cursor = Cursor::new(body);
-    let Ok((root, 1, root_size)) = read_h2_block_header(&mut cursor, engine) else { return };
+    let Ok((root, 1, root_size)) = read_h2_block_header(&mut cursor, engine) else { return false };
     let version = header_version(&root, engine);
     if !matches!((version, root_size), (1, 136) | (2, 148) | (2 | 3, 156))
         || cursor.take(root_size, "sound root").is_err()
     {
-        return;
+        return false;
     }
+    let Some((field, _)) = compact_playback_field(layout, version) else { return false };
+    let playback = layout.fields[field].definition;
+    let Ok(Some(header)) = read_h2_struct_header(layout, playback, &mut cursor, engine) else { return false };
+    header_version(&header, engine) == 1
+        && header[8..12] == 1u32.to_le_bytes()
+        && header[12..16] == 44u32.to_le_bytes()
+}
+
+/// The playback field of a LAMB sound root of this version, and the compact
+/// struct it can hold; `None` if the layout has no such pair, or already has
+/// the compact one there.
+fn compact_playback_field(layout: &TagLayout, version: u32) -> Option<(usize, u32)> {
+    let engine = ClassicEngine::Halo2V2;
     let base = layout.block_layouts[layout.header.tag_group_block_index as usize].struct_index;
     let si = resolve_version_variant(layout, base, version);
     let first = layout.struct_layouts[si as usize].first_field_index as usize;
-    let Some((index, field)) = layout.fields.iter().enumerate().skip(first)
-        .take_while(|(_, f)| f.field_type != TagFieldType::Terminator)
-        .find(|(_, f)| f.field_type == TagFieldType::Struct) else { return };
+    let (index, field) = layout
+        .fields
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take_while(|(_, field)| field.field_type != TagFieldType::Terminator)
+        .find(|(_, field)| field.field_type == TagFieldType::Struct)?;
     let playback = field.definition;
     if layout.struct_tags.get(playback as usize) != Some(&u32::from_be_bytes(*b"snpl")) {
-        return;
+        return None;
     }
-    let Ok(Some(header)) = read_h2_struct_header(layout, playback, &mut cursor, engine) else { return };
     let compact = resolve_version_variant(layout, playback, 0);
-    if header_version(&header, engine) == 1
-        && header[8..12] == 1u32.to_le_bytes()
-        && header[12..16] == 44u32.to_le_bytes()
-        && classic_struct_size(layout, compact, engine) == 44
-        && classic_struct_size(layout, playback, engine) == 60
+    (classic_struct_size(layout, compact, engine) == 44 && classic_struct_size(layout, playback, engine) == 60)
+        .then_some((index, compact))
+}
+
+/// The layout a classic tag reads through: `layout` itself where its widths are
+/// the engine's, else the one adjusted copy every tag of this layout and form
+/// shares.
+fn layout_for_tag(layout: Arc<TagLayout>, header: &ClassicHeader, engine: ClassicEngine, file: &TagBytes) -> Arc<TagLayout> {
+    if engine == ClassicEngine::Halo2V2
+        && header.group_tag == *b"snd!"
+        && holds_compact_sound_playback(&layout, Cursor::new(file, HEADER_SIZE))
     {
-        std::sync::Arc::make_mut(layout).fields[index].definition = compact;
+        return TagLayout::adjusted(&layout, AdjustKey::CompactSound(engine), |layout| {
+            // Every root version that can hold it: the copy serves them all.
+            for version in 1..=3 {
+                if let Some((field, compact)) = compact_playback_field(layout, version) {
+                    layout.fields[field].definition = compact;
+                }
+            }
+            adjust_layout_for_engine(layout, engine);
+        });
     }
+    if engine.legacy_strings() || engine.legacy_padding() {
+        return TagLayout::adjusted(&layout, AdjustKey::Engine(engine), |layout| adjust_layout_for_engine(layout, engine));
+    }
+    layout
 }
 
 /// Rewrite a layout's precomputed field offsets, struct sizes, and
@@ -574,14 +637,7 @@ fn resolve_compact_sound_playback(layout: &mut std::sync::Arc<TagLayout>, body: 
 /// same time, because they all go through those two numbers. The width of the
 /// `old_string_id` field *type* is updated too: it is what tells a reader with
 /// no engine in hand that the string is inline rather than in a sub-chunk.
-///
-/// A shared layout (one a cache or another tag holds too) is copied before
-/// it is changed, and only for an engine that needs the change.
-fn adjust_layout_for_engine(layout: &mut std::sync::Arc<TagLayout>, engine: ClassicEngine) {
-    if !engine.legacy_strings() && !engine.legacy_padding() {
-        return;
-    }
-    let layout = std::sync::Arc::make_mut(layout);
+fn adjust_layout_for_engine(layout: &mut TagLayout, engine: ClassicEngine) {
     if engine.legacy_strings() {
         for field in &layout.fields {
             if field.field_type == TagFieldType::OldStringId {
@@ -626,8 +682,24 @@ pub fn classic_roundtrip(
     layout: &TagLayout,
     engine: ClassicEngine,
 ) -> Result<Vec<u8>, ClassicError> {
-    let root = read_classic_body(body, layout, engine)?;
-    Ok(write_classic_body(layout, &root, engine))
+    let root = read_classic_body(&TagBytes::of(body.to_vec()), 0, layout, engine)?;
+    let mut out = Vec::with_capacity(body.len());
+    write_classic_body(layout, &root, engine, &mut out);
+    Ok(out)
+}
+
+/// Refuse a classic tag just written that would not read back: its header must
+/// name a classic engine, and its body must decode through the layout and as
+/// the engine it was written with.
+pub(crate) fn check_classic_tag(saved: Vec<u8>, layout: &TagLayout, engine: ClassicEngine) -> Result<(), ClassicError> {
+    ClassicHeader::parse(&saved).ok_or(ClassicError::NotClassic)?;
+    read_classic_body(&classic_file_bytes(saved)?, HEADER_SIZE, layout, engine).map(drop)
+}
+
+/// The bytes of a classic tag file as its parts are shared.
+fn classic_file_bytes(bytes: Vec<u8>) -> Result<TagBytes, ClassicError> {
+    let total = bytes.len();
+    file_bytes(bytes).map_err(|_| ClassicError::FileTooLarge { total })
 }
 
 /// Read a complete classic (Halo CE / H2) tag into a [`TagFile`], using
@@ -639,22 +711,32 @@ pub fn classic_roundtrip(
 /// Returns [`ClassicError::NotClassic`] if the offset-60 engine word
 /// isn't a known classic engine (caller should route to the MCC reader).
 ///
-/// `layout` may be owned or shared ([`TagLayout::from_json_shared`]); a
-/// shared one is copied only for a legacy engine whose widths differ.
-pub fn read_classic_tag_file<L: Into<std::sync::Arc<TagLayout>>>(
+/// `layout` may be owned or shared ([`TagLayout::from_json_shared`]). An older
+/// Halo 2 form whose widths differ reads through an adjusted copy, which every
+/// tag of that layout and form shares.
+///
+/// Copies `bytes` once; a caller that owns them as a `Vec` saves that copy with
+/// [`read_classic_tag_file_vec`].
+pub fn read_classic_tag_file<L: Into<Arc<TagLayout>>>(
     bytes: &[u8],
     layout: L,
 ) -> Result<TagFile, ClassicError> {
-    let mut layout = layout.into();
-    let (header, engine) = ClassicHeader::parse(bytes).ok_or(ClassicError::NotClassic)?;
-    let (header_bytes, body) = bytes.split_at_checked(64).ok_or(ClassicError::ShortHeader)?;
-    if engine == ClassicEngine::Halo2V2 && header.group_tag == *b"snd!" {
-        resolve_compact_sound_playback(&mut layout, body);
-    }
-    // Point the layout at the widths this engine actually uses before anything
+    read_classic_tag_file_vec(bytes.to_vec(), layout)
+}
+
+/// [`read_classic_tag_file`] of bytes it can keep: the tag's big payloads
+/// (pixels, sound samples, vertices) stay where they are in them.
+pub fn read_classic_tag_file_vec<L: Into<Arc<TagLayout>>>(
+    bytes: Vec<u8>,
+    layout: L,
+) -> Result<TagFile, ClassicError> {
+    let (header, engine) = ClassicHeader::parse(&bytes).ok_or(ClassicError::NotClassic)?;
+    let file = classic_file_bytes(bytes)?;
+    let header_bytes = file.get(..HEADER_SIZE).ok_or(ClassicError::ShortHeader)?.to_vec();
+    // The layout at the widths this engine actually uses, before anything
     // reads a field through it.
-    adjust_layout_for_engine(&mut layout, engine);
-    let root = read_classic_body(body, &layout, engine)?;
+    let layout = layout_for_tag(layout.into(), &header, engine, &file);
+    let root = read_classic_body(&file, HEADER_SIZE, &layout, engine)?;
     // `TagFile::root()` hands out the first root element.
     if root.elements.is_empty() {
         return Err(ClassicError::EmptyRootBlock);
@@ -675,10 +757,11 @@ pub fn read_classic_tag_file<L: Into<std::sync::Arc<TagLayout>>>(
 
     Ok(TagFile::from_parts(
         file_header,
-        TagContainer::Classic { engine, header: header_bytes.to_vec() },
+        TagContainer::Classic { engine, header: header_bytes },
         engine.body_endian(),
-        TagStream { layout, data: root },
-    ))
+        TagStream { layout, identifier: SingleTagFileLayoutIdentifier::default(), data: root },
+    )
+    .read_from_size(file.len()))
 }
 
 /// Why [`TagFile::new_classic`] could not create a tag.
@@ -781,7 +864,7 @@ impl TagFile {
             file_header,
             TagContainer::Classic { engine, header },
             engine.body_endian(),
-            TagStream { layout, data: root },
+            TagStream { layout, identifier: SingleTagFileLayoutIdentifier::default(), data: root },
         );
         // As for an added element: block indices and references start NONE.
         crate::tag_files::tag_groups::default_new_element_fields(tag.root_mut());
@@ -809,21 +892,20 @@ pub fn classic_checksum(body: &[u8]) -> u32 {
 /// `0xFFFFFFFF` sentinel (some HEK tags) is preserved so an unmodified
 /// tag round-trips byte-exact.
 pub(crate) fn write_classic_tag(file: &TagFile, engine: ClassicEngine, header: &[u8]) -> Vec<u8> {
-    let body = write_classic_body(&file.tag_stream.layout, &file.tag_stream.data, engine);
+    let stream = file.main_stream();
+    let mut out = file.output_buffer();
+    out.extend_from_slice(header);
+    write_classic_body(&stream.layout, &stream.data, engine, &mut out);
     let checksum = if file.header.checksum == 0xFFFF_FFFF {
         0xFFFF_FFFF
     } else {
-        classic_checksum(&body)
+        classic_checksum(&out[header.len()..])
     };
     let checksum_bytes = match engine {
         ClassicEngine::HaloCe => checksum.to_be_bytes(),
         _ => checksum.to_le_bytes(),
     };
-
-    let mut out = Vec::with_capacity(64 + body.len());
-    out.extend_from_slice(header);
     out[40..44].copy_from_slice(&checksum_bytes);
-    out.extend_from_slice(&body);
     out
 }
 
@@ -893,15 +975,16 @@ fn read_h2_struct_header(
     }
 }
 
-/// Decode a classic tag body (everything after the 64-byte header) into
-/// the root [`TagBlockData`] using `layout` for structure.
-pub(crate) fn read_classic_body(
-    body: &[u8],
+/// Decode a classic tag body, which starts at `body_at` in `file` (behind the
+/// 64-byte header), into the root [`TagBlockData`] using `layout` for structure.
+fn read_classic_body(
+    file: &TagBytes,
+    body_at: usize,
     layout: &TagLayout,
     engine: ClassicEngine,
 ) -> Result<TagBlockData, ClassicError> {
     let endian = engine.body_endian();
-    let mut cur = Cursor::new(body);
+    let mut cur = Cursor::new(file, body_at);
 
     let root_block_index = layout.header.tag_group_block_index;
     let struct_index = layout.block_layouts[root_block_index as usize].struct_index;
@@ -920,13 +1003,10 @@ pub(crate) fn read_classic_body(
     let struct_index = resolve_version_variant(layout, struct_index, version);
 
     let total = checked_block_extent(count, elem_size)?;
-    let raw_data = cur.take(total, "root struct").map(<[u8]>::to_vec)?;
-    let mut elements = Vec::with_capacity(count);
-    for i in 0..count {
-        let elem_raw = slice::bytes(&raw_data, i * elem_size, elem_size)?;
-        let sub = decode_struct_element(layout, struct_index, elem_raw, &mut cur, engine, endian)?;
-        elements.push(TagStructData { struct_index, sub_chunks: sub.into(), classic_struct_header: None });
-    }
+    let elements_at = cur.pos();
+    let raw = cur.take(total, "root struct")?;
+    let raw_data = cur.payload(elements_at..cur.pos());
+    let elements = decode_elements(layout, struct_index, raw, count, elem_size, &mut cur, engine, endian)?;
 
     // Bytes after the structured body are appended sample/cache data that
     // no layout field references (e.g. multi-MB ambience-sound audio).
@@ -934,11 +1014,12 @@ pub(crate) fn read_classic_body(
     // loaded by offset/cache, not via a tag field); preserve it verbatim
     // for a byte-exact round-trip. Halo CE has no such appendage, so any
     // CE trailing is a real desync and still errors.
-    let classic_trailing = if cur.pos() != body.len() {
+    let body_size = cur.data.len();
+    let trailing = if cur.pos() != body_size {
         if !engine.is_halo2() {
-            return Err(ClassicError::TrailingBytes { consumed: cur.pos(), total: body.len() });
+            return Err(ClassicError::TrailingBytes { consumed: cur.pos(), total: body_size });
         }
-        Some(body.get(cur.pos()..).unwrap_or_default().to_vec())
+        Some(cur.payload(cur.pos()..body_size))
     } else {
         None
     };
@@ -948,11 +1029,45 @@ pub(crate) fn read_classic_body(
         flags: 0,
         raw_data,
         endian,
-        elements: elements.into(),
-        classic_block_header: header,
-        classic_structural_dirty: false,
-        classic_trailing,
+        elements,
+        classic: classic_block_data(header, trailing),
     })
+}
+
+/// What a block read from a classic tag keeps for its write: a Halo 2 block's
+/// header, and the bytes behind the whole body for the root. A Halo CE block
+/// has neither.
+fn classic_block_data(header: Option<Vec<u8>>, trailing: Option<TagPayload>) -> Option<Box<ClassicBlockData>> {
+    (header.is_some() || trailing.is_some())
+        .then(|| Box::new(ClassicBlockData { header, structural_dirty: false, trailing }))
+}
+
+/// The trees of a block's `count` elements, whose fixed bytes are `raw`: each
+/// element's variable data follows in the body, in element order.
+///
+/// Rows of a struct with no variable data are their fixed bytes and nothing
+/// else, so they share the one tree that says so. On a Halo 2 level's vertices
+/// a tree each was most of the tag's memory.
+#[allow(clippy::too_many_arguments)]
+fn decode_elements(
+    layout: &TagLayout,
+    struct_index: u32,
+    raw: &[u8],
+    count: usize,
+    elem_size: usize,
+    cur: &mut Cursor,
+    engine: ClassicEngine,
+    endian: Endian,
+) -> Result<TagBlockElements, ClassicError> {
+    let mut element = |index: usize| {
+        let elem_raw = slice::bytes(raw, index * elem_size, elem_size)?;
+        let sub = decode_struct_element(layout, struct_index, elem_raw, cur, engine, endian)?;
+        Ok::<_, ClassicError>(TagStructData { struct_index, sub_chunks: sub.into(), classic_struct_header: None })
+    };
+    if count > 1 && !layout.has_trailing(struct_index as usize) {
+        return Ok(TagBlockElements::repeat(element(0)?, count));
+    }
+    (0..count).map(element).collect::<Result<Vec<_>, _>>().map(TagBlockElements::from)
 }
 
 /// Decode one struct element: walk its fields from offset 0 of `raw`.
@@ -1073,19 +1188,23 @@ fn decode_struct_trailing(
             }
         match field.field_type {
             TagFieldType::Block => {
+                // An empty block has no on-disk presence (no H2 header, no
+                // elements).
                 let count = slice::u32_at(raw, *off, endian)? as usize;
-                let block = decode_block(layout, field.definition, count, cur, engine, endian)?;
-                entries.push(TagSubChunkEntry {
-                    field_index: Some(fi as u32),
-                    content: TagSubChunkContent::Block(Box::new(block)),
-                });
+                let content = if count == 0 {
+                    TagSubChunkContent::EmptyBlock { block_index: field.definition, flags: 0 }
+                } else {
+                    TagSubChunkContent::Block(Arc::new(decode_block(layout, field.definition, count, cur, engine, endian)?))
+                };
+                entries.push(TagSubChunkEntry { field_index: Some(fi as u32), content });
             }
             TagFieldType::Data => {
                 let len = slice::u32_at(raw, *off, endian)? as usize;
-                let blob = cur.take(len, "data blob")?.to_vec();
+                let blob_at = cur.pos();
+                cur.take(len, "data blob")?;
                 entries.push(TagSubChunkEntry {
                     field_index: Some(fi as u32),
-                    content: TagSubChunkContent::Data(blob),
+                    content: TagSubChunkContent::Data(cur.payload(blob_at..cur.pos())),
                 });
             }
             TagFieldType::TagReference => {
@@ -1151,8 +1270,8 @@ fn decode_struct_trailing(
     Ok(entries)
 }
 
-/// Decode a tag block's `count` elements: all element fixed bytes are
-/// contiguous, then each element's nested variable data in element order.
+/// Decode a tag block whose inline count is not zero: all element fixed bytes
+/// are contiguous, then each element's nested variable data in element order.
 fn decode_block(
     layout: &TagLayout,
     block_index: u32,
@@ -1162,20 +1281,6 @@ fn decode_block(
     endian: Endian,
 ) -> Result<TagBlockData, ClassicError> {
     let struct_index = layout.block_layouts[block_index as usize].struct_index;
-
-    // An empty block has no on-disk presence (no H2 header, no elements).
-    if inline_count == 0 {
-        return Ok(TagBlockData {
-            block_index,
-            flags: 0,
-            raw_data: Vec::new(),
-            endian,
-            elements: Default::default(),
-            classic_block_header: None,
-            classic_structural_dirty: false,
-            classic_trailing: None,
-        });
-    }
 
     // Halo 2: a block header (authoritative count + element size)
     // precedes the elements. Halo CE: headerless, size from layout.
@@ -1197,7 +1302,7 @@ fn decode_block(
     // question is always which of the two is wrong and for which block, and
     // recovering that from the product alone is guesswork.
     let elements_at = cur.pos();
-    let raw_data = cur
+    let raw = cur
         .take(total, "block elements")
         .map_err(|error| match error {
             ClassicError::UnexpectedEof { need, have, .. } => ClassicError::ShortBlock {
@@ -1212,29 +1317,22 @@ fn decode_block(
                 at: elements_at,
             },
             other => other,
-        })?
-        .to_vec();
-
-    let mut elements = Vec::with_capacity(count);
-    for i in 0..count {
-        let elem_raw = slice::bytes(&raw_data, i * elem_size, elem_size)?;
-        let sub = decode_struct_element(layout, struct_index, elem_raw, cur, engine, endian)?;
-        elements.push(TagStructData { struct_index, sub_chunks: sub.into(), classic_struct_header: None });
-    }
+        })?;
+    let raw_data = cur.payload(elements_at..cur.pos());
+    let elements = decode_elements(layout, struct_index, raw, count, elem_size, cur, engine, endian)?;
 
     Ok(TagBlockData {
         block_index,
         flags: 0,
         raw_data,
         endian,
-        elements: elements.into(),
-        classic_block_header: header,
-        classic_structural_dirty: false,
-        classic_trailing: None,
+        elements,
+        classic: classic_block_data(header, None),
     })
 }
 
-/// Re-encode a classic tag body from the root [`TagBlockData`].
+/// Re-encode a classic tag body from the root [`TagBlockData`], behind what
+/// `out` already holds.
 ///
 /// Inline counts/lengths (tag-block element count, data size, tag-ref
 /// path length + group, string_id length) are **derived from the live
@@ -1242,21 +1340,26 @@ fn decode_block(
 /// edits (add/remove block elements, resize data) serialize correctly.
 /// The adjacent runtime-pointer bytes are left untouched. For an
 /// unmodified tree this is a no-op, so read→write stays byte-exact.
-pub(crate) fn write_classic_body(
-    layout: &TagLayout,
-    root: &TagBlockData,
-    engine: ClassicEngine,
-) -> Vec<u8> {
-    let mut out = Vec::new();
+fn write_classic_body(layout: &TagLayout, root: &TagBlockData, engine: ClassicEngine, out: &mut Vec<u8>) {
     // The root is just a block (1 element) — emit it the same way,
     // including the Halo 2 block header if present.
-    encode_block(layout, root, engine, &mut out);
+    encode_block(layout, root, engine, out);
     // Re-emit any appended sample/cache data captured past the structured
     // body (Halo 2 root only — preserved verbatim for byte-exactness).
-    if let Some(trailing) = &root.classic_trailing {
-        out.extend_from_slice(trailing);
+    if let Some(trailing) = root.classic.as_ref().and_then(|classic| classic.trailing.as_ref()) {
+        out.extend_from_slice(trailing.as_slice());
     }
-    out
+}
+
+/// The header a block was read with; `None` for Halo CE and for a block that
+/// was not read from a tag.
+fn block_header(block: &TagBlockData) -> Option<&Vec<u8>> {
+    block.classic.as_ref()?.header.as_ref()
+}
+
+/// Whether a block's elements changed in number or order since it was read.
+fn is_structurally_dirty(block: &TagBlockData) -> bool {
+    block.classic.as_ref().is_some_and(|classic| classic.structural_dirty)
 }
 
 /// Rewrite one element's inline count/length slots from the live model.
@@ -1329,9 +1432,15 @@ fn sync_fixed_counts(
                 // block is structurally edited, the inline word must match
                 // the trailing block we emit (in particular its zero/
                 // non-zero state gates the empty-block decode), so sync it.
-                if !engine.is_halo2() || b.classic_structural_dirty {
+                // So must that of a block with no header: it was made here.
+                if !engine.is_halo2() || is_structurally_dirty(b) || block_header(b).is_none() {
                     slice::put_u32(raw, *off, b.elements.len() as u32, endian);
                 }
+            }
+            // Nothing is written for it, so the word must say so. It is zero
+            // already in a block read this way.
+            (TagFieldType::Block, Some(TagSubChunkContent::EmptyBlock { .. })) => {
+                slice::put_u32(raw, *off, 0, endian);
             }
             (TagFieldType::Data, Some(TagSubChunkContent::Data(blob))) => {
                 // size(i32) + 4 runtime words; rewrite only the size.
@@ -1439,7 +1548,7 @@ fn encode_struct_trailing(
             if let Some(content) = content {
                 match content {
                     TagSubChunkContent::Block(block) => encode_block(layout, block, engine, out),
-                    TagSubChunkContent::Data(blob) => out.extend_from_slice(blob),
+                    TagSubChunkContent::Data(blob) => out.extend_from_slice(blob.as_slice()),
                     // Payload is `group_tag(4) + path + NUL`; the group
                     // already lives in raw_data, so only `path + NUL`
                     // (payload[4..]) is trailing on disk.
@@ -1504,7 +1613,7 @@ fn encode_block(layout: &TagLayout, block: &TagBlockData, engine: ClassicEngine,
     // header.
     if engine.is_halo2()
         && elem_count == 0
-        && (block.classic_structural_dirty || block.classic_block_header.is_none())
+        && (is_structurally_dirty(block) || block_header(block).is_none())
     {
         // No trailing header/data.
     } else if let Some(hdr) = canonical_h2_block_header(layout, block, elem_count, sz, engine) {
@@ -1513,7 +1622,14 @@ fn encode_block(layout: &TagLayout, block: &TagBlockData, engine: ClassicEngine,
     // The body goes straight into `out` and its counts are synced there, not
     // in a copy first: a sound tag's body runs to megabytes.
     let start = out.len();
-    out.extend_from_slice(&block.raw_data);
+    out.extend_from_slice(block.raw_data.as_slice());
+    // Rows of a struct with no variable data have no count to sync and nothing
+    // behind them.
+    if let TagBlockElements::Uniform { scaffold, .. } = &block.elements
+        && !layout.has_trailing(scaffold.struct_index as usize)
+    {
+        return;
+    }
     if sz > 0 {
         let raw = &mut out[start..];
         for (i, elem) in block.elements.iter().enumerate() {
@@ -1540,7 +1656,7 @@ fn canonical_h2_block_header(
     sz: usize,
     engine: ClassicEngine,
 ) -> Option<Vec<u8>> {
-    let Some(hdr) = block.classic_block_header.as_ref() else {
+    let Some(hdr) = block_header(block) else {
         // A Halo 2 block that has elements but no header gained them after it
         // was read (or was never read). The editors make no header -- they
         // do not know the engine, and an `ambl` (V1) header is 12 bytes where
@@ -1564,7 +1680,7 @@ fn canonical_h2_block_header(
         return Some(out);
     };
     let mut out = hdr.clone();
-    if !engine.is_halo2() || !block.classic_structural_dirty {
+    if !engine.is_halo2() || !is_structurally_dirty(block) {
         if out.len() == 12 {
             out[6..8].copy_from_slice(&(elem_count as u16).to_le_bytes());
         } else {
@@ -1714,6 +1830,9 @@ mod tests {
         let header = |signature: &[u8; 4], version: u32, size: usize| {
             [*signature, version.to_le_bytes(), 1u32.to_le_bytes(), (size as u32).to_le_bytes()].concat()
         };
+        // The layouts the two forms are read through: one each, whatever the
+        // root's version.
+        let mut forms: [Option<std::sync::Arc<crate::TagLayout>>; 2] = [None, None];
         // Root version and size, playback size, promotion size.
         for (version, size, playback, promotion) in
             [(1, 136, 44, 28), (2, 148, 44, 28), (2, 156, 44, 36), (3, 156, 44, 36), (3, 172, 60, 36)]
@@ -1770,6 +1889,8 @@ mod tests {
 
             let what = format!("version {version}, {size} bytes");
             let tag = super::read_classic_tag_file(&bytes, layout.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let form = forms[usize::from(playback == 44)].get_or_insert_with(|| tag.main_stream().layout.clone());
+            assert!(std::sync::Arc::ptr_eq(form, &tag.main_stream().layout), "{what}: a layout of its own");
             let root = tag.root();
             let inline = |name: &str| root.field(name).and_then(|field| field.as_struct()).unwrap();
             assert_eq!(inline("playback").size(), playback, "{what}");
@@ -1792,7 +1913,7 @@ mod tests {
 
             // The layout a read tag holds is settled: reading a save of it
             // through that layout, as a save's check does, changes nothing.
-            let again = super::read_classic_tag_file(&bytes, tag.tag_stream.layout.clone()).unwrap();
+            let again = super::read_classic_tag_file(&bytes, tag.main_stream().layout.clone()).unwrap();
             assert!(again.write_to_bytes().unwrap() == bytes, "{what}: the second read differs");
         }
     }
@@ -2155,13 +2276,89 @@ mod tests {
         assert!(reference.group_tag_and_name.as_ref().is_none_or(|(_, path)| path.is_empty()), "{reference:?}");
     }
 
+    /// How a tag is held -- its big payloads in the file's bytes, its plain rows
+    /// under one tree, a block without elements as no block at all -- shows in
+    /// nothing it writes, and an edit changes its own bytes only.
+    #[test]
+    fn payloads_in_the_file_and_plain_rows_write_back_as_they_were() {
+        use super::{ClassicEngine, TagBlockElements, TagSubChunkContent};
+        use crate::{TagFieldData, TagFile};
+
+        fn add(tag: &mut TagFile, path: &str) {
+            tag.root_mut().field_path_mut(path).unwrap().as_block_mut().unwrap().add_element();
+        }
+        fn set(tag: &mut TagFile, path: &str, value: TagFieldData) {
+            tag.root_mut().field_path_mut(path).unwrap().set(value).unwrap();
+        }
+
+        for (schema, engine) in [
+            ("haloce_mcc/bitmap.json", ClassicEngine::HaloCe),
+            ("halo2_mcc/bitmap.json", ClassicEngine::Halo2V4),
+        ] {
+            let path = crate::test_kits::definition(schema);
+            let pixels: Vec<u8> = (0..40_000u32).map(|index| (index % 251) as u8).collect();
+            let mut made = TagFile::new_classic(&path, engine).unwrap();
+            set(&mut made, "processed pixel data", TagFieldData::Data(pixels.clone()));
+            for width in 1..=3i16 {
+                add(&mut made, "bitmaps");
+                set(&mut made, &format!("bitmaps[{}]/width", width - 1), TagFieldData::ShortInteger(width));
+            }
+            add(&mut made, "sequences");
+            add(&mut made, "sequences");
+            add(&mut made, "sequences[0]/sprites");
+            let file = made.write_to_bytes().unwrap();
+
+            let (layout, _) = crate::TagLayout::from_json_shared(&path).unwrap();
+            let mut tag = super::read_classic_tag_file_vec(file.clone(), layout.clone()).unwrap();
+            assert!(tag.write_to_bytes().unwrap() == file, "{schema}: the tag changed on the way through");
+            let contents: Vec<_> =
+                tag.main_stream().data.elements[0].sub_chunks.iter().map(|entry| &entry.content).collect();
+            assert!(
+                contents.iter().any(|content| matches!(content, TagSubChunkContent::Data(data) if data.shared().is_some())),
+                "{schema}: the pixels were copied"
+            );
+            // A Halo 2 bitmap has a block of its own in each row, so a tree each.
+            let one_tree = contents.iter().any(|content| matches!(
+                content,
+                TagSubChunkContent::Block(block)
+                    if matches!(block.elements, TagBlockElements::Uniform { count: 3, .. })
+            ));
+            assert_eq!(one_tree, !engine.is_halo2(), "{schema}: the trees of the three bitmaps");
+            let sprites = |tag: &TagFile, index: usize| {
+                tag.root().field_path(&format!("sequences[{index}]/sprites")).unwrap().as_block().unwrap().len()
+            };
+            assert_eq!((sprites(&tag, 0), sprites(&tag, 1)), (1, 0), "{schema}");
+
+            set(&mut tag, "bitmaps[1]/width", TagFieldData::ShortInteger(7));
+            let written = tag.write_to_bytes().unwrap();
+            let changed = written[64..].iter().zip(&file[64..]).filter(|(new, old)| new != old).count();
+            assert_eq!((written.len(), changed), (file.len(), 1), "{schema}: one byte, in its place");
+
+            // A block that had no elements gains one, and loses it again.
+            add(&mut tag, "sequences[1]/sprites");
+            let grown = tag.write_to_bytes().unwrap();
+            let read = super::read_classic_tag_file(&grown, layout.clone()).unwrap();
+            assert_eq!((sprites(&read, 0), sprites(&read, 1)), (1, 1), "{schema}");
+            assert_eq!(read.root().field_path("processed pixel data").unwrap().as_data(), Some(&pixels[..]), "{schema}");
+            tag.root_mut().field_path_mut("sequences[1]/sprites").unwrap().as_block_mut().unwrap().clear();
+            assert!(tag.write_to_bytes().unwrap() == written, "{schema}: emptying the block leaves something behind");
+
+            // Halo 2 only: bytes no field names, behind the body.
+            if engine.is_halo2() {
+                let longer = [file, vec![7; 20_000]].concat();
+                let tag = super::read_classic_tag_file(&longer, layout).unwrap();
+                assert!(tag.write_to_bytes().unwrap()[64..] == longer[64..], "{schema}: the appended bytes changed");
+            }
+        }
+    }
+
     /// A block that gains its first element is saved with a header in its
     /// engine's width. The editors used to make a 16-byte one for any layout
     /// with tagged or versioned structs, which an `ambl` (V1) reader takes 12
     /// bytes of, reading the count from the version's high half.
     #[test]
     fn a_block_that_gains_elements_gets_its_engine_s_header() {
-        use super::{ClassicEngine, Cursor, Endian, TagBlockData, encode_block, read_h2_block_header};
+        use super::{ClassicEngine, Cursor, Endian, TagBlockData, TagBytes, TagPayload, encode_block, read_h2_block_header};
         let layout = crate::TagLayout::from_json(crate::test_kits::definition("halo2_mcc/model.json")).unwrap();
         let block_index = layout
             .block_layouts
@@ -2171,22 +2368,22 @@ mod tests {
         let mut block = TagBlockData {
             block_index: block_index as u32,
             flags: 0,
-            raw_data: Vec::new(),
+            raw_data: TagPayload::Own(Vec::new()),
             endian: Endian::Le,
             elements: Default::default(),
-            classic_block_header: None,
-            classic_structural_dirty: false,
-            classic_trailing: None,
+            classic: None,
         };
         block.add_element(&layout);
         for (engine, width) in [(ClassicEngine::Halo2V1, 12), (ClassicEngine::Halo2V4, 16)] {
             let mut out = Vec::new();
             encode_block(&layout, &block, engine, &mut out);
             assert_eq!(&out[..4], b"dfbt", "{engine:?}");
-            let (header, count, size) = read_h2_block_header(&mut Cursor::new(&out), engine).unwrap();
+            let written = out.len();
+            let (header, count, size) =
+                read_h2_block_header(&mut Cursor::new(&TagBytes::of(out), 0), engine).unwrap();
             assert_eq!(header.len(), width, "{engine:?}");
             assert_eq!((count, size), (1, block.raw_data.len()), "{engine:?} header read back");
-            assert_eq!(out.len() - width, block.raw_data.len(), "{engine:?}: the element follows the header");
+            assert_eq!(written - width, block.raw_data.len(), "{engine:?}: the element follows the header");
         }
     }
 

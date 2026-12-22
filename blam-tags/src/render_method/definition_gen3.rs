@@ -8,7 +8,7 @@
 //! Choosing the defines and stages from this is blam-shade's
 //! (`shader_compiler`); the blend a choice bakes to is blam-sim's.
 
-use super::dialect::RenderMethodDialect;
+use super::dialect::Gen3Dialect;
 use super::{RenderMethodDefinition, RenderMethodSharedStages};
 use crate::tag_files::tag_groups::TagStruct;
 
@@ -23,14 +23,14 @@ const SHARED_PIXEL: [&str; 2] = [
 const VERTEX_TYPE_OPTIONS: [&str; 3] = ["world", "rigid", "skinned"];
 
 /// tool's name for an entry point, where the tag's enum spells it for people.
-pub fn entry_name(dialect: RenderMethodDialect, option: &str) -> &str {
+pub fn entry_name(dialect: Gen3Dialect, option: &str) -> &str {
     match (dialect, option) {
         (_, "vertex color lighting") => "static_per_vertex_color",
         (_, "water tessellation") => "water_tessellation",
         (_, "water shading") => "water_shading",
         // Reach tool's `entry_point` table, `off_14290E110`.
-        (RenderMethodDialect::Reach, "imposter_static_lighting_sh") => "imposter_static_sh",
-        (RenderMethodDialect::Reach, "imposter_static_lighting_prt_ambient") => {
+        (Gen3Dialect::Reach, "imposter_static_lighting_sh") => "imposter_static_sh",
+        (Gen3Dialect::Reach, "imposter_static_lighting_prt_ambient") => {
             "imposter_static_prt_ambient"
         }
         (_, other) => other,
@@ -61,7 +61,7 @@ impl RenderMethodDefinition {
     /// The definition rooted at `root`, read from the tag at `path`, for a
     /// game of `dialect`, with what compiling its shaders reads. `None` for a
     /// path with no file name.
-    pub fn read(root: TagStruct<'_>, path: &str, dialect: RenderMethodDialect) -> Option<Self> {
+    pub fn read(root: TagStruct<'_>, path: &str, dialect: Gen3Dialect) -> Option<Self> {
         let mut definition = Self::from_struct(&root).ok()?;
         // Reach lists entry points with no passes (glass's and mux's `default`),
         // which tool compiles nothing for and the source has no function for.
@@ -69,14 +69,14 @@ impl RenderMethodDefinition {
         let mut shared = std::collections::BTreeMap::new();
         for entry in elements(root, "entry_points") {
             let passes = elements(entry, "passes");
-            if dialect == RenderMethodDialect::Reach && passes.is_empty() {
+            if dialect == Gen3Dialect::Reach && passes.is_empty() {
                 continue;
             }
             let Some(name) = entry.read_enum_option("entry point") else {
                 continue;
             };
             let name = entry_name(dialect, &name).to_owned();
-            if dialect == RenderMethodDialect::Reach
+            if dialect == Gen3Dialect::Reach
                 && let Some(&first) = passes.first()
             {
                 // `sub_140342850` asserts a stage depends on fewer than two.
@@ -158,7 +158,7 @@ mod tests {
         RenderMethodDefinition {
             name: "shader".to_owned(),
             path: "shaders\\shader".to_owned(),
-            dialect: RenderMethodDialect::Reach,
+            dialect: Gen3Dialect::Reach,
             source_file: "templated\\shader.fx".to_owned(),
             categories: vec![
                 category("albedo", &["default", "detail", "constant"]),

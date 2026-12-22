@@ -43,20 +43,33 @@
 //! ```
 //!
 //! The instance layer sits here too, as in the tools' `tag_groups.cpp`:
-//! [`tag_instances`] (the instance table), [`tag_group_loading_interceptor`]
-//! (who answers a load first) and [`observers`] (who is told about loads).
+//! [`tag_instances`] is the instance table.
+//!
+//! The views' fields are open to the rest of [`crate::tag_files`]: a plan
+//! ([`crate::tag_files::read_plan`]) and a skim
+//! ([`crate::tag_files::tag_skim`]) read a tag's rows through the same views
+//! and add methods to them.
 
-pub mod observers;
-pub mod tag_group_loading_interceptor;
 pub mod tag_instances;
+mod tag_struct_reads;
 
-use crate::tag_files::tag_data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent};
+pub use tag_struct_reads::TagReferenceAt;
+
+use std::sync::Arc;
+
+use crate::tag_files::tag_data::{
+    TagBlockData, TagBlockElements, TagResourceChunk, TagStructData, TagSubChunkContent,
+    TagSubChunkEntry,
+};
 use crate::io::Endian;
+use crate::tag_files::tag_field_resolve::{find_field, sub_chunk, sub_chunk_mut};
 use crate::tag_files::tag_fields::{
-    field_option_names, find_option_index, TagFieldData, TagFieldType,
+    deserialize_field, field_option_names, find_option_index, FieldNumber, TagFieldData, TagFieldType,
 };
 use crate::tag_files::single_tag_file::TagFile;
-use crate::tag_files::tag_group_layout::TagLayout;
+use crate::tag_files::tag_group_layout::{TagFieldLayout, TagLayout};
+use crate::tag_files::tag_payload::TagPayload;
+use crate::tag_files::tag_skim::TagOrigin;
 
 //================================================================================
 // Tag-level entry points
@@ -74,58 +87,34 @@ impl TagFile {
     /// The tag's root element — the first (and only) element of the
     /// `tag!` stream's root block.
     pub fn root(&self) -> TagStruct<'_> {
-        stream_root(&self.tag_stream).expect("tag has no root element")
+        stream_root(self.main_stream()).expect("tag has no root element")
     }
 
     /// Mutable counterpart of [`TagFile::root`].
     pub fn root_mut(&mut self) -> TagStructMut<'_> {
-        stream_root_mut(&mut self.tag_stream).expect("tag has no root element")
-    }
-
-    /// Root element of the `want` stream — the dependency list — if
-    /// this tag has one. Most tags do.
-    pub fn dependency_list(&self) -> Option<TagStruct<'_>> {
-        stream_root(self.dependency_list_stream.as_ref()?)
-    }
-
-    /// Mutable counterpart of [`TagFile::dependency_list`].
-    pub fn dependency_list_mut(&mut self) -> Option<TagStructMut<'_>> {
-        stream_root_mut(self.dependency_list_stream.as_mut()?)
-    }
-
-    /// Root element of the `info` stream — import / source metadata —
-    /// if this tag has one.
-    pub fn import_info(&self) -> Option<TagStruct<'_>> {
-        stream_root(self.import_info_stream.as_ref()?)
-    }
-
-    /// Mutable counterpart of [`TagFile::import_info`].
-    pub fn import_info_mut(&mut self) -> Option<TagStructMut<'_>> {
-        stream_root_mut(self.import_info_stream.as_mut()?)
-    }
-
-    /// Root element of the `assd` stream — asset depot storage —
-    /// if this tag has one.
-    pub fn asset_depot_storage(&self) -> Option<TagStruct<'_>> {
-        stream_root(self.asset_depot_storage_stream.as_ref()?)
-    }
-
-    /// Mutable counterpart of [`TagFile::asset_depot_storage`].
-    pub fn asset_depot_storage_mut(&mut self) -> Option<TagStructMut<'_>> {
-        stream_root_mut(self.asset_depot_storage_stream.as_mut()?)
+        stream_root_mut(self.main_stream_mut()).expect("tag has no root element")
     }
 }
 
+/// The root element of any of a tag's streams: the main one, or a side
+/// stream ([`TagFile::dependency_list`] and its siblings).
 pub(crate) fn stream_root(stream: &crate::tag_files::tag_group_stream_runtime::TagStream) -> Option<TagStruct<'_>> {
     let layout = &stream.layout;
     let block = &stream.data;
-    let endian = block.endian;
     let struct_data = block.elements.first()?;
-    let struct_raw = block.element_raw(layout, 0);
-    Some(TagStruct { layout, struct_data, struct_raw, endian })
+    Some(TagStruct {
+        layout,
+        struct_data,
+        struct_raw: row_bytes(block.raw_data.as_slice(), block.element_size(layout), 0),
+        endian: block.endian,
+        origin: None,
+    })
 }
 
-fn stream_root_mut(stream: &mut crate::tag_files::tag_group_stream_runtime::TagStream) -> Option<TagStructMut<'_>> {
+/// Mutable counterpart of [`stream_root`].
+pub(crate) fn stream_root_mut(
+    stream: &mut crate::tag_files::tag_group_stream_runtime::TagStream,
+) -> Option<TagStructMut<'_>> {
     let layout = &stream.layout;
     let block = &mut stream.data;
     let endian = block.endian;
@@ -139,8 +128,16 @@ fn stream_root_mut(stream: &mut crate::tag_files::tag_group_stream_runtime::TagS
     let size = block.element_size(layout);
 
     let struct_data = block.elements.first_mut()?;
-    let struct_raw = &mut block.raw_data[0..size];
+    let struct_raw = &mut block.raw_data.to_mut()[0..size];
     Some(TagStructMut { layout, struct_data, struct_raw, endian })
+}
+
+/// The bytes of row `index` of `rows`, each `size` bytes long. Empty for
+/// a payload that was passed over ([`TagBlock::is_read`]), so its rows read as
+/// elements without fields.
+fn row_bytes(rows: &[u8], size: usize, index: usize) -> &[u8] {
+    let start = index * size;
+    rows.get(start..start + size).unwrap_or(&[])
 }
 
 /// What kind of tag this is: the 4-byte group tag (e.g. `b"scnr"`)
@@ -164,17 +161,21 @@ pub struct TagGroup {
 /// element, a block's element, an array's element, and a nested
 /// struct field all map to this same type.
 ///
-/// Cheap to copy (three references); pass by value freely.
+/// Cheap to copy (a few references); pass by value freely.
 #[derive(Clone, Copy)]
 pub struct TagStruct<'a> {
-    layout: &'a TagLayout,
-    struct_data: &'a TagStructData,
-    struct_raw: &'a [u8],
+    pub(in crate::tag_files) layout: &'a TagLayout,
+    pub(in crate::tag_files) struct_data: &'a TagStructData,
+    pub(in crate::tag_files) struct_raw: &'a [u8],
     /// Source byte order of `struct_raw` — propagated from the owning
     /// [`TagBlockData::endian`] at construction. Forwarded to every
     /// nested walker so primitive field reads dispatch correctly on
     /// X360 (BE) tags.
-    endian: Endian,
+    pub(in crate::tag_files) endian: Endian,
+    /// The skim it was reached from ([`TagSkim::root`](crate::tag_files::tag_skim::TagSkim::root)),
+    /// `None` in a tag that is simply held. Every view below carries it on:
+    /// [`TagField::data_at`] needs it.
+    pub(in crate::tag_files) origin: Option<&'a TagOrigin>,
 }
 
 impl<'a> TagStruct<'a> {
@@ -194,6 +195,7 @@ impl<'a> TagStruct<'a> {
             struct_data: self.struct_data,
             struct_raw: raw,
             endian,
+            origin: self.origin,
         }
     }
 
@@ -224,13 +226,13 @@ impl<'a> TagStruct<'a> {
     /// Walk the struct's fields in declaration order. Skips padding,
     /// explanations, terminators, and unknown types.
     pub fn fields(&self) -> impl Iterator<Item = TagField<'a>> + 'a {
-        let TagStruct { layout, struct_data, struct_raw, endian } = *self;
-        let definition = &layout.struct_layouts[struct_data.struct_index as usize];
-        let start = definition.first_field_index as usize;
+        let owner = *self;
+        let layout = owner.layout;
+        let start = layout.struct_layouts[owner.struct_data.struct_index as usize].first_field_index as usize;
         (start..)
             .take_while(move |&i| layout.fields[i].field_type != TagFieldType::Terminator)
             .filter(move |&i| !layout.fields[i].field_type.is_hidden())
-            .map(move |i| TagField { layout, struct_data, struct_raw, field_index: i, endian })
+            .map(move |i| owner.field_view(i))
     }
 
     /// What identifies this struct's layout for as long as the tag lives: the
@@ -245,8 +247,14 @@ impl<'a> TagStruct<'a> {
     /// taken from a field of this struct's layout ([`TagField::field_index`]),
     /// as a binder that resolved it once reuses it for every instance.
     pub fn field_by_index(&self, field_index: usize) -> Option<TagField<'a>> {
-        let TagStruct { layout, struct_data, struct_raw, endian } = *self;
-        (field_index < layout.fields.len()).then_some(TagField { layout, struct_data, struct_raw, field_index, endian })
+        (field_index < self.layout.fields.len()).then(|| self.field_view(field_index))
+    }
+
+    /// The view of field `field_index` of the layout's field table, which
+    /// must be one of this struct's.
+    fn field_view(&self, field_index: usize) -> TagField<'a> {
+        let TagStruct { layout, struct_data, struct_raw, endian, origin } = *self;
+        TagField { layout, struct_data, struct_raw, field_index, endian, origin }
     }
 
     /// Walk every field, including padding / skip / explanation /
@@ -254,12 +262,12 @@ impl<'a> TagStruct<'a> {
     /// (e.g. `inspect --all`). Normal consumers should use
     /// [`TagStruct::fields`] which filters these out.
     pub fn fields_all(&self) -> impl Iterator<Item = TagField<'a>> + 'a {
-        let TagStruct { layout, struct_data, struct_raw, endian } = *self;
-        let definition = &layout.struct_layouts[struct_data.struct_index as usize];
-        let start = definition.first_field_index as usize;
+        let owner = *self;
+        let layout = owner.layout;
+        let start = layout.struct_layouts[owner.struct_data.struct_index as usize].first_field_index as usize;
         (start..)
             .take_while(move |&i| layout.fields[i].field_type != TagFieldType::Terminator)
-            .map(move |i| TagField { layout, struct_data, struct_raw, field_index: i, endian })
+            .map(move |i| owner.field_view(i))
     }
 
     /// User-addressable field names in declaration order. Mirrors
@@ -273,14 +281,8 @@ impl<'a> TagStruct<'a> {
     /// descent). Use [`TagStruct::field_path`] for paths like
     /// `"unit/seats[0]/flags"`.
     pub fn field(&self, name: &str) -> Option<TagField<'a>> {
-        let field_index = self.struct_data.find_field_by_name(self.layout, name)?;
-        Some(TagField {
-            layout: self.layout,
-            struct_data: self.struct_data,
-            struct_raw: self.struct_raw,
-            field_index,
-            endian: self.endian,
-        })
+        let field_index = find_field(self.layout, self.struct_data, name)?;
+        Some(self.field_view(field_index))
     }
 
     /// The first field whose clean name ([`crate::tag_files::tag_field_names::clean_field_name`])
@@ -336,7 +338,7 @@ impl<'a> TagStruct<'a> {
         let (struct_data, struct_raw) = crate::tag_files::tag_field_resolve::descend_from_struct(
             self.layout, self.struct_data, self.struct_raw, path,
         )?;
-        Some(TagStruct { layout: self.layout, struct_data, struct_raw, endian: self.endian })
+        Some(TagStruct { struct_data, struct_raw, ..*self })
     }
 
     /// Resolve a `/`-separated field path. Accepts optional
@@ -347,13 +349,13 @@ impl<'a> TagStruct<'a> {
         let cursor = crate::tag_files::tag_field_resolve::lookup_from_struct(
             self.layout, self.struct_data, self.struct_raw, path,
         )?;
-        Some(TagField {
-            layout: self.layout,
-            struct_data: cursor.struct_data,
-            struct_raw: cursor.struct_raw,
-            field_index: cursor.field_index,
-            endian: self.endian,
-        })
+        Some(self.field_at_cursor(cursor))
+    }
+
+    /// The field a path walk from this struct ended at.
+    fn field_at_cursor(&self, cursor: crate::tag_files::tag_field_resolve::TagFieldCursor<'a>) -> TagField<'a> {
+        TagStruct { struct_data: cursor.struct_data, struct_raw: cursor.struct_raw, ..*self }
+            .field_view(cursor.field_index)
     }
 
     /// Resolve a structured [`crate::TagFieldPath`] to a field. Equivalent to
@@ -382,19 +384,16 @@ impl<'a> TagStruct<'a> {
     /// `i128` is wide enough to losslessly hold every variant —
     /// notably `QwordInteger(u64)` would wrap to negative under `i64`.
     pub fn read_int_any(&self, name: &str) -> Option<i128> {
-        self.field(name)?.value()?.int_any()
+        self.field(name)?.stored_integer()
     }
 
     /// Read a real-shaped field as `f32`. Accepts `Real`,
     /// `RealFraction`, `RealSlider`, and `Angle` — every shape that
     /// stores a single 32-bit float.
     pub fn read_real(&self, name: &str) -> Option<f32> {
-        match self.field(name)?.value()? {
-            TagFieldData::Real(r) => Some(r),
-            TagFieldData::RealFraction(r) => Some(r),
-            TagFieldData::RealSlider(r) => Some(r),
-            TagFieldData::Angle(r) => Some(r),
-            _ => None,
+        match self.field(name)?.number()? {
+            FieldNumber::Real(value) | FieldNumber::Angle(value) => Some(value),
+            FieldNumber::Integer(_) | FieldNumber::Wide(_) | FieldNumber::BlockIndex(_) | FieldNumber::Options(_) => None,
         }
     }
 
@@ -674,11 +673,13 @@ impl<'a> TagStruct<'a> {
 /// Cheap to copy; pass by value freely.
 #[derive(Clone, Copy)]
 pub struct TagField<'a> {
-    layout: &'a TagLayout,
-    struct_data: &'a TagStructData,
-    struct_raw: &'a [u8],
-    field_index: usize,
-    endian: Endian,
+    pub(in crate::tag_files) layout: &'a TagLayout,
+    pub(in crate::tag_files) struct_data: &'a TagStructData,
+    pub(in crate::tag_files) struct_raw: &'a [u8],
+    pub(in crate::tag_files) field_index: usize,
+    pub(in crate::tag_files) endian: Endian,
+    /// See [`TagStruct`]'s.
+    pub(in crate::tag_files) origin: Option<&'a TagOrigin>,
 }
 
 impl<'a> TagField<'a> {
@@ -771,13 +772,44 @@ impl<'a> TagField<'a> {
     /// nothing: [`Self::enum_index`] / [`Self::enum_option`],
     /// [`Self::flag_bits`] / [`Self::flag_names`], and [`Self::as_data`].
     pub fn value(&self) -> Option<TagFieldData> {
-        self.struct_data.parse_field(self.layout, self.struct_raw, self.field_index, self.endian)
+        let field = self.placed();
+        // Only a value that is not in the element's own bytes asks for the
+        // entry that holds it.
+        let sub_chunk = if field.field_type.value_in_sub_chunk() { self.sub_chunk() } else { None };
+        deserialize_field(self.layout, &field, self.struct_raw, sub_chunk, self.endian)
+    }
+
+    /// The field with its `offset` where it really lies in this element's
+    /// bytes (a versioned inline struct ahead of it can move it).
+    fn placed(&self) -> TagFieldLayout {
+        let offset = self.struct_data.field_offset(self.layout, self.field_index) as u32;
+        TagFieldLayout { offset, ..self.layout.fields[self.field_index] }
+    }
+
+    /// The stored number of a field that holds one, its kind kept, read from
+    /// the element's bytes: no option names and no allocation. `None` for
+    /// other types, and for bytes that are not in this element.
+    fn number(&self) -> Option<FieldNumber> {
+        crate::tag_files::tag_fields::read_number(self.layout, &self.placed(), self.struct_raw, self.endian)
+    }
+
+    /// The stored number of an integer, block index, enum or flags field of
+    /// any width: what [`TagFieldData::int_any`] gives of [`Self::value`],
+    /// without the option names that value carries.
+    pub(in crate::tag_files) fn stored_integer(&self) -> Option<i128> {
+        match self.number()? {
+            FieldNumber::Integer(value) | FieldNumber::BlockIndex(value) | FieldNumber::Options(value) => {
+                Some(i128::from(value))
+            }
+            FieldNumber::Wide(value) => Some(value),
+            FieldNumber::Real(_) | FieldNumber::Angle(_) => None,
+        }
     }
 
     /// The stored integer of an enum or (non-block) flags field, without
     /// resolving names; `None` for other types and absent bytes.
     fn option_value(&self) -> Option<i64> {
-        self.struct_data.option_value(self.layout, self.struct_raw, self.field_index, self.endian)
+        crate::tag_files::tag_fields::read_option_value(self.layout, &self.placed(), self.struct_raw, self.endian)
     }
 
     /// An enum field's stored value, sign-extended from its width: the index
@@ -844,7 +876,7 @@ impl<'a> TagField<'a> {
         let (struct_data, struct_raw) = self
             .struct_data
             .nested_struct(self.layout, self.struct_raw, self.field_index)?;
-        Some(TagStruct { layout: self.layout, struct_data, struct_raw, endian: self.endian })
+        Some(TagStruct { layout: self.layout, struct_data, struct_raw, endian: self.endian, origin: self.origin })
     }
 
     /// Step into a block field. `None` if this isn't a block or if
@@ -853,11 +885,12 @@ impl<'a> TagField<'a> {
         if self.layout.fields[self.field_index].field_type != TagFieldType::Block {
             return None;
         }
-        let block_data = self.sub_chunk().and_then(|c| match c {
-            TagSubChunkContent::Block(b) => Some(b),
-            _ => None,
-        })?;
-        Some(TagBlock { layout: self.layout, block_data })
+        let (block_index, block_data) = match self.sub_chunk()? {
+            TagSubChunkContent::Block(block) => (block.block_index, Some(&**block)),
+            TagSubChunkContent::EmptyBlock { block_index, .. } => (*block_index, None),
+            _ => return None,
+        };
+        Some(TagBlock { layout: self.layout, block_index, block_data, origin: self.origin })
     }
 
     /// Step into a fixed-count array field. `None` if this isn't an
@@ -889,13 +922,15 @@ impl<'a> TagField<'a> {
             array_raw,
             elements,
             endian: self.endian,
+            origin: self.origin,
         })
     }
 
     /// Borrowed slice of the bytes carried by a `data` field —
     /// avoids the clone that [`TagField::value`] performs for the
     /// `TagFieldData::Data` variant. Returns `None` for non-data
-    /// fields.
+    /// fields. Empty for bytes a skim passed over, which
+    /// [`TagField::data_at`] finds.
     pub fn as_data(&self) -> Option<&'a [u8]> {
         if self.layout.fields[self.field_index].field_type != TagFieldType::Data {
             return None;
@@ -967,6 +1002,7 @@ impl<'a> TagField<'a> {
             inline,
             field_index: self.field_index,
             endian: self.endian,
+            origin: self.origin,
         })
     }
 
@@ -1039,12 +1075,8 @@ impl<'a> TagField<'a> {
     /// shared plumbing for [`TagField::as_block`] / `as_array` /
     /// `as_resource` and the string-id / tag-reference / data leaf
     /// variants that also live under this field's sub-chunk.
-    fn sub_chunk(&self) -> Option<&'a TagSubChunkContent> {
-        self.struct_data
-            .sub_chunks
-            .iter()
-            .find(|e| e.field_index == Some(self.field_index as u32))
-            .map(|e| &e.content)
+    pub(in crate::tag_files) fn sub_chunk(&self) -> Option<&'a TagSubChunkContent> {
+        sub_chunk(self.layout, self.struct_data, self.field_index)
     }
 }
 
@@ -1052,15 +1084,21 @@ impl<'a> TagField<'a> {
 /// boundary — a block carries its own `raw_data`.
 #[derive(Clone, Copy)]
 pub struct TagBlock<'a> {
-    layout: &'a TagLayout,
-    block_data: &'a TagBlockData,
+    pub(in crate::tag_files) layout: &'a TagLayout,
+    /// Index into [`TagLayout::block_layouts`].
+    pub(in crate::tag_files) block_index: u32,
+    /// The block's rows; `None` for a field without elements, which owns no
+    /// block ([`TagSubChunkContent::EmptyBlock`]).
+    pub(in crate::tag_files) block_data: Option<&'a TagBlockData>,
+    /// See [`TagStruct`]'s.
+    pub(in crate::tag_files) origin: Option<&'a TagOrigin>,
 }
 
 impl<'a> TagBlock<'a> {
     /// The schema side of this block — its block definition.
     /// Bridges to the [`crate::tag_files::tag_group_definitions`] facade.
     pub fn definition(&self) -> crate::TagBlockDefinition<'a> {
-        crate::TagBlockDefinition::new(self.layout, self.block_data.block_index as usize)
+        crate::TagBlockDefinition::new(self.layout, self.block_index as usize)
     }
 
     /// The raw on-disk block header bytes (Halo 2 classic only; `None`
@@ -1068,49 +1106,68 @@ impl<'a> TagBlock<'a> {
     /// count and on-disk element size — the only structural metadata
     /// H2 self-describes; field layout comes from the external schema.
     pub fn classic_block_header(&self) -> Option<&'a [u8]> {
-        self.block_data.classic_block_header.as_deref()
+        self.block_data?.classic.as_ref()?.header.as_deref()
     }
 
     /// Number of elements currently in this block.
-    pub fn len(&self) -> usize { self.block_data.elements.len() }
+    pub fn len(&self) -> usize { self.block_data.map_or(0, |block| block.elements.len()) }
 
     /// `true` when this block has zero elements.
-    pub fn is_empty(&self) -> bool { self.block_data.elements.is_empty() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
 
     /// On-disk byte size of one element in this block.
-    pub fn element_size(&self) -> usize { self.block_data.element_size(self.layout) }
+    pub fn element_size(&self) -> usize {
+        match self.block_data {
+            Some(block) => block.element_size(self.layout),
+            None => self.layout.struct_layouts[self.declared_struct_index() as usize].size,
+        }
+    }
+
+    /// The struct the block's definition gives its elements. A versioned
+    /// Halo 2 block's elements can be another version of it
+    /// ([`TagStructData::struct_index`]).
+    pub(in crate::tag_files) fn declared_struct_index(&self) -> u32 {
+        self.layout.block_layouts[self.block_index as usize].struct_index
+    }
 
     /// Get the element at `index`. `None` if out of range.
     pub fn element(&self, index: usize) -> Option<TagStruct<'a>> {
-        let struct_data = self.block_data.elements.get(index)?;
-        let size = self.block_data.element_size(self.layout);
-        let start = index * size;
-        let struct_raw = &self.block_data.raw_data[start..start + size];
-        Some(TagStruct { layout: self.layout, struct_data, struct_raw, endian: self.block_data.endian })
+        let block = self.block_data?;
+        let struct_data = block.elements.get(index)?;
+        let struct_raw = row_bytes(block.raw_data.as_slice(), block.element_size(self.layout), index);
+        Some(TagStruct { layout: self.layout, struct_data, struct_raw, endian: block.endian, origin: self.origin })
     }
 
     /// Iterate every element in declaration order.
     pub fn iter(&self) -> impl Iterator<Item = TagStruct<'a>> + 'a {
-        let TagBlock { layout, block_data } = *self;
-        let endian = block_data.endian;
-        block_data.iter_elements(layout).map(move |(struct_raw, struct_data)| {
-            TagStruct { layout, struct_data, struct_raw, endian }
+        static NO_ELEMENTS: TagBlockElements = TagBlockElements::Tree(Vec::new());
+        let TagBlock { layout, block_data, origin, .. } = *self;
+        let size = self.element_size();
+        let elements: &'a TagBlockElements = block_data.map_or(&NO_ELEMENTS, |block| &block.elements);
+        let rows: &'a [u8] = block_data.map(|block| block.raw_data.as_slice()).unwrap_or_default();
+        let endian = block_data.map_or(Endian::Le, |block| block.endian);
+        elements.iter().enumerate().map(move |(index, struct_data)| TagStruct {
+            layout,
+            struct_data,
+            struct_raw: row_bytes(rows, size, index),
+            endian,
+            origin,
         })
     }
 
     /// Take an owned snapshot of element `index` for copy/paste into another
     /// block with the same element struct.
     pub fn element_snapshot(&self, index: usize) -> Option<TagBlockElement> {
-        let struct_data = self.block_data.elements.get(index)?;
-        let size = self.block_data.element_size(self.layout);
+        let block = self.block_data?;
+        let struct_data = block.elements.get(index)?;
+        let size = block.element_size(self.layout);
         let start = index * size;
-        let raw = self.block_data.raw_data.get(start..start + size)?;
-        let struct_index =
-            self.layout.block_layouts[self.block_data.block_index as usize].struct_index;
+        let raw = block.raw_data.as_slice().get(start..start + size)?;
+        let struct_index = self.declared_struct_index();
         Some(TagBlockElement {
             struct_index,
             layout_fingerprint: struct_tree_fingerprint(self.layout, struct_index),
-            endian: self.block_data.endian,
+            endian: block.endian,
             raw: raw.to_vec(),
             data: struct_data.clone(),
         })
@@ -1203,11 +1260,13 @@ pub enum TagPasteError {
 /// struct's raw region starting at the array field's offset).
 #[derive(Clone, Copy)]
 pub struct TagArray<'a> {
-    layout: &'a TagLayout,
-    array_layout_index: u32,
-    array_raw: &'a [u8],
-    elements: &'a [TagStructData],
-    endian: Endian,
+    pub(in crate::tag_files) layout: &'a TagLayout,
+    pub(in crate::tag_files) array_layout_index: u32,
+    pub(in crate::tag_files) array_raw: &'a [u8],
+    pub(in crate::tag_files) elements: &'a [TagStructData],
+    pub(in crate::tag_files) endian: Endian,
+    /// See [`TagStruct`]'s.
+    pub(in crate::tag_files) origin: Option<&'a TagOrigin>,
 }
 
 impl<'a> TagArray<'a> {
@@ -1236,7 +1295,7 @@ impl<'a> TagArray<'a> {
         }
         let end = (start + size).min(self.array_raw.len());
         let struct_raw = &self.array_raw[start..end];
-        Some(TagStruct { layout: self.layout, struct_data, struct_raw, endian: self.endian })
+        Some(TagStruct { layout: self.layout, struct_data, struct_raw, endian: self.endian, origin: self.origin })
     }
 
     /// Take an owned snapshot of element `index` for copy/paste. Mirrors
@@ -1259,7 +1318,7 @@ impl<'a> TagArray<'a> {
 
     /// Iterate every element in declaration order.
     pub fn iter(&self) -> impl Iterator<Item = TagStruct<'a>> + 'a {
-        let TagArray { layout, array_layout_index, array_raw, elements, endian } = *self;
+        let TagArray { layout, array_layout_index, array_raw, elements, endian, origin } = *self;
         let size = element_struct_size(layout, array_layout_index);
         elements.iter().enumerate().map(move |(i, struct_data)| {
             // Clamp against a truncated parent (array_raw may be short).
@@ -1270,6 +1329,7 @@ impl<'a> TagArray<'a> {
                 struct_data,
                 struct_raw: &array_raw[start..end],
                 endian,
+                origin,
             }
         })
     }
@@ -1308,13 +1368,15 @@ fn element_struct_size(layout: &TagLayout, array_layout_index: u32) -> usize {
 ///   beyond `struct_size`.
 #[derive(Clone, Copy)]
 pub struct TagResource<'a> {
-    layout: &'a TagLayout,
-    chunk: &'a TagResourceChunk,
+    pub(in crate::tag_files) layout: &'a TagLayout,
+    pub(in crate::tag_files) chunk: &'a TagResourceChunk,
     /// The 8 inline bytes at this field's offset in the enclosing
     /// element, or empty when the element was stored too short to hold them.
-    inline: &'a [u8],
-    field_index: usize,
-    endian: Endian,
+    pub(in crate::tag_files) inline: &'a [u8],
+    pub(in crate::tag_files) field_index: usize,
+    pub(in crate::tag_files) endian: Endian,
+    /// See [`TagStruct`]'s.
+    pub(in crate::tag_files) origin: Option<&'a TagOrigin>,
 }
 
 impl<'a> TagResource<'a> {
@@ -1365,12 +1427,13 @@ impl<'a> TagResource<'a> {
         // The struct's raw bytes are the leading `struct_size` bytes
         // of the tgdt payload. Anything past that is opaque
         // per-group data — see [`exploded_payload`].
-        let struct_raw = exploded.get(..struct_size)?;
+        let struct_raw = exploded.as_slice().get(..struct_size)?;
         Some(TagStruct {
             layout: self.layout,
             struct_data,
             struct_raw,
             endian: self.endian,
+            origin: self.origin,
         })
     }
 
@@ -1381,7 +1444,7 @@ impl<'a> TagResource<'a> {
     pub fn exploded_payload(&self) -> Option<&'a [u8]> {
         match self.chunk {
             TagResourceChunk::Exploded { exploded, .. } => Some(exploded.as_slice()),
-            _ => None,
+            TagResourceChunk::Null | TagResourceChunk::Xsync { .. } => None,
         }
     }
 
@@ -1635,6 +1698,7 @@ impl<'a> TagStructMut<'a> {
             struct_data: &*self.struct_data,
             struct_raw: &*self.struct_raw,
             endian: self.endian,
+            origin: None,
         }
     }
 
@@ -1672,7 +1736,7 @@ impl<'a> TagStructMut<'a> {
     /// Resolve a single field by name (case-sensitive, no path
     /// descent).
     pub fn field_mut(&mut self, name: &str) -> Option<TagFieldMut<'_>> {
-        let field_index = self.struct_data.find_field_by_name(self.layout, name)?;
+        let field_index = find_field(self.layout, self.struct_data, name)?;
         Some(TagFieldMut {
             layout: self.layout,
             struct_data: &mut *self.struct_data,
@@ -1778,6 +1842,7 @@ impl<'a> TagFieldMut<'a> {
             struct_raw: &*self.struct_raw,
             field_index: self.field_index,
             endian: self.endian,
+            origin: None,
         }
     }
 
@@ -1910,21 +1975,30 @@ impl<'a> TagFieldMut<'a> {
     }
 
     /// Same shape-vs-missing distinction as [`TagField::as_block`].
+    ///
+    /// A block another version of the tag still shares is copied here, once:
+    /// its rows and entries, with its own child blocks still shared. So an
+    /// edit copies the blocks on its path and no other, and every block it
+    /// did not reach stays the same allocation in both versions.
     pub fn as_block_mut(&mut self) -> Option<TagBlockMut<'_>> {
         if self.layout.fields[self.field_index].field_type != TagFieldType::Block {
             return None;
         }
-        let field_index = self.field_index;
-        let block_data = self
-            .struct_data
-            .sub_chunks
-            .iter_mut()
-            .find(|e| e.field_index == Some(field_index as u32))
-            .and_then(|e| match &mut e.content {
-                TagSubChunkContent::Block(b) => Some(b),
-                _ => None,
-            })?;
-        Some(TagBlockMut { layout: self.layout, block_data })
+        let content = sub_chunk_mut(self.layout, self.struct_data, self.field_index)?;
+        if let TagSubChunkContent::EmptyBlock { block_index, flags } = *content {
+            *content = TagSubChunkContent::Block(Arc::new(TagBlockData {
+                block_index,
+                flags,
+                raw_data: TagPayload::Own(Vec::new()),
+                endian: self.endian,
+                elements: TagBlockElements::default(),
+                classic: None,
+            }));
+        }
+        let TagSubChunkContent::Block(block) = content else {
+            return None;
+        };
+        Some(TagBlockMut { layout: self.layout, block_data: Arc::make_mut(block) })
     }
 
     /// Same shape-vs-missing distinction as [`TagField::as_array`].
@@ -1938,16 +2012,10 @@ impl<'a> TagFieldMut<'a> {
         let element_size = self.layout.struct_layouts[array_def.struct_index as usize].size;
         let start = self.struct_data.field_offset(self.layout, self.field_index);
 
-        let field_index = self.field_index;
-        let elements = self
-            .struct_data
-            .sub_chunks
-            .iter_mut()
-            .find(|e| e.field_index == Some(field_index as u32))
-            .and_then(|e| match &mut e.content {
-                TagSubChunkContent::Array(elements) => Some(&mut elements[..]),
-                _ => None,
-            })?;
+        let TagSubChunkContent::Array(elements) = sub_chunk_mut(self.layout, self.struct_data, self.field_index)?
+        else {
+            return None;
+        };
         // Clamp against a truncated parent element exactly as `as_array`
         // does: a Halo 2 element stored shorter than its layout can end
         // part-way through the array, and the element accessors below
@@ -1977,18 +2045,12 @@ impl<'a> TagFieldMut<'a> {
     /// Replace this field's sub-chunk content, inserting an entry if the field
     /// has none yet.
     fn set_sub_chunk(&mut self, content: TagSubChunkContent) {
-        let field_index = self.field_index as u32;
-        match self
-            .struct_data
-            .sub_chunks
-            .iter_mut()
-            .find(|entry| entry.field_index == Some(field_index))
-        {
-            Some(entry) => entry.content = content,
-            None => self
-                .struct_data
-                .push_sub_chunk(crate::tag_files::tag_data::TagSubChunkEntry { field_index: Some(field_index), content }),
+        if let Some(entry) = sub_chunk_mut(self.layout, self.struct_data, self.field_index) {
+            *entry = content;
+            return;
         }
+        self.struct_data
+            .push_sub_chunk(TagSubChunkEntry { field_index: Some(self.field_index as u32), content });
     }
 
     /// Move `source`'s pageable resource onto this field: payload bytes
@@ -2071,22 +2133,14 @@ impl<'a> TagFieldMut<'a> {
         // An out-of-range resource definition is real in shipped tags.
         let resource_layout = self.layout.resource_layouts.get(field.definition as usize)?;
         let struct_size = self.layout.struct_layouts[resource_layout.struct_index as usize].size;
-        let field_index = self.field_index as u32;
-        let (exploded, struct_data) = self
-            .struct_data
-            .sub_chunks
-            .iter_mut()
-            .find(|entry| entry.field_index == Some(field_index))
-            .and_then(|entry| match &mut entry.content {
-                // A hydrated monolithic resource has no header struct.
-                TagSubChunkContent::Resource(resource) => match &mut **resource {
-                    TagResourceChunk::Exploded { exploded, struct_data, xsync_state: None } => {
-                        Some((exploded, struct_data))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            })?;
+        let TagSubChunkContent::Resource(resource) = sub_chunk_mut(self.layout, self.struct_data, self.field_index)?
+        else {
+            return None;
+        };
+        // A hydrated monolithic resource has no header struct.
+        let TagResourceChunk::Exploded { exploded, struct_data, xsync_state: None } = &mut **resource else {
+            return None;
+        };
         // Unlike every other struct, an exploded resource's header bytes live at
         // the head of its own payload rather than in the enclosing block's
         // raw region.
@@ -2096,7 +2150,7 @@ impl<'a> TagFieldMut<'a> {
         Some(TagStructMut {
             layout: self.layout,
             struct_data,
-            struct_raw: &mut exploded[..struct_size],
+            struct_raw: &mut exploded.to_mut()[..struct_size],
             endian: self.endian,
         })
     }
@@ -2127,7 +2181,7 @@ impl<'a> TagFieldMut<'a> {
         let struct_data =
             crate::tag_files::tag_data::TagStructData::new_default(self.layout, struct_index, self.endian);
         self.set_sub_chunk(TagSubChunkContent::Resource(Box::new(TagResourceChunk::Exploded {
-            exploded: vec![0u8; struct_size],
+            exploded: TagPayload::Own(vec![0u8; struct_size]),
             struct_data,
             xsync_state: None,
         })));
@@ -2161,7 +2215,7 @@ impl<'a> TagFieldMut<'a> {
         let mut exploded = vec![0u8; struct_size];
         exploded.extend_from_slice(payload);
         self.set_sub_chunk(TagSubChunkContent::Resource(Box::new(TagResourceChunk::Exploded {
-            exploded,
+            exploded: TagPayload::Own(exploded),
             struct_data: TagStructData::new_default(self.layout, struct_index, self.endian),
             xsync_state: None,
         })));
@@ -2199,7 +2253,7 @@ impl<'a> TagBlockMut<'a> {
         let start = index * size;
         let endian = self.block_data.endian;
         let struct_data = &mut self.block_data.elements[index];
-        let struct_raw = &mut self.block_data.raw_data[start..start + size];
+        let struct_raw = &mut self.block_data.raw_data.to_mut()[start..start + size];
         Some(TagStructMut { layout: self.layout, struct_data, struct_raw, endian })
     }
 
@@ -2214,10 +2268,11 @@ impl<'a> TagBlockMut<'a> {
         let size = self.block_data.element_size(layout);
         let endian = self.block_data.endian;
         let count = self.block_data.elements.len();
+        let rows = self.block_data.raw_data.to_mut();
         for i in 0..count {
             let start = i * size;
             let struct_data = &mut self.block_data.elements[i];
-            let struct_raw = &mut self.block_data.raw_data[start..start + size];
+            let struct_raw = &mut rows[start..start + size];
             f(TagStructMut { layout, struct_data, struct_raw, endian });
         }
     }
@@ -2350,6 +2405,7 @@ impl<'a> TagBlockMut<'a> {
         self.block_data.mark_classic_structural_dirty();
         self.block_data
             .raw_data
+            .to_mut()
             .splice(insert_offset..insert_offset, element.raw.iter().copied());
         self.block_data.elements.insert(index, element.data.clone());
         Ok(index)
@@ -3080,6 +3136,62 @@ mod element_paste_tests {
             .index()
     }
 
+    fn block<'a>(tag: &'a TagFile, path: &str) -> TagBlock<'a> {
+        tag.root().field_path(path).and_then(|field| field.as_block()).expect("a block")
+    }
+
+    fn add_element(tag: &mut TagFile, path: &str) {
+        let mut root = tag.root_mut();
+        let mut field = root.field_path_mut(path).expect("a block field");
+        field.as_block_mut().expect("a block").add_element();
+    }
+
+    /// A copy of a tag shares its blocks, and an edit copies the blocks on its
+    /// path and no other: what the edit did not reach stays one allocation in
+    /// both, and that is how an unchanged block is told from a changed one.
+    #[test]
+    fn an_edit_copies_only_the_blocks_on_its_path() {
+        const WEAPONS: &str = "unit/weapons";
+        const HUDS: &str = "unit/seats[0]/unit hud interface";
+        let mut before = biped();
+        for path in [SEATS, WEAPONS, HUDS] {
+            add_element(&mut before, path);
+        }
+        let mut after = before.clone();
+        let same = |after: &TagFile, path: &str| {
+            let held = |tag| block(tag, path).block_data.expect("a block with elements") as *const TagBlockData;
+            std::ptr::eq(held(&before), held(after))
+        };
+        assert!(same(&after, SEATS) && same(&after, WEAPONS) && same(&after, HUDS), "a copy shares every block");
+
+        let label = |tag: &TagFile| tag.root().elements(SEATS)[0].string_id("label").to_owned();
+        {
+            let mut root = after.root_mut();
+            let mut field = root.field_path_mut("unit/seats[0]/label").expect("the seat's label");
+            let string = "warthog_d".to_owned();
+            field.set(TagFieldData::OldStringId(crate::tag_files::tag_fields::StringIdData { string })).expect("a string id");
+        }
+        assert_eq!((label(&before).as_str(), label(&after).as_str()), ("", "warthog_d"));
+        assert!(!same(&after, SEATS), "the block that holds the label is the edited tag's own");
+        assert!(same(&after, WEAPONS), "a block beside it is still shared");
+        assert!(same(&after, HUDS), "and so is the one below it");
+    }
+
+    /// A field without elements owns no block. It still says what its
+    /// elements would be, and takes a first one.
+    #[test]
+    fn a_block_without_elements_takes_one() {
+        let mut tag = biped();
+        let empty = block(&tag, SEATS);
+        assert!(empty.is_empty() && empty.element(0).is_none() && empty.iter().next().is_none());
+        let element = (empty.element_size(), empty.definition().struct_definition().index());
+        add_element(&mut tag, SEATS);
+        let filled = block(&tag, SEATS);
+        assert_eq!(filled.len(), 1);
+        assert_eq!((filled.element_size(), filled.definition().struct_definition().index()), element);
+        assert_eq!(filled.element(0).map(|seat| seat.raw().len()), Some(element.0));
+    }
+
     /// A snapshot whose element struct has the same index and byte size in
     /// the target, but whose tree differs below it, must not be pasted: its
     /// data names fields by positions in the layout it came from.
@@ -3109,10 +3221,10 @@ mod element_paste_tests {
         // A field renamed alone still pastes: tools of different versions
         // disagree on names while the bytes and the data tree read the same.
         let mut renamed = biped();
-        let first = renamed.tag_stream.layout.struct_layouts[seats_struct_index(&renamed)]
+        let first = renamed.main_stream().layout.struct_layouts[seats_struct_index(&renamed)]
             .first_field_index as usize;
-        let other_name = renamed.tag_stream.layout.fields[first + 1].name_offset;
-        std::sync::Arc::make_mut(&mut renamed.tag_stream.layout).fields[first].name_offset = other_name;
+        let other_name = renamed.main_stream().layout.fields[first + 1].name_offset;
+        Arc::make_mut(&mut renamed.main_stream_mut().layout).fields[first].name_offset = other_name;
         {
             let mut root = renamed.root_mut();
             let mut field = root.field_path_mut(SEATS).expect("seats");
@@ -3122,8 +3234,8 @@ mod element_paste_tests {
 
         // A field whose type changed does not.
         let mut drifted = biped();
-        let other_type = drifted.tag_stream.layout.fields[first + 1].type_index;
-        let drifted_layout = std::sync::Arc::make_mut(&mut drifted.tag_stream.layout);
+        let other_type = drifted.main_stream().layout.fields[first + 1].type_index;
+        let drifted_layout = Arc::make_mut(&mut drifted.main_stream_mut().layout);
         if drifted_layout.fields[first].type_index == other_type {
             drifted_layout.fields[first].type_index = other_type.wrapping_add(1);
         } else {
@@ -3148,7 +3260,7 @@ mod element_paste_tests {
             .find(|f| f.field_type() == TagFieldType::Array)
             .map(|f| crate::clean_field_name(f.name()).into_owned())
             .expect("the model root has an inline array");
-        let stream = &mut tag.tag_stream;
+        let stream = tag.main_stream_mut();
         let layout = &stream.layout;
         let block = &mut stream.data;
         let endian = block.endian;
@@ -3159,7 +3271,7 @@ mod element_paste_tests {
             .expect("the array's field index");
         let start = struct_data.field_offset(layout, field_index);
         // One byte of the array survives.
-        let struct_raw = &mut block.raw_data[0..start + 1];
+        let struct_raw = &mut block.raw_data.to_mut()[0..start + 1];
         let mut root = TagStructMut { layout, struct_data, struct_raw, endian };
         let mut field = root.field_mut(&name).expect("the array field");
         let mut array = field.as_array_mut().expect("a partly present array is still an array");
@@ -3176,7 +3288,7 @@ mod element_paste_tests {
     #[test]
     fn a_reference_whose_length_word_is_cut_off_refuses_a_path() {
         let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/model.json")).expect("H3 model schema");
-        let stream = &mut tag.tag_stream;
+        let stream = tag.main_stream_mut();
         let layout = &stream.layout;
         let block = &mut stream.data;
         let endian = block.endian;
@@ -3188,7 +3300,7 @@ mod element_paste_tests {
         let name = crate::clean_field_name(layout.get_string(layout.fields[field_index].name_offset).unwrap_or_default()).into_owned();
         let start = struct_data.field_offset(layout, field_index);
         // The group survives; the length word does not.
-        let struct_raw = &mut block.raw_data[0..start + 4];
+        let struct_raw = &mut block.raw_data.to_mut()[0..start + 4];
         let mut root = TagStructMut { layout, struct_data, struct_raw, endian };
         let mut field = root.field_mut(&name).expect("the reference field");
         let value = TagFieldData::TagReference(crate::tag_files::tag_fields::TagReferenceData {
@@ -3202,7 +3314,7 @@ mod element_paste_tests {
     #[test]
     fn setting_a_flag_whose_bytes_are_absent_is_an_error() {
         let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/model.json")).expect("H3 model schema");
-        let stream = &mut tag.tag_stream;
+        let stream = tag.main_stream_mut();
         let layout = &stream.layout;
         let block = &mut stream.data;
         let endian = block.endian;
@@ -3220,7 +3332,7 @@ mod element_paste_tests {
             .next()
             .expect("the flags field names a bit");
         let start = struct_data.field_offset(layout, field_index);
-        let struct_raw = &mut block.raw_data[0..start];
+        let struct_raw = &mut block.raw_data.to_mut()[0..start];
         let mut root = TagStructMut { layout, struct_data, struct_raw, endian };
         let mut field = root.field_mut(&name).expect("the flags field");
         let mut bit = field.flag_mut(flag).expect("the first bit");

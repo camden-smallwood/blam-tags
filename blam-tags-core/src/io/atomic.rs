@@ -27,9 +27,11 @@
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use crate::tag_files::tag_files_sync::TagFileStamp;
 
 /// What marks a temp file's name, before the process id.
 const TEMP_MARKER: &str = ".blam-save-";
@@ -117,14 +119,15 @@ pub fn replace_file<E: From<io::Error>>(
     replace_target(path, commit, Durability::Synced, write, verify)
 }
 
-/// [`replace_file`], with the wait for the disk left to `durability`.
-fn replace_target<E: From<io::Error>>(
+/// [`replace_file`], with the wait for the disk left to `durability`, and what
+/// `verify` found out about the finished temp file handed back.
+fn replace_target<T, E: From<io::Error>>(
     path: &Path,
     commit: Commit,
     durability: Durability,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<(), E>,
-    verify: impl FnOnce(&Path) -> Result<(), E>,
-) -> Result<(), E> {
+    verify: impl FnOnce(&Path) -> Result<T, E>,
+) -> Result<T, E> {
     let target = write_target(path)?;
     let path: &Path = &target;
     let (temp, file) = create_temp_sibling(path)?;
@@ -136,9 +139,9 @@ fn replace_target<E: From<io::Error>>(
             file.sync_all()?;
         }
         drop(file);
-        verify(&temp)?;
+        let verified = verify(&temp)?;
         commit_temp(&temp, path, commit)?;
-        Ok(())
+        Ok(verified)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -149,6 +152,46 @@ fn replace_target<E: From<io::Error>>(
 /// Replace `path` with `bytes`: [`replace_file`] with nothing to verify.
 pub fn replace_file_with_bytes(path: &Path, bytes: &[u8], commit: Commit) -> io::Result<()> {
     replace_file(path, commit, |writer| writer.write_all(bytes), |_| Ok(()))
+}
+
+/// Replace `path` with `bytes` by rename, once the temp file reads back as
+/// those bytes and `check` accepts them, and say what the file is now.
+///
+/// The temp file is read back once, for all three: the comparison, `check`,
+/// which gets the buffer, and the stamp, whose hash is of the bytes read. The
+/// stamp's size and time come from the handle the bytes were read through,
+/// before the rename, which keeps both. Asked of `path` after the rename they
+/// could be those of a file another program put there in between, and its
+/// change would never be noticed.
+pub(crate) fn replace_file_checked(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnOnce(Vec<u8>) -> io::Result<()>,
+) -> io::Result<TagFileStamp> {
+    replace_target(
+        path,
+        Commit::Rename,
+        Durability::Synced,
+        |writer| writer.write_all(bytes),
+        |temp| {
+            // Closed again before the check: the rename follows it.
+            let (stamp, read_back) = {
+                let mut file = File::open(temp)?;
+                let metadata = file.metadata()?;
+                let mut read_back = Vec::with_capacity(bytes.len());
+                file.read_to_end(&mut read_back)?;
+                (TagFileStamp::of(&metadata, &read_back), read_back)
+            };
+            if read_back != bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the written file does not read back as the bytes written",
+                ));
+            }
+            check(read_back)?;
+            Ok(stamp)
+        },
+    )
 }
 
 /// Replace `path` with `bytes` by rename, without waiting for the disk.
@@ -401,6 +444,33 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), b"original", "{commit:?}");
             assert_eq!(entries(&dir), ["target.bin"], "{commit:?}");
         }
+    }
+
+    /// The check gets the bytes read back from the temp file; refusing them
+    /// leaves the target alone, and accepting them gives the stamp of the file
+    /// now at the path: it still matches there, and its hash is of its bytes.
+    #[test]
+    fn a_checked_replace_gives_the_stamp_of_the_file_it_leaves() {
+        use crate::tag_files::tag_files_sync::TagFileCheck;
+
+        let dir = scratch("checked");
+        let path = dir.join("target.bin");
+        std::fs::write(&path, b"original").unwrap();
+        let refused = replace_file_checked(&path, b"new contents", |bytes| {
+            assert_eq!(bytes, b"new contents");
+            Err(io::Error::new(io::ErrorKind::InvalidData, "does not parse"))
+        });
+        assert_eq!(refused.expect_err("the check refuses it").to_string(), "does not parse");
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(entries(&dir), ["target.bin"]);
+
+        let stamp = replace_file_checked(&path, b"new contents", |_| Ok(())).expect("the replace succeeds");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new contents");
+        assert_eq!(entries(&dir), ["target.bin"]);
+        assert_eq!(stamp.check(&path), TagFileCheck::Same, "the rename kept size and time");
+        let touched = std::time::SystemTime::now() + Duration::from_secs(60);
+        File::options().write(true).open(&path).unwrap().set_modified(touched).unwrap();
+        assert!(matches!(stamp.check(&path), TagFileCheck::Restamped(_)), "the hash is of the bytes written");
     }
 
     /// The temp file's name carries the `.blam-save-<pid>-` marker that

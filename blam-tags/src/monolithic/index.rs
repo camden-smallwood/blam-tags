@@ -11,12 +11,10 @@
 //! authoring tool — preserved for round-trip but unused for our
 //! read-only path.
 
-use std::io::{Read, Seek};
-
 use crate::error::TagReadError;
-use crate::io::{read_u32, read_u8_array, Endian};
+use crate::io::slice::Cursor;
 
-use super::chunk::MonolithicChunk;
+use super::chunk::{records, MonolithicChunk};
 
 /// The 0x3C-byte fixed header at the start of every `indx` chunk.
 /// All integers BE.
@@ -51,23 +49,21 @@ pub struct TagFileIndexHeader {
 }
 
 impl TagFileIndexHeader {
-    /// Read the 0x3C-byte header at the reader's current position.
-    pub fn read<R: Read + Seek>(
-        reader: &mut std::io::BufReader<R>,
-    ) -> Result<Self, TagReadError> {
+    /// Read the 0x3C-byte header at the cursor's position.
+    pub fn read(input: &mut Cursor<'_>) -> Result<Self, TagReadError> {
         Ok(Self {
-            size: read_u32(reader, Endian::Be)?,
-            version: read_u32(reader, Endian::Be)? as i32,
-            unknown1: read_u32(reader, Endian::Be)? as i32,
-            unknown2: read_u32(reader, Endian::Be)? as i32,
-            guid: read_u8_array(reader)?,
-            tag_file_count: read_u32(reader, Endian::Be)? as i32,
-            creator_name_offset: read_u32(reader, Endian::Be)?,
-            entries_size: read_u32(reader, Endian::Be)?,
-            entries_address: read_u32(reader, Endian::Be)?,
-            unknown3: read_u32(reader, Endian::Be)? as i32,
-            name_buffer_size: read_u32(reader, Endian::Be)? as i32,
-            name_buffer_address: read_u32(reader, Endian::Be)? as i32,
+            size: input.u32()?,
+            version: input.i32()?,
+            unknown1: input.i32()?,
+            unknown2: input.i32()?,
+            guid: input.array()?,
+            tag_file_count: input.i32()?,
+            creator_name_offset: input.u32()?,
+            entries_size: input.u32()?,
+            entries_address: input.u32()?,
+            unknown3: input.i32()?,
+            name_buffer_size: input.i32()?,
+            name_buffer_address: input.i32()?,
         })
     }
 }
@@ -110,51 +106,42 @@ pub struct TagFileIndex {
 }
 
 impl TagFileIndex {
-    /// Parse an `indx` chunk. `chunk` must describe an `indx` chunk
-    /// already read from the stream (header consumed, reader at the
-    /// chunk's `payload_start`).
-    pub fn read<R: Read + Seek>(
-        reader: &mut std::io::BufReader<R>,
-        chunk: MonolithicChunk,
-    ) -> Result<Self, TagReadError> {
+    /// Parse an `indx` chunk.
+    pub fn read(chunk: MonolithicChunk<'_>) -> Result<Self, TagReadError> {
         debug_assert_eq!(&chunk.signature.to_be_bytes(), b"indx");
 
-        let header = TagFileIndexHeader::read(reader)?;
+        let mut input = chunk.content;
+        let header = TagFileIndexHeader::read(&mut input)?;
 
         // Both sizes are the file's word: refuse a negative one, and one the
         // chunk has no room for, before allocating for it.
-        let end = chunk.payload_end();
-        let count = usize::try_from(header.tag_file_count).map_err(|_| TagReadError::NegativeCount {
+        let count = u32::try_from(header.tag_file_count).map_err(|_| TagReadError::NegativeCount {
             context: "indx tag file",
             count: header.tag_file_count,
         })?;
-        crate::io::ensure_available(reader, count as u64 * 0x1C, end, "indx entries")?;
-        let mut compressed: Vec<CompressedEntry> = Vec::with_capacity(count);
-        for _ in 0..count {
-            compressed.push(CompressedEntry::read(reader)?);
-        }
-
-        let name_buffer_size = u64::try_from(header.name_buffer_size).map_err(|_| TagReadError::NegativeCount {
+        let name_buffer_size = u32::try_from(header.name_buffer_size).map_err(|_| TagReadError::NegativeCount {
             context: "indx name buffer",
             count: header.name_buffer_size,
         })?;
-        let name_buffer = crate::io::read_bounded_bytes(reader, name_buffer_size, end, "indx names")?;
+        let mut rows = records(&mut input, count, 0x1C, "indx entries")?;
+        let mut names = records(&mut input, name_buffer_size, 1, "indx names")?;
+        let name_buffer = names.take(names.remaining())?;
 
-        let mut entries = Vec::with_capacity(count);
-        for c in compressed {
-            let name = name_at(&name_buffer, c.name_offset as usize);
+        let mut entries = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let row = CompressedEntry::read(&mut rows)?;
             entries.push(TagFileEntry {
-                group_tag: c.group_tag,
-                creator_filetime_lo: c.unknown1,
-                creator_filetime_hi: c.unknown2,
-                wide_block_index: c.wide_block_index,
-                id: c.id,
-                name_offset: c.name_offset,
-                name,
+                group_tag: row.group_tag,
+                creator_filetime_lo: row.unknown1,
+                creator_filetime_hi: row.unknown2,
+                wide_block_index: row.wide_block_index,
+                id: row.id,
+                name_offset: row.name_offset,
+                name: name_at(name_buffer, row.name_offset as usize),
             });
         }
 
-        Ok(Self { header, entries, name_buffer })
+        Ok(Self { header, entries, name_buffer: name_buffer.to_vec() })
     }
 }
 
@@ -170,16 +157,14 @@ struct CompressedEntry {
 }
 
 impl CompressedEntry {
-    fn read<R: Read + Seek>(
-        reader: &mut std::io::BufReader<R>,
-    ) -> Result<Self, TagReadError> {
+    fn read(input: &mut Cursor<'_>) -> Result<Self, TagReadError> {
         Ok(Self {
-            group_tag: read_u32(reader, Endian::Be)?,
-            unknown1: read_u32(reader, Endian::Be)?,
-            unknown2: read_u32(reader, Endian::Be)?,
-            wide_block_index: crate::io::read_u64(reader, Endian::Be)?,
-            id: read_u32(reader, Endian::Be)?,
-            name_offset: read_u32(reader, Endian::Be)?,
+            group_tag: input.u32()?,
+            unknown1: input.u32()?,
+            unknown2: input.u32()?,
+            wide_block_index: input.u64()?,
+            id: input.u32()?,
+            name_offset: input.u32()?,
         })
     }
 }

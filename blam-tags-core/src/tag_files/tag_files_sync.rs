@@ -18,7 +18,9 @@ use std::path::Path;
 use std::time::SystemTime;
 
 /// A tag file as it was when it was read (or written).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// The default is the empty stamp ([`Self::unknown`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TagFileStamp {
     size: u64,
     modified: Option<SystemTime>,
@@ -55,20 +57,50 @@ impl TagFileStamp {
         Self { size: metadata.len(), modified: metadata.modified().ok(), hash: Some(hash_bytes(bytes)) }
     }
 
-    /// The file at `path` with the hash of its bytes, read back: what a save
-    /// just wrote. A saved tag stamped by metadata alone took every later
-    /// touch that kept its bytes for a change, and reloaded the clean tag,
-    /// undo history and all.
-    pub fn of_written(path: &Path) -> std::io::Result<Self> {
-        let metadata = std::fs::metadata(path)?;
-        let bytes = std::fs::read(path)?;
-        Ok(Self::of(&metadata, &bytes))
+    /// The empty stamp: what a disk that did not answer says about a file. It
+    /// has neither a hash nor a time, so it is the same content as nothing
+    /// ([`Self::same_content`]), itself included.
+    pub const fn unknown() -> Self {
+        Self { size: 0, modified: None, hash: None }
     }
 
     /// The file at `path` by its metadata alone.
     pub fn of_file(path: &Path) -> std::io::Result<Self> {
         let metadata = std::fs::metadata(path)?;
         Ok(Self { size: metadata.len(), modified: metadata.modified().ok(), hash: None })
+    }
+
+    /// The file's size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Whether both stand for the same bytes: by the hashes where both are
+    /// known, else by the size and a known modified time.
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.size == other.size
+            && match (self.hash, other.hash) {
+                (Some(own), Some(others)) => own == others,
+                (Some(_), None) | (None, Some(_)) | (None, None) => {
+                    self.modified.is_some() && self.modified == other.modified
+                }
+            }
+    }
+
+    /// Whether the file at `path` holds the bytes this was taken of, by
+    /// reading them: its size and time are not trusted. `false` without a
+    /// hash to compare, and for a file that cannot be read.
+    pub(crate) fn holds_bytes_of(&self, path: &Path) -> bool {
+        self.hash.is_some_and(|hash| {
+            std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == self.size)
+                && std::fs::read(path).is_ok_and(|bytes| hash_bytes(&bytes) == hash)
+        })
+    }
+
+    /// This stamp for a file found to hold the same bytes, with the time the
+    /// file has now.
+    pub(crate) fn at_time_of(&self, now: &Self) -> Self {
+        Self { modified: now.modified, ..*self }
     }
 
     fn same_metadata(&self, metadata: &Metadata) -> bool {
@@ -159,16 +191,23 @@ mod tests {
         assert_eq!(fresh.check(&path), TagFileCheck::Same);
     }
 
-    /// A saved file touched with the same bytes is restamped, as a freshly
-    /// read one is.
+    /// By the bytes when both were read, by size and time else; the empty
+    /// stamp is the same as nothing.
     #[test]
-    fn a_saved_file_touched_with_the_same_bytes_is_restamped() {
-        let dir = crate::test_kits::TempDir::new("disk-stamp-saved-touch");
+    fn stamps_are_the_same_by_hash_or_by_time() {
+        let dir = crate::test_kits::TempDir::new("disk-stamp-same-content");
         let path = dir.join("a.tag");
         fs::write(&path, b"one").unwrap();
-        let stamp = TagFileStamp::of_written(&path).unwrap();
+        let read = stamp_of(&path);
+        assert!(read.same_content(&TagFileStamp::of_file(&path).unwrap()), "one time, one size");
         set_modified(&path, SystemTime::now() + Duration::from_secs(60));
-        assert!(matches!(stamp.check(&path), TagFileCheck::Restamped(_)), "{:?}", stamp.check(&path));
+        assert!(read.same_content(&stamp_of(&path)), "the same bytes under another time");
+        assert!(!read.same_content(&TagFileStamp::of_file(&path).unwrap()), "another time and no hash to ask");
+        assert!(read.holds_bytes_of(&path));
+        fs::write(&path, b"two").unwrap();
+        assert!(!read.same_content(&stamp_of(&path)));
+        assert!(!read.holds_bytes_of(&path));
+        assert!(!TagFileStamp::unknown().same_content(&TagFileStamp::unknown()));
     }
 
     #[test]
@@ -181,10 +220,10 @@ mod tests {
         assert_eq!(stamp.check(&path), TagFileCheck::Missing);
     }
 
-    /// After a save only the metadata is known, so a later write of the same
-    /// size is still caught by its time.
+    /// Where only the metadata is known, a later write of the same size is
+    /// still caught by its time.
     #[test]
-    fn a_saved_stamp_counts_any_metadata_change() {
+    fn a_stamp_without_a_hash_counts_any_metadata_change() {
         let dir = crate::test_kits::TempDir::new("disk-stamp-saved");
         let path = dir.join("a.tag");
         fs::write(&path, b"one").unwrap();

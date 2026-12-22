@@ -44,6 +44,10 @@ python_module = "blam_tags"
 [module.math]
 strategy = "auto"
 
+[module."math::intersections"]
+strategy = "skip"
+reason = "ray tests for viewers"
+
 
 #---------------------------------------------------------------------------
 # Types
@@ -67,6 +71,10 @@ monomorphize = [
 # unmapped parameter rather than vanish.
 [module.game]
 strategy = "auto"
+
+[types.GameSet]
+strategy = "skip"
+reason = "a filter for lists of games in an editor"
 
 # `TagFile` is the crate's entry point. It is `Debug`-only — not `Clone` — so
 # its wrapper is reference-only, and its `Result` returns become raising

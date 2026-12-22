@@ -4,8 +4,8 @@
 //!
 //! Each format still picks its own maxima (a cooked Unreal stream, a
 //! monolithic cache and a tag layout nest to different depths), but checks
-//! them through these, so "is this count plausible?" and "is this too deep?"
-//! have one answer each.
+//! them through these, so "is this count plausible?", "is that much left?" and
+//! "is this too deep?" have one answer each.
 
 use super::slice::OutOfBounds;
 use crate::error::TagReadError;
@@ -39,6 +39,21 @@ pub fn count_within(count: i64, stride: usize, remaining: usize) -> Result<usize
         Some(size) => Err(out_of_bounds(size)),
         None => Err(out_of_bounds(usize::MAX)),
     }
+}
+
+/// Fail unless `size` bytes of `chunk` fit in the `remaining` bytes of what
+/// encloses it.
+///
+/// Every count and size of a tag file is checked before anything is allocated
+/// for it: a tiny file can claim gigabytes, and an allocation that large ends
+/// the process instead of giving an error.
+#[inline]
+pub(crate) fn check_available(remaining: usize, size: u64, chunk: &'static str) -> Result<(), TagReadError> {
+    let available = remaining as u64;
+    if size > available {
+        return Err(TagReadError::SizeExceedsInput { chunk, size, available });
+    }
+    Ok(())
 }
 
 /// How much deeper a recursive reader may go. Start one with [`Depth::new`]
@@ -121,6 +136,15 @@ mod tests {
         assert_eq!(count_within(4, 4, 12), Err(OutOfBounds { offset: 0, size: 16, length: 12 }));
         assert!(count_within(-1, 4, 12).is_err());
         assert!(count_within(i64::MAX, 8, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn a_size_is_checked_against_what_is_left() {
+        assert!(check_available(12, 12, "tgbl").is_ok());
+        assert!(matches!(
+            check_available(12, u64::from(u32::MAX) * 40, "tgbl"),
+            Err(TagReadError::SizeExceedsInput { chunk: "tgbl", available: 12, .. })
+        ));
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! Corruption tests: feed deliberately malformed tag bytes to
-//! [`TagFile::read_from_bytes`] and assert that each failure surfaces
-//! as a specific [`TagReadError`] variant rather than a panic.
+//! [`TagFile::read_from_bytes`] and check that damage to the main stream
+//! produces a specific [`TagReadError`], while damage after it is preserved.
 //!
 //! Strategy: build a minimal valid tag in memory from the
 //! `stereo_system` schema (the smallest definition in the tree —
-//! single block, single struct, single u32 field), serialise it, then
+//! single block, single struct, single 32-bit integer field), serialize it, then
 //! mutate specific bytes per test.
 
 mod common;
@@ -15,10 +15,10 @@ fn schema() -> std::path::PathBuf {
     common::definitions("halo3_mcc").join("stereo_system.json")
 }
 
-/// Build a clean valid tag and return its serialised bytes.
+/// Build a clean valid tag and return its serialized bytes.
 fn baseline_bytes() -> Vec<u8> {
     let tag = TagFile::new(schema()).expect("build stereo_system tag from schema");
-    tag.write_to_bytes().expect("serialise tag")
+    tag.write_to_bytes().expect("serialize tag")
 }
 
 /// Source-literal → on-disk byte order. The lib stores 4-byte
@@ -132,35 +132,40 @@ fn count_mismatch_on_str_chunk() {
 }
 
 #[test]
-fn unknown_top_level_chunk_signature() {
-    // Append a fake unknown chunk after the tag stream to trigger the
-    // unhandled-signature path in TagFile::read.
+fn unknown_top_level_chunk_is_warned_about_and_preserved() {
     let mut bytes = baseline_bytes();
     // Chunk header: 4-byte sig + 4-byte version + 4-byte size = 12 bytes.
     bytes.extend_from_slice(&on_disk(*b"junk"));
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(&0u32.to_le_bytes());
-    let err = TagFile::read_from_bytes(&bytes).expect_err("unknown chunk must error");
-    let TagReadError::UnknownSubChunkSignature { context, signature } = err else {
-        panic!("expected UnknownSubChunkSignature, got {err:?}");
-    };
-    assert_eq!(context, "tag-file top-level");
-    assert_eq!(signature, *b"junk");
+    let tag = TagFile::read_from_bytes(&bytes).expect("the main stream is whole");
+    assert_eq!(tag.read_warnings().len(), 1, "{:?}", tag.read_warnings());
+    assert!(tag.read_warnings()[0].contains("junk"));
+    assert_eq!(tag.write_to_bytes().unwrap(), bytes, "the unknown bytes changed");
 }
 
 #[test]
-fn trailing_garbage_after_streams() {
-    // Add bytes after the last stream to trip the chunk-size
-    // mismatch path. Trailing bytes form the start of a 12-byte
-    // chunk header; if we add fewer than 12 bytes, the
-    // `read_u32_le` for the lookahead signature will hit EOF first.
+fn partial_chunk_header_survives_edit_and_save() {
+    use blam_tags::TagFieldData;
+
+    // Fewer than 12 bytes remain after the main stream, so the next
+    // header cannot be read.
     let mut bytes = baseline_bytes();
-    bytes.extend_from_slice(&[0xCC; 4]);
-    let err = TagFile::read_from_bytes(&bytes).expect_err("trailing garbage must error");
-    // The four bytes read as a signature, which is none of want/info/assd;
-    // it is refused before the rest of a chunk header is looked for.
-    let TagReadError::UnknownSubChunkSignature { signature, .. } = err else {
-        panic!("expected UnknownSubChunkSignature, got {err:?}");
-    };
-    assert_eq!(signature, [0xCC; 4]);
+    let tail = [0xCC; 4];
+    bytes.extend_from_slice(&tail);
+    let mut tag = TagFile::read_from_bytes(&bytes).expect("the main stream is whole");
+    assert_eq!(tag.read_warnings().len(), 1, "{:?}", tag.read_warnings());
+    assert_eq!(tag.write_to_bytes().unwrap(), bytes);
+
+    tag.root_mut().field_path_mut("unused").unwrap().set(TagFieldData::LongInteger(42)).unwrap();
+    let dir = common::TempDir::new("blam-tags-corruption-tail");
+    let path = dir.path().join("edited.stereo_system");
+    let output = tag.write_atomic_bytes().unwrap();
+    tag.save(&path, &output).expect("save the edit with the damaged tail");
+
+    let saved = std::fs::read(path).unwrap();
+    assert!(saved.ends_with(&tail), "the damaged bytes changed");
+    let reopened = TagFile::read_from_bytes(&saved).unwrap();
+    assert_eq!(reopened.root().int("unused"), 42);
+    assert_eq!(reopened.read_warnings().len(), 1, "{:?}", reopened.read_warnings());
 }

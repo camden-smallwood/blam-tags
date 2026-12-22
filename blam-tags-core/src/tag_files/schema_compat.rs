@@ -806,7 +806,12 @@ impl FieldVerdict {
     }
 }
 
-/// Former field names, keyed by containing struct GUID and current clean name.
+/// Former field names, keyed by containing struct GUID and current clean name,
+/// for [`compare_group_layouts`].
+///
+/// This is for two definitions next to each other. A tag that stores a field
+/// under its former name is read through [`crate::tag_files::old_names::OldNames`],
+/// where every lookup by today's name finds it.
 ///
 /// Layouts do not carry aliases. `crate::tag_files::tag_field_names::blay_field_name` strips `{alias}` when
 /// `TagLayout::from_json` builds a layout, deliberately, because that is what
@@ -2246,12 +2251,12 @@ mod tests {
     fn a_template_hole_compares_the_same_from_a_schema_and_from_a_tags_own_layout() {
         let schema = tag("haloreach_mcc", "particle");
         assert!(
-            !schema.tag_stream.layout.tmpl_holes.is_empty(),
+            !schema.main_stream().layout.tmpl_holes.is_empty(),
             "Reach particle must have a template hole for this to test anything"
         );
         let bytes = schema.write_to_bytes().expect("writes");
         let reread = TagFile::read_from_bytes(&bytes).expect("reads its own bytes");
-        assert!(reread.tag_stream.layout.tmpl_holes.is_empty(), "a blay records no templates");
+        assert!(reread.main_stream().layout.tmpl_holes.is_empty(), "a blay records no templates");
         struct_trees_are_wire_identical(
             schema.definitions().root_struct(),
             reread.definitions().root_struct(),

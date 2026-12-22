@@ -17,6 +17,8 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::io::slice::OutOfBounds;
+
 /// All failures that can happen while reading a tag file or its
 /// embedded layout. Variants are categorised by the kind of
 /// corruption they describe; see each one's doc for the precise
@@ -174,7 +176,8 @@ pub enum TagReadError {
     },
 
     /// Two streams of the same kind were found in one tag file.
-    /// Tags carry at most one each of `want` / `info` / `assd`.
+    /// Tags carry at most one each of `want` / `info` / `assd`. The tag still
+    /// opens; see [`crate::TagFile::read_warnings`].
     DuplicateOptionalStream {
         signature: [u8; 4],
     },
@@ -359,6 +362,63 @@ impl Error for TagReadError {
 
 impl From<std::io::Error> for TagReadError {
     fn from(e: std::io::Error) -> Self { Self::Io(e) }
+}
+
+/// A read past the end of bytes held in memory is the short read a file would
+/// have given: the kind and text of [`std::io::Read::read_exact`]'s.
+impl From<OutOfBounds> for TagReadError {
+    fn from(_: OutOfBounds) -> Self {
+        Self::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"))
+    }
+}
+
+/// What a tag whose main stream is whole says about damage behind it
+/// ([`crate::TagFile::read_warnings`]).
+impl TagReadError {
+    /// This error with its places counted from `base` bytes further back: the
+    /// error of a part of a file, as one of the whole file.
+    pub(crate) fn at_base(self, base: u64) -> Self {
+        match self {
+            Self::BadChunkSignature { offset, expected, got } => {
+                Self::BadChunkSignature { offset: offset + base, expected, got }
+            }
+            Self::UnexpectedFooter { context, offset, expected, got } => {
+                Self::UnexpectedFooter { context, offset: offset + base, expected, got }
+            }
+            Self::ChunkSizeMismatch { chunk, started_at, ended_at, expected_end } => Self::ChunkSizeMismatch {
+                chunk,
+                started_at: started_at + base,
+                ended_at: ended_at + base,
+                expected_end: expected_end + base,
+            },
+            other => other,
+        }
+    }
+
+    /// The warning for a side stream that starts at `at` in the file and does
+    /// not parse for this reason.
+    pub(crate) fn damaged_stream_warning(&self, signature: [u8; 4], at: usize) -> String {
+        let name = match &signature {
+            b"want" => "dependency list",
+            b"info" => "import information",
+            b"assd" => "asset depot storage",
+            _ => "side stream",
+        };
+        format!(
+            "the tag's {name} ({} at 0x{at:X}) is damaged and was not read: {self}; \
+             the tag itself is whole, and a save keeps the damaged bytes as they are",
+            show_sig(signature),
+        )
+    }
+
+    /// The warning for the `size` bytes from `at` to the end of the file, which
+    /// for this reason are not a side stream.
+    pub(crate) fn unknown_tail_warning(&self, at: usize, size: usize) -> String {
+        format!(
+            "the last {size} bytes of the file, from 0x{at:X}, were not read: {self}; \
+             the tag itself is whole, and a save keeps them as they are"
+        )
+    }
 }
 
 /// Render a 4-byte chunk signature as ASCII (e.g. `b"blay"` → `"blay"`).

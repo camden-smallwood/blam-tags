@@ -9,29 +9,32 @@
 //!
 //! Here, two things follow that:
 //!
-//! - [`read_layout_shared`]: a tag whose `blay` chunk is byte-identical to one
-//!   read before shares that tag's parsed [`TagLayout`]. Parsing the layout
-//!   was 30–52 % of reading a level's smaller tags. A level's 600–1800 such
-//!   tags carry 200–600 distinct layouts. The shared layouts are held up to
-//!   [`SHARED_LAYOUT_BYTES`] of chunk bytes, the oldest let go first; a tag
-//!   keeps its own until it is dropped.
-//! - [`NameIndex`]: per layout and struct, each field's clean name mapped to
-//!   the first field with that name, built on the struct's first lookup. A
-//!   name lookup was a walk over the struct's fields, comparing names (5–14 %
-//!   of a level load, ten lookups per vertex in a render model).
-//!
-//! Both can be turned off ([`set_layout_sharing`], [`set_field_name_index`]),
-//! which is how the tests compare them with the walk they replace.
+//! - [`read_layout_shared`]: a tag whose `blay` chunk is the same as one read
+//!   before shares that tag's parsed [`TagLayout`]. The chunk's first 20 bytes,
+//!   the [`SingleTagFileLayoutIdentifier`], are not part of the question: they
+//!   say which build wrote the layout or are a new guid, so most tags of one
+//!   layout differ in them alone, and each tag keeps its own. A Reach kit's
+//!   tags have 921 layouts and a Halo 4 kit's 1,277. The shared ones are held
+//!   up to [`SHARED_LAYOUT_BYTES`] of chunk bytes, the one asked for longest
+//!   ago let go first; a tag keeps its own until it is dropped.
+//! - [`LayoutTables`]: what is worked out from a layout and asked for once per
+//!   tag, element or field: names, child slots, plans, the forms of an older
+//!   engine.
 
-use std::collections::{HashMap, VecDeque};
-use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::any::TypeId;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use crate::error::TagReadError;
+use crate::io::Endian;
+use crate::io::slice::Cursor;
+use crate::tag_files::old_names::OldNames;
+use crate::tag_files::read_plan::{ReadPlan, Want};
+use crate::tag_files::tag_field_names::clean_field_name;
 use crate::tag_files::tag_fields::TagFieldType;
-use crate::io::{Endian, read_chunk_header};
-use crate::tag_files::tag_group_layout::TagLayout;
+use crate::tag_files::tag_group_layout::{AdjustKey, TagLayout};
 
 /// The `blay` chunk bytes the shared layouts may hold, all told.
 pub const SHARED_LAYOUT_BYTES: usize = 24 << 20;
@@ -39,102 +42,106 @@ pub const SHARED_LAYOUT_BYTES: usize = 24 << 20;
 /// A `blay` chunk larger than this is parsed for its tag alone.
 const LARGEST_SHARED_LAYOUT: usize = 4 << 20;
 
-static SHARING: AtomicBool = AtomicBool::new(true);
-static INDEXING: AtomicBool = AtomicBool::new(true);
-static HITS: AtomicU64 = AtomicU64::new(0);
-static MISSES: AtomicU64 = AtomicU64::new(0);
-
-/// Share parsed layouts between tags with identical `blay` chunks (on by
-/// default). Off, every tag parses its own, as before; the layouts already
-/// held are let go.
-pub fn set_layout_sharing(enabled: bool) {
-    SHARING.store(enabled, Ordering::Relaxed);
-    if !enabled {
-        shared().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-    }
+/// The 20 bytes in front of a layout that differ per tag: tool's
+/// `s_single_tag_file_layout_identifier`. Kept beside the shared layout on
+/// [`crate::TagStream`] and written back per tag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SingleTagFileLayoutIdentifier {
+    /// The number of the build that wrote the layout; `u32::MAX` for one that
+    /// is not tracked, whose guid tells it apart.
+    pub build_number: u32,
+    /// A guid made when the layout was written, zero beside a build number.
+    pub unique_identifier: [u8; 16],
 }
 
-/// Look field names up through each layout's [`NameIndex`] (on by default).
-/// Off, a lookup walks the struct's fields comparing names, as before.
-pub fn set_field_name_index(enabled: bool) {
-    INDEXING.store(enabled, Ordering::Relaxed);
+/// `mutex`, whatever happened to a thread that held it: what it guards here is
+/// whole between any two steps.
+pub(in crate::tag_files) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(crate) fn field_name_index_enabled() -> bool {
-    INDEXING.load(Ordering::Relaxed)
-}
+//================================================================================
+// The shared layouts
+//================================================================================
 
-/// How the layout sharing has gone in this process.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SharedLayoutStats {
-    /// Tags that took a layout already parsed.
-    pub hits: u64,
-    /// Tags whose layout was parsed.
-    pub misses: u64,
-    /// Layouts held now.
-    pub held: usize,
-    /// Their `blay` chunk bytes.
-    pub held_bytes: usize,
-}
-
-pub fn shared_layout_stats() -> SharedLayoutStats {
-    let held = shared().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    SharedLayoutStats {
-        hits: HITS.load(Ordering::Relaxed),
-        misses: MISSES.load(Ordering::Relaxed),
-        held: held.order.len(),
-        held_bytes: held.bytes,
-    }
-}
-
+/// One layout and the bytes it was parsed from.
 struct Entry {
     endian: Endian,
-    chunk: Box<[u8]>,
+    /// The `blay` payload behind the identifier.
+    bytes: Box<[u8]>,
     layout: Arc<TagLayout>,
+    /// [`SharedLayouts::clock`] when it was last asked for.
+    asked: AtomicU64,
 }
 
-#[derive(Default)]
-struct Shared {
+impl Entry {
+    fn is_of(&self, endian: Endian, bytes: &[u8]) -> bool {
+        self.endian == endian && *self.bytes == *bytes
+    }
+}
+
+struct SharedLayouts {
     by_hash: HashMap<u64, Vec<Arc<Entry>>>,
-    /// Insertion order, oldest first: what goes when over budget.
-    order: VecDeque<(u64, Arc<Entry>)>,
-    bytes: usize,
+    /// Bytes held, and how many may be.
+    held: usize,
+    budget: usize,
+    /// Goes up by one per question, so an entry's last one orders them.
+    clock: u64,
 }
 
-impl Shared {
-    fn find(&self, hash: u64, endian: Endian, chunk: &[u8]) -> Option<Arc<TagLayout>> {
-        self.by_hash
-            .get(&hash)?
-            .iter()
-            .find(|entry| entry.endian == endian && *entry.chunk == *chunk)
-            .map(|entry| Arc::clone(&entry.layout))
+impl SharedLayouts {
+    fn new(budget: usize) -> Self {
+        Self { by_hash: HashMap::new(), held: 0, budget, clock: 0 }
     }
 
-    fn insert(&mut self, hash: u64, entry: Entry) {
-        let entry = Arc::new(entry);
-        self.bytes += entry.chunk.len();
-        self.by_hash.entry(hash).or_default().push(Arc::clone(&entry));
-        self.order.push_back((hash, entry));
-        while self.bytes > SHARED_LAYOUT_BYTES {
-            let Some((hash, gone)) = self.order.pop_front() else { break };
-            self.bytes -= gone.chunk.len();
-            if let Some(same) = self.by_hash.get_mut(&hash) {
-                same.retain(|entry| !Arc::ptr_eq(entry, &gone));
-                if same.is_empty() {
-                    self.by_hash.remove(&hash);
-                }
-            }
+    /// The entries that may be of the hashed bytes, to be compared by the
+    /// caller, who then need not hold the lock.
+    fn candidates(&mut self, hash: u64) -> Vec<Arc<Entry>> {
+        self.clock += 1;
+        let found = self.by_hash.get(&hash).cloned().unwrap_or_default();
+        for entry in &found {
+            entry.asked.store(self.clock, Ordering::Relaxed);
         }
+        found
     }
 
-    fn clear(&mut self) {
-        *self = Shared::default();
+    /// Keep `entry`, unless another thread has kept the same bytes meanwhile:
+    /// then that layout is the shared one. Answers the layout, and the entries
+    /// let go for it, which the caller drops once the lock is free.
+    fn keep(&mut self, hash: u64, entry: Entry) -> (Arc<TagLayout>, Vec<Arc<Entry>>) {
+        self.clock += 1;
+        entry.asked.store(self.clock, Ordering::Relaxed);
+        let same = self.by_hash.entry(hash).or_default();
+        if let Some(kept) = same.iter().find(|kept| kept.is_of(entry.endian, &entry.bytes)) {
+            return (Arc::clone(&kept.layout), Vec::new());
+        }
+        let layout = Arc::clone(&entry.layout);
+        self.held += entry.bytes.len();
+        same.push(Arc::new(entry));
+
+        let mut gone = Vec::new();
+        while self.held > self.budget {
+            // Entries of one hash are asked for together, so they go together.
+            let oldest = self
+                .by_hash
+                .iter()
+                .filter_map(|(&hash, entries)| {
+                    entries.iter().map(|entry| entry.asked.load(Ordering::Relaxed)).min().map(|asked| (asked, hash))
+                })
+                .min();
+            let Some(entries) = oldest.and_then(|(_, hash)| self.by_hash.remove(&hash)) else {
+                break;
+            };
+            self.held -= entries.iter().map(|entry| entry.bytes.len()).sum::<usize>();
+            gone.extend(entries);
+        }
+        (layout, gone)
     }
 }
 
-fn shared() -> &'static Mutex<Shared> {
-    static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
-    SHARED.get_or_init(Default::default)
+fn shared_layouts() -> &'static Mutex<SharedLayouts> {
+    static SHARED: OnceLock<Mutex<SharedLayouts>> = OnceLock::new();
+    SHARED.get_or_init(|| Mutex::new(SharedLayouts::new(SHARED_LAYOUT_BYTES)))
 }
 
 /// A fast hash of a chunk's bytes; a match is confirmed by comparing them.
@@ -151,70 +158,312 @@ fn chunk_hash(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// The `blay` chunk at the reader's position as a layout ([`TagLayout::read`]'s
-/// result), the one already parsed from identical bytes if there is one.
-/// The reader ends where [`TagLayout::read`] leaves it; an error is the one
-/// that read gives.
-pub(crate) fn read_layout_shared<R: Seek + Read>(
-    reader: &mut BufReader<R>,
-    endian: Endian,
-    end: u64,
-) -> Result<Arc<TagLayout>, TagReadError> {
-    let parse_here = |reader: &mut BufReader<R>, start: u64| -> Result<Arc<TagLayout>, TagReadError> {
-        reader.seek(SeekFrom::Start(start))?;
-        TagLayout::read_within(reader, endian, end).map(Arc::new)
-    };
-    let start = reader.stream_position()?;
-    if !SHARING.load(Ordering::Relaxed) {
-        return parse_here(reader, start);
+/// The `blay` chunk at the cursor's place taken apart: its identifier, the
+/// bytes that make the layout, and where the chunk ends. `None` for one that is
+/// not whole or too large to be kept, which is left to [`TagLayout::read`].
+fn split_layout_chunk<'a>(input: &Cursor<'a>) -> Option<(SingleTagFileLayoutIdentifier, &'a [u8], usize)> {
+    let mut ahead = input.clone();
+    let header = ahead.expect_chunk(u32::from_be_bytes(*b"blay"), 2, "blay").ok()?;
+    if header.size as usize > LARGEST_SHARED_LAYOUT {
+        return None;
     }
-    let Ok(header) = read_chunk_header(reader, endian) else {
-        return parse_here(reader, start);
-    };
-    let total = 12 + header.size as u64;
-    if header.signature != u32::from_be_bytes(*b"blay") || start + total > end || total as usize > LARGEST_SHARED_LAYOUT {
-        return parse_here(reader, start);
-    }
-    reader.seek(SeekFrom::Start(start))?;
-    let mut chunk = vec![0u8; total as usize];
-    reader.read_exact(&mut chunk)?;
-    let hash = chunk_hash(&chunk);
-    if let Some(layout) = shared().lock().unwrap_or_else(std::sync::PoisonError::into_inner).find(hash, endian, &chunk) {
-        HITS.fetch_add(1, Ordering::Relaxed);
-        return Ok(layout);
-    }
-    let mut own = BufReader::new(std::io::Cursor::new(&chunk[..]));
-    let layout = match TagLayout::read_within(&mut own, endian, total) {
-        Ok(layout) if own.stream_position()? == total => Arc::new(layout),
-        // Read again in place, so an error (or a layout that does not end
-        // where its chunk says) is exactly what the tag's own read gives.
-        _ => return parse_here(reader, start),
-    };
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    shared()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(hash, Entry { endian, chunk: chunk.into_boxed_slice(), layout: Arc::clone(&layout) });
-    Ok(layout)
+    let mut payload = ahead.within(header.size, "blay").ok()?;
+    let identifier =
+        SingleTagFileLayoutIdentifier { build_number: payload.u32().ok()?, unique_identifier: payload.guid().ok()? };
+    let bytes = payload.take(payload.remaining()).ok()?;
+    Some((identifier, bytes, ahead.position()))
 }
 
-/// Per struct of a layout, each field's clean name
-/// ([`crate::tag_files::tag_field_names::clean_field_name`]) to the first field of the struct
-/// with that name: what a lookup by name walking the struct finds. Built for
-/// a struct on its first lookup and kept with the layout. A copy of the
-/// layout starts with none, since a copy may be changed.
+/// The `blay` chunk at the cursor's place as a layout, the one already parsed
+/// from the same bytes if there is one, and the identifier in front of it,
+/// which the layout itself does not have. The cursor is left behind the chunk;
+/// an error is the one [`TagLayout::read`] gives.
+pub(crate) fn read_layout_shared(
+    input: &mut Cursor<'_>,
+) -> Result<(Arc<TagLayout>, SingleTagFileLayoutIdentifier), TagReadError> {
+    let endian = input.endian();
+    let chunk = split_layout_chunk(input).map(|(identifier, bytes, end)| (identifier, bytes, end, chunk_hash(bytes)));
+    if let Some((identifier, bytes, end, hash)) = chunk {
+        let candidates = locked(shared_layouts()).candidates(hash);
+        if let Some(entry) = candidates.iter().find(|entry| entry.is_of(endian, bytes)) {
+            input.seek(end)?;
+            return Ok((Arc::clone(&entry.layout), identifier));
+        }
+    }
+
+    let mut layout = TagLayout::read(input)?;
+    let identifier = layout.identifier();
+    layout.root_data_size = 0;
+    layout.guid = [0; 16];
+    let layout = Arc::new(layout);
+    let Some((_, bytes, _, hash)) = chunk else {
+        return Ok((layout, identifier));
+    };
+    let entry = Entry { endian, bytes: Box::from(bytes), layout, asked: AtomicU64::new(0) };
+    let (layout, gone) = locked(shared_layouts()).keep(hash, entry);
+    drop(gone);
+    Ok((layout, identifier))
+}
+
+//================================================================================
+// What is worked out once per layout
+//================================================================================
+
+/// What was worked out from a layout, per struct and as it was asked for. A
+/// copy of the layout starts with none of it, since a copy may be changed; only
+/// the old names it answers to stay with it.
+pub(crate) struct LayoutTables {
+    /// Tells this layout from every other, for a plan that is asked about a
+    /// row of another one. An address would not do: it is used again.
+    id: u64,
+    structs: OnceLock<Box<[StructTables]>>,
+    adjusted: Mutex<Vec<Arc<AdjustedForm>>>,
+    old_names: Option<Arc<OldNames>>,
+}
+
 #[derive(Default)]
-pub struct NameIndex {
-    structs: OnceLock<Box<[OnceLock<Names>]>>,
+struct StructTables {
+    names: OnceLock<Names>,
+    shape: OnceLock<StructShape>,
+    plans: RwLock<Vec<Arc<ReadPlan>>>,
+}
+
+/// A changed form of the layout. Its own lock is held while it is made, so two
+/// threads that ask for one form make it once, and other forms do not wait.
+struct AdjustedForm {
+    key: AdjustKey,
+    /// Keeps the address in [`AdjustKey::OldNames`] taken.
+    _names: Option<Arc<OldNames>>,
+    /// `None`: this form is the layout as it is.
+    layout: OnceLock<Option<Arc<TagLayout>>>,
+}
+
+/// What a clean name finds in one struct.
+#[derive(Clone, Copy)]
+pub(crate) struct NamedField {
+    first: u32,
+    enterable: u32,
+}
+
+/// No field, in a [`NamedField`] and a [`StructShape`].
+const NONE: u32 = u32::MAX;
+
+fn some_index(index: u32) -> Option<usize> {
+    (index != NONE).then_some(index as usize)
+}
+
+impl NamedField {
+    /// The first field of the name.
+    pub(crate) fn first(self) -> Option<usize> {
+        some_index(self.first)
+    }
+
+    /// The first field of the name that holds structs.
+    pub(crate) fn enterable(self) -> Option<usize> {
+        some_index(self.enterable)
+    }
+}
+
+/// How a struct's elements are made up.
+pub(crate) struct StructShape {
+    /// Per field from the struct's first, where its entry is among the
+    /// `sub_chunks` of an element that has all of them.
+    slots: Box<[u32]>,
+    /// See [`TagLayout::get_struct_expected_children`].
+    pub(crate) expected_children: u32,
+    /// See [`TagLayout::has_trailing`].
+    pub(crate) trailing: bool,
+    /// Whether an inline struct in it can be of another size in a tag; see
+    /// [`TagLayout::field_can_change_size`].
+    pub(crate) changes_size: bool,
+}
+
+impl StructShape {
+    /// The slot of the struct's field number `field`.
+    pub(crate) fn slot(&self, field: usize) -> Option<usize> {
+        some_index(*self.slots.get(field)?)
+    }
+
+    fn of(layout: &TagLayout, struct_index: usize) -> Self {
+        let mut slots = Vec::new();
+        let mut next_slot = 0;
+        let mut expected_children = 0;
+        let mut trailing = false;
+        let mut changes_size = false;
+        for (_, field) in struct_fields(layout, struct_index) {
+            let field_type = layout.field_types.get(field.type_index as usize);
+            if field_type.is_some_and(|field_type| field_type.needs_sub_chunk != 0) {
+                expected_children += 1;
+            }
+            let (has_entry, follows) = match field.field_type {
+                TagFieldType::Block | TagFieldType::Data | TagFieldType::TagReference | TagFieldType::StringId => {
+                    (true, true)
+                }
+                // Of 32 bytes it is a Halo 2 beta's name, inline in the element.
+                TagFieldType::OldStringId => {
+                    let stored_apart = field_type.is_none_or(|field_type| field_type.size != 32);
+                    (stored_apart, stored_apart)
+                }
+                TagFieldType::Struct => (
+                    true,
+                    layout.struct_is_tagged(field.definition)
+                        || layout.has_trailing(unversioned_struct(layout, field.definition)),
+                ),
+                TagFieldType::Array => {
+                    let inner = layout.array_layouts.get(field.definition as usize);
+                    let follows = inner.is_some_and(|array| {
+                        array.count != 0 && layout.has_trailing(unversioned_struct(layout, array.struct_index))
+                    });
+                    (true, follows)
+                }
+                TagFieldType::ApiInterop | TagFieldType::PageableResource => (true, false),
+                _ => (false, false),
+            };
+            slots.push(if has_entry { next_slot } else { NONE });
+            next_slot += u32::from(has_entry);
+            trailing |= follows;
+            changes_size |= layout.field_can_change_size(field);
+        }
+        Self { slots: slots.into_boxed_slice(), expected_children, trailing, changes_size }
+    }
+}
+
+/// The struct an inline struct or array element without a header is stored as:
+/// version 0 of the one its field names.
+pub(crate) fn unversioned_struct(layout: &TagLayout, base: u32) -> usize {
+    match layout.struct_version_table.get(base as usize) {
+        Some(Some(versions)) => versions.first().copied().unwrap_or(base) as usize,
+        Some(None) | None => base as usize,
+    }
+}
+
+/// The fields of a struct with their index in the layout, terminator excluded.
+/// None for a struct the layout does not have.
+pub(crate) fn struct_fields(
+    layout: &TagLayout,
+    struct_index: usize,
+) -> impl Iterator<Item = (usize, &crate::tag_files::tag_group_layout::TagFieldLayout)> {
+    let first = layout.struct_layouts.get(struct_index).map_or(layout.fields.len(), |s| s.first_field_index as usize);
+    layout
+        .fields
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take_while(|(_, field)| field.field_type != TagFieldType::Terminator)
+}
+
+impl Default for LayoutTables {
+    fn default() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            structs: OnceLock::new(),
+            adjusted: Mutex::default(),
+            old_names: None,
+        }
+    }
+}
+
+impl Clone for LayoutTables {
+    fn clone(&self) -> Self {
+        Self { old_names: self.old_names.clone(), ..Self::default() }
+    }
+}
+
+impl std::fmt::Debug for LayoutTables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayoutTables").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+impl LayoutTables {
+    /// Empty tables of a layout that answers to `names` as well.
+    pub(crate) fn with_old_names(names: Arc<OldNames>) -> Self {
+        Self { old_names: Some(names), ..Self::default() }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn old_names(&self) -> Option<&Arc<OldNames>> {
+        self.old_names.as_ref()
+    }
+
+    fn of(&self, layout: &TagLayout, struct_index: usize) -> Option<&StructTables> {
+        self.structs
+            .get_or_init(|| layout.struct_layouts.iter().map(|_| StructTables::default()).collect())
+            .get(struct_index)
+    }
+
+    /// What `clean` finds in struct `struct_index`.
+    pub(crate) fn named(&self, layout: &TagLayout, struct_index: usize, clean: &str) -> Option<NamedField> {
+        self.of(layout, struct_index)?
+            .names
+            .get_or_init(|| struct_names(layout, struct_index, self.old_names.as_deref()))
+            .get(clean)
+            .copied()
+    }
+
+    pub(crate) fn shape(&self, layout: &TagLayout, struct_index: usize) -> Option<&StructShape> {
+        Some(self.of(layout, struct_index)?.shape.get_or_init(|| StructShape::of(layout, struct_index)))
+    }
+
+    /// The plan of `reader` for struct `struct_index`. A layout has a handful
+    /// of readers per struct, so they are searched one by one.
+    pub(crate) fn plan(
+        &self,
+        layout: &TagLayout,
+        struct_index: usize,
+        reader: TypeId,
+        fields: &'static [Want],
+    ) -> Arc<ReadPlan> {
+        let Some(tables) = self.of(layout, struct_index) else {
+            return Arc::new(ReadPlan::new(layout, struct_index, reader, fields));
+        };
+        let of_reader = |plans: &[Arc<ReadPlan>]| plans.iter().find(|plan| plan.reader() == reader).cloned();
+        if let Some(plan) = of_reader(&tables.plans.read().unwrap_or_else(PoisonError::into_inner)) {
+            return plan;
+        }
+        let made = Arc::new(ReadPlan::new(layout, struct_index, reader, fields));
+        let mut plans = tables.plans.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(plan) = of_reader(&plans) {
+            return plan;
+        }
+        plans.push(Arc::clone(&made));
+        made
+    }
+
+    /// The form of the layout under `key`, made by `make` for the first who
+    /// asks; `None` if `make` said that the layout stays as it is.
+    pub(crate) fn adjusted(
+        &self,
+        key: AdjustKey,
+        names: Option<&Arc<OldNames>>,
+        make: impl FnOnce() -> Option<TagLayout>,
+    ) -> Option<Arc<TagLayout>> {
+        let form = {
+            let mut forms = locked(&self.adjusted);
+            match forms.iter().find(|form| form.key == key) {
+                Some(form) => Arc::clone(form),
+                None => {
+                    let form = Arc::new(AdjustedForm { key, _names: names.cloned(), layout: OnceLock::new() });
+                    forms.push(Arc::clone(&form));
+                    form
+                }
+            }
+        };
+        form.layout.get_or_init(|| make().map(Arc::new)).clone()
+    }
 }
 
 /// One struct's names: short keys the crate makes itself, so a word-at-a-time
 /// hash rather than SipHash (which was most of a lookup's cost).
-type Names = HashMap<Box<str>, u32, std::hash::BuildHasherDefault<WordHasher>>;
+type Names = HashMap<Box<str>, NamedField, BuildHasherDefault<WordHasher>>;
 
 /// Multiply-rotate over 8-byte words (the `fast_hash` mix, by words).
 #[derive(Default)]
-pub(crate) struct WordHasher(u64);
+struct WordHasher(u64);
 
 impl std::hash::Hasher for WordHasher {
     fn write(&mut self, bytes: &[u8]) {
@@ -240,40 +489,32 @@ impl std::hash::Hasher for WordHasher {
     }
 }
 
-impl Clone for NameIndex {
-    fn clone(&self) -> Self {
-        NameIndex::default()
-    }
-}
-
-impl std::fmt::Debug for NameIndex {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("NameIndex")
-    }
-}
-
-impl NameIndex {
-    /// The first field of struct `struct_index` whose clean name is `clean`.
-    pub(crate) fn find(&self, layout: &TagLayout, struct_index: usize, clean: &str) -> Option<usize> {
-        let structs = self.structs.get_or_init(|| (0..layout.struct_layouts.len()).map(|_| OnceLock::new()).collect());
-        let names = structs.get(struct_index)?.get_or_init(|| struct_names(layout, struct_index));
-        names.get(clean).map(|&index| index as usize)
-    }
-}
-
-fn struct_names(layout: &TagLayout, struct_index: usize) -> Names {
+/// Each field's clean name to what a walk over the struct's fields finds for
+/// it, and today's names of the fields stored under old ones.
+fn struct_names(layout: &TagLayout, struct_index: usize, old_names: Option<&OldNames>) -> Names {
     let mut names = Names::default();
-    let mut field_index = layout.struct_layouts[struct_index].first_field_index as usize;
-    loop {
-        let field = &layout.fields[field_index];
-        if field.field_type == TagFieldType::Terminator {
-            return names;
-        }
-        if let Some(name) = layout.get_string(field.name_offset) {
-            names.entry(Box::from(&*crate::tag_files::tag_field_names::clean_field_name(name))).or_insert(field_index as u32);
-        }
-        field_index += 1;
+    for (index, field) in struct_fields(layout, struct_index) {
+        let Some(name) = layout.get_string(field.name_offset) else { continue };
+        let index = index as u32;
+        let enterable = if field.field_type.is_container() { index } else { NONE };
+        names
+            .entry(Box::from(&*clean_field_name(name)))
+            .and_modify(|found| {
+                if found.enterable == NONE {
+                    found.enterable = enterable;
+                }
+            })
+            .or_insert(NamedField { first: index, enterable });
     }
+    let renamed = old_names.map(|old_names| old_names.renamed_fields(layout, struct_index)).unwrap_or_default();
+    for (name, index) in renamed {
+        let found = names.entry(Box::from(name)).or_insert(NamedField { first: NONE, enterable: NONE });
+        found.first = index as u32;
+        if layout.fields[index].field_type.is_container() {
+            found.enterable = index as u32;
+        }
+    }
+    names
 }
 
 #[cfg(test)]
@@ -282,49 +523,34 @@ mod tests {
     use crate::TagFile;
     use std::path::{Path, PathBuf};
 
-    /// The switches are process-wide: the tests that turn them hold this.
-    static SWITCHES: Mutex<()> = Mutex::new(());
-
-    /// The walk [`NameIndex`] replaces: the first field of the struct whose
-    /// name matches, as `TagStructData::find_field_by_name` walked.
-    fn walk(layout: &TagLayout, struct_index: usize, clean: &str) -> Option<usize> {
-        let mut field_index = layout.struct_layouts[struct_index].first_field_index as usize;
-        loop {
-            let field = &layout.fields[field_index];
-            if field.field_type == TagFieldType::Terminator {
-                return None;
-            }
-            if crate::tag_files::tag_data::layout_field_name_matches(layout, field.name_offset, clean) {
-                return Some(field_index);
-            }
-            field_index += 1;
-        }
+    /// A walk over the struct's fields: the first whose name matches, and that
+    /// holds structs if `enterable`.
+    fn walk(layout: &TagLayout, struct_index: usize, clean: &str, enterable: bool) -> Option<usize> {
+        struct_fields(layout, struct_index)
+            .find(|(_, field)| {
+                crate::tag_files::tag_data::layout_field_name_matches(layout, field.name_offset, clean)
+                    && (!enterable || field.field_type.is_container())
+            })
+            .map(|(index, _)| index)
     }
 
     /// Every struct of `layout` asked for each of its own field names, the
     /// names of a few other structs' fields, the empty name and a junk one:
     /// the index answers as the walk does. How many questions were asked.
     fn index_agrees(layout: &TagLayout, what: &str) -> usize {
-        let names: Vec<String> = layout
-            .fields
-            .iter()
-            .filter_map(|field| layout.get_string(field.name_offset))
-            .map(|name| crate::tag_files::tag_field_names::clean_field_name(name).into_owned())
-            .collect();
-        let index = NameIndex::default();
+        let clean = |field: &crate::tag_files::tag_group_layout::TagFieldLayout| {
+            layout.get_string(field.name_offset).map(|name| clean_field_name(name).into_owned())
+        };
+        let names: Vec<String> = layout.fields.iter().filter_map(clean).collect();
         let mut asked = 0;
         for struct_index in 0..layout.struct_layouts.len() {
-            let mut own = Vec::new();
-            let mut field_index = layout.struct_layouts[struct_index].first_field_index as usize;
-            while layout.fields[field_index].field_type != TagFieldType::Terminator {
-                if let Some(name) = layout.get_string(layout.fields[field_index].name_offset) {
-                    own.push(crate::tag_files::tag_field_names::clean_field_name(name).into_owned());
-                }
-                field_index += 1;
-            }
+            let own: Vec<String> = struct_fields(layout, struct_index).filter_map(|(_, field)| clean(field)).collect();
             let others = names.iter().skip(struct_index * 7 % names.len().max(1)).take(12);
             for query in own.iter().chain(others).map(String::as_str).chain(["", "no such field \u{1}"]) {
-                assert_eq!(index.find(layout, struct_index, query), walk(layout, struct_index, query), "{what}: struct {struct_index}, {query:?}");
+                let first = walk(layout, struct_index, query, false);
+                assert_eq!(layout.find_field(struct_index, query), first, "{what}: struct {struct_index}, {query:?}");
+                let enterable = walk(layout, struct_index, query, true);
+                assert_eq!(layout.find_enterable(struct_index, query), enterable, "{what}: struct {struct_index}, {query:?}");
                 asked += 1;
             }
         }
@@ -356,7 +582,7 @@ mod tests {
             let Some(tags) = crate::test_kits::kit_tags(var) else { continue };
             for path in kit_files(&tags, 400) {
                 let Ok(tag) = TagFile::read(&path) else { continue };
-                asked += index_agrees(&tag.tag_stream.layout, &path.display().to_string());
+                asked += index_agrees(&tag.main_stream().layout, &path.display().to_string());
                 layouts += 1;
             }
         }
@@ -386,125 +612,63 @@ mod tests {
         found
     }
 
-    /// Tags read with layout sharing on take the layout already parsed from
-    /// identical bytes (the same `Arc`), and write the same bytes as tags
-    /// read with it off (the control: each its own layout). Prints the time
-    /// of reading the files both ways, and of a render model's meshes with
-    /// lookups by index and by walk (the same meshes).
+    /// Two layouts whose chunks differ in the identifier only are one layout,
+    /// and each comes with its own identifier. A difference behind the
+    /// identifier makes another layout.
     #[test]
-    fn shared_layouts_write_the_same_tags_and_read_faster() {
-        let _held = SWITCHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(tags) = crate::test_kits::kit_tags("BLAM_TEST_HREK") else { return };
-        let files: Vec<(PathBuf, Vec<u8>)> = kit_files(&tags.join("shaders"), 600)
-            .into_iter()
-            .chain(kit_files(&tags.join("objects").join("vehicles"), 600))
-            .filter_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes)))
-            .collect();
-        let read_all = |files: &[(PathBuf, Vec<u8>)]| -> (std::time::Duration, Vec<TagFile>) {
-            let start = std::time::Instant::now();
-            let read: Vec<TagFile> = files.iter().filter_map(|(_, bytes)| TagFile::read_from_bytes(bytes).ok()).collect();
-            (start.elapsed(), read)
+    fn chunks_that_differ_in_the_identifier_share_a_layout() {
+        let mut layout = TagLayout::from_json(crate::test_kits::definition("halo3_mcc/camera_track.json")).expect("the H3 layout");
+        let written = |layout: &TagLayout| {
+            let mut bytes = Vec::new();
+            layout.write(&mut bytes).expect("write to memory");
+            bytes
         };
-        set_layout_sharing(false);
-        let (alone, own) = read_all(&files);
-        set_layout_sharing(true);
-        let before = shared_layout_stats();
-        let (together, shared_tags) = read_all(&files);
-        let stats = shared_layout_stats();
-        let (again, _) = read_all(&files);
-        assert_eq!(own.len(), shared_tags.len());
-        let mut distinct = std::collections::HashSet::new();
-        for (a, b) in own.iter().zip(&shared_tags) {
-            assert_eq!(a.write_to_bytes().unwrap(), b.write_to_bytes().unwrap(), "a shared layout writes the tag as its own does");
-            distinct.insert(Arc::as_ptr(&b.tag_stream.layout));
-        }
-        println!(
-            "{} tags: own layouts {alone:?}, shared {together:?} (then {again:?} with every layout held); {} distinct layouts, {} parsed, {} shared, {} KB held",
-            files.len(),
-            distinct.len(),
-            stats.misses - before.misses,
-            stats.hits - before.hits,
-            stats.held_bytes >> 10
-        );
-        assert!(distinct.len() < shared_tags.len(), "tags of one group share a layout");
-        let first = TagFile::read_from_bytes(&files[0].1).unwrap();
-        let second = TagFile::read_from_bytes(&files[0].1).unwrap();
-        assert!(Arc::ptr_eq(&first.tag_stream.layout, &second.tag_stream.layout), "the same bytes, the same layout");
-        set_layout_sharing(false);
-        let third = TagFile::read_from_bytes(&files[0].1).unwrap();
-        assert!(!Arc::ptr_eq(&first.tag_stream.layout, &third.tag_stream.layout), "control: sharing off, a layout of its own");
-        set_layout_sharing(true);
+        let first = written(&layout);
+        layout.root_data_size = 12;
+        layout.guid = [0; 16];
+        let second = written(&layout);
+        assert_ne!(first, second);
 
-        let Some(h4) = crate::test_kits::kit_tags("BLAM_TEST_H4EK") else { return };
-        let model = TagFile::read(h4.join("objects/vehicles/human/storm_warthog/storm_warthog.render_model")).expect("the warthog reads");
-        // Every field of the model looked up by its own name, the lookup a
-        // concept reader makes for each field it reads.
-        fn by_name(s: &crate::TagStruct<'_>, out: &mut String) {
-            use std::fmt::Write as _;
-            for field in s.fields() {
-                let named = s.field(field.name()).expect("a field found by its own name");
-                writeln!(out, "{:?}", named.value()).expect("a String takes the write");
-                if let Some(child) = named.as_struct() {
-                    by_name(&child, out);
-                }
-                if let Some(block) = named.as_block() {
-                    for element in block.iter() {
-                        by_name(&element, out);
-                    }
-                }
-            }
-        }
-        let lookups = |indexed: bool| {
-            set_field_name_index(indexed);
-            let start = std::time::Instant::now();
-            let mut out = String::new();
-            by_name(&model.root(), &mut out);
-            (start.elapsed(), out)
+        let read = |bytes: &[u8]| {
+            let mut input = Cursor::new(bytes, 0, Endian::Le);
+            let read = read_layout_shared(&mut input).expect("the layout reads");
+            assert_eq!(input.remaining(), 0, "the cursor is left behind the chunk");
+            read
         };
-        let (walked, by_walk) = lookups(false);
-        let (indexed, by_index) = lookups(true);
-        assert_eq!(by_walk, by_index, "the same fields");
-        println!("storm_warthog by-name lookups: by walk {walked:?}, by index {indexed:?}");
+        let (a, of_a) = read(&first);
+        let (b, of_b) = read(&second);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(of_b, SingleTagFileLayoutIdentifier { build_number: 12, unique_identifier: [0; 16] });
+        for (layout, identifier, bytes) in [(&a, of_a, &first), (&b, of_b, &second)] {
+            let mut again = Vec::new();
+            layout.write_as(&identifier, &mut again).expect("write to memory");
+            assert_eq!(again, *bytes, "each is written with its own identifier");
+        }
+
+        layout.struct_layouts.last_mut().expect("a layout has structs").guid = [7; 16];
+        let (c, _) = read(&written(&layout));
+        assert!(!Arc::ptr_eq(&a, &c));
     }
-}
 
-#[cfg(test)]
-mod lookup_cost {
-    use super::*;
-
-    /// Per struct size, the cost of a lookup of each of the struct's field
-    /// names by walk and by index (manual measurement).
+    /// Over budget, the layout that was asked for longest ago goes, not the one
+    /// that was read first.
     #[test]
-    #[ignore = "measurement"]
-    fn lookup_cost_by_struct_size() {
-        let Some(tags) = crate::test_kits::kit_tags("BLAM_TEST_HREK") else { return };
-        let tag = crate::TagFile::read(tags.join("levels/multi/30_settlement/30_settlement.scenario")).unwrap();
-        let mut buckets: std::collections::BTreeMap<usize, (u64, f64, f64)> = Default::default();
-        let mut visit = |s: crate::TagStruct<'_>| {
-            let names: Vec<String> = s.fields().map(|f| crate::tag_files::tag_field_names::clean_field_name(f.name()).into_owned()).filter(|n| !n.is_empty()).collect();
-            if names.is_empty() { return; }
-            let bucket = match names.len() { 0..=8 => 8, 9..=16 => 16, 17..=32 => 32, 33..=64 => 64, _ => 1000 };
-            let time = |indexed: bool| {
-                set_field_name_index(indexed);
-                let start = std::time::Instant::now();
-                for _ in 0..50 { for n in &names { std::hint::black_box(s.field(n)); } }
-                start.elapsed().as_secs_f64() * 1e9 / (50 * names.len()) as f64
-            };
-            let (w, i) = (time(false), time(true));
-            let e = buckets.entry(bucket).or_default();
-            e.0 += 1; e.1 += w; e.2 += i;
+    fn the_layout_asked_for_longest_ago_is_let_go_first() {
+        let layout = Arc::new(
+            TagLayout::from_json(crate::test_kits::definition("halo3_mcc/camera_track.json")).expect("the H3 layout"),
+        );
+        let entry = |byte: u8| Entry {
+            endian: Endian::Le,
+            bytes: Box::from([byte; 10]),
+            layout: Arc::clone(&layout),
+            asked: AtomicU64::new(0),
         };
-        fn walk_structs<'a>(s: crate::TagStruct<'a>, out: &mut Vec<crate::TagStruct<'a>>) {
-            out.push(s);
-            for f in s.fields() {
-                if let Some(b) = f.as_block() { for e in b.iter().take(2) { walk_structs(e, out); } }
-                if let Some(n) = f.as_struct() { walk_structs(n, out); }
-            }
-        }
-        let mut all = Vec::new();
-        walk_structs(tag.root(), &mut all);
-        for s in all { visit(s); }
-        set_field_name_index(true);
-        for (b, (n, w, i)) in buckets { println!("structs up to {b} fields: {n}, walk {:.0} ns, index {:.0} ns per lookup", w / n as f64, i / n as f64); }
+        let mut shared = SharedLayouts::new(20);
+        assert!(shared.keep(1, entry(1)).1.is_empty());
+        assert!(shared.keep(2, entry(2)).1.is_empty());
+        assert_eq!(shared.candidates(1).len(), 1);
+        let (_, gone) = shared.keep(3, entry(3));
+        assert_eq!(gone.iter().map(|entry| entry.bytes[0]).collect::<Vec<_>>(), [2]);
+        assert_eq!((shared.candidates(1).len(), shared.candidates(2).len(), shared.held), (1, 0, 20));
     }
 }

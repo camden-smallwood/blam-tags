@@ -4,12 +4,16 @@
 use crate::tag_files::tag_data::{
     MAX_BLOCK_NESTING, TagBlockData, TagStructData, TagSubChunkContent, TagSubChunkEntry,
 };
-use crate::tag_files::single_tag_file::TagContainer;
+use crate::tag_files::single_tag_file::{TagContainer, file_bytes};
 use crate::io::slice::{bytes_at, i32_at, range, table_end, u16_at, u32_at, u64_at};
+use crate::tag_files::single_tag_file_layout::SingleTagFileLayoutIdentifier;
 use crate::tag_files::tag_group_stream_runtime::TagStream;
+use crate::tag_files::tag_payload::{TagBytes, TagPayload};
 use crate::{Endian, TagFieldData, TagFieldType, TagFile, TagFileHeader, TagLayout, TagStruct};
 use anyhow::{Context, Result, bail, ensure};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The `ucsh` versions read as Halo 5, by [`NativeTag::parse`] and
 /// [`looks_like_halo5`] alike.
@@ -35,18 +39,6 @@ pub fn unresolved_reference_id(path: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
-#[derive(Clone, Debug)]
-enum BindingKind {
-    Raw,
-    Block(usize),
-    Data(usize),
-    Reference(Option<(u32, String)>),
-    StringId(String),
-    /// A pageable resource, with the native inline handle it was read with.
-    /// Its payload lives behind native relocations this save cannot rebuild,
-    /// so the field must come back exactly as it was read.
-    Resource(Vec<u8>),
-}
 /// One read of a native tag against its layout: the layout, and which native blocks a
 /// layout block has taken so far (each may be taken once).
 struct Walk<'l> {
@@ -54,35 +46,14 @@ struct Walk<'l> {
     claimed: Vec<bool>,
 }
 
-/// Where a block or struct sits: its field path, and how deep in blocks.
-///
-/// The path is one buffer the whole walk shares: each struct appends its
-/// field's segment and each block its element's index, and truncates back
-/// before returning, so a field's path costs no allocation of its own unless
-/// it is kept as a binding key.
-struct Place<'p> {
-    path: &'p mut String,
-    depth: u32,
-}
-
-/// Append a field's `#ordinal` segment to a binding path.
-fn push_field_segment(path: &mut String, ordinal: usize) {
-    if !path.is_empty() {
-        path.push('/');
-    }
-    let _ = std::fmt::Write::write_fmt(path, format_args!("#{ordinal}"));
-}
-
-/// Append an element's `[index]` to a binding path.
-fn push_element_segment(path: &mut String, index: usize) {
-    let _ = std::fmt::Write::write_fmt(path, format_args!("[{index}]"));
-}
-
-#[derive(Clone, Debug)]
-struct Binding {
-    offset: usize,
-    size: usize,
-    kind: BindingKind,
+/// Where a struct's bytes start in the native file: which data block, and how
+/// far into it. With a field's offset it is the key the relocation tables use,
+/// so the reader and the save find a field's native side the same way and
+/// nothing has to be remembered between them.
+#[derive(Clone, Copy)]
+struct NativePlace {
+    block: usize,
+    base: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -112,7 +83,8 @@ struct TagReference {
 /// Never changed once the tag is decoded; a [`TagFile`] holds it shared.
 #[derive(Clone, Debug)]
 pub struct NativeTag {
-    bytes: Vec<u8>,
+    /// The whole file. The tag's big payloads point into it.
+    bytes: TagBytes,
     version: u32,
     blocks: Vec<DataBlock>,
     structures: Vec<Structure>,
@@ -124,19 +96,21 @@ pub struct NativeTag {
     /// holding the block field and the field's offset in it. Built once so a
     /// block field finds its target without scanning every structure.
     block_targets: HashMap<(i32, usize), usize>,
-    bindings: HashMap<String, Binding>,
 }
 impl NativeTag {
-    /// The heap memory this native file holds, counted as
-    /// [`crate::TagHeapSize`] describes: allocated capacities, hash maps by
-    /// their capacity in entries.
+    /// The whole native file, which the tag's big payloads share.
+    pub(crate) fn file(&self) -> &TagBytes {
+        &self.bytes
+    }
+    /// The heap memory the tables hold, counted as [`crate::TagHeapSize`]
+    /// describes: allocated capacities, hash maps by their capacity in
+    /// entries. Without the bytes of [`Self::file`], as they are shared.
     pub(crate) fn heap_size(&self) -> usize {
         use std::mem::size_of;
         fn map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
             map.capacity() * (size_of::<K>() + size_of::<V>())
         }
-        self.bytes.capacity()
-            + self.blocks.capacity() * size_of::<DataBlock>()
+        self.blocks.capacity() * size_of::<DataBlock>()
             + self.structures.capacity() * size_of::<Structure>()
             + map_bytes(&self.strings)
             + self.strings.values().map(String::capacity).sum::<usize>()
@@ -144,10 +118,8 @@ impl NativeTag {
             + self.references.values().map(|reference| reference.path.capacity()).sum::<usize>()
             + map_bytes(&self.data_targets)
             + map_bytes(&self.block_targets)
-            + map_bytes(&self.bindings)
-            + self.bindings.keys().map(String::capacity).sum::<usize>()
     }
-    fn parse(bytes: Vec<u8>, root_size: usize) -> Result<Self> {
+    fn parse(bytes: TagBytes, root_size: usize) -> Result<Self> {
         ensure!(
             bytes.get(..4) == Some(b"ucsh"),
             "not an extracted Halo 5 ucsh tag"
@@ -349,74 +321,89 @@ impl NativeTag {
             references,
             data_targets,
             block_targets,
-            bindings: HashMap::new(),
         })
     }
 
+    /// Where in the file the field at `offset` in the struct at `place` is.
+    fn address(&self, place: NativePlace, offset: usize) -> usize {
+        self.blocks[place.block].address + place.base + offset
+    }
+
+    /// The native block that holds the elements of the block field there.
+    fn block_target(&self, place: NativePlace, offset: usize) -> Option<usize> {
+        self.block_targets.get(&(place.block as i32, place.base + offset)).copied()
+    }
+
+    /// The string id at `address`: its text, or its value where the file has
+    /// no text for it.
+    fn string_text(&self, address: usize) -> Result<Cow<'_, str>> {
+        let id = u32_at(&self.bytes, address, LE)?;
+        Ok(match self.strings.get(&id) {
+            Some(text) => Cow::Borrowed(text.as_str()),
+            None => Cow::Owned(format!("0x{id:08X}")),
+        })
+    }
+
+    /// The tag reference at `address`: group and path, `None` for none.
+    fn reference(&self, address: usize) -> Result<Option<(u32, Cow<'_, str>)>> {
+        let id = u32_at(&self.bytes, address + 12, LE)?;
+        if id == u32::MAX {
+            return Ok(None);
+        }
+        let group = u32_at(&self.bytes, address + 24, LE)?;
+        let asset = u64_at(&self.bytes, address + 16, LE)?;
+        let Some(r) = self.references.get(&address) else {
+            return Ok(Some((group, Cow::Owned(unresolved_reference_path(id)))));
+        };
+        ensure!(
+            r.global_id == id && r.asset_id == asset && r.group == group,
+            "reference metadata mismatch"
+        );
+        Ok(Some((group, Cow::Borrowed(r.path.as_str()))))
+    }
+
+    /// The `count` elements, at least one, of the native block `target`.
     fn block(
-        &mut self,
+        &self,
         walk: &mut Walk<'_>,
         index: u32,
         target: Option<usize>,
         count: usize,
-        place: Place<'_>,
+        depth: u32,
     ) -> Result<TagBlockData> {
         let layout = walk.layout;
-        let Place { path, depth } = place;
         ensure!(
             depth <= MAX_BLOCK_NESTING,
             "blocks nest more than {MAX_BLOCK_NESTING} deep"
         );
         let si = layout.block_layouts[index as usize].struct_index;
         let size = layout.struct_layouts[si as usize].size;
-        let (address, native_index) = if count == 0 {
-            (0, 0)
-        } else {
-            let target = target.context("nonempty block has no relocation target")?;
-            let b = &self.blocks[target];
-            ensure!(
-                b.section == 1 && count.checked_mul(size) == Some(b.size),
-                "block JSON layout does not match native data"
-            );
-            // A zero-size element costs nothing on disk, so its data block does
-            // not bound the count. Hold each element to at least one byte of
-            // what is left of the input, as the MCC reader does, so a corrupt
-            // count cannot build billions of elements.
-            ensure!(
-                size > 0 || count <= self.bytes.len().saturating_sub(b.address),
-                "block of {count} zero-size elements is larger than the tag"
-            );
-            // Each data block holds one block's elements, as each block's
-            // bytes are its own in an MCC tag; a second claim is a cycle or
-            // a shared target that would decode the same elements again.
-            ensure!(
-                !std::mem::replace(&mut walk.claimed[target], true),
-                "native data block {target} is read by more than one tag block"
-            );
-            (b.address, target)
-        };
-        let mut raw = self.bytes[range(
-            address,
-            count.checked_mul(size).context("block size overflow")?,
-            self.bytes.len(),
-        )?]
-        .to_vec();
+        let target = target.context("nonempty block has no relocation target")?;
+        let b = &self.blocks[target];
+        ensure!(
+            b.section == 1 && count.checked_mul(size) == Some(b.size),
+            "block JSON layout does not match native data"
+        );
+        // A zero-size element costs nothing on disk, so its data block does
+        // not bound the count. Hold each element to at least one byte of
+        // what is left of the input, as the MCC reader does, so a corrupt
+        // count cannot build billions of elements.
+        ensure!(
+            size > 0 || count <= self.bytes.len().saturating_sub(b.address),
+            "block of {count} zero-size elements is larger than the tag"
+        );
+        // Each data block holds one block's elements, as each block's
+        // bytes are its own in an MCC tag; a second claim is a cycle or
+        // a shared target that would decode the same elements again.
+        ensure!(
+            !std::mem::replace(&mut walk.claimed[target], true),
+            "native data block {target} is read by more than one tag block"
+        );
+        let mut raw = TagPayload::of_file(&self.bytes, range(b.address, b.size, self.bytes.len())?);
         let mut elements = Vec::new();
-        let prefix_len = path.len();
         for i in 0..count {
-            // The root block's elements share its empty path.
-            if prefix_len != 0 {
-                push_element_segment(path, i);
-            }
-            elements.push(self.structure(
-                walk,
-                si,
-                native_index,
-                i * size,
-                &mut raw[i * size..(i + 1) * size],
-                Place { path: &mut *path, depth },
-            )?);
-            path.truncate(prefix_len);
+            let place = NativePlace { block: target, base: i * size };
+            elements.push(self.structure(walk, si, place, &mut raw, depth)?);
         }
         Ok(TagBlockData {
             block_index: index,
@@ -424,23 +411,20 @@ impl NativeTag {
             raw_data: raw,
             endian: Endian::Le,
             elements: elements.into(),
-            classic_block_header: None,
-            classic_structural_dirty: false,
-            classic_trailing: None,
+            classic: None,
         })
     }
+    /// The struct at `place`. `raw` is all of that native block's bytes, as the
+    /// tag will hold them; it changes only where a reference's group goes.
     fn structure(
-        &mut self,
+        &self,
         walk: &mut Walk<'_>,
         si: u32,
-        native_index: usize,
-        base: usize,
-        raw: &mut [u8],
-        place: Place<'_>,
+        place: NativePlace,
+        raw: &mut TagPayload,
+        depth: u32,
     ) -> Result<TagStructData> {
         let layout = walk.layout;
-        let Place { path, depth } = place;
-        let prefix_len = path.len();
         let first = layout.struct_layouts[si as usize].first_field_index as usize;
         let mut sub_chunks = Vec::new();
         for (ordinal, f) in layout.fields[first..]
@@ -448,74 +432,44 @@ impl NativeTag {
             .take_while(|f| f.field_type != TagFieldType::Terminator)
             .enumerate()
         {
-            path.truncate(prefix_len);
-            push_field_segment(path, ordinal);
             let off = f.offset as usize;
-            let address = self.blocks[native_index].address + base + off;
-            let size = if matches!(
-                f.field_type,
-                TagFieldType::Pad
-                    | TagFieldType::Skip
-                    | TagFieldType::UselessPad
-                    | TagFieldType::Custom
-            ) {
-                f.definition as usize
-            } else {
-                layout.field_types[f.type_index as usize].size as usize
-            };
-            let mut binding = Binding {
-                offset: address,
-                size,
-                kind: BindingKind::Raw,
-            };
+            let address = self.address(place, off);
             let content = match f.field_type {
                 TagFieldType::Struct => {
                     let len = layout.struct_layouts[f.definition as usize].size;
-                    let region = range(off, len, raw.len())?;
+                    let base = range(place.base + off, len, raw.len())?.start;
                     Some(TagSubChunkContent::Struct(self.structure(
                         walk,
                         f.definition,
-                        native_index,
-                        base + off,
-                        &mut raw[region],
-                        Place { path: &mut *path, depth },
+                        NativePlace { base, ..place },
+                        raw,
+                        depth,
                     )?))
                 }
                 TagFieldType::Array => {
                     let array = &layout.array_layouts[f.definition as usize];
                     let size = layout.struct_layouts[array.struct_index as usize].size;
                     let mut elements = Vec::new();
-                    let field_len = path.len();
                     for i in 0..array.count as usize {
-                        let start = off + i * size;
-                        let region = range(start, size, raw.len())?;
-                        push_element_segment(path, i);
+                        let base = range(place.base + off + i * size, size, raw.len())?.start;
                         elements.push(self.structure(
                             walk,
                             array.struct_index,
-                            native_index,
-                            base + start,
-                            &mut raw[region],
-                            Place { path: &mut *path, depth },
+                            NativePlace { base, ..place },
+                            raw,
+                            depth,
                         )?);
-                        path.truncate(field_len);
                     }
                     Some(TagSubChunkContent::Array(elements.into()))
                 }
                 TagFieldType::Block => {
                     let n = count(&self.bytes, address + 16)?;
-                    let target = self
-                        .block_targets
-                        .get(&(native_index as i32, base + off))
-                        .copied();
-                    binding.kind = BindingKind::Block(n);
-                    Some(TagSubChunkContent::Block(Box::new(self.block(
-                        walk,
-                        f.definition,
-                        target,
-                        n,
-                        Place { path: &mut *path, depth: depth + 1 },
-                    )?)))
+                    Some(if n == 0 {
+                        TagSubChunkContent::EmptyBlock { block_index: f.definition, flags: 0 }
+                    } else {
+                        let target = self.block_target(place, off);
+                        TagSubChunkContent::Block(Arc::new(self.block(walk, f.definition, target, n, depth + 1)?))
+                    })
                 }
                 TagFieldType::Data => {
                     let len = count(&self.bytes, address + 24)?;
@@ -538,65 +492,36 @@ impl NativeTag {
                         range(0, len, b.size)?;
                         b.address
                     };
-                    binding.kind = BindingKind::Data(len);
-                    binding.offset = start;
-                    binding.size = len;
-                    Some(TagSubChunkContent::Data(
-                        self.bytes[range(start, len, self.bytes.len())?].to_vec(),
-                    ))
+                    Some(TagSubChunkContent::Data(TagPayload::of_file(
+                        &self.bytes,
+                        range(start, len, self.bytes.len())?,
+                    )))
                 }
                 TagFieldType::TagReference => {
-                    let id = u32_at(&self.bytes, address + 12, LE)?;
-                    let reference = if id == u32::MAX {
-                        None
-                    } else {
-                        let group = u32_at(&self.bytes, address + 24, LE)?;
-                        let asset = u64_at(&self.bytes, address + 16, LE)?;
-                        if let Some(r) = self.references.get(&address) {
-                            ensure!(
-                                r.global_id == id && r.asset_id == asset && r.group == group,
-                                "reference metadata mismatch"
-                            );
-                            Some((group, r.path.clone()))
-                        } else {
-                            Some((group, unresolved_reference_path(id)))
-                        }
-                    };
                     let mut data = Vec::new();
-                    if let Some((group, name)) = &reference {
+                    if let Some((group, name)) = self.reference(address)? {
                         data.extend(group.to_le_bytes());
                         data.extend(name.as_bytes());
                         data.push(0);
-                        raw[off..off + 4].copy_from_slice(&group.to_le_bytes());
+                        let at = range(place.base + off, 4, raw.len())?;
+                        raw.to_mut()[at].copy_from_slice(&group.to_le_bytes());
                     }
-                    binding.kind = BindingKind::Reference(reference);
                     Some(TagSubChunkContent::TagReference(data))
                 }
-                TagFieldType::StringId | TagFieldType::OldStringId => {
-                    let id = u32_at(&self.bytes, address, LE)?;
-                    let text = self
-                        .strings
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_else(|| format!("0x{id:08X}"));
-                    binding.kind = BindingKind::StringId(text.clone());
-                    Some(if f.field_type == TagFieldType::StringId {
-                        TagSubChunkContent::StringId(text.into_bytes())
-                    } else {
-                        TagSubChunkContent::OldStringId(text.into_bytes())
-                    })
+                TagFieldType::StringId => {
+                    Some(TagSubChunkContent::StringId(self.string_text(address)?.into_owned().into_bytes()))
                 }
-                // Decoded with no sub-chunk: the payload is not walked, only
-                // the handle remembered, so the save can tell an edit apart.
+                TagFieldType::OldStringId => {
+                    Some(TagSubChunkContent::OldStringId(self.string_text(address)?.into_owned().into_bytes()))
+                }
+                // Decoded with no sub-chunk: the payload is not walked. The
+                // save compares the native handle to tell an edit apart.
                 TagFieldType::PageableResource => {
-                    binding.kind = BindingKind::Resource(raw[range(off, size, raw.len())?].to_vec());
+                    range(place.base + off, layout.field_types[f.type_index as usize].size as usize, raw.len())?;
                     None
                 }
                 _ => None,
             };
-            if !matches!(f.field_type, TagFieldType::Struct | TagFieldType::Array) {
-                self.bindings.insert(path.clone(), binding);
-            }
             if let Some(content) = content {
                 sub_chunks.push(TagSubChunkEntry {
                     field_index: Some((first + ordinal) as u32),
@@ -604,7 +529,6 @@ impl NativeTag {
                 });
             }
         }
-        path.truncate(prefix_len);
         Ok(TagStructData {
             struct_index: si,
             classic_struct_header: None,
@@ -612,108 +536,128 @@ impl NativeTag {
         })
     }
     pub(crate) fn write(&self, tag: &TagFile) -> std::io::Result<Vec<u8>> {
-        let mut output = self.bytes.clone();
-        self.patch(tag.root(), &mut String::new(), Some(output.as_mut_slice()))
+        let mut output = self.bytes.to_vec();
+        self.patch(tag.root(), self.root_place(), Some(output.as_mut_slice()))
             .map_err(std::io::Error::other)?;
         Ok(output)
     }
     /// What [`Self::write`] would refuse, found by the same walk without
     /// copying or patching the native bytes.
     pub(crate) fn check(&self, tag: &TagFile) -> std::io::Result<()> {
-        self.patch(tag.root(), &mut String::new(), None).map_err(std::io::Error::other)
+        self.patch(tag.root(), self.root_place(), None).map_err(std::io::Error::other)
     }
-    /// Write `value`'s bound fields over `output`, or with `None` only check
-    /// that they can be; `path` is `value`'s own binding path, extended and
-    /// truncated back in place as the walk goes. `output` is always a copy of
-    /// the native bytes, so their length bounds every region.
-    fn patch(&self, value: TagStruct<'_>, path: &mut String, mut output: Option<&mut [u8]>) -> Result<()> {
-        let prefix_len = path.len();
+    fn root_place(&self) -> NativePlace {
+        NativePlace { block: self.root_block, base: 0 }
+    }
+    /// Write the fields of `value`, whose native side is at `place`, over
+    /// `output`, or with `None` only check that they can be. `output` is always
+    /// a copy of the native bytes, so their length bounds every region.
+    ///
+    /// The walk is the reader's: it goes by the native counts and relocations,
+    /// and descends into a block only once the tag has as many elements as they
+    /// say. Whatever the native tables describe must be as it was read.
+    fn patch(&self, value: TagStruct<'_>, place: NativePlace, mut output: Option<&mut [u8]>) -> Result<()> {
+        let native_size = self.blocks[place.block].size;
         for f in value.fields_all() {
-            path.truncate(prefix_len);
-            push_field_segment(path, f.ordinal());
-            if let Some(b) = self.bindings.get(path.as_str()) {
-                match &b.kind {
-                    BindingKind::Block(n) => ensure!(
-                        f.as_block().context("block type changed")?.len() == *n,
+            let off = f.definition().offset() as usize;
+            let address = self.address(place, off);
+            match f.field_type() {
+                TagFieldType::Struct => {
+                    if let Some(child) = f.as_struct() {
+                        let place = NativePlace { base: place.base + off, ..place };
+                        self.patch(child, place, output.as_deref_mut())?;
+                    }
+                }
+                TagFieldType::Array => {
+                    if let Some(array) = f.as_array() {
+                        for (i, child) in array.iter().enumerate() {
+                            let place = NativePlace { base: place.base + off + i * child.size(), ..place };
+                            self.patch(child, place, output.as_deref_mut())?;
+                        }
+                    }
+                }
+                TagFieldType::Block => {
+                    let n = count(&self.bytes, address + 16)?;
+                    let block = f.as_block().context("block type changed")?;
+                    ensure!(
+                        block.len() == n,
                         "Halo 5 block resizing requires rebuilding native relocations"
-                    ),
-                    BindingKind::Data(len) => {
-                        let data = f.as_data().context("data type changed")?;
-                        ensure!(
-                            data.len() == *len,
-                            "Halo 5 data resizing requires rebuilding native relocations"
-                        );
-                        let region = range(b.offset, *len, self.bytes.len())?;
+                    );
+                    if n == 0 {
+                        continue;
+                    }
+                    let target =
+                        self.block_target(place, off).context("nonempty block has no relocation target")?;
+                    let size = self.blocks[target].size / n;
+                    for (i, child) in block.iter().enumerate() {
+                        let place = NativePlace { block: target, base: i * size };
+                        self.patch(child, place, output.as_deref_mut())?;
+                    }
+                }
+                TagFieldType::Data => {
+                    let len = count(&self.bytes, address + 24)?;
+                    let data = f.as_data().context("data type changed")?;
+                    ensure!(
+                        data.len() == len,
+                        "Halo 5 data resizing requires rebuilding native relocations"
+                    );
+                    if len == 0 {
+                        continue;
+                    }
+                    let target = *self.data_targets.get(&address).context("missing data relocation")?;
+                    let region = range(self.blocks[target].address, len, self.bytes.len())?;
+                    if let Some(output) = output.as_deref_mut() {
+                        output[region].copy_from_slice(data);
+                    }
+                }
+                TagFieldType::TagReference => {
+                    let Some(TagFieldData::TagReference(r)) = f.value() else {
+                        bail!("reference type changed")
+                    };
+                    let held = r.group_tag_and_name.as_ref().map(|(group, name)| (*group, name.as_str()));
+                    let native = self.reference(address)?;
+                    ensure!(
+                        held == native.as_ref().map(|(group, name)| (*group, &**name)),
+                        "Halo 5 reference reassignment requires rebuilding dependency metadata"
+                    );
+                }
+                TagFieldType::StringId | TagFieldType::OldStringId => {
+                    let text = match f.value() {
+                        Some(TagFieldData::StringId(s) | TagFieldData::OldStringId(s)) => s.string,
+                        _ => bail!("string-id type changed"),
+                    };
+                    ensure!(
+                        text == self.string_text(address)?,
+                        "Halo 5 string-id changes require rebuilding the string table"
+                    );
+                }
+                // `init_resource`, `clear_resource` and `copy_resource_from`
+                // add a sub-chunk, and a copy also overwrites the inline
+                // handle; neither reaches the native payload, which lies
+                // behind relocations this save cannot rebuild, so either would
+                // be dropped silently.
+                TagFieldType::PageableResource => {
+                    let width = f.definition().wire_width() as usize;
+                    let native = &self.bytes[range(address, width, self.bytes.len())?];
+                    let inline = &value.raw()[range(off, width, value.raw().len())?];
+                    ensure!(
+                        f.as_resource().is_none() && inline == native,
+                        "Halo 5 resource edits require rebuilding native relocations"
+                    );
+                }
+                _ => {
+                    let width = f.definition().wire_width() as usize;
+                    if width > 0 {
+                        ensure!(range(place.base + off, width, native_size).is_ok(), "field width changed");
+                        let region = range(address, width, self.bytes.len())?;
+                        let source = &value.raw()[range(off, width, value.raw().len())?];
                         if let Some(output) = output.as_deref_mut() {
-                            output[region].copy_from_slice(data);
+                            output[region].copy_from_slice(source);
                         }
                     }
-                    BindingKind::Reference(original) => {
-                        let Some(TagFieldData::TagReference(r)) = f.value() else {
-                            bail!("reference type changed")
-                        };
-                        ensure!(
-                            r.group_tag_and_name == *original,
-                            "Halo 5 reference reassignment requires rebuilding dependency metadata"
-                        );
-                    }
-                    BindingKind::StringId(original) => {
-                        let text = match f.value() {
-                            Some(TagFieldData::StringId(s) | TagFieldData::OldStringId(s)) => {
-                                s.string
-                            }
-                            _ => bail!("string-id type changed"),
-                        };
-                        ensure!(
-                            text == *original,
-                            "Halo 5 string-id changes require rebuilding the string table"
-                        );
-                    }
-                    BindingKind::Resource(original) => {
-                        // `init_resource`, `clear_resource` and
-                        // `copy_resource_from` add a sub-chunk, and a copy also
-                        // overwrites the inline handle; neither reaches the
-                        // native payload, so either would be dropped silently.
-                        let off = f.definition().offset() as usize;
-                        let inline = &value.raw()[range(off, original.len(), value.raw().len())?];
-                        ensure!(
-                            f.as_resource().is_none() && inline == original.as_slice(),
-                            "Halo 5 resource edits require rebuilding native relocations"
-                        );
-                    }
-                    BindingKind::Raw => {
-                        let off = f.definition().offset() as usize;
-                        let width = f.definition().wire_width() as usize;
-                        if width > 0 {
-                            ensure!(width == b.size, "field width changed");
-                            let region = range(b.offset, width, self.bytes.len())?;
-                            let source = &value.raw()[range(off, width, value.raw().len())?];
-                            if let Some(output) = output.as_deref_mut() {
-                                output[region].copy_from_slice(source);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(child) = f.as_struct() {
-                self.patch(child, path, output.as_deref_mut())?;
-            } else if let Some(block) = f.as_block() {
-                let field_len = path.len();
-                for (i, child) in block.iter().enumerate() {
-                    push_element_segment(path, i);
-                    self.patch(child, path, output.as_deref_mut())?;
-                    path.truncate(field_len);
-                }
-            } else if let Some(array) = f.as_array() {
-                let field_len = path.len();
-                for (i, child) in array.iter().enumerate() {
-                    push_element_segment(path, i);
-                    self.patch(child, path, output.as_deref_mut())?;
-                    path.truncate(field_len);
                 }
             }
         }
-        path.truncate(prefix_len);
         Ok(())
     }
 }
@@ -722,8 +666,21 @@ impl NativeTag {
 ///
 /// `layout` may be owned or shared ([`TagLayout::from_json_shared`]): a Halo 5
 /// tag never writes its layout, so the cached build serves as it is.
-pub fn read_halo5_tag_file<L: Into<std::sync::Arc<TagLayout>>>(
+///
+/// Copies `bytes` once; a caller that owns them as a `Vec` saves that copy with
+/// [`read_halo5_tag_file_vec`].
+pub fn read_halo5_tag_file<L: Into<Arc<TagLayout>>>(
     bytes: &[u8],
+    layout: L,
+    group_tag: u32,
+) -> Result<TagFile> {
+    read_halo5_tag_file_vec(bytes.to_vec(), layout, group_tag)
+}
+
+/// [`read_halo5_tag_file`] of bytes it can keep: the tag holds its native file
+/// anyway, and its big payloads stay where they are in it.
+pub fn read_halo5_tag_file_vec<L: Into<Arc<TagLayout>>>(
+    bytes: Vec<u8>,
     layout: L,
     group_tag: u32,
 ) -> Result<TagFile> {
@@ -731,7 +688,7 @@ pub fn read_halo5_tag_file<L: Into<std::sync::Arc<TagLayout>>>(
     let root = layout.header.tag_group_block_index;
     let root_size =
         layout.struct_layouts[layout.block_layouts[root as usize].struct_index as usize].size;
-    let mut native = NativeTag::parse(bytes.to_vec(), root_size)?;
+    let native = NativeTag::parse(file_bytes(bytes)?, root_size)?;
     let root_guid =
         layout.struct_layouts[layout.block_layouts[root as usize].struct_index as usize].guid;
     let native_guid = native
@@ -745,7 +702,7 @@ pub fn read_halo5_tag_file<L: Into<std::sync::Arc<TagLayout>>>(
         "Halo 5 root GUID does not match the supplied definitions"
     );
     let mut walk = Walk { layout: &layout, claimed: vec![false; native.blocks.len()] };
-    let data = native.block(&mut walk, root, Some(native.root_block), 1, Place { path: &mut String::new(), depth: 0 })?;
+    let data = native.block(&mut walk, root, Some(native.root_block), 1, 0)?;
     Ok(TagFile::from_parts(
         TagFileHeader {
             pad: [0; 36],
@@ -757,9 +714,9 @@ pub fn read_halo5_tag_file<L: Into<std::sync::Arc<TagLayout>>>(
             checksum: 0,
             signature: u32::from_be_bytes(*b"BLAM"),
         },
-        TagContainer::Halo5(std::sync::Arc::new(native)),
+        TagContainer::Halo5(Arc::new(native)),
         Endian::Le,
-        TagStream { layout, data },
+        TagStream { layout, identifier: SingleTagFileLayoutIdentifier::default(), data },
     ))
 }
 
@@ -937,9 +894,9 @@ mod tests {
             "{error}"
         );
     }
-    /// A bitmap whose root's first two data fields hold eight bytes each,
+    /// A bitmap whose root's first two data fields hold `len` zero bytes each,
     /// in one native data block both point at, or in a data block each.
-    fn two_root_data_fields(shared: bool) -> (Vec<u8>, TagLayout, u32) {
+    fn two_root_data_fields(shared: bool, len: usize) -> (Vec<u8>, TagLayout, u32) {
         let (layout, meta) =
             TagLayout::from_json_with_meta(definitions().join("bitmap.json")).unwrap();
         let root = &layout.struct_layouts[layout.block_layouts
@@ -956,9 +913,9 @@ mod tests {
             panic!("bitmap's root has two data fields");
         };
         let (sizes, targets) = if shared {
-            (vec![root.size, 8], [1u32, 1])
+            (vec![root.size, len], [1u32, 1])
         } else {
-            (vec![root.size, 8, 8], [1u32, 2])
+            (vec![root.size, len, len], [1u32, 2])
         };
         let header = 80 + 16 * sizes.len() + 32 + 20 * 2;
         let mut bytes = vec![0u8; header + sizes.iter().sum::<usize>()];
@@ -989,7 +946,7 @@ mod tests {
             put(&mut bytes, at + 8, target);
             put(&mut bytes, at + 12, 0);
             put(&mut bytes, at + 16, offset as u32);
-            put(&mut bytes, header + offset + 24, 8);
+            put(&mut bytes, header + offset + 24, len as u32);
         }
         (bytes, layout, meta.tag)
     }
@@ -1109,8 +1066,40 @@ mod tests {
         let (TagContainer::Halo5(original), TagContainer::Halo5(cloned)) = (&tag.container, &copy.container) else {
             panic!("a Halo 5 tag has a Halo 5 container");
         };
-        assert!(std::sync::Arc::ptr_eq(original, cloned), "the clone copied the native file");
+        assert!(Arc::ptr_eq(original, cloned), "the clone copied the native file");
         assert_eq!(copy.write_to_bytes().unwrap(), bytes);
+    }
+
+    /// An edit inside a block's element lands in that element's native block
+    /// and nowhere else, and one that needs new relocations is refused.
+    #[test]
+    fn an_edit_in_a_block_is_written_to_its_native_block() {
+        let (bytes, layout, group) = bitmap_with_one_image();
+        let mut tag = read_halo5_tag_file(&bytes, layout.clone(), group).unwrap();
+        let (path, offset) = tag
+            .root()
+            .field("bitmaps")
+            .and_then(|field| field.as_block())
+            .and_then(|block| block.element(0))
+            .expect("one image")
+            .fields()
+            .find(|field| field.type_name() == "short integer")
+            .map(|field| (format!("bitmaps[0]/{}", field.clean_name()), field.definition().offset() as usize))
+            .expect("an image has a short integer");
+        tag.root_mut().field_path_mut(&path).unwrap().set(TagFieldData::ShortInteger(0x1234)).unwrap();
+        let TagContainer::Halo5(native) = &tag.container else { panic!("a Halo 5 container") };
+        let at = native.blocks[1].address + offset;
+        let mut expected = bytes.clone();
+        expected[at..at + 2].copy_from_slice(&0x1234u16.to_le_bytes());
+        assert_eq!(tag.write_to_bytes().unwrap(), expected, "{path}");
+
+        tag.root_mut().field_path_mut("bitmaps").unwrap().as_block_mut().unwrap().add_element();
+        let error = tag.write_to_bytes().expect_err("the block grew");
+        assert!(error.to_string().contains("block resizing"), "{error}");
+        // A block that was empty in the file is held to that as well.
+        let mut tag = read_halo5_tag_file(&bytes, layout, group).unwrap();
+        tag.root_mut().field_path_mut("sequences").unwrap().as_block_mut().unwrap().add_element();
+        assert!(tag.check_writable().is_err(), "an empty block gained an element");
     }
 
     /// A pageable resource added to a Halo 5 tag has nowhere to go in the
@@ -1139,15 +1128,45 @@ mod tests {
 
     #[test]
     fn a_native_data_block_is_read_by_one_data_field() {
-        let (bytes, layout, group) = two_root_data_fields(false);
+        let (bytes, layout, group) = two_root_data_fields(false, 8);
         let tag = read_halo5_tag_file(&bytes, layout, group).unwrap();
         assert_eq!(tag.write_to_bytes().unwrap(), bytes);
-        let (bytes, layout, group) = two_root_data_fields(true);
+        let (bytes, layout, group) = two_root_data_fields(true, 8);
         let error = read_halo5_tag_file(&bytes, layout, group).unwrap_err();
         assert!(
             error.to_string().contains("more than one field"),
             "{error}"
         );
+    }
+    /// A big payload stays in the native file's bytes, and an edit to it is
+    /// written over its own native block without touching that file.
+    #[test]
+    fn a_big_payload_is_shared_with_the_native_file_until_it_is_edited() {
+        const LEN: usize = 20_000;
+        let (bytes, layout, group) = two_root_data_fields(false, LEN);
+        let mut tag = read_halo5_tag_file_vec(bytes.clone(), layout, group).unwrap();
+        let shared = tag.main_stream().data.elements[0]
+            .sub_chunks
+            .iter()
+            .filter(|entry| matches!(&entry.content, TagSubChunkContent::Data(data) if data.shared().is_some()))
+            .count();
+        assert_eq!(shared, 2);
+        assert_eq!(tag.write_to_bytes().unwrap(), bytes);
+
+        let copy = tag.clone();
+        let name = tag
+            .root()
+            .fields()
+            .find(|field| field.field_type() == TagFieldType::Data)
+            .map(|field| field.clean_name().to_string())
+            .expect("the root has data");
+        tag.root_mut().field_path_mut(&name).unwrap().set(TagFieldData::Data(vec![9; LEN])).unwrap();
+        // The two payloads are the last two blocks of the file, in field order.
+        let mut expected = bytes.clone();
+        let first = expected.len() - 2 * LEN;
+        expected[first..first + LEN].fill(9);
+        assert_eq!(tag.write_to_bytes().unwrap(), expected);
+        assert_eq!(copy.write_to_bytes().unwrap(), bytes, "the edit reached the clone");
     }
     #[test]
     fn fixed_arrays_edit_through_the_shared_api_and_wrong_root_layout_is_refused() {
@@ -1282,7 +1301,7 @@ mod tests {
         fn visit(
             value: TagStruct<'_>,
             prefix: &str,
-            native_prefix: &str,
+            place: NativePlace,
             native: &NativeTag,
             functions: &mut usize,
             references: &mut usize,
@@ -1294,11 +1313,7 @@ mod tests {
                     .unwrap()
                     .with_field(&f)
                     .to_string();
-                let key = if native_prefix.is_empty() {
-                    format!("#{}", f.ordinal())
-                } else {
-                    format!("{native_prefix}/#{}", f.ordinal())
-                };
+                let offset = f.definition().offset() as usize;
                 if f.is_function_data() && !f.as_data().unwrap().is_empty() {
                     assert!(f.as_function().is_some(), "{path}");
                     *functions += 1;
@@ -1308,21 +1323,16 @@ mod tests {
                         *references += 1;
                     }
                 if path.contains("[0]") && f.type_name() == "real" && !path.contains("up/down") {
-                    *candidate = Some((path.clone(), native.bindings[&key].offset));
+                    *candidate = Some((path.clone(), native.address(place, offset)));
                 }
                 if let Some(child) = f.as_struct() {
-                    visit(child, &path, &key, native, functions, references, candidate);
-                } else if let Some(block) = f.as_block() {
+                    let place = NativePlace { base: place.base + offset, ..place };
+                    visit(child, &path, place, native, functions, references, candidate);
+                } else if let Some(block) = f.as_block().filter(|block| !block.is_empty()) {
+                    let target = native.block_target(place, offset).unwrap();
                     for (i, child) in block.iter().enumerate() {
-                        visit(
-                            child,
-                            &format!("{path}[{i}]"),
-                            &format!("{key}[{i}]"),
-                            native,
-                            functions,
-                            references,
-                            candidate,
-                        );
+                        let place = NativePlace { block: target, base: i * child.size() };
+                        visit(child, &format!("{path}[{i}]"), place, native, functions, references, candidate);
                     }
                 }
             }
@@ -1330,7 +1340,7 @@ mod tests {
         visit(
             tag.root(),
             "",
-            "",
+            native.root_place(),
             native,
             &mut functions,
             &mut references,
@@ -1353,14 +1363,14 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), expected);
         let snapshot = tag.write_to_bytes().unwrap();
         assert_eq!(
-            read_halo5_tag_file(&snapshot, tag.tag_stream.layout.clone(), meta.tag)
+            read_halo5_tag_file(&snapshot, tag.main_stream().layout.clone(), meta.tag)
                 .unwrap()
                 .write_to_bytes()
                 .unwrap(),
             snapshot
         );
         let mut rejected =
-            read_halo5_tag_file(&snapshot, tag.tag_stream.layout.clone(), meta.tag).unwrap();
+            read_halo5_tag_file(&snapshot, tag.main_stream().layout.clone(), meta.tag).unwrap();
         let block_path = rejected
             .root()
             .fields()

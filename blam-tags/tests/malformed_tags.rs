@@ -17,8 +17,7 @@
 
 mod common;
 
-use std::io::{BufReader, Cursor};
-
+use blam_tags::io::slice::Cursor;
 use blam_tags::{TagFieldType, TagFile, TagLayout, TagReadError};
 
 #[path = "support/counting_alloc.rs"]
@@ -62,8 +61,7 @@ fn chunk_end(bytes: &[u8], at: usize) -> usize {
 
 /// The tag's own layout, as read back from its `blay` chunk.
 fn layout_of(bytes: &[u8]) -> TagLayout {
-    let mut reader = BufReader::new(Cursor::new(&bytes[BLAY..]));
-    TagLayout::read(&mut reader, blam_tags::Endian::Le).expect("baseline layout")
+    TagLayout::read(&mut Cursor::new(bytes, BLAY, blam_tags::Endian::Le)).expect("baseline layout")
 }
 
 /// `bytes` with its `blay` chunk replaced by `layout`, written out.

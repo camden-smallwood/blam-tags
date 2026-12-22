@@ -12,7 +12,6 @@ pub mod error;
 pub mod element_label;
 pub mod string_editor;
 pub mod string_list;
-/// `/`-separated path navigation.
 pub mod game;
 /// The tag-resource xsync state (the monolithic caches' resource format).
 pub mod xsync;
@@ -32,11 +31,24 @@ pub mod test_kits;
 pub mod panic_scan;
 pub mod tag_files;
 
+pub use game::GameSet;
+pub use tag_files::{TagFileName, TagFilesBackend, TagFilesError};
+pub use tag_files::old_names::{field_fit, FieldOfToday, OldNames};
+pub use tag_files::read_plan::{Column, ReadPlan, Reads, Want};
+pub use tag_files::tag_change::{ChangeCause, ChangedParts, TagChange};
 pub use tag_files::tag_groups::{
     TagArray, TagArrayMut, TagBlock, TagBlockElement, TagBlockMut, TagField, TagFieldMut, TagFlag,
-    TagFlagMut, TagFlagOption, TagGroup, TagIndexError, TagOptions, TagPasteError, TagResource,
-    TagResourceCopyError, TagResourceKind, TagSetError, TagStruct, TagStructMut,
+    TagFlagMut, TagFlagOption, TagGroup, TagIndexError, TagOptions, TagPasteError, TagReferenceAt,
+    TagResource, TagResourceCopyError, TagResourceKind, TagSetError, TagStruct, TagStructMut,
 };
+pub use tag_files::tag_groups::tag_instances::{
+    OpenTag, OpenTags, TagInstances, TagInstancesPolicy, TagInstancesStats, TagReadList, TagStore,
+    TagView,
+};
+pub use tag_files::tag_key::{MountId, StoreId, TagHandle, TagKey, TagName, TagVersion};
+pub use tag_files::tag_load_error::TagLoadError;
+pub use tag_files::tag_payload::TagBytes;
+pub use tag_files::tag_skim::{SkimmedFile, TagDataAt, TagSkim};
 pub use tag_files::tag_group_definitions::{
     TagApiInteropDefinition, TagArrayDefinition, TagBlockDefinition, TagDefinitions,
     TagFieldDefinition, TagResourceDefinition, TagStructDefinition,
@@ -52,7 +64,7 @@ pub use typed_enums::{Enum, EnumRead, Flags, SchemaEnum, TagInt};
 pub use tag_files::single_tag_file::{
     BIG_ENDIAN_UNSAVEABLE_REASON, MONOLITHIC_UNSAVEABLE_REASON, TagFile, TagFileHeader,
 };
-pub use tag_files::tag_heap_size::TagHeapSize;
+pub use tag_files::tag_heap_size::{SeenBlocks, TagHeapSize};
 pub use io::Endian;
 pub use tag_files::tag_group_layout::{TagLayout, TagTemplateHole};
 pub use tag_files::tag_group_table::{TagGroupMeta, TagSchemaError};

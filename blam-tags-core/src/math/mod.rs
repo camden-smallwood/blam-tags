@@ -30,6 +30,8 @@
 //! - [`color_math`]: colour interpolation and HSV, brightness and
 //!   luminance, sRGB and gamma.
 //! - [`floating_point_tools`]: halves and shared-exponent colours.
+//! - [`intersections`]: lines against triangles and boxes, points against
+//!   segments and outlines, for picking.
 //! - [`periodic_functions`] (Halo 3 and on), [`periodic_functions_halo2`]:
 //!   the periodic and transition functions' byte tables and evaluators, one
 //!   set a game (Halo CE's builds its tables at run time, in blam-sim).
@@ -37,6 +39,7 @@
 
 pub mod color_math;
 pub mod floating_point_tools;
+pub mod intersections;
 pub mod matrix_math;
 pub mod periodic_functions;
 pub mod periodic_functions_halo2;

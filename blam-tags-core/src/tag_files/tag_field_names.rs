@@ -231,6 +231,22 @@ fn units_colon(head: &str) -> Option<usize> {
     None
 }
 
+/// The names a field or option had in older tags, in the order they are
+/// written, which is the order Sapien tries them in (it splits the first
+/// `{..}` at `|`: Reach 0x1406E49B0). They are raw names: a field's is
+/// compared through [`clean_field_name`].
+///
+/// Left out is what no older tag stores as a name: a blank one, `.`, and one
+/// with a `:`, which says where in another struct the value was
+/// (`..:dx9 compiled shader`).
+pub fn old_names(raw: &str) -> impl Iterator<Item = &str> {
+    between(raw, '{', &['}'])
+        .unwrap_or_default()
+        .split('|')
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "." && !name.contains(':'))
+}
+
 /// An enum or flags option's name as the editors show it: the same markup
 /// as a field's (`#help`, `!`, `*`, `{alias}`, an `&` override) parsed the
 /// same way, as Foundation's `TagValueEnumItem` / `TagValueFlagItem` do.
@@ -640,6 +656,17 @@ mod tests {
         assert_eq!(info.alias, Some("playback:skip fraction"));
         let info = parse_field_name("amplitude{old amplitude:Mapping}:seconds");
         assert_eq!(info.units, Some("seconds"));
+    }
+
+    /// Only the first `{..}` holds old names, and they keep their order.
+    #[test]
+    fn old_names_come_from_the_first_braces_in_written_order() {
+        let names = |raw: &'static str| old_names(raw).collect::<Vec<_>>();
+        assert_eq!(names("attenuation end distance{maximum distance| Falloff End }:world units"), ["maximum distance", "Falloff End"]);
+        assert_eq!(names("near{first}#help {second}"), ["first"]);
+        assert_eq!(names("radius#help{old radius}"), ["old radius"]);
+        assert!(names("compiled shader{..:dx9 compiled shader}").is_empty());
+        assert!(names("a{.}").is_empty() && names("a{}").is_empty() && names("a").is_empty());
     }
 
     /// Presence markers after an `&` override are flags, not part of the label.

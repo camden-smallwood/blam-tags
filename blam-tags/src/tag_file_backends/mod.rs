@@ -11,16 +11,27 @@
 //! bytes are ([`TagEntryLocation`]).
 //!
 //! Every read here is raw: a fresh parse, not kept. The instance table
-//! (`tag_files::tag_groups::tag_instances`) keeps tags and reads through the
-//! backend.
+//! (`tag_files::tag_groups::tag_instances`) keeps tags, reads through the
+//! backend, and asks it for the version of a tag
+//! ([`TagFilesBackend::tag_version`]) to know whether what it keeps still
+//! holds. Every kind of store answers that: a loose file by its size and time,
+//! a tag inside a container or a cache by the file that holds it
+//! ([`MountId`](crate::tag_files::tag_key::MountId)).
+//!
+//! A tag file is open no longer than it takes to read it, and is never mapped:
+//! the kit's own tools write to the same files.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::game::GameId;
 use crate::monolithic::MonolithicCache;
-use crate::tag_files::tag_files_sync::TagFileStamp;
+use crate::tag_files::tag_key::{StoreId, TagVersion};
+use crate::tag_files::tag_payload::TagBytes;
+use crate::tag_files::tag_skim::SkimmedFile;
 use crate::tag_files::{TagFileName, TagFilesBackend, TagFilesError};
 use crate::text::TagNameIndex;
 use crate::TagFile;
@@ -329,35 +340,75 @@ impl KitLayout {
 }
 
 impl TagSource {
-    /// The file of the tag `tag` in a loose folder, found as
-    /// [`single_tag_file_backend::find_tag_file`] finds it; `None` for any
-    /// other source, or a tag the folder does not hold.
-    fn loose_tag_file(&self, tag: &TagFileName) -> Option<PathBuf> {
+    /// The `tags` folder of a source whose tags are files of their own: the
+    /// loose folder, or the folder a single file's references resolve against
+    /// (the `tags` folder above it, else its own). `None` for the others.
+    fn tag_files_root(&self) -> Option<Cow<'_, Path>> {
         match self {
-            TagSource::LooseFolder { root, .. } => single_tag_file_backend::find_tag_file(root, &tag.name.replace('/', "\\"), &tag.group_name),
-            _ => None,
+            TagSource::LooseFolder { root, .. } => Some(Cow::Borrowed(root.as_path())),
+            TagSource::SingleFile { path } => crate::paths::derive_tags_root(path)
+                .or_else(|| path.parent().map(Path::to_path_buf))
+                .map(Cow::Owned),
+            TagSource::MonolithicCache { .. } => None,
+            #[cfg(feature = "iostore")]
+            TagSource::IoStoreContainerSet { .. } => None,
         }
     }
 
-    /// The tags folder a single file's references resolve against: the
-    /// `tags` folder above it, else its own folder.
-    fn single_file_tags_root(path: &Path) -> Option<PathBuf> {
-        crate::paths::derive_tags_root(path).or_else(|| path.parent().map(Path::to_path_buf))
+    /// The file of the tag `tag`, found as
+    /// [`single_tag_file_backend::find_tag_file`] finds it. `None` for a tag
+    /// that is not there, or a source whose tags are not files.
+    fn tag_file(&self, tag: &TagFileName) -> Option<PathBuf> {
+        single_tag_file_backend::find_tag_file(&self.tag_files_root()?, &spelled_name(tag), &tag.group_name)
     }
+
+    /// The file to read the tag `tag` from: the one that is there, else the
+    /// one the name spells, so that a failed read names a path.
+    fn tag_file_to_read(&self, tag: &TagFileName) -> Result<PathBuf, TagFilesError> {
+        self.tag_file(tag).or_else(|| self.tag_file_path(tag)).ok_or_else(|| {
+            TagFilesError::NotFound(format!("could not derive a tag root for {}", self.root_path().display()).into())
+        })
+    }
+
+    /// The pack the tag `tag` is read from, and its path in it.
+    #[cfg(feature = "iostore")]
+    fn mounted_member(&self, tag: &TagFileName) -> Result<(&MountedContainer, &str), TagFilesError> {
+        let reference = spelled_name(tag);
+        self.container_member(tag.group_tag, &reference).ok_or_else(|| {
+            TagFilesError::NotFound(
+                format!(
+                    "read {reference}.{} failed: {reference} ({}) not found in mounted containers",
+                    tag.group_name,
+                    crate::format_group_tag(tag.group_tag)
+                )
+                .into(),
+            )
+        })
+    }
+}
+
+/// The name of `tag` with the tag paths' own separator. Its letter case stays
+/// as the reference spells it: some disks tell cases apart.
+fn spelled_name(tag: &TagFileName) -> String {
+    tag.name.replace('/', "\\")
 }
 
 /// A read's failure, as a store's error: a file or entry that is not there is
 /// [`TagFilesError::NotFound`], anything else unreadable. The whole chain is
 /// kept.
 fn backend_error(error: anyhow::Error) -> TagFilesError {
-    let missing = error.chain().any(|cause| {
-        cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-    });
+    let missing = error
+        .chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(single_tag_file_backend::is_absent));
     let boxed: Box<dyn std::error::Error + Send + Sync> = error.into();
     if missing { TagFilesError::NotFound(boxed) } else { TagFilesError::Unreadable(boxed) }
 }
 
 impl TagFilesBackend for TagSource {
+    fn store_id(&self) -> StoreId {
+        StoreId::of(self.root_path(), TagSource::game(self), self.definitions_root())
+    }
+
     fn game(&self) -> Option<GameId> {
         TagSource::game(self)
     }
@@ -367,98 +418,87 @@ impl TagFilesBackend for TagSource {
     }
 
     fn load_from_backend(&self, tag: &TagFileName) -> Result<Arc<TagFile>, TagFilesError> {
-        let reference = tag.name.replace('/', "\\");
         let extension = tag.group_name.as_str();
         match self {
-            TagSource::LooseFolder { root, game, definitions_root } => {
-                let path = self
-                    .loose_tag_file(tag)
-                    .unwrap_or_else(|| crate::paths::resolve_tag_path(root, &reference, extension));
+            TagSource::LooseFolder { game, definitions_root, .. } => {
+                let path = self.tag_file_to_read(tag)?;
                 (|| {
                     let bytes = std::fs::read(&path)?;
-                    single_tag_file_backend::parse_loose_tag(&bytes, tag.group_tag, Some(extension), *game, definitions_root)
+                    single_tag_file_backend::parse_loose_tag_vec(bytes, tag.group_tag, Some(extension), *game, definitions_root)
                 })()
                 .map(Arc::new)
                 .map_err(backend_error)
             }
-            TagSource::SingleFile { path } => {
-                let root = Self::single_file_tags_root(path).ok_or_else(|| {
-                    TagFilesError::NotFound(format!("could not derive a tag root for {}", path.display()).into())
-                })?;
-                let resolved = crate::paths::resolve_tag_path(&root, &reference, extension);
-                TagFile::read(&resolved).map(Arc::new).map_err(|error| {
-                    let missing = matches!(&error, crate::TagReadError::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
-                    let boxed = format!("read {} failed: {error}", resolved.display()).into();
+            TagSource::SingleFile { .. } => {
+                let path = self.tag_file_to_read(tag)?;
+                TagFile::read(&path).map(Arc::new).map_err(|error| {
+                    let missing = matches!(&error, crate::TagReadError::Io(io) if single_tag_file_backend::is_absent(io));
+                    let boxed = format!("read {} failed: {error}", path.display()).into();
                     if missing { TagFilesError::NotFound(boxed) } else { TagFilesError::Unreadable(boxed) }
                 })
             }
             TagSource::MonolithicCache { cache, .. } => {
-                if cache.find_tag(tag.group_tag, &reference).is_none() {
-                    return Err(TagFilesError::NotFound(format!("read {reference}.{extension} failed: not found in the cache").into()));
-                }
+                let reference = spelled_name(tag);
+                let entry = cache.find_tag(tag.group_tag, &reference).ok_or_else(|| {
+                    TagFilesError::NotFound(format!("read {reference}.{extension} failed: not found in the cache").into())
+                })?;
                 cache
-                    .read_tag_by_name(tag.group_tag, &reference)
+                    .read_tag(entry)
                     .map(Arc::new)
                     .map_err(|error| TagFilesError::Unreadable(format!("read {reference}.{extension} failed: {error}").into()))
             }
             #[cfg(feature = "iostore")]
-            TagSource::IoStoreContainerSet { index, .. } => {
-                if index.lookup(tag.group_tag, &reference).is_none() {
-                    return Err(TagFilesError::NotFound(
-                        format!(
-                            "read {reference}.{extension} failed: {reference} ({}) not found in mounted containers",
-                            crate::format_group_tag(tag.group_tag)
-                        )
-                        .into(),
-                    ));
-                }
-                self.read_container_tag_by_ref(tag.group_tag, &reference)
+            TagSource::IoStoreContainerSet { .. } => {
+                let reference = spelled_name(tag);
+                let (mounted, rel_path) = self.mounted_member(tag)?;
+                mounted
+                    .read_tag(rel_path, rel_path)
                     .map(Arc::new)
                     .map_err(|error| TagFilesError::Unreadable(format!("read {reference}.{extension} failed: {error}").into()))
             }
         }
     }
 
-    fn tag_file_exists(&self, tag: &TagFileName) -> bool {
-        let reference = tag.name.replace('/', "\\");
+    fn tag_version(&self, tag: &TagFileName) -> TagVersion {
         match self {
-            TagSource::LooseFolder { .. } => self.loose_tag_file(tag).is_some(),
-            TagSource::SingleFile { path } => Self::single_file_tags_root(path)
-                .is_some_and(|root| crate::paths::resolve_tag_path(&root, &reference, &tag.group_name).is_file()),
-            TagSource::MonolithicCache { cache, .. } => cache.find_tag(tag.group_tag, &reference).is_some(),
+            TagSource::LooseFolder { .. } | TagSource::SingleFile { .. } => {
+                let Some(root) = self.tag_files_root() else {
+                    return TagVersion::Missing;
+                };
+                single_tag_file_backend::loose_tag_version(&root, &spelled_name(tag), &tag.group_name)
+            }
+            TagSource::MonolithicCache { cache, .. } => match cache.find_tag(tag.group_tag, &spelled_name(tag)) {
+                Some(_) => TagVersion::Packed(cache.mount_id()),
+                None => TagVersion::Missing,
+            },
+            // The pack the reference resolves to now: a mod that is mounted
+            // over a tag changes that tag's version and no other's.
             #[cfg(feature = "iostore")]
-            TagSource::IoStoreContainerSet { index, .. } => index.lookup(tag.group_tag, &reference).is_some(),
+            TagSource::IoStoreContainerSet { .. } => match self.container_member(tag.group_tag, &spelled_name(tag)) {
+                Some((mounted, _)) => TagVersion::Packed(mounted.mount_id()),
+                None => TagVersion::Missing,
+            },
         }
     }
 
     fn tag_file_read_only(&self, tag: &TagFileName) -> bool {
         match self {
             TagSource::LooseFolder { .. } | TagSource::SingleFile { .. } => self
-                .tag_file_path(tag)
+                .tag_file(tag)
                 .and_then(|path| std::fs::metadata(path).ok())
                 .is_none_or(|metadata| metadata.permissions().readonly()),
             // A cache's tags are compiled; containers are written back only
             // through a new override container, never in place.
-            _ => true,
+            TagSource::MonolithicCache { .. } => true,
+            #[cfg(feature = "iostore")]
+            TagSource::IoStoreContainerSet { .. } => true,
         }
     }
 
-    fn tag_file_stamp(&self, tag: &TagFileName) -> Option<TagFileStamp> {
-        match self {
-            TagSource::LooseFolder { .. } => TagFileStamp::of_file(&self.tag_file_path(tag)?).ok(),
-            _ => None,
-        }
-    }
-
+    /// The path the name spells, unchecked: asked on every load, so no disk
+    /// access; a read finds the file in another letter case.
     fn tag_file_path(&self, tag: &TagFileName) -> Option<PathBuf> {
-        match self {
-            // The path the name spells, unchecked: asked on every load, so no
-            // disk access; a read finds the file in another letter case.
-            TagSource::LooseFolder { root, .. } => {
-                Some(crate::paths::resolve_tag_path(root, &tag.name.replace('/', "\\"), &tag.group_name))
-            }
-            _ => None,
-        }
+        Some(crate::paths::resolve_tag_path(&self.tag_files_root()?, &spelled_name(tag), &tag.group_name))
     }
 
     fn tag_file_name_from_path(&self, path: &Path) -> Option<TagFileName> {
@@ -470,6 +510,59 @@ impl TagFilesBackend for TagSource {
         let name = crate::paths::relative_tag_path(&relative.with_extension(""));
         let group_tag = single_tag_file_backend::game_group_names(definitions_root, (*game)?).ok()?.group_tag_for(&extension)?;
         Some(TagFileName { group_tag, group_name: extension, name })
+    }
+
+    /// The version is the caller's to compare, before and after the read: a
+    /// loose file can be replaced while it is read.
+    fn read_range(
+        &self,
+        tag: &TagFileName,
+        _version: &TagVersion,
+        range: Range<u64>,
+    ) -> Option<Result<TagBytes, TagFilesError>> {
+        match self {
+            TagSource::LooseFolder { .. } | TagSource::SingleFile { .. } => {
+                Some(self.tag_file_to_read(tag).and_then(|path| {
+                    single_tag_file_backend::read_file_range(&path, range)
+                        .map(TagBytes::of)
+                        .map_err(|error| backend_error(anyhow::Error::new(error).context(format!("read {} failed", path.display()))))
+                }))
+            }
+            // A cached tag is put together from several blocks when it is
+            // read; no range of a file is what the tag holds.
+            TagSource::MonolithicCache { .. } => None,
+            #[cfg(feature = "iostore")]
+            TagSource::IoStoreContainerSet { .. } => Some(self.mounted_member(tag).and_then(|(mounted, rel_path)| {
+                mounted.read_range(rel_path, range).map(TagBytes::of).map_err(|error| TagFilesError::Unreadable(error.into()))
+            })),
+        }
+    }
+
+    fn skim_from_backend(&self, tag: &TagFileName) -> Result<SkimmedFile, TagFilesError> {
+        let extension = tag.group_name.as_str();
+        match self {
+            TagSource::LooseFolder { game, definitions_root, .. } => {
+                let path = self.tag_file_to_read(tag)?;
+                single_tag_file_backend::skim_loose_tag(&path, tag.group_tag, Some(extension), *game, definitions_root)
+                    .map_err(backend_error)
+            }
+            TagSource::SingleFile { .. } => {
+                let path = self.tag_file_to_read(tag)?;
+                single_tag_file_backend::skim_tag_file(&path)
+                    .map_err(|error| backend_error(error.context(format!("read {} failed", path.display()))))
+            }
+            // A cached tag's resources are put together from other blocks of
+            // the cache, which needs the whole tag.
+            TagSource::MonolithicCache { .. } => self.load_from_backend(tag).map(SkimmedFile::whole),
+            #[cfg(feature = "iostore")]
+            TagSource::IoStoreContainerSet { .. } => {
+                let (mounted, rel_path) = self.mounted_member(tag)?;
+                mounted.skim_tag(rel_path, rel_path).map_err(|error| {
+                    let reference = spelled_name(tag);
+                    TagFilesError::Unreadable(format!("read {reference}.{extension} failed: {error}").into())
+                })
+            }
+        }
     }
 }
 

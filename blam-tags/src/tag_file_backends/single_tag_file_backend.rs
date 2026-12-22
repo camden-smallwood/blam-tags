@@ -8,14 +8,21 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 #[cfg(feature = "halo5")]
 use walkdir::WalkDir;
 
 use crate::game::GameId;
-use crate::tag_files::tag_files_dx9::{ClassicHeader, read_classic_tag_file};
+use crate::tag_files::old_names::OldNames;
+use crate::tag_files::single_tag_file::TagFileKind;
+use crate::tag_files::tag_files_dx9::{ClassicHeader, read_classic_tag_file_vec};
+use crate::tag_files::tag_files_sync::TagFileStamp;
+use crate::tag_files::tag_key::TagVersion;
+use crate::tag_files::tag_skim::SkimmedFile;
 use crate::text::{MetaError, TagNameIndex};
 use crate::{TagFile, TagFileHeader, TagLayout, format_group_tag};
 
@@ -125,7 +132,7 @@ pub fn read_tag_at_path(
     group_tag: u32,
     halo5_definitions_root: &Path,
 ) -> Result<TagFile> {
-    read_tag_from_bytes(&std::fs::read(path)?, game, definitions_root, group_tag, halo5_definitions_root)
+    read_tag_from_vec(std::fs::read(path)?, game, definitions_root, group_tag, halo5_definitions_root)
 }
 
 /// Re-parse in-memory tag bytes, honoring classic (Halo CE / Halo 2) format.
@@ -142,12 +149,40 @@ pub fn read_tag_from_bytes(
     group_tag: u32,
     halo5_definitions_root: &Path,
 ) -> Result<TagFile> {
-    read_tag_bytes(bytes, group_tag, halo5_definitions_root, || {
+    read_tag_from_vec(bytes.to_vec(), game, definitions_root, group_tag, halo5_definitions_root)
+}
+
+/// [`read_tag_from_bytes`] for bytes the caller gives away: the tag's large
+/// payloads stay in them instead of being copied out.
+pub fn read_tag_from_vec(
+    bytes: Vec<u8>,
+    game: Option<GameId>,
+    definitions_root: Option<&Path>,
+    group_tag: u32,
+    halo5_definitions_root: &Path,
+) -> Result<TagFile> {
+    let tag = read_tag_bytes(bytes, group_tag, halo5_definitions_root, || {
         let game = game.context("classic tag requires a detected game profile")?;
         let definitions_root =
             definitions_root.context("classic tag requires a definitions root")?;
         classic_layout_path(definitions_root, game, group_tag)
-    })
+    })?;
+    Ok(with_old_names(tag, game, definitions_root))
+}
+
+/// `tag`, finding a field its file stores under a name the game has since
+/// changed when it is asked for today's ([`old_names`]).
+fn with_old_names(mut tag: TagFile, game: Option<GameId>, definitions_root: Option<&Path>) -> TagFile {
+    if let Some(names) = old_names(game, definitions_root) {
+        tag.use_old_names(&names);
+    }
+    tag
+}
+
+/// The names the fields of `game`'s tags used to have, as its definitions say.
+/// Without a game or its definitions, only the names in a file are known.
+fn old_names(game: Option<GameId>, definitions_root: Option<&Path>) -> Option<Arc<OldNames>> {
+    Some(OldNames::for_definitions(definitions_root?, game?))
 }
 
 /// Read tag bytes in whichever form they are: Halo 5 against the layouts
@@ -155,28 +190,28 @@ pub fn read_tag_from_bytes(
 /// layout file `classic_layout` finds, which only a classic tag asks for, and
 /// otherwise as a self-describing tag.
 pub fn read_tag_bytes(
-    bytes: &[u8],
+    bytes: Vec<u8>,
     group_tag: u32,
     halo5_definitions_root: &Path,
     classic_layout: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<TagFile> {
     #[cfg(feature = "halo5")]
-    if crate::tag_files::single_tag_file_halo5::looks_like_halo5(bytes) {
+    if crate::tag_files::single_tag_file_halo5::looks_like_halo5(&bytes) {
         return read_halo5_with_layout(bytes, group_tag, halo5_definitions_root);
     }
     #[cfg(not(feature = "halo5"))]
     let _ = (group_tag, halo5_definitions_root);
-    if ClassicHeader::parse(bytes).is_some() {
+    if ClassicHeader::parse(&bytes).is_some() {
         let def_path = classic_layout()?;
         // Shared, not copied: a classic tag writes no `blay`, so its layout's
         // guid is never written and every tag of the group can read
         // through the one cached build.
         let (layout, _) = TagLayout::from_json_shared(&def_path)
             .with_context(|| format!("failed to load classic layout {}", def_path.display()))?;
-        return read_classic_tag_file(bytes, layout)
+        return read_classic_tag_file_vec(bytes, layout)
             .map_err(|error| anyhow::anyhow!("failed to decode classic tag: {error}"));
     }
-    TagFile::read_from_bytes(bytes).map_err(Into::into)
+    TagFile::read_from_vec(bytes).map_err(Into::into)
 }
 
 /// A loose tag file's bytes parsed as a tags folder of `game` reads them: a
@@ -185,6 +220,18 @@ pub fn read_tag_bytes(
 /// definitions under `definitions_root`.
 pub fn parse_loose_tag(
     bytes: &[u8],
+    group_tag: u32,
+    group_name: Option<&str>,
+    game: Option<GameId>,
+    definitions_root: &Path,
+) -> Result<TagFile> {
+    parse_loose_tag_vec(bytes.to_vec(), group_tag, group_name, game, definitions_root)
+}
+
+/// [`parse_loose_tag`] for bytes the caller gives away: the tag's large
+/// payloads stay in them instead of being copied out.
+pub fn parse_loose_tag_vec(
+    bytes: Vec<u8>,
     group_tag: u32,
     group_name: Option<&str>,
     game: Option<GameId>,
@@ -221,7 +268,7 @@ pub fn parse_loose_tag(
                 def_path.display()
             );
         }
-        (read, _) => read,
+        (read, _) => read.map(|tag| with_old_names(tag, game, Some(definitions_root))),
     }
 }
 
@@ -229,7 +276,7 @@ pub fn parse_loose_tag(
 /// game is detected for them, so these are always the Halo 5 ones under
 /// `definitions_root`.
 #[cfg(feature = "halo5")]
-pub fn read_halo5_with_layout(bytes: &[u8], group_tag: u32, definitions_root: &Path) -> Result<TagFile> {
+pub fn read_halo5_with_layout(bytes: Vec<u8>, group_tag: u32, definitions_root: &Path) -> Result<TagFile> {
     let names = halo5_group_names(definitions_root).context("missing Halo 5 definitions")?;
     let name = names
         .name_for(group_tag)
@@ -240,7 +287,101 @@ pub fn read_halo5_with_layout(bytes: &[u8], group_tag: u32, definitions_root: &P
     // Shared, not copied: a Halo 5 tag patches its native file and writes
     // no `blay`.
     let (layout, meta) = TagLayout::from_json_shared(path)?;
-    crate::tag_files::single_tag_file_halo5::read_halo5_tag_file(bytes, layout, meta.tag)
+    crate::tag_files::single_tag_file_halo5::read_halo5_tag_file_vec(bytes, layout, meta.tag)
+}
+
+/// The loose tag file at `path` without its big payloads, read as
+/// [`parse_loose_tag_vec`] reads a whole one.
+///
+/// A self-describing tag (Halo 3 and later) says where each payload ends, so
+/// the file is read around them. The body of a classic tag does not: it is read
+/// once, whole, and the payloads are left out of what is kept. An extracted
+/// Halo 5 tag has its payloads wherever its tables say, so nothing of it is
+/// passed over.
+pub fn skim_loose_tag(
+    path: &Path,
+    group_tag: u32,
+    group_name: Option<&str>,
+    game: Option<GameId>,
+    definitions_root: &Path,
+) -> Result<SkimmedFile> {
+    if is_self_describing(path)? {
+        let mut skimmed = skim_tag_file(path)?;
+        if let Some(names) = old_names(game, Some(definitions_root)) {
+            skimmed.use_old_names(&names);
+        }
+        return Ok(skimmed);
+    }
+    let tag = parse_loose_tag_vec(std::fs::read(path)?, group_tag, group_name, game, definitions_root)?;
+    Ok(if tag.classic_engine().is_some() {
+        SkimmedFile::without_payloads(tag)
+    } else {
+        SkimmedFile::whole(Arc::new(tag))
+    })
+}
+
+/// The self-describing tag file at `path` without its big payloads.
+pub fn skim_tag_file(path: &Path) -> Result<SkimmedFile> {
+    Ok(SkimmedFile::read(File::open(path)?)?)
+}
+
+/// Whether the file at `path` starts as a self-describing tag file.
+fn is_self_describing(path: &Path) -> Result<bool> {
+    let file = File::open(path)?;
+    if file.metadata()?.len() < 64 {
+        return Ok(false);
+    }
+    let mut header = [0u8; 64];
+    (&file).read_exact(&mut header)?;
+    Ok(matches!(TagFileHeader::kind_of(&header), Some(TagFileKind::Mcc { .. })))
+}
+
+/// The bytes `range` of the file at `path`, which is closed again before this
+/// returns: the kit's tools write to the same files. A range that is not within
+/// the file is an error.
+pub fn read_file_range(path: &Path, range: Range<u64>) -> std::io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    // Checked before anything is reserved: a file somebody cut short must not
+    // cost the memory the old one took.
+    let len = range.end.checked_sub(range.start).filter(|_| range.end <= size);
+    let len = len.and_then(|len| usize::try_from(len).ok()).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(std::io::Error::other)?;
+    bytes.resize(len, 0u8);
+    file.seek(SeekFrom::Start(range.start))?;
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Whether `error` says that a file is not there, and not that the disk could
+/// not say. A tag reference can hold anything: a name no file can have, or a
+/// file where the path wants a folder, is a missing tag too.
+pub fn is_absent(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename)
+}
+
+/// The version of the tag in the file at `path`, by the file's size and time:
+/// it is not opened. A disk that does not answer gives the empty stamp, which
+/// is the same as no other version, so nothing read before is taken for it.
+pub fn tag_file_version(path: &Path) -> TagVersion {
+    match TagFileStamp::of_file(path) {
+        Ok(stamp) => TagVersion::File(stamp),
+        // Invalid input is a path with a NUL in it, which no disk is asked for.
+        Err(error) if is_absent(&error) || error.kind() == std::io::ErrorKind::InvalidInput => TagVersion::Missing,
+        Err(_) => TagVersion::File(TagFileStamp::unknown()),
+    }
+}
+
+/// The version of the tag `name` of `extension` under `tags`: of the file
+/// [`find_tag_file`] finds.
+pub fn loose_tag_version(tags: &Path, name: &str, extension: &str) -> TagVersion {
+    let spelled = tag_file_version(&crate::paths::resolve_tag_path(tags, name, extension));
+    if !matches!(spelled, TagVersion::Missing) {
+        return spelled;
+    }
+    find_tag_file(tags, name, extension).map_or(TagVersion::Missing, |file| tag_file_version(&file))
 }
 
 /// A self-describing tag file at `path`, or an extracted Halo 5 one (read
@@ -257,7 +398,7 @@ pub fn read_non_classic_tag(path: &Path, halo5_definitions_root: &Path) -> Resul
         if crate::tag_files::single_tag_file_halo5::looks_like_halo5(&header) {
             let group = halo5_group_for_path(path, halo5_definitions_root)
                 .context("Halo 5 tags are identified by their group extension")?;
-            return read_halo5_with_layout(&std::fs::read(path)?, group, halo5_definitions_root);
+            return read_halo5_with_layout(std::fs::read(path)?, group, halo5_definitions_root);
         }
         #[cfg(not(feature = "halo5"))]
         let _ = halo5_definitions_root;
@@ -329,21 +470,22 @@ pub fn path_spelled_on_disk(root: &Path, path: &Path) -> PathBuf {
     spelled
 }
 
-/// The name `folder` lists for `name`: `name` itself when it is there, else
-/// the first that differs from it only in ASCII letter case.
+/// The name `folder` lists for `name`: the exact entry, or a unique match
+/// ignoring ASCII letter case.
 fn listed_name(folder: &Path, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
     let wanted = name.to_string_lossy();
     let mut folded = None;
+    let mut ambiguous = false;
     for item in std::fs::read_dir(folder).ok()?.flatten() {
         let listed = item.file_name();
         if listed == name {
             return Some(listed);
         }
-        if folded.is_none() && listed.to_string_lossy().eq_ignore_ascii_case(&wanted) {
-            folded = Some(listed);
+        if listed.to_string_lossy().eq_ignore_ascii_case(&wanted) {
+            ambiguous |= folded.replace(listed).is_some();
         }
     }
-    folded
+    if ambiguous { None } else { folded }
 }
 
 /// The group a file's header names, or `None` when it is not a tag. Reads
@@ -351,7 +493,6 @@ fn listed_name(folder: &Path, name: &std::ffi::OsStr) -> Option<std::ffi::OsStri
 /// group is its extension in the Halo 5 definitions under
 /// `halo5_definitions_root`.
 pub fn probe_tag_group(path: &Path, halo5_definitions_root: &Path) -> Result<Option<u32>> {
-    use crate::tag_files::single_tag_file::TagFileKind;
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len < 64 {
@@ -416,12 +557,14 @@ pub fn find_tag_file(tags: &Path, name: &str, extension: &str) -> Option<PathBuf
         return Some(file);
     }
     let mut at = tags.to_path_buf();
-    let parts: Vec<&str> = name.split('\\').collect();
-    for (i, part) in parts.iter().enumerate() {
-        let want = if i + 1 == parts.len() { format!("{part}.{extension}") } else { (*part).to_owned() };
-        let entry = std::fs::read_dir(&at).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&want))?;
-        at = entry.path();
+    let (folders, leaf) = name.rsplit_once('\\').unwrap_or(("", name));
+    for folder in folders.split('\\').filter(|folder| !folder.is_empty()) {
+        let name = listed_name(&at, folder.as_ref())?;
+        at.push(name);
     }
+    let filename = format!("{leaf}.{extension}");
+    let name = listed_name(&at, filename.as_ref())?;
+    at.push(name);
     Some(at)
 }
 
@@ -452,6 +595,87 @@ mod tests {
         assert_eq!(META_PARSES.get() - before, 2);
         std::fs::remove_file(folder.join("_meta.json")).unwrap();
         assert!(game_group_names(&root, GameId::Halo2).is_err(), "a missing _meta.json is an error, not the kept index");
+    }
+
+    /// A name no file can have is a missing tag, not a disk that does not
+    /// answer: the version of such a disk is never the same as itself, and the
+    /// tag would be read again at every question.
+    #[test]
+    fn a_tag_that_cannot_be_there_is_missing() {
+        let dir = crate::test_kits::TempDir::new("loose-tag-version");
+        std::fs::write(dir.join("Crate.scenery"), b"x").unwrap();
+        assert!(matches!(loose_tag_version(&dir, "crate", "scenery"), TagVersion::File(_)));
+        let long = "x".repeat(5000);
+        for name in ["barrel", "crate.scenery\\below", "cra\0te", long.as_str()] {
+            assert!(matches!(loose_tag_version(&dir, name, "scenery"), TagVersion::Missing), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_range_past_the_files_end_is_refused() {
+        let dir = crate::test_kits::TempDir::new("tag-file-range");
+        let path = dir.join("a.bitmap");
+        std::fs::write(&path, b"0123456789").unwrap();
+        assert_eq!(read_file_range(&path, 2..5).unwrap(), b"234");
+        assert_eq!(read_file_range(&path, 10..10).unwrap(), b"");
+        for range in [8..11, 0..u64::MAX] {
+            assert_eq!(read_file_range(&path, range).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn deferred_payloads_follow_the_version_of_their_header() {
+        use crate::tag_file_backends::TagSource;
+        use crate::{
+            OpenTag, OpenTags, TagFieldData, TagFileName, TagInstances, TagInstancesPolicy,
+            TagKey, TagLoadError, TagSkim, TagStore,
+        };
+
+        let dir = crate::test_kits::TempDir::new("tag-versioned-payload");
+        let source = TagSource::LooseFolder {
+            root: dir.to_path_buf(),
+            game: Some(GameId::Halo3),
+            definitions_root: crate::test_kits::definitions_root(),
+        };
+        let path = dir.join("Color.bitmap");
+        let name = TagFileName::new(u32::from_be_bytes(*b"bitm"), "bitmap", "color");
+        let bitmap = |len, pixel| {
+            let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/bitmap.json")).unwrap();
+            tag.root_mut()
+                .field_path_mut("processed pixel data")
+                .unwrap()
+                .set(TagFieldData::Data(vec![pixel; len]))
+                .unwrap();
+            tag
+        };
+        let len = TagSkim::PAYLOAD + 1;
+        std::fs::write(&path, bitmap(len, 1).write_to_bytes().unwrap()).unwrap();
+        let open = OpenTags::default();
+        let table = TagInstances::new(TagInstancesPolicy { kept_bytes: 0 });
+        let store = TagStore::new(Arc::new(source), table, open.clone());
+        let skim = store.view().skim(&name).unwrap();
+        let pixels = skim.root().field("processed pixel data").unwrap();
+        assert!(pixels.data_shared().is_none(), "the file's big payload was skipped");
+        let file = pixels.data_at().unwrap().part(33..37);
+        drop(skim);
+        assert_eq!(&*store.read_data(&file).unwrap(), &[1; 4]);
+
+        let key = TagKey::of(store.id(), &name);
+        open.set(key.clone(), OpenTag {
+            tag: Arc::new(bitmap(len, 2)),
+            version: TagVersion::Document { id: 1, revision: 1 },
+        });
+        let draft = store.view().skim(&name).unwrap();
+        let pixels = draft.root().field("processed pixel data").unwrap();
+        let edit = pixels.data_at().unwrap().part(33..37);
+        assert_eq!(&*store.read_data(&edit).unwrap(), &[2; 4]);
+        assert!(matches!(store.read_data(&file), Err(TagLoadError::Changed { .. })));
+        assert_eq!(&*store.saved_only().read_data(&file).unwrap(), &[1; 4]);
+
+        open.remove(&key);
+        std::fs::write(path, bitmap(len + 8, 3).write_to_bytes().unwrap()).unwrap();
+        assert!(matches!(store.read_data(&file), Err(TagLoadError::Changed { .. })));
+        assert!(matches!(store.read_data(&edit), Err(TagLoadError::Changed { .. })));
     }
 
     #[test]
