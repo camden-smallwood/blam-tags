@@ -963,14 +963,16 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
         push(self.add_alpha1.draw(StageId::BloomAdd, &[TINY_SCRATCH, MINI], TINY, &[tiny, medium]));
         push(self.across.draw(StageId::BloomBlurAcross, &[TINY], TINY_SCRATCH, &[tiny]));
         push(self.down.draw(StageId::BloomBlurDown, &[TINY_SCRATCH], TINY, &[tiny, ones]));
-        push(match &self.add_shafts {
-            Some(add) if view.shafts => {
-                add.draw(StageId::BloomAdd, &[SMALL_SCRATCH, TINY, TargetRef::Frame(TargetId::LightShafts)], SMALL, &[small, fine])
-            }
-            Some(_) | None => self.add.draw(StageId::BloomAdd, &[SMALL_SCRATCH, TINY], SMALL, &[small, fine]),
-        });
+        push(self.small_add(view.shafts, &[small, fine]));
         push(self.across.draw(StageId::BloomBlurAcross, &[SMALL], SMALL_SCRATCH, &[small]));
         push(self.down.draw(StageId::BloomBlurDown, &[SMALL_SCRATCH], SMALL, &[small, ones]));
+    }
+
+    pub(crate) fn small_add(&self, shafts: bool, rows: &[[f32; 4]; 2]) -> crate::render::render_stages::StageDesc {
+        match &self.add_shafts {
+            Some(add) if shafts => add.draw(StageId::BloomAdd, &[SMALL_SCRATCH, TINY, TargetRef::Frame(TargetId::LightShafts)], SMALL, rows),
+            Some(_) | None => self.add.draw(StageId::BloomAdd, &[SMALL_SCRATCH, TINY], SMALL, rows),
+        }
     }
 
     /// One texel in [`TargetId::Exposure`]: the logarithm of how bright the

@@ -474,6 +474,18 @@ impl FrameFeature<ReachGame> for PictureEnd {
 }
 
 impl FrameFeature<Halo4Game> for PictureEnd {
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
+        self.stages(cx, out);
+        // Turning past the sun switches between two different texture layouts.
+        // Only request the third input if the shaft feature supplied it.
+        if let Some(chain) = &self.bloom
+            && out.has_stage(StageId::LightShaftsMarch) && out.has_stage(StageId::BloomAdd)
+        {
+            let shafts = cx.game.halo4().is_some_and(|view| view.shafts.is_some()) && cx.input.layers.shown(Layer::Flares);
+            out.push(Halo4Slot::Bloom, chain.small_add(!shafts, &[[0.0; 4]; 2]));
+        }
+    }
+
     fn view(&self, cx: &ViewContext<'_>, _: &mut Halo4ViewState, out: &mut Halo4View) {
         self.prepare::<Halo4Game>(cx, out);
         if !shows_post(cx.input) {

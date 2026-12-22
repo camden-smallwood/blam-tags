@@ -102,6 +102,10 @@ impl<G: FrameGame> StageList<G> {
         self.0.push((slot, stage));
     }
 
+    pub(crate) fn has_stage(&self, id: StageId) -> bool {
+        self.0.iter().any(|(_, stage)| stage.id == id)
+    }
+
     /// The stages by slot, in push order inside a slot. A full-screen stage that
     /// repeats the one before it goes: it would write the same picture again
     /// (the variants a loading frame asks for are often alike).
