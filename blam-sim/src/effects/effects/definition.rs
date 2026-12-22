@@ -75,6 +75,8 @@ pub struct EffectFlags {
     pub reuse_parts: bool,
     /// `use parent position but world orientation`.
     pub world_orientation: bool,
+    /// Sample light at the effect even when its parent has a cached probe.
+    pub force_own_lightprobe: bool,
     /// No `effect` tag of the seven games can say so; false.
     pub synchronized: bool,
     /// Its delays, durations, skips and offsets come from the game's global
@@ -394,6 +396,7 @@ impl RuntimeTag for EffectDefinition {
             parallel_events: flag("run events in parallel"),
             reuse_parts: !flag("do not re-use parts when looping"),
             world_orientation: flag("use parent position but world orientation"),
+            force_own_lightprobe: flag("force use own lightprobe"),
             synchronized: false,
             must_be_deterministic: must_be_deterministic(cx, game)?,
             dark_casings: false,

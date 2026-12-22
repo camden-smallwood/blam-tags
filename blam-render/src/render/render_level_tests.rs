@@ -379,6 +379,41 @@ fn construct_meters_down_from_its_initial_exposure() {
 }
 
 #[test]
+fn jungle_water_rings_use_their_placements_light_without_tint_flags() {
+    use blam_sim::objects::object_states::ObjectLight;
+
+    let game = GameId::Halo3;
+    let Some(mut shot) = WorldShot::level(game, r"levels\solo\010_jungle\010_jungle", None) else { return };
+    let view = view_at(game, [-47.15, 188.58, 7.80], -1.84, -0.36, [640, 400]);
+    let input = shot.input(view);
+    shot.frame(&input);
+    shot.advance_to(3.0);
+    let world = &shot.preview.world;
+    let particles = &world.sim.effects.particles;
+    let mut seen = [false; 2];
+    for part in particles.parts() {
+        let look = &part.definition.look;
+        if look.tint_from_lightmap || look.tint_from_diffuse || !look.shader.lit_pixels {
+            continue;
+        }
+        let mut live = Vec::new();
+        particles.live(part.key, &view, &mut live);
+        for emitter in live {
+            let [x, y, z] = emitter.center;
+            let Some(i) = [(-47.8141, 182.755), (-50.13255, 184.14745)].iter().position(|&(a, b)| {
+                (x - a).abs() < 0.01 && (y - b).abs() < 0.01 && (z - 5.7).abs() < 0.1
+            }) else { continue };
+            let owner = part.now.object.expect("placed water effect");
+            let ObjectLight::Halo3(light) = &world.objects.row(owner).light else { panic!("missing pool lighting") };
+            assert_eq!(emitter.lighting, Some(light.constants));
+            assert!(light.constants[0][2] > light.constants[0][0], "pool has a blue light probe");
+            seen[i] = true;
+        }
+    }
+    assert_eq!(seen, [true, true], "both the pond and waterfall rings must be present");
+}
+
+#[test]
 fn guardian_respawn_point_stays_visible_when_turning_in_the_doorway() {
     let game = GameId::Halo3;
     let Some(mut shot) = WorldShot::level(game, r"levels\multi\guardian\guardian", None) else { return };

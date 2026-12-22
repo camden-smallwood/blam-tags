@@ -24,7 +24,7 @@ use crate::effects::particles::emitter::{EmissionShape, Emitter, ParticleAxis, P
 use crate::effects::particles::emitter_terms_halo4::EmitterTerms;
 use crate::effects::particles::global_force::{PlacedForce, card_push, processor_push};
 use crate::effects::particles::live::LiveEmitter;
-use crate::effects::particles::look::ParticleLook;
+use crate::effects::particles::look::{ParticleLighting, ParticleLook};
 use crate::effects::particles::movement::{DiesOn, ParticleHit, ParticleSpace};
 use crate::effects::particles::property::ParticleState;
 use crate::effects::particles::rules::{
@@ -39,7 +39,7 @@ use crate::game::game_time::AUTHORED_TICK_RATE;
 use crate::math::random_math::{Random, lcg_step};
 use crate::objects::object_functions::names::{FunctionValue, FunctionsAt};
 use crate::objects::object_placement::ObjectIndex;
-use crate::objects::object_states::ObjectStates;
+use crate::objects::object_states::{ObjectLight, ObjectStates};
 use crate::physics::point_physics::PhysicsConstants;
 use crate::render::render_view::View;
 use crate::structures::structure_bsp_constants::ClusterReference;
@@ -130,6 +130,7 @@ enum Source {
         gone: bool,
         /// What it hangs on, and else its cluster if it was given one.
         object: Option<ObjectIndex>,
+        force_own_lightprobe: bool,
         cluster: Option<ClusterReference>,
         /// Effect A and effect B.
         values: [FunctionValue; 2],
@@ -689,6 +690,16 @@ impl RunningSystem {
     /// What its step leaves for the views: its reach, its clusters, and for the
     /// next step what of it they see.
     fn finish(&mut self, states: Option<&ObjectStates>, around: &dyn Surroundings, views: &[Vec<Plane>], stepped: bool) {
+        // H3 Sapien 0x1404FC300 prefers the attached object's probe, even
+        // for an offset emitter, unless the effect requests its own.
+        let placed_light = if let Source::Event { object: Some(id), force_own_lightprobe: false, .. } = &self.source
+            && let Some(states) = states
+            && let ObjectLight::Halo3(light) = &states.row(*id).light
+        {
+            Some(light.for_particles())
+        } else {
+            None
+        };
         let known = match (&self.source, states) {
             (Source::Event { object: Some(object), .. }, Some(states)) => Some(states.row(*object).cluster),
             (Source::Event { cluster: Some(cluster), .. }, _) => Some(Some(*cluster)),
@@ -702,10 +713,13 @@ impl RunningSystem {
             let place = place_of(&location.world);
             location.cluster = known.or(location.cluster).or_else(|| Some(around.cluster(place)));
             let look = &self.definition.look;
+            // Lighting and spawn tint are separate options. The jungle's
+            // water rings use directional lighting without either tint flag.
             if location.count() > 0
-                && (look.tint_from_lightmap || look.tint_from_diffuse || look.h2_lighting != [false; 2])
+                && (look.shader.lighting != ParticleLighting::None
+                    || look.tint_from_lightmap || look.tint_from_diffuse || look.h2_lighting != [false; 2])
             {
-                location.surroundings = Some(around.light(place));
+                location.surroundings = Some(placed_light.unwrap_or_else(|| around.light(place)));
             }
         }
     }
@@ -1016,6 +1030,7 @@ impl ParticleWorld {
                 let slot = world.systems.len() as u32;
                 let source = Source::Event {
                     run: None,
+                    force_own_lightprobe: effect.flags.force_own_lightprobe,
                     times: times.clone(),
                     event,
                     loop_start: loop_start.map_or(0.0, f64::from),
@@ -1123,6 +1138,7 @@ impl ParticleWorld {
                 let StartedEffect { id, times, began, ended, host, .. } = part.run;
                 let source = Source::Event {
                     run: Some(*id),
+                    force_own_lightprobe: part.run.definition.flags.force_own_lightprobe,
                     times: times.clone(),
                     event: part.event,
                     loop_start: 0.0,
@@ -2115,6 +2131,22 @@ mod tests {
         let constant = |value: f32| ParticleProperty::fixed(value).expect("a constant");
         let emitter = Emitter { rate: constant(rate), lifespan: constant(lifespan), ..Emitter::for_test() };
         ParticleSystemDefinition::for_test(&ParticleRules::HALO3, vec![emitter])
+    }
+
+    #[test]
+    fn lit_particles_sample_the_scene_without_a_spawn_tint() {
+        for mode in [ParticleLighting::None, ParticleLighting::Ambient, ParticleLighting::Directional] {
+            let mut system = steady(60.0, 1.0);
+            let look = Arc::make_mut(&mut system.look);
+            look.tint_from_lightmap = false;
+            look.tint_from_diffuse = false;
+            Arc::make_mut(&mut look.shader).lighting = mode;
+            let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(system, [0.0; 3])]);
+            world.step_alone(&[], 0.0, 1.0);
+            let location = &world.systems[0].locations[0];
+            assert!(location.count() > 0);
+            assert_eq!(location.surroundings.is_some(), mode != ParticleLighting::None, "{mode:?}");
+        }
     }
 
     /// The pool is the level's, not an emitter's: what comes when it is full is

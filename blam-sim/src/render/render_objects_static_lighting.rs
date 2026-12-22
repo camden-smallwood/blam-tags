@@ -1370,7 +1370,11 @@ impl GameLighting for Halo3Lighter {
 /// A sample as particles take it. The ambient is the probe's mean over all
 /// directions: its first term times `1 / (2 √π)`.
 fn surrounding_light(light: &Sh9Light, diffuse: [f32; 3]) -> SurroundingLight {
-    SurroundingLight { diffuse, ambient: light.sh.0.map(|channel| channel[0] * 0.282_094_8), probe: ravi_constants(light, 1.0) }
+    particle_light(ravi_constants(light, 1.0), diffuse)
+}
+
+fn particle_light(probe: [[f32; 4]; 10], diffuse: [f32; 3]) -> SurroundingLight {
+    SurroundingLight { diffuse, ambient: std::array::from_fn(|channel| probe[0][channel] * 0.282_094_8), probe }
 }
 
 /// The BSP an object is in, for its `Lbsp`: the one holding its position,
@@ -1455,6 +1459,10 @@ pub struct Halo3ObjectLight {
 }
 
 impl Halo3ObjectLight {
+    pub(crate) fn for_particles(&self) -> SurroundingLight {
+        particle_light(self.constants, self.diffuse)
+    }
+
     /// The light of a sample that no rule chose, on a kind of object that no
     /// chocolate mountain brightens.
     pub fn new(sample: Sh9Light) -> Self {
