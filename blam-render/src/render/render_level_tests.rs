@@ -407,6 +407,17 @@ fn sanctuary_imposters_and_patchy_fog_keep_their_color() {
     assert!(picture.frame.stages.stages.iter().any(|s| s.id == StageId::SinglePassComposite));
     let white = picture.ldr.as_chunks::<4>().0.iter().filter(|p| p[0] > 235 && p[1] > 235).count();
     assert!(white < 3000, "Sanctuary has {white} blown-out pixels on distant geometry");
+
+    // Below the distant sky mesh the lit clear is visible. Passing the raw
+    // zone color to HDR makes this whole corner bloom white.
+    let outside = shot.input(view_at(game, [-1533.0, -1286.0, 691.0], std::f32::consts::FRAC_PI_4, -0.35, [800, 500]));
+    let exterior = draw(&mut shot, &outside, scenario);
+    let clear = exterior.frame.stages.stages.iter().find(|s| s.id == StageId::StaticLighting)
+        .and_then(|s| s.clear.as_ref()?.color).expect("lit clear");
+    assert!((clear[0] - 0.06846).abs() < 0.0001, "{clear:?}");
+    let corner = &exterior.ldr.as_chunks::<4>().0.as_chunks::<800>().0[..80];
+    let green: u32 = corner.iter().flat_map(|row| &row[640..]).map(|p| u32::from(p[1])).sum();
+    assert!(green < 220 * 80 * 160, "uncovered sky glows white");
 }
 
 #[test]

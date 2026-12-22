@@ -485,7 +485,7 @@ pub struct ZoneSet {
     pub disable_sky_clearing: bool,
     /// Flag `override sky clear color` (Halo 4, Halo 2 Anniversary).
     pub override_sky_clear_color: bool,
-    /// `sky clear color`, linear, where its flag is set.
+    /// Raw `sky clear color` override. MCC applies gamma 2.2 before clearing the lit target.
     pub clear_color: Option<[f32; 3]>,
     pub required_designer_zones: u32,
     pub forbidden_designer_zones: u32,

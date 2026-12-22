@@ -31,6 +31,7 @@ use blam_shade::interface::TextureKind;
 use blam_shade::shader_library::engine_shaders::{HALO4_SHADOW_SINGLE_PASS_APPLY, HALO4_STENCIL_STIPPLE};
 use blam_shade::uniform_writer::UniformValue;
 use blam_sim::render::camera_fx_settings::{CameraFxTable, ExposureRules};
+use blam_sim::render::lighting_interface_halo4::zone_set_lit_clear;
 use blam_sim::render::render_view::View;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
@@ -560,15 +561,7 @@ fn lit_clear(game: GameId, level: &LoadedLevel) -> [f64; 4] {
         BspSelection::ZoneSet(zone_set) => level.scenario.zone_sets.get(usize::from(zone_set)),
         BspSelection::SingleBsp(_) => None,
     };
-    lit_clear_of(Differences::of(game).lit_clear, zone_set.and_then(|zone_set| zone_set.clear_color), level.scenario.settings.map_id)
-}
-
-fn lit_clear_of(own: [f64; 4], zone_set: Option<[f32; 3]>, map_id: i32) -> [f64; 4] {
-    match (zone_set, map_id) {
-        (Some([red, green, blue]), _) => [f64::from(red), f64::from(green), f64::from(blue), 0.0],
-        (None, 12000 | 12100) => [0.0; 4],
-        (None, _) => own,
-    }
+    zone_set_lit_clear(Differences::of(game).lit_clear, zone_set.and_then(|zone_set| zone_set.clear_color), level.scenario.settings.map_id)
 }
 
 /// Effects contribute their records to the same sort as the geometry. If the
@@ -1095,10 +1088,11 @@ mod tests {
     #[test]
     fn the_light_starts_from_the_zone_set_then_the_map_then_the_game() {
         let own = Differences::of(GameId::Halo4).lit_clear;
-        assert_eq!(lit_clear_of(own, Some([0.5, 0.25, 1.0]), 12000), [0.5, 0.25, 1.0, 0.0]);
-        assert_eq!(lit_clear_of(own, None, 12000), [0.0; 4]);
-        assert_eq!(lit_clear_of(own, None, 12100), [0.0; 4]);
-        assert_eq!(lit_clear_of(own, None, 12001), [1.0 / 255.0, 4.0 / 255.0, 8.0 / 255.0, 0.0]);
+        let rgb = [0.5, 0.25, 1.0];
+        assert_eq!(zone_set_lit_clear(own, Some(rgb), 12000), [0.5_f64.powf(2.2), 0.25_f64.powf(2.2), 1.0, 0.0]);
+        assert_eq!(zone_set_lit_clear(own, None, 12000), [0.0; 4]);
+        assert_eq!(zone_set_lit_clear(own, None, 12100), [0.0; 4]);
+        assert_eq!(zone_set_lit_clear(own, None, 12001), [1.0 / 255.0, 4.0 / 255.0, 8.0 / 255.0, 0.0]);
     }
 
     /// Red says how much of the sun's own mask counts, so Halo 4 starts with none
