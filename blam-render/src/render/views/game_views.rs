@@ -165,6 +165,7 @@ pub struct Halo3ViewState {
     pub objects: ObjectView,
     pub wind: WindClock,
     pub light: Halo3LightViewState,
+    pub(crate) visr_ping: crate::render::vision_mode_odst::Ping,
     pub(super) game_time: f64,
     pub(super) scope_request: ScopeRequest,
 }

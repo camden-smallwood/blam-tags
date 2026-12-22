@@ -18,7 +18,7 @@
 //!
 //! Left out: the ping's sound and the fade with the HUD.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
 use blam_sim::camera::camera_rules::CameraRules;
@@ -64,7 +64,6 @@ pub struct Visr {
     camera: VisrCamera,
     classes: Classes,
     quad: ScreenQuad,
-    ping: Mutex<Ping>,
 }
 
 /// What an object is to the player.
@@ -98,7 +97,7 @@ impl Visr {
             .build()
             .map_err(LoadError::Failed)?;
         request_ahead(cx.sink, &*pass);
-        Ok(Some(Self { mode, camera, classes, quad: ScreenQuad::new(sink, SCREEN_QUAD, pass), ping: Mutex::default() }))
+        Ok(Some(Self { mode, camera, classes, quad: ScreenQuad::new(sink, SCREEN_QUAD, pass) }))
     }
 
     /// The colors of `class` where the stencil has it.
@@ -242,8 +241,9 @@ fn mark(view: &View, class: usize, visible: VisibleSet) -> StageDesc {
 }
 
 impl FrameFeature<Halo3Game> for Visr {
-    fn view(&self, cx: &ViewContext<'_>, _state: &mut Halo3ViewState, out: &mut Halo3View) {
+    fn view(&self, cx: &ViewContext<'_>, state: &mut Halo3ViewState, out: &mut Halo3View) {
         if !cx.input.layers.shown(Layer::Post) {
+            state.visr_ping = Ping::default();
             return;
         }
         let switched_on = cx.input.studio.as_ref().map_or(cx.input.layers.visr, |studio| studio.switches.visr);
@@ -256,9 +256,10 @@ impl FrameFeature<Halo3Game> for Visr {
             screens.sample(&cx.input.view).settings.vision().clamp(0.0, 1.0)
         };
         if amount <= 0.0 {
+            state.visr_ping = Ping::default();
             return;
         }
-        let seconds = self.ping.lock().unwrap_or_else(PoisonError::into_inner).seconds(cx.time);
+        let seconds = state.visr_ping.seconds(cx.time);
         // While the world stands still the first ping would never leave the
         // camera, and nothing would show.
         let phase = if seconds == 0.0 && cx.dt == 0.0 { self.mode.ping(self.camera).settled_phase() } else { self.mode.phase(self.camera, seconds) };
@@ -291,30 +292,20 @@ impl LayerOutput for Visr {
     }
 }
 
-/// How long the vision mode has been on, by the world's clock.
-#[derive(Debug, Clone, Copy)]
-struct Ping {
-    since: f64,
+/// One pane's activation. A slow frame or a hidden pane is not a toggle.
+#[derive(Debug, Default)]
+pub(crate) struct Ping {
+    since: Option<f64>,
     seen: f64,
 }
 
-/// A vision mode that nobody saw for so long, in seconds, was off in between.
-const LONGEST_GAP: f64 = 0.5;
-
-impl Default for Ping {
-    fn default() -> Self {
-        Self { since: 0.0, seen: f64::NEG_INFINITY }
-    }
-}
-
 impl Ping {
-    /// Its seconds at `now`. Asked by each view of a frame with the same `now`.
     fn seconds(&mut self, now: f64) -> f64 {
-        if !(0.0..=LONGEST_GAP).contains(&(now - self.seen)) {
-            self.since = now;
+        if now < self.seen {
+            self.since = None;
         }
         self.seen = now;
-        now - self.since
+        now - *self.since.get_or_insert(now)
     }
 }
 
@@ -417,11 +408,15 @@ mod tests {
 
     #[test]
     fn the_ping_starts_when_the_mode_comes_on() {
-        let mut ping = Ping::default();
-        assert_eq!(ping.seconds(100.0), 0.0);
-        assert_eq!(ping.seconds(100.25), 0.25);
-        assert_eq!(ping.seconds(100.25), 0.25, "another view of the same frame");
-        assert_eq!(ping.seconds(105.0), 0.0, "it was off in between");
-        assert_eq!(ping.seconds(3.0), 0.0, "another clock");
+        let mut a = Halo3ViewState::default();
+        let mut b = Halo3ViewState::default();
+        assert_eq!(a.visr_ping.seconds(100.0), 0.0);
+        assert_eq!(a.visr_ping.seconds(100.25), 0.25);
+        assert_eq!(b.visr_ping.seconds(100.25), 0.0);
+        assert_eq!(a.visr_ping.seconds(105.0), 5.0);
+        a.visr_ping = Ping::default();
+        assert_eq!(a.visr_ping.seconds(105.1), 0.0);
+        assert_eq!(b.visr_ping.seconds(105.25), 5.0);
+        assert_eq!(b.visr_ping.seconds(103.0), 0.0, "clock rewound");
     }
 }
