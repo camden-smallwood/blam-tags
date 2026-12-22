@@ -238,9 +238,13 @@ impl LoadedLevel {
             None => Arc::clone(&self.assembly),
         };
 
+        // Some editor lists read titles on demand from the layer documents.
+        // Their edits change a layer version without changing any render part.
+        let layer_versions_changed = self.scenario.layers.iter().zip(level.scenario.layers.iter())
+            .any(|(before, after)| !before.version.same(&after.version));
         let update = if zones || !decorator_sets.is_empty() || kinds.values().any(|kind| *kind != PlacedKind::Data) {
             LevelUpdate::Edit
-        } else if !parts.is_empty() || !kinds.is_empty() || !Arc::ptr_eq(&assembly, &self.assembly) {
+        } else if layer_versions_changed || !parts.is_empty() || !kinds.is_empty() || !Arc::ptr_eq(&assembly, &self.assembly) {
             LevelUpdate::Data
         } else {
             LevelUpdate::Nothing

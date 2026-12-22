@@ -32,7 +32,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use blam_tags::game::GameId;
 use blam_tags::tag_file_backends::{KitLayout, TagSource, intern_group_name};
@@ -118,7 +119,13 @@ impl TagKit {
 
     /// A new job: it sees the documents as they are open now.
     pub fn tags(&self) -> Tags {
-        let job = Job { kit: self.clone(), view: self.0.store.view(), kit_files: KitFiles::default(), checked: Mutex::default() };
+        let job = Job {
+            kit: self.clone(),
+            view: self.0.store.view(),
+            kit_files: KitFiles::default(),
+            checked: Mutex::default(),
+            finished: AtomicBool::new(false),
+        };
         Tags { job: Arc::new(job), report: LoadReport::default(), build: None }
     }
 
@@ -185,6 +192,30 @@ pub struct Tags {
     build: Option<Arc<Build>>,
 }
 
+/// Lets a retained value participate in its originating job while that job
+/// runs, without holding the job's view or extending a runtime build.
+#[derive(Clone)]
+pub(crate) struct WeakTags {
+    job: Weak<Job>,
+    report: Weak<Mutex<BTreeSet<Arc<str>>>>,
+    build: Option<Weak<Build>>,
+}
+
+impl WeakTags {
+    pub(crate) fn active(&self) -> Option<Tags> {
+        let job = self.job.upgrade()?;
+        if job.finished.load(Ordering::Acquire) {
+            return None;
+        }
+        let report = LoadReport(self.report.upgrade()?);
+        let build = match &self.build {
+            Some(build) => Some(build.upgrade()?),
+            None => None,
+        };
+        Some(Tags { job, report, build })
+    }
+}
+
 /// What all clones of a [`Tags`] share, those inside a `build` too.
 struct Job {
     kit: TagKit,
@@ -192,9 +223,18 @@ struct Job {
     kit_files: KitFiles,
     /// Which traces of runtime forms hold for this job, by their number.
     checked: Mutex<HashMap<u64, bool>>,
+    finished: AtomicBool,
 }
 
 impl Tags {
+    pub(crate) fn downgrade(&self) -> WeakTags {
+        WeakTags {
+            job: Arc::downgrade(&self.job),
+            report: Arc::downgrade(&self.report.0),
+            build: self.build.as_ref().map(Arc::downgrade),
+        }
+    }
+
     pub fn kit(&self) -> &TagKit {
         &self.job.kit
     }
@@ -306,7 +346,12 @@ impl Tags {
     /// the open documents. The job stays usable.
     pub fn finish(&self) -> TagReadList {
         // A `build` is one step of a job that goes on after it.
-        let mut read = if self.build.is_some() { self.view().read_list() } else { self.view().finish() };
+        let mut read = if self.build.is_some() {
+            self.view().read_list()
+        } else {
+            self.job.finished.store(true, Ordering::Release);
+            self.view().finish()
+        };
         self.job.kit_files.add_to(&mut read);
         read
     }
@@ -654,6 +699,23 @@ mod tests {
         assert_eq!(read.len(), 2);
         assert!(read.get(&raw.key).is_some_and(|version| version.same(&raw.version)));
         assert!(read.get(&tags.key((b"bitm", "missing")).unwrap()).is_some_and(|version| matches!(version, TagVersion::Missing)));
+    }
+
+    #[test]
+    fn detached_readers_track_an_active_job_without_keeping_its_view_alive() {
+        let kit = test_kits::documents(GameId::Halo3, vec![(b"bitm", "held", bitmap())]);
+        let tags = kit.tags();
+        let weak = tags.downgrade();
+        let active = weak.active().expect("the load is active");
+        let loaded = active.raw((b"bitm", "held")).expect("the available document");
+        drop(active);
+        assert!(tags.finish().get(&loaded.key).is_some());
+        assert!(weak.active().is_none(), "a finished job cannot be resumed through its weak reader");
+
+        let tags = kit.tags();
+        let weak = tags.downgrade();
+        drop(tags);
+        assert!(weak.active().is_none(), "the weak reader does not own the job");
     }
 
     #[test]

@@ -159,7 +159,7 @@ impl AnimationName {
 /// degrading to `move`, and finally `idle`. A bare aim/look overlay
 /// composes onto `idle`. This matches the in-engine layering far
 /// better than always using `idle` (TagTool's cruder choice).
-pub(super) fn base_state_candidates(state: &str) -> Vec<String> {
+pub fn base_state_candidates(state: &str) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
 
     let add = |c: &mut Vec<String>, s: &str| {
