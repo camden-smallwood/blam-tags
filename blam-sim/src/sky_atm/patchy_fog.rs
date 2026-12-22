@@ -223,7 +223,7 @@ impl PatchyFogWeighted {
 }
 
 impl From<&PatchyFog> for PatchyFogWeighted {
-    /// Reach's blend, whose tints stand beside their intensity.
+    /// Reach's blend, whose tints carry their intensity since the load step.
     fn from(p: &PatchyFog) -> Self {
         Self {
             reference_datum_plane: p.reference_plane_height,
@@ -231,8 +231,8 @@ impl From<&PatchyFog> for PatchyFogWeighted {
             full_intensity_height: p.full_intensity_height,
             half_intensity_height: p.half_intensity_height,
             wind_direction: p.wind_direction,
-            tint: p.color_tint.map(|c| c * p.intensity),
-            tint_inner: p.color_tint_inner.map(|c| c * p.intensity),
+            tint: p.color_tint,
+            tint_inner: p.color_tint_inner,
         }
     }
 }

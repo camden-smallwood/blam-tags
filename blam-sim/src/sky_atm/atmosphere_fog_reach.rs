@@ -79,8 +79,10 @@ pub struct FogLight {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PatchyFog {
     pub sheet_density: f32,
+    /// `Color tint` and `Color tint inner`, each × `Intensity` after postprocess.
     pub color_tint: [f32; 3],
     pub color_tint_inner: [f32; 3],
+    /// `Intensity` as authored; 1 once baked into the tints.
     pub intensity: f32,
     pub full_intensity_height: f32,
     pub half_intensity_height: f32,
@@ -217,9 +219,12 @@ pub fn auto_min_fog_threshold(b: f32) -> f32 {
 /// 4. the fog light's direction (pitch, yaw in degrees) scaled by
 ///    `1 − 0.9·cos(π·r)`, `r = saturate(angular radius / 180)`; `tint *=
 ///    intensity`;
-/// 5. a sky layer with thickness over a ground layer without: the two blocks
+/// 5. both patchy tints are multiplied by patchy intensity, which is then set
+///    to 1. The accumulator weights these products (S `0x140BDBD10` →
+///    `0x140B3B670`);
+/// 6. a sky layer with thickness over a ground layer without: the two blocks
 ///    are swapped and the flags become ground only;
-/// 6. unless `Dont Auto Calc Threshold`: the threshold from the highest
+/// 7. unless `Dont Auto Calc Threshold`: the threshold from the highest
 ///    luminance of the sky color, ground color and tint after steps 3 and 4
 ///    ([`auto_min_fog_threshold`]).
 pub fn atmosphere_fog_postprocess(d: &mut AtmosphereFogDefinition) {
@@ -251,6 +256,10 @@ pub fn atmosphere_fog_postprocess(d: &mut AtmosphereFogDefinition) {
     l.direction = [p.cos() * y.cos() * length, p.cos() * y.sin() * length, p.sin() * length];
     let k = l.intensity;
     l.tint = l.tint.map(|c| c * k);
+    let k = d.patchy.intensity;
+    d.patchy.color_tint = d.patchy.color_tint.map(|c| c * k);
+    d.patchy.color_tint_inner = d.patchy.color_tint_inner.map(|c| c * k);
+    d.patchy.intensity = 1.0;
     if d.sky.thickness > 0.0 && d.ground.thickness <= 0.0 {
         std::mem::swap(&mut d.sky, &mut d.ground);
         d.flags.sky_fog = false;
@@ -458,7 +467,7 @@ impl SoloSum {
 }
 
 /// The accumulate and normalize steps (M `0x14089BAE0`, `0x14089BFE0`) over
-/// `(setting, weight)`: sums `w`, `w ·
+/// `(postprocessed setting, weight)`: sums `w`, `w ·
 /// distance bias`, `w · min fog threshold` and per block `w · strength`
 /// (sky and ground thickness, fog-light intensity, patchy sheet density);
 /// each block's other fields weighted by `w · strength` (the fog light's by
@@ -511,7 +520,6 @@ fn accumulate_rows<'a>(settings: impl Iterator<Item = (Option<&'a AtmosphereFogD
             patchy.color_tint_inner[c] += s * p.color_tint_inner[c];
             patchy.wind_direction[c] += s * p.wind_direction[c];
         }
-        patchy.intensity += s * p.intensity;
         patchy.full_intensity_height += s * p.full_intensity_height;
         patchy.half_intensity_height += s * p.half_intensity_height;
         patchy.reference_plane_height += s * p.reference_plane_height;
@@ -532,7 +540,7 @@ fn accumulate_rows<'a>(settings: impl Iterator<Item = (Option<&'a AtmosphereFogD
         sheet_density: patchy_strength / total,
         color_tint: patchy.color_tint.map(|c| c * kp),
         color_tint_inner: patchy.color_tint_inner.map(|c| c * kp),
-        intensity: patchy.intensity * kp,
+        intensity: 1.0,
         full_intensity_height: patchy.full_intensity_height * kp,
         half_intensity_height: patchy.half_intensity_height * kp,
         wind_direction: patchy.wind_direction.map(|c| c * kp),
@@ -721,6 +729,7 @@ pub fn reach_atmosphere_load(tags: &Tags, level: &Level) -> ReachAtmosphere {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sky_atm::patchy_fog::PatchyFogWeighted;
 
     fn pt(x: f32, y: f32, z: f32) -> RealPoint3d {
         RealPoint3d { x, y, z }
@@ -862,6 +871,65 @@ mod tests {
         assert!((p.sky.thickness - 0.5).abs() < 1e-6);
         // b has no strength: the color is a's alone.
         assert_eq!(p.sky.color, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn patchy_tints_are_premultiplied_before_blending_across_a_volume() {
+        let tag = TagReference::default();
+        let setting = |sheet_density, color_tint, color_tint_inner, intensity| {
+            let mut d = AtmosphereFogDefinition {
+                version: 2,
+                flags: AtmosphereFlags { patchy_fog: true, ..Default::default() },
+                patchy: PatchyFog { sheet_density, color_tint, color_tint_inner, intensity, ..Default::default() },
+                ..Default::default()
+            };
+            atmosphere_fog_postprocess(&mut d);
+            (tag.clone(), d)
+        };
+        let atmosphere = ReachAtmosphere {
+            globals: Some(tag.clone()),
+            palette: (0..2).map(|index| ReachAtmospherePaletteEntry { setting: Some(index), ..Default::default() }).collect(),
+            settings: vec![
+                setting(2.0, [1.0, 0.5, 0.0], [0.0, 0.5, 1.0], 0.5),
+                setting(4.0, [0.0, 0.5, 1.0], [1.0, 0.25, 0.0], 2.0),
+            ],
+            dumplings: vec![dumpling(1)],
+            ..Default::default()
+        };
+        let fog_at = |x| {
+            let inside = atmosphere.dumplings[0].contains([x, 0.0, 0.0]);
+            let blend = atmosphere.blend(&[(0, 1.0 - inside), (1, inside)]).expect("a palette");
+            PatchyFogWeighted::from(&blend.patchy)
+        };
+
+        let outside = fog_at(4.0);
+        assert_eq!((outside.density, outside.tint, outside.tint_inner), (2.0, [0.5, 0.25, 0.0], [0.0, 0.25, 0.5]));
+        let inside = fog_at(0.0);
+        assert_eq!((inside.density, inside.tint, inside.tint_inner), (4.0, [0.0, 1.0, 2.0], [2.0, 0.5, 0.0]));
+
+        // At half volume weight, density weights the premultiplied tints 1:2.
+        let mixed = fog_at(2.0);
+        assert_eq!(mixed.density, 3.0);
+        let expected_tints = [1.0 / 6.0, 0.75, 4.0 / 3.0, 4.0 / 3.0, 5.0 / 12.0, 1.0 / 6.0];
+        for (actual, expected) in mixed.tint.into_iter().chain(mixed.tint_inner).zip(expected_tints) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn legacy_patchy_tints_still_default_to_white() {
+        for version in [0, 1] {
+            let mut d = AtmosphereFogDefinition {
+                version,
+                flags: AtmosphereFlags { patchy_fog: true, ..Default::default() },
+                patchy: PatchyFog { sheet_density: 2.0, color_tint: [0.0; 3], color_tint_inner: [0.5; 3], intensity: 0.25, ..Default::default() },
+                ..Default::default()
+            };
+            atmosphere_fog_postprocess(&mut d);
+            let blend = atmosphere_accumulate(&[(&d, 1.0)]);
+            let patchy = PatchyFogWeighted::from(&blend.patchy);
+            assert_eq!((patchy.density, patchy.tint, patchy.tint_inner), (2.0, [1.0; 3], [1.0; 3]));
+        }
     }
 
     #[test]
