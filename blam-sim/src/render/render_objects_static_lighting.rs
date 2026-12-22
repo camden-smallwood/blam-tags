@@ -56,7 +56,7 @@ use crate::effects::surroundings::{PointLightSampler, SurroundingLight};
 use crate::game::game_rules::GameRules;
 use crate::geometry::geometry_definitions::second_order_rotation;
 use crate::geometry::geometry_sampling::{
-    LevelSampling, SampleOutcome, Sh9Light, default_sky_lightprobe, geometry_test_flags, level_airprobes, level_sampling_load, sample, sample_air_probes,
+    DEFAULT_LIGHTPROBE, LevelSampling, SampleOutcome, Sh9Light, default_sky_lightprobe, geometry_test_flags, level_airprobes, level_sampling_load, sample, sample_air_probes,
     sampled_bsps, sh_eval_direction,
 };
 use crate::geometry::lightprobe_definitions::Sh9Rgb;
@@ -412,7 +412,15 @@ pub fn studio_light(game: GameId, angle: f32) -> ObjectLight {
         GameId::Halo3 | GameId::Halo3Odst => {
             let probe = turned_probe(angle);
             let ([x, y, z, _], [r, g, b, _], contrast) = dominant_light(&probe);
-            let sample = Sh9Light { sh: Sh9Rgb(probe), dominant_direction: [x, y, z], dominant_intensity: [r, g, b], contrast };
+            // Keep the authored mean as an isotropic studio fill. The kit's
+            // PRT shaders divide by RAVI at the normal; a directional fill
+            // can drive that denominator down while the separate key is on.
+            let fill = DEFAULT_PROBE.map(|channel| {
+                let mut terms = [0.0; 9];
+                terms[0] = channel[0];
+                terms
+            });
+            let sample = Sh9Light { sh: Sh9Rgb(fill), dominant_direction: [x, y, z], dominant_intensity: [r, g, b], contrast };
             ObjectLight::Halo3(Arc::new(Halo3ObjectLight::new(sample)))
         }
         GameId::HaloReach => ObjectLight::Reach(Arc::new(reach::studio_light(angle))),
@@ -513,6 +521,7 @@ fn last_of_each_ring(waits: &BTreeMap<ObjectIndex, ObjectIndex>) -> Vec<ObjectIn
 #[derive(Clone, Copy)]
 pub(crate) struct Stand<'a> {
     transform: [f32; 12],
+    velocity: [f32; 3],
     /// Skinning rows, three a node.
     pose: Option<&'a [[f32; 4]]>,
     permutations: &'a [Option<u16>],
@@ -525,6 +534,7 @@ impl<'a> Stand<'a> {
     fn now(row: &'a ObjectState) -> Self {
         Self {
             transform: row.transform,
+            velocity: row.velocity,
             pose: row.pose.as_deref(),
             permutations: &row.permutations,
             instances: row.instances,
@@ -536,6 +546,7 @@ impl<'a> Stand<'a> {
     fn at_rest(object: &'a LevelObject) -> Self {
         Self {
             transform: object.transform,
+            velocity: [0.0; 3],
             pose: object.pose.as_deref(),
             permutations: &object.permutations,
             instances: object.instances,
@@ -589,6 +600,7 @@ pub(crate) struct Subject<'a> {
     pub(crate) object: ObjectIndex,
     pub(crate) kind: ObjectType,
     pub(crate) transform: [f32; 12],
+    pub(crate) velocity: [f32; 3],
     /// The sphere its light is sampled from.
     pub(crate) sphere: BoundingSphere,
     pub(crate) dead: bool,
@@ -660,6 +672,7 @@ impl<'a> LightingScene<'a> {
             object,
             kind: entry.kind,
             transform: stand.transform,
+            velocity: stand.velocity,
             sphere,
             dead: stand.dead,
             flying: flags.flying || flies,
@@ -1529,19 +1542,9 @@ pub(crate) fn turn(from: [f32; 3], to: [f32; 3], share: f32) -> [f32; 3] {
 // basis is `geometry_sampling::sh_eval_direction`, the game's computed one
 // (halo3.dll `sub_18026A5B0`).
 
-/// `c_geometry_sampler::m_default_lightprobe_sample`, the first nine terms of
-/// each channel: the light of an object with no level around it.
-pub const DEFAULT_PROBE: [[f32; 9]; 3] = [
-    [
-        1.89376, -1.44314, 0.19557, 0.51599, -0.30808, -0.04173, -0.46665, 0.29195, 0.10501,
-    ],
-    [
-        2.13512, -1.79217, 0.15439, 0.51479, -0.27409, 0.07048, -0.62705, 0.25751, -0.01816,
-    ],
-    [
-        2.25851, -2.07371, 0.05633, 0.44103, -0.19508, 0.23114, -0.7642, 0.18839, -0.22193,
-    ],
-];
+/// The default SH in Halo 3 Sapien `0x14082C900` and ODST Sapien
+/// `0x1408B9587`, used to derive the studio key and fill.
+pub const DEFAULT_PROBE: [[f32; 9]; 3] = DEFAULT_LIGHTPROBE;
 
 /// `setup_default_lighting`'s light straight down, in white.
 pub const DOMINANT_DIRECTION: [f32; 4] = [0.0, 0.0, -1.0, 1.0];
@@ -1641,6 +1644,26 @@ mod tests {
     use super::*;
     use blam_tags::math::RealEulerAngles3d;
     use blam_tags::math::matrix_math::euler_basis;
+
+    #[test]
+    fn studio_prt_fill_keeps_only_the_verified_probe_mean_and_turns_the_key() {
+        let probe = |game, angle| {
+            let ObjectLight::Halo3(light) = studio_light(game, angle) else { panic!("Halo 3 family studio light") };
+            light
+        };
+        for game in [GameId::Halo3, GameId::Halo3Odst] {
+            let front = probe(game, 0.0);
+            let angle = std::f32::consts::FRAC_PI_2;
+            let side = probe(game, angle);
+            let rows = front.constants_at(1.0);
+            assert_eq!(rows, side.constants_at(1.0));
+            assert_eq!(rows[0], [1.89376, 2.13512, 2.25851, 0.0]);
+            assert!(rows[1..].iter().flatten().all(|&term| term == 0.0));
+            let ([x, y, z, _], [r, g, b, _], contrast) = dominant_light(&turned_probe(angle));
+            assert_eq!((side.sample.dominant_direction, side.sample.dominant_intensity, side.sample.contrast), ([x, y, z], [r, g, b], contrast));
+            assert_ne!(front.sample.dominant_direction, side.sample.dominant_direction);
+        }
+    }
 
     #[test]
     fn ravi_constants_pack_the_probe() {

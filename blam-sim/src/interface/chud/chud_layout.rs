@@ -527,10 +527,12 @@ fn changes_until<T: PartialEq>(track: &Track<T>) -> Option<f32> {
     changes.then(|| track.last().map(|last| last.0)).flatten()
 }
 
-/// How long `animation` takes to play through: to the last keyframe of
-/// any track that changes. A track held at one value (a crosshair piece's
-/// turn) does not stretch it.
+/// The runtime period, or for a game without a load rule the last keyframe
+/// of any track that changes.
 fn duration(animation: &HudAnimation) -> f32 {
+    if let Some(period) = animation.period_ms {
+        return period;
+    }
     [
         changes_until(&animation.position),
         changes_until(&animation.rotation),
@@ -637,7 +639,10 @@ pub fn widget_transform(
         for axis in 0..2 {
             offset[axis] += widget.offset[axis] * scale[axis];
             scale[axis] *= scale_of(widget)[axis];
-            pivot[axis] = 0.5 * size[axis] + widget.origin[axis] * 0.5 * reach[axis];
+            // Reach 0x140BF08B0 remaps the authored origin to a share. Keep
+            // the authored coordinates in Placement for the editor.
+            let registration = (widget.origin[axis] + 1.0) * 0.5;
+            pivot[axis] = (size[axis] - reach[axis]) * 0.5 + registration * reach[axis];
         }
     }
     let mut position = parent + offset;

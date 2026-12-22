@@ -13,10 +13,9 @@
 //! | `Environment` | environment, decal layer | 8, 20 |
 //! | `SelfIllumination`, `Overlay` | self-illumination, overlay | 7, 2 |
 //! | `Sky` | the one sky of the view | |
-//! | `DepthAsColor` | view depth as three digits, for fog and weather plates | |
+//! | `ObjectLightmap` (end) | view depth as three digits, for fog and weather plates | |
 //! | `AtmosphericFog` | planar fog on surfaces | 16 |
-//! | `Holograms` | each hologram group by itself | 1, 3, 8, 7, 2, 16, 15, 21 |
-//! | `Transparents` | camouflage, sorted transparents, shields | 13, 15 |
+//! | `Transparents` | camouflage, sorted surfaces and hologram groups, shields | 13, 15; group layers 1, 3, 8, 7, 2, 16, 15, 21 |
 //!
 //! An object page draws the same stages. Its switches
 //! ([`StudioInput`]) choose among them: light without lightmaps, radiance
@@ -72,7 +71,7 @@ use crate::render::render_objects_halo2::H2ModelRules;
 use crate::render::render_scene::Scene;
 use crate::render::render_scene_patch::{EditRefused, EditReport, EditView, PlacementPose, WorldEdit, WorldEditor};
 use crate::render::render_stages::{
-    ClearValues, CopyBefore, CopyWhen, DrawOrder, DrawOverrides, DrawStage, FrameDesc, HdrFormat,
+    ClearValues, CopyBefore, CopyWhen, DrawOrder, DrawOverrides, DrawStage, FrameDesc, Halo2TransparentGroup, HdrFormat,
     OverrideValue, PassFilter, Read, Select, StageDesc, StageKind, StageParts, StageView, TargetDesc, TargetRef, TargetSet, TextureSlot,
 };
 use crate::render::render_studio::{Backdrop, StudioInput, studio_light_direction};
@@ -320,6 +319,8 @@ impl Halo2Frame {
         let mut own = vec![
             TargetDesc::full(TargetId::TexAccum, LDR_FORMAT),
             TargetDesc::full(TargetId::Behind, LDR_FORMAT),
+            TargetDesc::full(TargetId::SecondCopy, LDR_FORMAT),
+            TargetDesc::full(TargetId::HologramBackground, LDR_FORMAT),
             depth_digits_target(),
         ];
         if cx.input.studio.is_some() {
@@ -337,14 +338,16 @@ impl Halo2Frame {
         let mut stages = StageList::new();
         stages.push(Halo2Slot::Clear, self.clear(cx));
         self.solid_stages(cx, &shown, warm, &mut stages);
+        stages.push(Halo2Slot::ObjectLightmap, depth_digits_stage(&self.depth_digits, &cx.input.view));
         self.sky_stage(cx, &shown, &mut stages);
         self.planar_fog_stages(cx, &shown, &fog, &mut stages);
-        stages.push(Halo2Slot::DepthAsColor, depth_digits_stage(&self.depth_digits, &cx.input.view));
         self.transparent_stages(cx, &shown, &fog, warm, &mut stages);
         self.features.list.stages(cx, warm, &mut stages);
+        let mut stages = stages.finish();
+        join_transparent_effects(&mut stages);
         FrameDesc {
             targets,
-            stages: stages.finish(),
+            stages,
             hdr: HdrFormat::Unused,
             ..FrameDesc::default()
         }
@@ -524,12 +527,7 @@ impl Halo2Frame {
         let transparents = warm || cx.input.layers.shown(Layer::Transparents);
         let tags = if transparents { WORLD.union(DrawableTags::PARTICLES) } else { DrawableTags::PARTICLES };
         let list = draw(entries::TRANSPARENT, tags, PassFilter::Transparent);
-        let sorted = DrawStage { order: DrawOrder::Halo2Transparents, copy_before: copies(), ..list };
-        out.push(Halo2Slot::Transparents, layer_stage(StageId::Transparents, sorted));
-        if !transparents {
-            return;
-        }
-        for (_, slots) in &shown.holograms {
+        let groups = shown.holograms.iter().filter(|_| transparents).map(|(object, slots)| {
             let reader = self.surfaces.group_reads(cx, slots);
             let group = view_of(cx, slots);
             let mut fog_views = Vec::new();
@@ -537,9 +535,15 @@ impl Halo2Frame {
                 let view = inside.map_or_else(|| Arc::clone(&group), |inside| view_of(cx, inside));
                 fog_views.push((entries::HOLOGRAM_FOG_ENTRIES[implementation], view));
             });
-            for stage in hologram_group_stages(&group, fog_views, reader) {
-                out.push(Halo2Slot::Holograms, stage);
+            Halo2TransparentGroup {
+                center: cx.world.objects.row(*object).sphere.center,
+                stages: hologram_group_stages(&group, fog_views, reader),
             }
+        }).collect::<Vec<_>>();
+        let sorted = DrawStage { order: DrawOrder::Halo2Transparents, copy_before: copies(), halo2_groups: groups.into(), ..list };
+        out.push(Halo2Slot::Transparents, layer_stage(StageId::Transparents, sorted));
+        if !transparents {
+            return;
         }
         for (entry, slots) in [(entries::SHIELD_DAMAGED, &shown.damaged), (entries::OVERSHIELD, &shown.overshielded)] {
             if !slots.is_empty() {
@@ -594,11 +598,36 @@ impl Halo2Frame {
             parts.sort_unstable_by_key(|(slot, _)| *slot);
             shown.solid = Some(Arc::new(StageParts(parts)));
         }
-        // The game puts a group into its list of transparents by its distance.
-        let view = &cx.input.view;
-        let depth = |object: ObjectIndex| view.depth_of(states.row(object).sphere.center);
-        shown.holograms.sort_by(|(a, _), (b, _)| depth(*b).total_cmp(&depth(*a)));
         shown
+    }
+}
+
+/// The world's separate effect providers feed Halo 2's one transparent
+/// queue. Weather's per-palette plate/particle stages retain their own slot.
+fn join_transparent_effects(stages: &mut Vec<StageDesc>) {
+    let mut effects = Vec::new();
+    let mut reads = Vec::new();
+    stages.retain_mut(|stage| {
+        if stage.id != StageId::Transparents {
+            return true;
+        }
+        let StageKind::Draw(draw) = &mut stage.kind else { return true };
+        if draw.select.tags != DrawableTags::default() || draw.effects.is_empty() {
+            return true;
+        }
+        effects.append(&mut draw.effects);
+        reads.append(&mut stage.reads);
+        false
+    });
+    if let Some(stage) = stages.iter_mut().find(|stage| stage.id == StageId::Transparents)
+        && let StageKind::Draw(draw) = &mut stage.kind
+    {
+        draw.effects.extend(effects);
+        for read in reads {
+            if !stage.reads.contains(&read) {
+                stage.reads.push(read);
+            }
+        }
     }
 }
 
@@ -731,8 +760,11 @@ fn draw(entry: EntryName, tags: DrawableTags, pass: PassFilter) -> DrawStage {
 /// A stage on the picture. Its materials may sample the layers before it; the
 /// frame graph counts a read only where one does.
 fn layer_stage(id: StageId, draw: DrawStage) -> StageDesc {
-    let reads = [TargetId::TexAccum, TargetId::Behind, TargetId::DepthAsColor].map(|id| (TargetRef::Frame(id), Read::Material));
-    StageDesc { targets: on_picture(), reads: reads.to_vec(), ..StageDesc::draw(id, draw) }
+    let mut reads = [TargetId::TexAccum, TargetId::Behind, TargetId::DepthAsColor].map(|id| (TargetRef::Frame(id), Read::Material)).to_vec();
+    if draw.copy_before.iter().any(|copy| copy.to == TargetRef::Frame(TargetId::SecondCopy)) {
+        reads.push((TargetRef::Frame(TargetId::SecondCopy), Read::Material));
+    }
+    StageDesc { targets: on_picture(), reads, ..StageDesc::draw(id, draw) }
 }
 
 /// The copies of the picture that a pass may ask for: `GLOBAL particle
@@ -740,8 +772,8 @@ fn layer_stage(id: StageId, draw: DrawStage) -> StageDesc {
 /// once for each object (`0x81F1B0`), `GLOBAL water refraction` once a frame, at
 /// its first user (`0x811790`).
 fn copies() -> Vec<CopyBefore> {
-    let copy = |when| CopyBefore { from: TargetRef::Ldr, to: TargetRef::Frame(TargetId::Behind), when };
-    vec![copy(CopyWhen::EachDraw), copy(CopyWhen::EachGroup), copy(CopyWhen::Once)]
+    let copy = |when, target| CopyBefore { from: TargetRef::Ldr, to: TargetRef::Frame(target), when };
+    vec![copy(CopyWhen::EachDraw, TargetId::Behind), copy(CopyWhen::EachGroup, TargetId::Behind), copy(CopyWhen::Once, TargetId::SecondCopy)]
 }
 
 /// The visible level less everything but `slots`.
@@ -764,8 +796,9 @@ fn view_of(cx: &FrameContext<'_>, slots: &[(u32, f32)]) -> Arc<StageView> {
 /// layers.
 fn hologram_group_stages(group: &Arc<StageView>, fog: Vec<(EntryName, Arc<StageView>)>, reader: bool) -> Vec<StageDesc> {
     let mut stages = Vec::new();
+    let background = TargetRef::Frame(TargetId::HologramBackground);
     if reader {
-        stages.push(StageDesc::copy(StageId::HologramCopy, TargetRef::Ldr, TargetRef::Frame(TargetId::Behind)));
+        stages.push(StageDesc::copy(StageId::HologramCopy, TargetRef::Ldr, background));
     }
     let opaque = entries::HOLOGRAM_GROUP_SOLID.iter().map(|&(world, entry)| (world, entry, Arc::clone(group)));
     let fog = fog.into_iter().map(|(entry, view)| (entries::FOG_LAYER_PLANAR, entry, view));
@@ -781,6 +814,8 @@ fn hologram_group_stages(group: &Arc<StageView>, fog: Vec<(EntryName, Arc<StageV
         if world == entries::TEXACCUM {
             stage.targets.color = vec![TargetRef::Frame(TargetId::TexAccum)];
             stage.reads.clear();
+        } else if reader && entry == entries::HOLOGRAM_GROUP_MASK {
+            stage.reads.push((background, Read::Sample));
         }
         stages.push(stage);
     }
@@ -966,7 +1001,7 @@ struct Shown {
 
 /// Where the sky's model stands for one eye: scaled, turned about the world's
 /// up, moved (`0x6CBEB0`, `0x81DA20`).
-struct SkyPlace {
+pub(crate) struct SkyPlace {
     scale: f32,
     /// Cosine and sine.
     turn: [f32; 2],
@@ -974,9 +1009,9 @@ struct SkyPlace {
 }
 
 impl SkyPlace {
-    const ORIGIN: Self = Self { scale: 1.0, turn: [1.0, 0.0], at: [0.0; 3] };
+    pub(crate) const ORIGIN: Self = Self { scale: 1.0, turn: [1.0, 0.0], at: [0.0; 3] };
 
-    fn of(sky: &Halo2Sky, eye: [f32; 3]) -> Self {
+    pub(crate) fn of(sky: &Halo2Sky, eye: [f32; 3]) -> Self {
         let (sin, cos) = sky.global_sky_rotation.sin_cos();
         Self { scale: sky.render_model_scale, turn: [cos, sin], at: eye.map(|axis| axis * sky.movement_scale) }
     }
@@ -994,7 +1029,7 @@ impl SkyPlace {
     }
 
     /// The camera as it stands in the model's space.
-    fn seen_by(&self, view: &View) -> View {
+    pub(crate) fn seen_by(&self, view: &View) -> View {
         let from: [f32; 3] = std::array::from_fn(|axis| view.position[axis] - self.at[axis]);
         View {
             position: self.turned_back(from).map(|axis| axis / self.scale),
@@ -1007,7 +1042,7 @@ impl SkyPlace {
     /// The vertex fog's rows for vertices in the model's space. The first three
     /// are products with a place in the world, the fourth holds densities. A sky
     /// takes the rows of everything else (M `0x910670`): `render_sky` sets none.
-    fn fog_rows(&self, rows: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    pub(crate) fn fog_rows(&self, rows: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
         let moved = |[x, y, z, w]: [f32; 4]| {
             let [i, j, k] = self.turned_back([x, y, z]).map(|axis| axis * self.scale);
             [i, j, k, w + dot([x, y, z], self.at)]
@@ -1420,7 +1455,7 @@ mod tests {
         let group = Arc::new(StageView { view: View::default(), visible: None, viewport: None });
         let fog = entries::HOLOGRAM_FOG_ENTRIES[2];
         let stages = hologram_group_stages(&group, vec![(fog, Arc::clone(&group))], true);
-        assert!(matches!(stages[0].kind, StageKind::Copy { from: TargetRef::Ldr, to: TargetRef::Frame(TargetId::Behind) }));
+        assert!(matches!(stages[0].kind, StageKind::Copy { from: TargetRef::Ldr, to: TargetRef::Frame(TargetId::HologramBackground) }));
         let drawn: Vec<EntryName> = stages[1..]
             .iter()
             .filter_map(|stage| match &stage.kind {

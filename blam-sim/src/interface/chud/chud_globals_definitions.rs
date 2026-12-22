@@ -368,7 +368,7 @@ fn skin_colors(skin: &ChudSkinInfo, game: GameId) -> Vec<(&'static str, [f32; 4]
 }
 
 /// One `curvature infos` element, with what its skin and the globals add.
-fn curvature(info: &ChudCurvatureInfo, sensor_squash: f32, spacing: GlobalsSpacing, grenade_spacing: f32) -> Curvature {
+fn curvature(info: &ChudCurvatureInfo, game: GameId, sensor_squash: f32, spacing: GlobalsSpacing, grenade_spacing: f32) -> Curvature {
     let virtual_size = RealVector2d { i: info.virtual_width as f32, j: info.virtual_height as f32 };
     // Halo 3 bends by a sphere, the others by nine points.
     let sphere = info
@@ -376,7 +376,7 @@ fn curvature(info: &ChudCurvatureInfo, sensor_squash: f32, spacing: GlobalsSpaci
         .zip(info.source_aspect)
         .zip(info.dest_offset_z)
         .map(|((fov, aspect), offset)| Sphere::of(fov.0, aspect, offset, virtual_size));
-    let points = sphere.as_ref().map_or_else(
+    let mut points = sphere.as_ref().map_or_else(
         || {
             [
                 info.curvature_point_tl_1_1,
@@ -393,6 +393,9 @@ fn curvature(info: &ChudCurvatureInfo, sensor_squash: f32, spacing: GlobalsSpaci
         },
         Sphere::points,
     );
+    if game == GameId::HaloReach {
+        reach_curvature_postprocess(&mut points);
+    }
     let share = |ding: f32, size: f32| if size > 0.0 { ding / size } else { 0.0 };
     Curvature {
         modes: ScreenModes::of_flags(&info.supported_res_flags),
@@ -421,6 +424,14 @@ fn curvature(info: &ChudCurvatureInfo, sensor_squash: f32, spacing: GlobalsSpaci
         fireteam: info.fireteam_state_h_offset.zip(info.fireteam_state_v_offset).map(|(x, y)| RealPoint2d { x, y }),
         grenade_spacing,
         spacing: Some(spacing),
+    }
+}
+
+/// Reach 0x140BF53A0 installs a flat grid before deriving the polynomial
+/// basis if both outer corners fail its validity check.
+fn reach_curvature_postprocess(points: &mut [RealPoint2d; 9]) {
+    if [points[0].x, points[0].y, points[8].x, points[8].y].into_iter().all(|coordinate| coordinate < 0.0001) {
+        *points = Curvature::flat().points;
     }
 }
 
@@ -483,7 +494,7 @@ fn read_globals(cx: &BuildContext<'_>, tag: &blam_tags::TagFile, game: GameId, s
         curvatures: skin
             .curvature_infos
             .iter()
-            .map(|info| curvature(info, sensor_squash, spacing, skin.config_info.grenade_anchor_offset))
+            .map(|info| curvature(info, game, sensor_squash, spacing, skin.config_info.grenade_anchor_offset))
             .collect(),
         colors: skin_colors(skin, game),
         text: named(&skin.chud_text.path),

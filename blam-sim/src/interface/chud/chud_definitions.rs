@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use blam_tags::TagFile;
+use blam_tags::{TagFieldData, TagFile, TagStruct};
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint2d, RealVector2d};
 use blam_tags_definitions::interface::chud::chud_definitions as chud;
@@ -17,6 +17,7 @@ use blam_tags_definitions::interface::chud::chud_globals_definitions::ChudCurvat
 use blam_tags_definitions::runtime::{EnumStorage, FlagStorage, TagEnum, TagFlags, TagOptionList, TagReference, TagStructDecode};
 
 use super::{argb_parts, named, real_argb_parts};
+use crate::tag_files::load_steps::LoadStepContext;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::tag_files::{TagLoadError, Tags};
 
@@ -338,6 +339,8 @@ pub type Track<T> = Vec<(f32, T)>;
 /// The tracks of a `chud_animation_definition`, shared by the widgets that play it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HudAnimation {
+    /// The period computed from all authored tracks by the game's load step.
+    pub period_ms: Option<f32>,
     pub position: Track<RealVector2d>,
     /// About the screen's axis, in radians.
     pub rotation: Track<f32>,
@@ -584,7 +587,7 @@ fn read_flag_states(element: &chud::ChudWidgetStateData) -> States {
 
 /// Reach's placements, each for the screen modes it names.
 fn read_placements(elements: &[chud::ChudWidgetPlacementDataBase], templated: bool) -> Vec<Placement> {
-    elements
+    let authored: Vec<_> = elements
         .iter()
         .enumerate()
         .map(|(index, element)| Placement {
@@ -592,12 +595,25 @@ fn read_placements(elements: &[chud::ChudWidgetPlacementDataBase], templated: bo
             anchor: option_name(element.anchor_type),
             origin: pair(element.widget_origin),
             offset: pair(element.origin_offset),
-            scale: pair(element.widget_scale),
+            scale: unit_scale(pair(element.widget_scale)),
             index,
             templated,
             write: None,
         })
-        .collect()
+        .collect();
+    let Some(first) = authored.first() else { return authored };
+
+    // Reach 0x140BF1A40 copies the last matching row into each screen slot,
+    // using the first row if that mode is not named. Keep its source index
+    // and authored origin for editing.
+    ScreenMode::ALL.into_iter().map(|mode| {
+        let placement = authored.iter().rfind(|placement| placement.modes.covers(mode)).unwrap_or(first);
+        Placement { modes: ScreenModes::of(&[mode]), ..placement.clone() }
+    }).collect()
+}
+
+fn unit_scale(scale: RealVector2d) -> RealVector2d {
+    RealVector2d::from_fn(|axis| if scale[axis] == 0.0 { 1.0 } else { scale[axis] })
 }
 
 /// Halo 3's and ODST's placements, which name no screen mode.
@@ -610,7 +626,7 @@ fn read_flat_placements(elements: &[chud::ChudWidgetPlacementData]) -> Vec<Place
             anchor: option_name(element.anchor_type),
             origin: pair(element.widget_origin),
             offset: pair(element.origin_offset),
-            scale: pair(element.widget_scale),
+            scale: unit_scale(pair(element.widget_scale)),
             index,
             templated: false,
             write: None,
@@ -674,6 +690,47 @@ fn read_render(data: &chud::ChudWidgetRenderDataBase) -> Render {
     }
 }
 
+/// Reach 0x140BF4390: insert render data when neither the widget nor its
+/// template supplies a row.
+fn reach_default_render() -> Render {
+    Render {
+        shader_name: "anti-alias".to_owned(),
+        color_outputs: [
+            "primary background", "secondary background", "highlight", "flash", "custom color A", "custom color A",
+        ].map(str::to_owned),
+        scalar_outputs: std::array::from_fn(|_| "zero".to_owned()),
+        blend: "alpha blend".to_owned(),
+        ..Render::default()
+    }
+}
+
+/// Each Reach datasource position row (0x140BF0F80). Unlike a widget's own
+/// scale, a datasource's axis defaults to 1 even when it is merely near zero.
+pub(crate) fn datasource_positions_postprocess(tag: &mut TagFile, _: &LoadStepContext<'_>) {
+    let rows: Vec<_> = tag.root().elements("widget collections").into_iter().enumerate().flat_map(|(collection, widget)| {
+        widget.elements("datasource/datasource").into_iter().enumerate().flat_map(move |(datasource, source)| {
+            source.elements("positions").into_iter().enumerate().filter_map(move |(position, row)| {
+                let TagFieldData::RealPoint2d(mut scale) = row.field("widget scale")?.value()? else { return None };
+                let old = scale;
+                if scale.x.abs() < 0.0001 {
+                    scale.x = 1.0;
+                }
+                if scale.y.abs() < 0.0001 {
+                    scale.y = 1.0;
+                }
+                (scale.x.to_bits() != old.x.to_bits() || scale.y.to_bits() != old.y.to_bits())
+                    .then_some((collection, datasource, position, scale))
+            })
+        })
+    }).collect();
+    for (collection, datasource, position, scale) in rows {
+        let path = format!("widget collections[{collection}]/datasource/datasource[{datasource}]/positions[{position}]/widget scale");
+        if let Some(mut field) = tag.root_mut().field_path_mut(&path) {
+            let _ = field.set(TagFieldData::RealPoint2d(scale));
+        }
+    }
+}
+
 /// The input of the animation a widget plays as the HUD boots up: the
 /// layout shows the HUD booted, at that animation's end.
 pub const BOOTED: &str = "booted";
@@ -725,24 +782,32 @@ impl RuntimeTag for HudAnimation {
         let (data, _) = chud::ChudWidgetBase::decode_root(tag.root(), game);
         // Milliseconds: whole numbers until Reach.
         let time = |base: &chud::ChudKeyframeBase| {
-            base.time_offset_haloreach.or(base.time_offset_ms.map(|time| time as f32)).unwrap_or_default()
+            base.time_offset_haloreach.or(base.time_offset_ms.map(|time| time as u32 as f32)).unwrap_or_default()
         };
         macro_rules! track {
             ($track:ident, |$key:ident| $value:expr) => {
                 data.$track
                     .first()
                     .map(|track| track.keyframe_block.iter().map(|$key| (time(&$key.base), $value)).collect())
-                    .unwrap_or_default()
             };
         }
+        let mut position = track!(position, |key| RealVector2d { i: key.position.x, j: key.position.y });
+        let mut rotation = track!(rotation, |key| key.angles.yaw);
+        let mut scale = track!(scale, |key| RealVector2d { i: key.scale.i, j: key.scale.j });
+        let mut alpha = track!(alpha, |key| key.scalar_value);
+        let mut texture = track!(texture, |key| {
+            [key.texture_scale.i, key.texture_scale.j, key.texture_offset.i, key.texture_offset.j]
+        });
+        let period_ms = animation_postprocess(
+            game, tag.root(), &mut position, &mut rotation, &mut scale, &mut alpha, &mut texture,
+        );
         Ok(Self {
-            position: track!(position, |key| RealVector2d { i: key.position.x, j: key.position.y }),
-            rotation: track!(rotation, |key| key.angles.yaw),
-            scale: track!(scale, |key| RealVector2d { i: key.scale.i, j: key.scale.j }),
-            alpha: track!(alpha, |key| key.scalar_value),
-            texture: track!(texture, |key| {
-                [key.texture_scale.i, key.texture_scale.j, key.texture_offset.i, key.texture_offset.j]
-            }),
+            period_ms,
+            position: position.unwrap_or_default(),
+            rotation: rotation.unwrap_or_default(),
+            scale: scale.unwrap_or_default(),
+            alpha: alpha.unwrap_or_default(),
+            texture: texture.unwrap_or_default(),
             slide_keeps_scale: data.flags.contains(Flag::DoNotAdjustPositionForScaleAkaTheNotBrokenBehavior),
             repeat: if data.flags.contains(Flag::LoopSeesaw) {
                 Repeat::Seesaw
@@ -767,6 +832,102 @@ impl RuntimeTag for HudAnimation {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackRule {
+    Halo3,
+    Odst,
+    Reach,
+}
+
+fn repair_track<T: Copy>(keys: &mut Track<T>, rule: TrackRule, zero: T) -> f32 {
+    let count = keys.len();
+    match (rule, keys.as_slice()) {
+        (TrackRule::Halo3, &[(first, value)]) | (TrackRule::Reach, &[(first, value)]) => {
+            keys.push((first + 10.0, value));
+        }
+        (TrackRule::Odst, []) => keys.push((0.0, zero)),
+        (TrackRule::Reach, []) => keys.extend([(0.0, zero), (1000.0, zero)]),
+        (TrackRule::Halo3 | TrackRule::Odst | TrackRule::Reach, _) => {}
+    }
+    // Halo 3 computes the period from the original key count, including
+    // when it just added a second key to a one-key track.
+    let count = if rule == TrackRule::Halo3 { count } else { keys.len() };
+    let mut last = 0.0;
+    for (index, (time, _)) in keys.iter_mut().take(count).enumerate() {
+        if index != 0 && (*time < last || (rule == TrackRule::Halo3 && *time == last)) {
+            *time = last + 10.0;
+        }
+        last = *time;
+    }
+    last
+}
+
+fn extend_track<T: Copy>(track: &mut Option<Track<T>>, end: f32) {
+    if let Some(track) = track
+        && let Some(&(last, value)) = track.last()
+        && last < end
+    {
+        track.push((end, value));
+    }
+}
+
+/// MCC Halo 3 0x1408860C0, ODST 0x140912940, Reach 0x140BF0920.
+fn animation_postprocess(
+    game: GameId,
+    root: TagStruct<'_>,
+    position: &mut Option<Track<RealVector2d>>,
+    rotation: &mut Option<Track<f32>>,
+    scale: &mut Option<Track<RealVector2d>>,
+    alpha: &mut Option<Track<f32>>,
+    texture: &mut Option<Track<[f32; 4]>>,
+) -> Option<f32> {
+    let rule = match game {
+        GameId::Halo3 => TrackRule::Halo3,
+        GameId::Halo3Odst => TrackRule::Odst,
+        GameId::HaloReach => TrackRule::Reach,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4
+        | GameId::CampaignEvolved | GameId::Halo5 => return None,
+    };
+    let mut end = [
+        position.as_mut().map_or(0.0, |keys| repair_track(keys, rule, RealVector2d::ZERO)),
+        rotation.as_mut().map_or(0.0, |keys| repair_track(keys, rule, 0.0)),
+        scale.as_mut().map_or(0.0, |keys| repair_track(keys, rule, RealVector2d::ZERO)),
+        alpha.as_mut().map_or(0.0, |keys| repair_track(keys, rule, 0.0)),
+        texture.as_mut().map_or(0.0, |keys| repair_track(keys, rule, [0.0; 4])),
+    ].into_iter().fold(0.0, f32::max);
+    // Color, flash and Reach's external inputs do not affect layout directly,
+    // but their last keys still set the period of the tracks we draw.
+    let other_tracks: &[&str] = if rule == TrackRule::Reach {
+        &["color", "flash", "external input A", "external input B"]
+    } else {
+        &["color", "flash"]
+    };
+    for name in other_tracks {
+        let Some(track) = root.elements(name).into_iter().next() else { continue };
+        let mut times = track.elements("keyframes").into_iter().map(|key| {
+            let path = "base/time offset";
+            let time = match key.field_path(path).and_then(|field| field.value()) {
+                Some(TagFieldData::Real(time)) => time,
+                Some(TagFieldData::LongInteger(time)) => time as u32 as f32,
+                _ => 0.0,
+            };
+            (time, ())
+        }).collect();
+        end = end.max(repair_track(&mut times, rule, ()));
+    }
+    // ODST clamps the end before extending tracks; Halo 3 and Reach do so
+    // only when storing the period.
+    if rule == TrackRule::Odst {
+        end = end.max(10.0);
+    }
+    extend_track(position, end);
+    extend_track(rotation, end);
+    extend_track(scale, end);
+    extend_track(alpha, end);
+    extend_track(texture, end);
+    Some(end.max(10.0))
+}
+
 /// A Reach widget template, decoded once even when many widgets name it.
 pub struct HudTemplate(TemplateData);
 
@@ -775,6 +936,7 @@ enum TemplateData {
     Placements(Vec<Placement>),
     Animations(Option<(chud::ChudWidgetAnimationBlock, chud::ChudWidgetAnimationBlock)>),
     Render(Option<Render>),
+    Datasource(Option<String>),
 }
 
 impl RuntimeTag for HudTemplate {
@@ -810,6 +972,10 @@ impl RuntimeTag for HudTemplate {
                 });
                 TemplateData::Render(render)
             }
+            [b'w', b'd', b's', b't'] => {
+                let source = root.elements("datasource").first().and_then(|data| data.read_enum_option("type"));
+                TemplateData::Datasource(source)
+            }
             _ => return Err(TagLoadError::NotUsable {
                 file: cx.key().name.to_string(),
                 why: "not a CHUD widget template".into(),
@@ -826,6 +992,7 @@ impl RuntimeTag for HudTemplate {
                 boot.animation_tag.path.capacity() + active.animation_tag.path.capacity()
             }),
             TemplateData::Render(render) => render.as_ref().map_or(0, render_heap_bytes),
+            TemplateData::Datasource(source) => source.as_ref().map_or(0, String::capacity),
         }
     }
 }
@@ -958,7 +1125,7 @@ impl Reader<'_> {
             inherit_sort_layer: base.base_flags.contains(Flag::InheritSortLayer),
             states: states.unwrap_or_default(),
             placements: placements.unwrap_or_default(),
-            render,
+            render: Some(render.unwrap_or_else(reach_default_render)),
             external_inputs: [option_name(base.external_input_a), option_name(base.external_input_b)],
             active_animation: active,
             active_animation_input: input,
@@ -975,10 +1142,12 @@ impl Reader<'_> {
             kind: WidgetKind::Bitmap {
                 bitmap: named(&widget.bitmap_reference.path),
                 sequence: usize::try_from(widget.fullscreen_sequence_index).unwrap_or(0),
-                manual: widget
-                    .manual_texture_coordinates
-                    .filter(|rect| rect.right > rect.left && rect.bottom > rect.top)
-                    .map(|rect| [rect.left, rect.top, rect.right, rect.bottom].map(f32::from)),
+                manual: widget.manual_texture_coordinates.and_then(|rect| {
+                    // Reach 0x140BEF140 recomputes the runtime bit rather
+                    // than trusting the flag saved in the file.
+                    let edges = [rect.left, rect.top, rect.right, rect.bottom];
+                    edges.iter().any(|&edge| edge != 0).then(|| edges.map(f32::from))
+                }),
                 mirror_horizontal: widget.flags.contains(Flag::MirrorHorizontal),
                 mirror_vertical: widget.flags.contains(Flag::MirrorVertical),
                 flip: [false, false],
@@ -1079,6 +1248,7 @@ fn read_gen3_hud(tags: &Tags, tag: &TagFile, game: GameId) -> HudDefinition {
         templated = false;
     }
     let reader = Reader { tags, templated };
+    let raw_collections = if templated { tag.root().elements("widget collections") } else { Vec::new() };
     let collections = definition
         .widget_collections
         .iter()
@@ -1086,16 +1256,21 @@ fn read_gen3_hud(tags: &Tags, tag: &TagFile, game: GameId) -> HudDefinition {
         .map(|(source, collection)| {
             let bitmaps = collection.bitmap_widgets.iter().enumerate().map(|(index, widget)| reader.bitmap_widget(index, widget));
             let texts = collection.text_widgets.iter().enumerate().map(|(index, widget)| reader.text_widget(index, widget));
+            let template = raw_collections.get(source)
+                .and_then(|collection| collection.field("datasource")?.as_struct()?.reference("datasource template"))
+                .and_then(|reference| tags.runtime::<HudTemplate>((b"wdst", reference.name), &()).ok());
+            let datasource = match template.as_deref() {
+                Some(HudTemplate(TemplateData::Datasource(source))) => source.clone(),
+                _ => collection.datasource.as_ref()
+                    .and_then(|source| source.datasource.first()?.r#type.name())
+                    .map(str::to_owned),
+            };
             Collection {
                 base: reader.base(&collection.base),
                 widgets: bitmaps.chain(texts).collect(),
                 source,
                 layer: Layer::Own,
-                datasource: collection
-                    .datasource
-                    .as_ref()
-                    .and_then(|source| source.datasource.first()?.r#type.name())
-                    .map(str::to_owned),
+                datasource,
             }
         })
         .collect();

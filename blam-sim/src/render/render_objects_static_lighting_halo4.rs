@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use blam_tags::math::color_math::rgb_brightness_halo1;
-use blam_tags::math::real_math::{distance, dot, length, lerp, minus, plus, plus_scaled, scaled, unit_or_unchanged, unit_or_up};
+use blam_tags::math::real_math::{BoundingSphere, distance, dot, length, lerp, minus, plus, plus_scaled, scaled, unit_or_unchanged, unit_or_up};
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::{TagLoadError, TagStruct};
 use blam_tags_definitions::runtime::TagReference;
@@ -60,6 +60,7 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap_halo4::{DEFAULT_LIGHTING, Halo4Vmf, MINIMUM_DIRECT_UNDER_SHADOW, Sh27};
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_lighting_info_halo4::Halo4AnalyticLight;
+use crate::structures::structures::LightmappingPolicy;
 use crate::tag_files::Tags;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
@@ -120,6 +121,9 @@ pub struct Halo4ObjectLight {
     pub analytic: Option<Halo4AnalyticLight>,
     /// `ps_bsp_lightmap_scale_constants.y` for objects: always 0.3.
     pub minimum_direct: f32,
+    /// The four surface samples disagree. With a valid cached surface the
+    /// next draw retains its surface terms (Sapien `0x140596440`).
+    unstable_surface: bool,
 }
 
 impl Halo4ObjectLight {
@@ -135,6 +139,7 @@ impl Halo4ObjectLight {
             sun: None,
             analytic: None,
             minimum_direct: MINIMUM_DIRECT_UNDER_SHADOW,
+            unstable_surface: false,
         }
     }
 
@@ -158,6 +163,7 @@ impl Halo4ObjectLight {
             sun,
             analytic: sample.analytic.filter(|light| !light.is_sun).map(|light| Halo4AnalyticLight { colour: scaled(light.colour, authored.factor), ..light }),
             minimum_direct: MINIMUM_DIRECT_UNDER_SHADOW,
+            unstable_surface: false,
             sample: Some(sample),
         }
     }
@@ -180,6 +186,14 @@ impl Halo4ObjectLight {
             // Default lighting has nothing to come from.
             return (self != sampled).then(|| sampled.clone());
         };
+        if sampled.unstable_surface && from.valid && !from.pure_air_probe {
+            let target = Halo4Sample {
+                vmf: from.vmf, normal: from.normal, surface_energy: from.surface_energy, bsp: from.bsp, ..to.clone()
+            };
+            let mut sample = sample_toward(from, &target, share)?;
+            sample.vmf = from.vmf;
+            return Some(Self::of_sample(sampled.source, sample, &self.authored(from), self.sun));
+        }
         let sample = sample_toward(from, to, share)?;
         Some(Self::of_sample(sampled.source, sample, &sampled.authored(to), sampled.sun))
     }
@@ -482,6 +496,11 @@ struct Found {
     away: f32,
 }
 
+struct SurfaceChoice {
+    found: Found,
+    disagrees: bool,
+}
+
 /// Halo 4's and Halo 2 Anniversary's part of
 /// [`ObjectLighter`](crate::render::render_objects_static_lighting::ObjectLighter).
 pub(crate) struct Halo4Lighter {
@@ -526,7 +545,7 @@ impl Halo4Lighter {
 
     /// The sample of an object and the rule that gave it; `None` when nothing
     /// lit it.
-    fn sampled(&self, scene: &LightingScene<'_>, subject: &Subject<'_>) -> Result<(Halo4LightingSource, Option<Halo4Sample>), Unlit> {
+    fn sampled(&self, scene: &LightingScene<'_>, subject: &Subject<'_>) -> Result<(Halo4LightingSource, Option<Halo4Sample>, bool), Unlit> {
         let (level, flags) = (scene.level, &subject.flags);
         let center = subject.center();
         if level.scenario.settings.lightmap.is_some()
@@ -534,11 +553,11 @@ impl Halo4Lighter {
             && let Some(probe) = named_probe(&self.probes, name, center)
             && let Some(sample) = halo4_sample_one_air_probe(probe, center, &self.sampling)
         {
-            return Ok((Halo4LightingSource::NamedAirProbe, Some(sample)));
+            return Ok((Halo4LightingSource::NamedAirProbe, Some(sample), false));
         }
         let probes_first = subject.has_model && (flags.air_probes_first || flags.probes_only || subject.kind == ObjectType::Machine);
         if probes_first && let (Some(sample), _) = self.air_probes(center, f32::MAX) {
-            return Ok((Halo4LightingSource::ProbeFirst, Some(sample)));
+            return Ok((Halo4LightingSource::ProbeFirst, Some(sample), false));
         }
         let found = first_light(scene.rules.order, |step| {
             Ok(match step {
@@ -549,7 +568,7 @@ impl Halo4Lighter {
                     let rays = sideways_rays(scene.rules, subject.sphere.center, odst_sideways_stretch(subject.sphere.radius), 0.0);
                     self.cast(scene, subject, &rays)?.map(|found| self.with_probes(subject, found))
                 }
-                LightSourceStep::AirProbe => self.air_probes(center, f32::MAX).0.map(|sample| (Halo4LightingSource::AirProbesAfterRays, sample)),
+                LightSourceStep::AirProbe => self.air_probes(center, f32::MAX).0.map(|sample| (Halo4LightingSource::AirProbesAfterRays, sample, false)),
                 LightSourceStep::Ray
                 | LightSourceStep::Sideways
                 | LightSourceStep::Stored
@@ -558,17 +577,15 @@ impl Halo4Lighter {
                 | LightSourceStep::Default => None,
             })
         })?;
-        Ok(found.map_or((Halo4LightingSource::None, None), |(source, sample)| (source, Some(sample))))
+        Ok(found.map_or((Halo4LightingSource::None, None, false), |(source, sample, disagrees)| (source, Some(sample), disagrees)))
     }
 
     /// The first ray that samples. A biped or a crate is sampled at four spots
     /// (Sapien `0x140598BD0`): the ray's own and three a twentieth of its radius
     /// around it.
-    fn cast(&self, scene: &LightingScene<'_>, subject: &Subject<'_>, rays: &[LightRay]) -> Result<Option<Found>, Unlit> {
-        let around = match subject.kind {
-            ObjectType::Biped | ObjectType::Crate => around(&subject.transform, subject.sphere.radius).to_vec(),
-            _ => Vec::new(),
-        };
+    fn cast(&self, scene: &LightingScene<'_>, subject: &Subject<'_>, rays: &[LightRay]) -> Result<Option<SurfaceChoice>, Unlit> {
+        let spread = around(&subject.transform, subject.sphere.radius);
+        let around = if matches!(subject.kind, ObjectType::Biped | ObjectType::Crate) { &spread[..] } else { &[] };
         for ray in rays {
             let mut found = Vec::new();
             for offset in std::iter::once([0.0; 3]).chain(around.iter().copied()) {
@@ -595,7 +612,9 @@ impl Halo4Lighter {
             Met::Light { light, share: _, t } => match light {
                 ObjectLight::Halo4(light) => {
                     let away = distance(plus_scaled(ray.start, ray.along, t), center);
-                    light.sample.clone().map(|sample| Found { sample, away })
+                    // The instance flag describes this ray's own hit. Here
+                    // it hit an object even if that object's own ray hit an instance.
+                    light.sample.clone().map(|sample| Found { sample: Halo4Sample { hit_instance: None, disallowed_instance: false, ..sample }, away })
                 }
                 ObjectLight::None | ObjectLight::Halo1(_) | ObjectLight::Halo2(_) | ObjectLight::Halo3(_) | ObjectLight::Reach(_) => None,
             },
@@ -605,24 +624,24 @@ impl Halo4Lighter {
     /// What the air probes around make of a surface's sample: one within
     /// `max(2, 2r)`, or nearer than the closest probe, keeps its lobes and takes
     /// their SH and its peak; else their sample stands in its place.
-    fn with_probes(&self, subject: &Subject<'_>, found: Found) -> (Halo4LightingSource, Halo4Sample) {
-        let Found { mut sample, away } = found;
-        let (Some(probes), closest) = self.air_probes(subject.center(), BLEND_AIR_PROBE_RADIUS) else { return (Halo4LightingSource::SurfaceWithProbeSh, sample) };
+    fn with_probes(&self, subject: &Subject<'_>, choice: SurfaceChoice) -> (Halo4LightingSource, Halo4Sample, bool) {
+        let SurfaceChoice { found: Found { mut sample, away }, disagrees } = choice;
+        let (Some(probes), closest) = self.air_probes(subject.center(), BLEND_AIR_PROBE_RADIUS) else {
+            return (Halo4LightingSource::SurfaceWithProbeSh, sample, disagrees);
+        };
         if away > (2.0 * subject.sphere.radius).max(2.0) && away > closest {
-            return (Halo4LightingSource::SurfaceReplacedByProbes, probes);
+            return (Halo4LightingSource::SurfaceReplacedByProbes, probes, false);
         }
         sample.sh = probes.sh;
         sample.probe_peak = probes.probe_peak;
         sample.pure_air_probe = false;
-        (Halo4LightingSource::SurfaceWithProbeSh, sample)
+        (Halo4LightingSource::SurfaceWithProbeSh, sample, disagrees)
     }
 
-    /// How much of the sun an object sees, for the kinds whose shadow follows
-    /// it. The game counts the pixels it has in the sun's view (Sapien
-    /// `0x140C53810`) or casts 14 rays (`0x140594F60`), and never says more than
-    /// three quarters; here the rays, over the object's own extent.
-    /// `[inferred: where the 14 rays start]`.
-    fn sun_seen(&self, level: &Level, subject: &Subject<'_>, bsp: BspIndex) -> Option<f32> {
+    /// The CPU view of ordinary sun occlusion uses rays over the object's
+    /// extent in place of the screen query (`0x140C53810`). BSPs with shadow
+    /// geometry disabled use the separate baked-light test (`0x140594F60`).
+    fn sun_seen(&self, level: &Level, subject: &Subject<'_>, sample: &Halo4Sample) -> Option<f32> {
         /// Past the far side of every level.
         const FAR: f32 = 1000.0;
         const MOST: f32 = 0.75;
@@ -630,12 +649,61 @@ impl Halo4Lighter {
             ObjectType::Biped | ObjectType::Vehicle | ObjectType::Giant => {}
             _ => return None,
         }
-        // A baked sun stands on a BSP with floating shadows alone.
+        let bsp = sample.bsp?;
         let (falls, _) = self.sampling.bsp(bsp)?.lighting.sun?;
+        let lightmap = level.bsp(bsp)?.lightmap.as_deref()?;
+        if lightmap.flags.iter().any(|flag| flag.eq_ignore_ascii_case("disable shadow geometry")) {
+            sample.hit_instance?;
+            if subject.sphere.radius > 1.5 {
+                return Some(1.0);
+            }
+            if sample.pure_air_probe || sample.vmf[1][3] == 1.0 {
+                return None;
+            }
+            return self.baked_sun_seen(level, subject, sample, falls);
+        }
         let [i, j, k] = scaled(unit_or_up(falls.map(|axis| -axis)), FAR);
         let starts = around_the_middle(subject.sphere.center, subject.sphere.radius);
         let seen = starts.iter().filter(|start| level_hit(level, point_of(**start), RealVector3d { i, j, k }).is_none()).count();
         Some((seen as f32 / starts.len() as f32).min(MOST))
+    }
+
+    /// The baked visibility sum (`0x14059577C`, `0x14059580B`): vertex and
+    /// probe hits contribute their vMF visibility, and per-pixel instance
+    /// hits read green from the original BSP's analytic bitmap at the hit UV.
+    fn baked_sun_seen(&self, level: &Level, subject: &Subject<'_>, sample: &Halo4Sample, falls: [f32; 3]) -> Option<f32> {
+        let (starts, direction) = baked_sun_rays(subject.sphere, subject.velocity, sample, falls);
+        let [i, j, k] = scaled(direction, 15.0 * subject.sphere.radius);
+        let ray = RealVector3d { i, j, k };
+        let mut seen = sample.vmf[1][3];
+        let mut hit_lightmap = false;
+        let analytic = self.sampling.bsp(sample.bsp?)?.texels.analytic.as_ref().filter(|bitmap| bitmap.layers == 1);
+        for start in starts {
+            let (outcome, hit) = halo4_sample(level, &self.mappings, &self.sampling, point_of(start), ray);
+            match outcome {
+                Halo4SampleOutcome::NoHit => continue,
+                Halo4SampleOutcome::Success => {}
+                _ => return None,
+            }
+            let hit = hit?;
+            let bsp = hit.bsp?;
+            let index = usize::from(hit.hit_instance?);
+            let instance = level.bsp(bsp)?.structure.instances.get(index)?;
+            let visibility = match instance.lightmapping_policy {
+                LightmappingPolicy::PerVertex | LightmappingPolicy::SingleProbe | LightmappingPolicy::PerVertexAo => hit.vmf[1][3],
+                LightmappingPolicy::PerPixelShared => {
+                    let binding = self.sampling.bsp(bsp)?.lighting.instances.get(index)?;
+                    if !binding.has_uvs {
+                        return None;
+                    }
+                    analytic.and_then(|bitmap| bitmap.texel_at(0, hit.lightmap_uv, false)).map_or(0.0, |texel| texel[1])
+                }
+                _ => return None,
+            };
+            seen += if visibility.abs() >= 0.0001 { 1.0 } else { visibility };
+            hit_lightmap = true;
+        }
+        hit_lightmap.then_some(seen)
     }
 
     /// The BSP's authored probe for an object of `kind`: bipeds and vehicles
@@ -669,13 +737,13 @@ impl GameLighting for Halo4Lighter {
         if name.is_some() && scene.level.scenario.skies.iter().any(|sky| sky.name == name) {
             return bound(self.light_of(Halo4LightingSource::Sky, Halo4Sample::cleared(subject.center()), &Authored::NONE));
         }
-        let (source, sample) = self.sampled(scene, &subject)?;
+        let (source, sample, unstable_surface) = self.sampled(scene, &subject)?;
         let Some(mut sample) = sample else {
             let cleared = Halo4Sample::cleared(subject.center());
             return bound(Halo4ObjectLight { vmf: cleared.vmf, sample: Some(cleared), ..Halo4ObjectLight::default_lighting(source) });
         };
         // `DoesUseAccurateSunBehavior` (M `0x1404EFB30`), Sapien `0x1405999BB`.
-        if let Some(seen) = sample.bsp.and_then(|bsp| self.sun_seen(scene.level, &subject, bsp)) {
+        if let Some(seen) = self.sun_seen(scene.level, &subject, &sample) {
             sample.sun_visibility = Some(seen);
         }
         if !sample.pure_air_probe {
@@ -683,7 +751,9 @@ impl GameLighting for Halo4Lighter {
         }
         let blends = scene.rules.authored_probe && !subject.flags.own_lightprobe;
         let authored = if blends { self.authored(sample.bsp, subject.kind) } else { Authored::NONE };
-        bound(self.light_of(source, sample, &authored))
+        let mut light = self.light_of(source, sample, &authored);
+        light.unstable_surface = unstable_surface;
+        bound(light)
     }
 
     /// Its root's light. A weapon with a light probe of its own takes the root's
@@ -702,8 +772,9 @@ impl GameLighting for Halo4Lighter {
     /// The light of an effect that hangs on no object
     /// (`effect_lightprobe_update_from_effect`, X `0x82A65A48`): the surface
     /// below the raised point, on anything but a full success the air probes
-    /// around it. Without one in reach a sample that hit stays `[inferred: what
-    /// sample_air_probes writes on a miss is not read]`.
+    /// around it. Sapien `0x14059B4B0` sends a failed surface sample to
+    /// `0x140599D90`, which returns on an air-probe miss before clearing the
+    /// destination, so a surface sample already there stays.
     fn point(&self, level: &Level, at: [f32; 3]) -> SurroundingLight {
         let start = point_of(plus(at, [0.0, 0.0, POINT_RAISE]));
         let (outcome, surface) = halo4_sample(level, &self.mappings, &self.sampling, start, RealVector3d { i: 0.0, j: 0.0, k: -1.0 });
@@ -766,30 +837,72 @@ fn around_the_middle(center: [f32; 3], radius: f32) -> [[f32; 3]; 14] {
     })
 }
 
+/// The disabled-shadow-geometry ray batch (Sapien `0x140594F60`): ten
+/// starts across two heights including the motion offsets, and four starts
+/// projected onto the sampled plane along the dominant lobe.
+fn baked_sun_rays(sphere: BoundingSphere, motion: [f32; 3], sample: &Halo4Sample, falls: [f32; 3]) -> ([[f32; 3]; 14], [f32; 3]) {
+    const DOWN: [f32; 3] = [0.0, 0.0, -1.0];
+    let top = plus(sphere.center, [0.0, 0.0, sphere.radius]);
+    let across = unit_or_unchanged([falls[1], -falls[0], 0.0]);
+    let forward = unit_or_unchanged([motion[0], motion[1], 0.0]);
+    let against = dot(unit_or_unchanged([falls[0], falls[1], 0.0]), forward);
+    let direction = if against < -0.5 { plus_scaled(falls, minus(DOWN, falls), -against - 0.5) } else { falls };
+    let (dominant, _) = weighted_lobes(sample);
+    let projection = if dominant[2].abs() < 0.0001 { DOWN } else { dominant };
+    let starts = std::array::from_fn(|at| {
+        if at < 10 {
+            let raised = plus_scaled(top, DOWN, sphere.radius * 0.5 * (at / 5) as f32);
+            match at % 5 {
+                0 => plus_scaled(raised, across, -sphere.radius),
+                1 => raised,
+                2 => plus_scaled(raised, across, sphere.radius),
+                3 => plus_scaled(raised, forward, 2.0 * sphere.radius),
+                _ => plus_scaled(raised, forward, 2.0 * sphere.radius * length(motion)),
+            }
+        } else {
+            let raised = plus_scaled(top, DOWN, sphere.radius * 0.5 * (at - 10) as f32);
+            let t = (sample.position.z - raised[2]) / projection[2];
+            let projected = plus_scaled(raised, projection, t);
+            plus_scaled(projected, direction, -0.1)
+        }
+    });
+    (starts, direction)
+}
+
 /// Which of the samples around an object lights it (Sapien `0x140598BD0`): the
 /// first where all are alike, that is within 0.99 of its direction, 15 hundredths
 /// of the strongest and a tenth of its visibility; else the strongest. The game
 /// also takes the strongest where one stands on an instance with flag 13.
-fn brightest_unless_alike(mut found: Vec<Found>) -> Option<Found> {
+fn brightest_unless_alike(mut found: Vec<Found>) -> Option<SurfaceChoice> {
     let lights: Vec<([f32; 3], f32)> = found.iter().map(|found| dominant(&found.sample)).collect();
     let (direction, _) = *lights.first()?;
     let visibility = |at: usize| found[at].sample.vmf[1][3];
-    let strongest = (1..lights.len()).fold(0, |best, at| if lights[at].1 > lights[best].1 { at } else { best });
-    let maximum = lights[strongest].1;
-    let alike = maximum <= 0.0 || lights.iter().enumerate().all(|(at, (other, strength))| {
-        dot(direction, *other) >= 0.99 && (maximum - *strength).abs() <= 0.15 * maximum && (visibility(at) - visibility(0)).abs() <= 0.1
+    // Sapien starts with the primary ray, then only unflagged alternatives
+    // can displace it (0x140599770).
+    let strongest = (1..lights.len()).fold(0, |best, at| {
+        if !found[at].sample.disallowed_instance && lights[at].1 > lights[best].1 { at } else { best }
     });
-    Some(found.swap_remove(if alike { 0 } else { strongest }))
+    let maximum = lights[strongest].1;
+    let alike = lights.len() == 1 || maximum <= 0.0 || lights.iter().enumerate().all(|(at, (other, strength))| {
+        !found[at].sample.disallowed_instance && dot(direction, *other) >= 0.99
+            && ((maximum - *strength) / maximum).abs() <= 0.15 && (visibility(at) - visibility(0)).abs() <= 0.1
+    });
+    Some(SurfaceChoice { found: found.swap_remove(if alike { 0 } else { strongest }), disagrees: !alike })
 }
 
 /// Where most of a sample's light comes from, and how strong it is. Sapien
 /// `0x140C518D0` sums the two vMF lobes weighted by their Rec. 601 luminance,
 /// which it also returns as the strength of the sample.
 fn dominant(sample: &Halo4Sample) -> ([f32; 3], f32) {
+    let (sum, strength) = weighted_lobes(sample);
+    (unit_or_unchanged(sum), strength)
+}
+
+fn weighted_lobes(sample: &Halo4Sample) -> ([f32; 3], f32) {
     let [first_axis, first_color, second_axis, second_color] = sample.vmf;
     let (first, second) = (rgb_brightness_halo1(xyz(first_color)), rgb_brightness_halo1(xyz(second_color)));
     let sum = plus_scaled(scaled(xyz(first_axis), first), xyz(second_axis), second);
-    (unit_or_unchanged(sum), first + second)
+    (sum, first + second)
 }
 
 /// `ps_model_sh_lighting[8]` as `c_lighting_interface::SetLightmapSHConstants`
@@ -1033,7 +1146,7 @@ mod tests {
         let up = [0.0, 0.0, 1.0];
         let picked = |samples: &[Halo4Sample]| {
             let found = samples.iter().enumerate().map(|(at, sample)| Found { sample: sample.clone(), away: at as f32 }).collect();
-            brightest_unless_alike(found).map(|found| found.away)
+            brightest_unless_alike(found).map(|choice| choice.found.away)
         };
         let lit = surface(up, 1.0, 0.9);
         assert_eq!(picked(&[surface(up, 0.98, 0.9), lit.clone(), lit.clone()]), Some(0.0));
@@ -1041,6 +1154,45 @@ mod tests {
         assert_eq!(picked(&[surface(up, 0.98, 0.2), lit.clone()]), Some(1.0), "in the sun's shadow");
         assert_eq!(picked(&[surface([1.0, 0.0, 0.0], 0.98, 0.9), lit]), Some(1.0), "lit from another side");
         assert_eq!(picked(&[]), None);
+    }
+
+    #[test]
+    fn a_flagged_alternate_cannot_displace_the_primary_sample() {
+        let up = [0.0, 0.0, 1.0];
+        let mut flagged = surface(up, 2.0, 1.0);
+        flagged.disallowed_instance = true;
+        let choice = brightest_unless_alike(vec![
+            Found { sample: surface(up, 0.99, 0.9), away: 0.0 },
+            Found { sample: flagged, away: 1.0 },
+            Found { sample: surface(up, 1.0, 0.9), away: 2.0 },
+        ]).expect("a surface");
+        assert!(choice.disagrees);
+        assert_eq!(choice.found.away, 2.0);
+    }
+
+    #[test]
+    fn unstable_resampling_retains_cached_surface_but_can_change_the_probe() {
+        let up = [0.0, 0.0, 1.0];
+        let from = surface(up, 0.2, 0.1);
+        let to = Halo4Sample { sh: [[2.0; 9]; 3], bsp: Some(3), ..surface([1.0, 0.0, 0.0], 2.0, 0.9) };
+        let bind = |sample| Halo4ObjectLight::of_sample(Halo4LightingSource::SurfaceWithProbeSh, sample, &Authored::NONE, None);
+        let shown = bind(from.clone());
+        let sampled = Halo4ObjectLight { unstable_surface: true, ..bind(to) };
+        let next = shown.toward(&sampled, 0.35).and_then(|light| light.sample).expect("the air probe changes the light");
+        assert_eq!((next.vmf, next.bsp, next.normal, next.surface_energy), (from.vmf, from.bsp, from.normal, from.surface_energy));
+        assert!(next.sh[0][0] > from.sh[0][0]);
+    }
+
+    #[test]
+    fn baked_sun_rays_include_motion_and_projected_starts() {
+        let sphere = BoundingSphere { center: [0.0, 0.0, 2.0], radius: 1.0 };
+        let sample = surface([0.0, 0.0, -1.0], 1.0, 0.5);
+        let (starts, direction) = baked_sun_rays(sphere, [0.25, 0.0, 0.0], &sample, [0.0, 0.0, -1.0]);
+        assert_eq!(direction, [0.0, 0.0, -1.0]);
+        assert_eq!(starts[3], [2.0, 0.0, 3.0]);
+        assert_eq!(starts[4], [0.5, 0.0, 3.0]);
+        assert_eq!(starts[8], [2.0, 0.0, 2.5]);
+        assert!(starts[10..].iter().all(|&start| distance(start, [0.0, 0.0, 0.1]) < 1e-6));
     }
 
     /// The authored probe adds its own SH and scales the level's part, the lobes

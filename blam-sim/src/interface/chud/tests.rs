@@ -6,8 +6,8 @@ use std::sync::Arc;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint2d, RealVector2d};
 
-use super::chud_definitions::{HudDefinition, ScreenMode, TextFormat, WidgetKind};
-use super::chud_globals_definitions::{GLOBALS_PATH, HudGlobals, HudSkin};
+use super::chud_definitions::{HudAnimation, HudDefinition, ScreenMode, TextFormat, WidgetKind};
+use super::chud_globals_definitions::{Curvature, GLOBALS_PATH, HudGlobals, HudSkin};
 use super::chud_layout::{Extent, Motion, Pose, Values, anchor_point, boot_length, default_states, lay_out, placement_for, scale_of};
 use super::chud_sources::{grenade_names, object_huds};
 use super::chud_text::HudText;
@@ -350,6 +350,100 @@ fn a_ce_hud_form_tracks_a_missing_child_that_appears() {
     let fields = second.collections[0].widgets[0].base.fields_at.as_ref().unwrap();
     assert_eq!(fields.hud.as_deref(), Some("child"));
     assert!(first.collections.is_empty());
+}
+
+#[test]
+fn hud_animation_forms_follow_each_games_key_and_period_repairs() {
+    use blam_tags::{TagFieldData, TagFile};
+
+    for (game, folder, period, alpha, scale) in [
+        (GameId::Halo3, "halo3_mcc", 50.0, &[30.0, 40.0, 50.0][..], &[4.0, 14.0, 50.0][..]),
+        (GameId::Halo3Odst, "halo3odst_mcc", 40.0, &[30.0, 30.0, 40.0][..], &[4.0, 40.0][..]),
+        (GameId::HaloReach, "haloreach_mcc", 1000.0, &[30.0, 30.0, 40.0, 1000.0][..], &[4.0, 14.0, 1000.0][..]),
+    ] {
+        let schema = blam_tags::test_kits::definitions_root().join(folder).join("chud_animation_definition.json");
+        let mut tag = TagFile::new(schema).unwrap();
+        for (track, times) in [("alpha", &[30, 30, 15][..]), ("scale", &[4][..]), ("rotation", &[][..])] {
+            tag.root_mut().field_path_mut(track).unwrap().as_block_mut().unwrap().add_element();
+            let keys = format!("{track}[0]/keyframes");
+            for (index, &time) in times.iter().enumerate() {
+                tag.root_mut().field_path_mut(&keys).unwrap().as_block_mut().unwrap().add_element();
+                let field = format!("{keys}[{index}]/base/time offset");
+                let value = if game == GameId::HaloReach { TagFieldData::Real(time as f32) } else { TagFieldData::LongInteger(time) };
+                tag.root_mut().field_path_mut(&field).unwrap().set(value).unwrap();
+            }
+        }
+        let tags = documents(game, vec![(b"chad", "repair", tag)]).tags();
+        let animation = tags.runtime::<HudAnimation>((b"chad", "repair"), &()).unwrap();
+        assert_eq!(animation.period_ms, Some(period), "{game:?}");
+        assert_eq!(animation.alpha.iter().map(|&(time, _)| time).collect::<Vec<_>>(), alpha, "{game:?}");
+        assert_eq!(animation.scale.iter().map(|&(time, _)| time).collect::<Vec<_>>(), scale, "{game:?}");
+        match game {
+            GameId::Halo3 => assert!(animation.rotation.is_empty()),
+            GameId::Halo3Odst | GameId::HaloReach => assert_eq!(animation.rotation, [(0.0, 0.0), (period, 0.0)]),
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn reach_hud_defaults_rendering_and_uses_the_last_row_for_a_screen() {
+    use blam_tags::{TagFieldData, TagFile};
+
+    let schema = blam_tags::test_kits::definitions_root().join("haloreach_mcc/chud_definition.json");
+    let mut tag = TagFile::new(schema).unwrap();
+    tag.root_mut().field_path_mut("widget collections").unwrap().as_block_mut().unwrap().add_element();
+    let rows = "widget collections[0]/base/placement data/placement data";
+    for (index, offset) in [2.0, 4.0].into_iter().enumerate() {
+        tag.root_mut().field_path_mut(rows).unwrap().as_block_mut().unwrap().add_element();
+        let row = format!("{rows}[{index}]");
+        tag.root_mut().field_path_mut(&format!("{row}/window state")).unwrap()
+            .set(TagFieldData::ByteFlags { value: 1, names: Vec::new() }).unwrap();
+        tag.root_mut().field_path_mut(&format!("{row}/origin offset")).unwrap()
+            .set(TagFieldData::RealPoint2d(RealPoint2d { x: offset, y: 0.0 })).unwrap();
+        tag.root_mut().field_path_mut(&format!("{row}/widget scale")).unwrap()
+            .set(TagFieldData::RealPoint2d(RealPoint2d { x: 0.0, y: -1.0 })).unwrap();
+    }
+    let tags = documents(GameId::HaloReach, vec![(b"chdt", "defaults", tag)]).tags();
+    let definition = hud(&tags, b"chdt", "defaults", ScreenMode::FullscreenWide);
+    let base = &definition.collections[0].base;
+    let wide = placement_for(&base.placements, ScreenMode::FullscreenWide).unwrap();
+    let half = placement_for(&base.placements, ScreenMode::Halfscreen).unwrap();
+    assert_eq!((wide.index, wide.offset.i), (1, 4.0));
+    assert_eq!((half.index, half.offset.i), (0, 2.0));
+    assert_eq!(wide.scale.to_array(), [1.0, -1.0]);
+    let render = base.render.as_ref().unwrap();
+    assert_eq!((render.shader_name.as_str(), render.blend.as_str()), ("anti-alias", "alpha blend"));
+    assert_eq!(render.color_outputs[0], "primary background");
+    assert_eq!(render.scalar_outputs[0], "zero");
+}
+
+#[test]
+fn reach_defaults_only_near_zero_datasource_scales_and_flattened_curvature() {
+    use blam_tags::{TagFieldData, TagFile};
+
+    let schemas = blam_tags::test_kits::definitions_root().join("haloreach_mcc");
+    let mut hud_tag = TagFile::new(schemas.join("chud_definition.json")).unwrap();
+    let datasource = "widget collections[0]/datasource/datasource";
+    let positions = format!("{datasource}[0]/positions");
+    for path in ["widget collections", datasource, positions.as_str()] {
+        hud_tag.root_mut().field_path_mut(path).unwrap().as_block_mut().unwrap().add_element();
+    }
+    let scale = format!("{positions}[0]/widget scale");
+    let authored = TagFieldData::RealPoint2d(RealPoint2d { x: -0.00005, y: -0.01 });
+    hud_tag.root_mut().field_path_mut(&scale).unwrap().set(authored).unwrap();
+
+    let mut globals_tag = TagFile::new(schemas.join("chud_globals_definition.json")).unwrap();
+    for path in ["skins", "skins[0]/curvature infos"] {
+        globals_tag.root_mut().field_path_mut(path).unwrap().as_block_mut().unwrap().add_element();
+    }
+    let tags = documents(GameId::HaloReach, vec![(b"chdt", "defaults", hud_tag), (b"chgd", GLOBALS_PATH, globals_tag)]).tags();
+    let tag = tags.tag((b"chdt", "defaults")).unwrap();
+    let Some(TagFieldData::RealPoint2d(scale)) = tag.root().field_path(&scale).and_then(|field| field.value()) else {
+        panic!("missing datasource scale");
+    };
+    assert_eq!(scale, RealPoint2d { x: 1.0, y: -0.01 });
+    assert_eq!(globals(&tags).curvatures[0].points, Curvature::flat().points);
 }
 
 /// A Halo 2 widget draws the sequence, font and text size it names for the
