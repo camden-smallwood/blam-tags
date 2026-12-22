@@ -379,6 +379,29 @@ fn construct_meters_down_from_its_initial_exposure() {
 }
 
 #[test]
+fn halo_2_new_mombasa_bridge_surfaces_keep_their_shading() {
+    let game = GameId::Halo2;
+    let scenario = r"scenarios\solo\03b_newmombasa\03b_newmombasa";
+    let Some(mut shot) = WorldShot::level(game, scenario, None) else { return };
+    // Bottom-first pixel rectangles at the kit field of view. Only count
+    // near-black or clipped areas, allowing for animation and adapter variance.
+    let cases = [
+        ("water", [-419.05, 328.07, 8.60], 0.18, -0.48, [13, 100, 320, 348], true, 30),
+        ("toll booth", [-420.22, 322.96, -1.34], -2.43, -0.15, [250, 100, 384, 244], true, 45),
+        ("evacuation sign frame", [-415.0, 326.83, -1.94], -0.19, -0.04, [90, 100, 237, 368], false, 10),
+        ("barrier support", [-424.64, 321.47, -2.56], 2.6, -0.45, [224, 60, 448, 292], false, 8),
+    ];
+    for (label, xyz, yaw, pitch, [left, bottom, right, top], dark, limit) in cases {
+        let input = shot.input(view_at(game, xyz, yaw, pitch, [640, 400]));
+        let picture = draw(&mut shot, &input, scenario);
+        let pixels = picture.ldr.as_chunks::<4>().0;
+        let area = pixels.as_chunks::<640>().0[bottom..top].iter().flat_map(|row| &row[left..right]);
+        let clipped = area.filter(|p| p[..3].iter().all(|&c| if dark { c < 16 } else { c > 248 })).count();
+        assert!(clipped * 100 < limit * (right - left) * (top - bottom), "{label}: {clipped} clipped pixels");
+    }
+}
+
+#[test]
 fn reach_forge_shore_keeps_its_lighting_across_headings() {
     let game = GameId::HaloReach;
     let scenario = r"levels\multi\forge_halo\forge_halo";
