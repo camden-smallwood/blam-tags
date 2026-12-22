@@ -27,12 +27,12 @@ use crate::harness::device::gpu_for;
 use crate::harness::world_shot::{Picture, WorldShot};
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::render::render_frame_graph::GraphCaps;
-use crate::render::render_frame_ids::StageId;
+use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_instance::{DrawableTags, pick_kind};
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_mesh::PartKind;
 use crate::render::render_picking::Picked;
-use crate::render::render_stages::{DrawStage, StageKind};
+use crate::render::render_stages::{DrawStage, StageKind, TargetRef};
 use crate::render::render_structure::{InstanceOrigin, starting_camera};
 use crate::render::render_world::RenderWorld;
 use crate::render::views::render_view_frame::{GameView, OwnerId, ViewFrame, ViewId, ViewInput, ViewState};
@@ -41,6 +41,23 @@ use crate::render_methods::render_method_submit::VertexKind;
 
 const FORGE: [u32; 2] = [1476, 946];
 const M10: [u32; 2] = [1230, 784];
+
+#[test]
+fn m30_rain_uses_separate_ring_and_splash_targets() {
+    let Some(mut shot) = WorldShot::level(GameId::HaloReach, r"levels\solo\m30\m30", None) else { return };
+    let mut eye = shot.opening_camera();
+    eye.pitch = -0.35;
+    let mut input = shot.input(eye.view(&CameraRules::REACH, [800, 500]));
+    shot.frame(&input);
+    shot.advance_to(1.0);
+    let rainy = draw(&mut shot, &input);
+    let targets = rainy.frame.stages.stages.iter().filter(|stage| stage.id == StageId::Splashes)
+        .flat_map(|stage| stage.targets.color.iter().copied()).collect::<Vec<_>>();
+    assert_eq!(targets, [TargetRef::Frame(TargetId::Normal), TargetRef::Hdr]);
+    input.layers.set(Layer::Weather, false);
+    let dry = draw(&mut shot, &input);
+    assert!(!dry.frame.stages.stages.iter().any(|stage| matches!(stage.id, StageId::Rain | StageId::Splashes)));
+}
 
 /// x, y, z, yaw, pitch.
 type Pose = [f32; 5];

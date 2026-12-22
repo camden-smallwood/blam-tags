@@ -178,6 +178,7 @@ pub struct ReachRain {
     rows: Vec<Option<Arc<ReachWeather>>>,
     textures: Vec<Option<RainImages>>,
     noise: Option<RainImage>,
+    splash_ripples: Option<RainImage>,
     ripples: Option<MaterialTexture>,
     ripple_settings: [f32; 2],
     surface: Arc<SurfaceWetness>,
@@ -306,15 +307,19 @@ impl std::fmt::Debug for RainImage {
 fn read_image(cx: &LoadCx<'_>, reference: Option<&TagReference>) -> Result<Option<RainImage>, LoadError> {
     let Some(reference) = reference else { return Ok(None) };
     let texture = cx.materials()?.textures.bitmap(cx.tags, Some(reference), DefaultImage::White, TextureKind::D2, SamplerState::LINEAR_CLAMP);
+    Ok(read_pixels(cx, reference, texture, TextureKind::D2))
+}
+
+fn read_pixels(cx: &LoadCx<'_>, reference: &TagReference, texture: MaterialTexture, kind: TextureKind) -> Option<RainImage> {
     match texture.source.load() {
-        Ok(pixels) if pixels.shape == TextureShape::D2 => Ok(Some(RainImage { key: texture.key, pixels: Arc::new(pixels) })),
+        Ok(pixels) if pixels.shape == TextureShape::of(kind) => Some(RainImage { key: texture.key, pixels: Arc::new(pixels) }),
         Ok(_) => {
-            cx.note(format!("{}: rain needs a 2D bitmap", reference.path));
-            Ok(None)
+            cx.note(format!("{}: rain needs a {kind:?} texture view", reference.path));
+            None
         }
         Err(error) => {
             cx.note(format!("{}: {error:?}", reference.path));
-            Ok(None)
+            None
         }
     }
 }
@@ -413,16 +418,32 @@ impl ReachRain {
         let noise = weather.as_ref().and_then(|tag| tag.root().descend("global textures[0]")).and_then(|row| reference(&row, "texture"));
         let noise = read_image(cx, noise.as_ref())?;
         let setting = weather.as_ref().and_then(|tag| tag.root().descend("rain ripple setting"));
-        let ripples = setting.as_ref().and_then(|row| reference(row, "rain ripple texture"));
-        let ripples = ripples.as_ref().map(|tag| cx.materials().map(|materials|
-            materials.textures.bitmap(cx.tags, Some(tag), DefaultImage::Black, TextureKind::D3, SamplerState::LINEAR_CLAMP)
-        )).transpose()?;
-        let ripple_settings = setting.map_or([0.0; 2], |row| {
+        let ripple_texture = setting.as_ref().and_then(|row| reference(row, "rain ripple texture"));
+        let ripple_settings = setting.as_ref().map_or([0.0; 2], |row| {
             [row.real("group period time"), row.real("reflection intensify")]
         });
+        let mut splash_ripples = None;
+        let mut ripples = None;
+        if let Some(tag) = &ripple_texture {
+            let textures = &cx.materials()?.textures;
+            if let Some(key) = cx.tags.noted(cx.tags.key(tag)) {
+                // MCC 0x140BAA250 binds the weather-global bitmap to
+                // render_splash_ripples, whose DX11 slot is a 2D array.
+                // The shipped flat bitmap supplies its single layer.
+                let kind = TextureKind::D2Array;
+                splash_ripples = textures.get(cx.tags, &BitmapUse::Tag(key.clone()), 0, kind, SamplerState::LINEAR_CLAMP)
+                    .filter(|image| image.key.tag() == Some(&key))
+                    .and_then(|image| read_pixels(cx, tag, image, kind));
+            }
+            if ripple_settings[0] > 0.0 {
+                // MCC 0x140B69AF0 uses the same reference for the wetness
+                // slot, but wetness.hlsl_include really samples a volume.
+                ripples = Some(textures.bitmap(cx.tags, Some(tag), DefaultImage::Black, TextureKind::D3, SamplerState::LINEAR_CLAMP));
+            }
+        }
         let surface = Arc::new(SurfaceWetness::load(cx, level)?);
         let blockers = load_blockers(cx.tags, level);
-        Ok(Some(Self { level: level.clone(), rows, textures, noise, ripples, ripple_settings, surface, blockers }))
+        Ok(Some(Self { level: level.clone(), rows, textures, noise, splash_ripples, ripples, ripple_settings, surface, blockers }))
     }
 
     fn images(&self, rain: &RainParameters) -> Option<&RainImages> {
@@ -445,7 +466,7 @@ impl FrameFeature<ReachGame> for ReachRain {
         // the third varies with rain strength and the weather globals.
         let [period, reflect] = self.ripple_settings;
         let amplitude = (3.0 * reflect + 1.0) * rain.ripple_intensity * (5.0 * rain.amount).clamp(0.0, 1.0);
-        let ripples = if period > 0.0 { self.ripples.clone() } else { None };
+        let ripples = if wetness > 0.0001 { self.ripples.clone() } else { None };
         out.wetness = Wetness {
             amount: if wetness > 0.0001 { wetness } else { 0.0 },
             rows: [
@@ -494,11 +515,11 @@ impl FrameFeature<ReachGame> for ReachRain {
         }
     }
 
-    fn images(&self, _: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
+    fn images(&self, cx: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
         for atlas in self.surface.bsps.iter().flatten().filter_map(|bsp| bsp.atlas.as_ref()) {
             visit(atlas.texture.clone(), TextureKind::D2);
         }
-        if let Some(ripples) = &self.ripples {
+        if let Some(ripples) = cx.game.reach().and_then(|view| view.wetness.ripples.as_ref()) {
             visit(ripples.clone(), TextureKind::D3);
         }
     }
@@ -526,8 +547,8 @@ impl FrameFeature<ReachGame> for ReachRain {
             && !rain.disable_collision && rain.splash_lifetime > 0.0
         {
             let splash = SplashPass::new(*constants, &rain, image.clone(), cx.exposure.stops);
-            if rain.ripple_intensity > 0.0 {
-                out.push(ReachSlot::DecalsBump, splash.rings());
+            if rain.ripple_intensity > 0.0 && let Some(ripples) = &self.splash_ripples {
+                out.push(ReachSlot::DecalsBump, splash.rings(ripples.clone()));
             }
             out.push(ReachSlot::Splashes, splash.stage());
         }
@@ -989,8 +1010,9 @@ impl SplashPass {
         }
     }
 
-    fn rings(&self) -> StageDesc {
+    fn rings(&self, image: RainImage) -> StageDesc {
         let mut pass = self.clone();
+        pass.image = image;
         pass.ring = true;
         StageDesc {
             targets: TargetSet { color: vec![TargetRef::Frame(TargetId::Normal)], depth: Some(TargetRef::Depth), inputs: vec![] },
@@ -1041,14 +1063,18 @@ impl FrameHook for SplashPass {
             ]);
             (pipeline, group)
         });
-        let (entry, fragment) = if self.ring { ("ring", "ring_pixel") } else { ("splash", "splash_pixel") };
+        let (shader, entry, fragment) = if self.ring {
+            (SPLASH_RIPPLES_WGSL, "ring", "ring_pixel")
+        } else {
+            (SPLASH_WGSL, "splash", "splash_pixel")
+        };
         let pass = state.draws.entry((color.format, depth.format, self.ring)).or_insert_with(|| {
             let blend = if self.ring { wgpu::BlendState::ALPHA_BLENDING } else {
                 wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent::REPLACE }
             };
             pipeline(gpu, &RainPipeline {
                 label: "rain on surfaces",
-                shader: &[HIT_WGSL, SPLASH_WGSL].concat(),
+                shader: &[HIT_WGSL, SPLASH_ROWS_WGSL, shader].concat(),
                 vertex: entry,
                 buffers: &[],
                 fragment: Some((fragment, &[Some(wgpu::ColorTargetState {
@@ -1098,11 +1124,10 @@ impl FrameHook for SplashPass {
         let uniform = gpu.buffer_with_contents("rain surface rows", bytemuck::cast_slice(&rows), wgpu::BufferUsages::UNIFORM);
         let sampler = image_sampler(gpu);
         let layout = pass.get_bind_group_layout(0);
-        let mut resources = vec![uniform.as_entire_binding(), hits.as_entire_binding()];
-        if !self.ring {
-            resources.extend([wgpu::BindingResource::TextureView(&image.view), wgpu::BindingResource::Sampler(&sampler)]);
-        }
-        let group = bind(gpu, &layout, &resources);
+        let group = bind(gpu, &layout, &[
+            uniform.as_entire_binding(), hits.as_entire_binding(),
+            wgpu::BindingResource::TextureView(&image.view), wgpu::BindingResource::Sampler(&sampler),
+        ]);
         {
             let mut draw = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rain on surfaces"), color_attachments: &[Some(color_attachment(&color.view))],
@@ -1213,7 +1238,7 @@ const CAPTURE_DEPTH_WGSL: &str = r"
 }
 ";
 
-const SPLASH_WGSL: &str = r"
+const SPLASH_ROWS_WGSL: &str = r"
 struct Splash {
     clip: mat4x4f,
     camera: vec4f,
@@ -1224,7 +1249,6 @@ struct Splash {
 }
 @group(0) @binding(0) var<uniform> rows: Splash;
 @group(0) @binding(1) var<storage, read> hits: array<Hit>;
-@group(0) @binding(2) var image: texture_2d<f32>;
 @group(0) @binding(3) var linear_sampler: sampler;
 
 struct Sprite {
@@ -1235,6 +1259,10 @@ struct Sprite {
 fn corner(vertex: u32) -> vec2f {
     return vec2f(f32(vertex & 1u), f32(vertex >> 1u));
 }
+";
+
+const SPLASH_WGSL: &str = r"
+@group(0) @binding(2) var image: texture_2d<f32>;
 
 @vertex fn splash(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Sprite {
     let hit = hits[instance];
@@ -1248,8 +1276,19 @@ fn corner(vertex: u32) -> vec2f {
     let sample = textureSample(image, linear_sampler, sprite.uv);
     return vec4f(rows.tint.rgb * sample.rgb * sample.a * sprite.alpha, 0.0);
 }
+";
 
-@vertex fn ring(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Sprite {
+const SPLASH_RIPPLES_WGSL: &str = r"
+@group(0) @binding(2) var image: texture_2d_array<f32>;
+
+struct Ripple {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) alpha: f32,
+    @location(2) phase: f32,
+}
+
+@vertex fn ring(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Ripple {
     let hit = hits[instance];
     let uv = corner(vertex);
     let right = normalize(cross(vec3f(0.0, 1.0, 0.0), hit.normal));
@@ -1258,13 +1297,15 @@ fn corner(vertex: u32) -> vec2f {
     let radius = rows.ring_shape.x + rows.ring_shape.y * min(phase, 1.0);
     let point = hit.place + (uv.x - 0.5) * radius * right + (uv.y - 0.5) * radius * forward + hit.normal * 0.002;
     let alpha = select(0.0, (1.0 - phase) * rows.ring_shape.w, length(hit.normal) > 0.0 && phase < 1.0);
-    return Sprite(select(vec4f(2.0, 2.0, 2.0, 1.0), rows.clip * vec4f(point, 1.0), alpha > 0.0), uv, alpha);
+    return Ripple(select(vec4f(2.0, 2.0, 2.0, 1.0), rows.clip * vec4f(point, 1.0), alpha > 0.0), uv, alpha, phase);
 }
-@fragment fn ring_pixel(sprite: Sprite) -> @location(0) vec4f {
-    let offset = sprite.uv * 2.0 - 1.0;
+@fragment fn ring_pixel(ripple: Ripple) -> @location(0) vec4f {
+    let offset = ripple.uv * 2.0 - 1.0;
     let radius = length(offset);
-    let band = 1.0 - smoothstep(0.03, 0.12, abs(radius - 0.7));
-    return vec4f(vec2f(0.5) + offset * 0.2, 1.0, sprite.alpha * band);
+    // render_splash_ripples samples slice zero, with radius and age as UV.
+    let sample = textureSample(image, linear_sampler, vec2f(radius, ripple.phase), 0);
+    let slope = sample.g - 127.0 / 255.0;
+    return vec4f(vec2f(0.5) + offset * slope, 1.0, ripple.alpha * sample.a);
 }
 ";
 
@@ -1434,6 +1475,21 @@ impl RainParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splash_ripples_use_an_array_view_instead_of_the_splash_sprite_view() {
+        for (shader, arrayed) in [(SPLASH_WGSL, false), (SPLASH_RIPPLES_WGSL, true)] {
+            let text = [HIT_WGSL, SPLASH_ROWS_WGSL, shader].concat();
+            let module = naga::front::wgsl::parse_str(&text).unwrap_or_else(|error| panic!("{}", error.emit_to_string(&text)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module).unwrap();
+            let (_, image) = module.global_variables.iter().find(|(_, var)| {
+                var.binding.as_ref().is_some_and(|binding| binding.group == 0 && binding.binding == 2)
+            }).unwrap();
+            assert!(matches!(&module.types[image.ty].inner,
+                naga::TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: actual, .. } if *actual == arrayed));
+        }
+    }
 
     #[test]
     fn dry_rows_thin_the_rain_and_enlarge_the_finished_box() {
