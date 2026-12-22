@@ -292,6 +292,11 @@ fn color_balance(tones: &[[f32; 3]; 3], rgb: &mut [f32; 3]) {
 /// One LUT entry of `update_color_grading` (Ares `color_grading.cpp:727`):
 /// lattice point `(r, g, b)`, each in `0..16`, before the byte store.
 pub fn grade_entry(grading: &ColorGrading, r: usize, g: usize, b: usize) -> [f32; 3] {
+    let tones = grading.balance.as_ref().map(color_balance_tones);
+    grade_lattice(grading, tones.as_ref(), r, g, b)
+}
+
+fn grade_lattice(grading: &ColorGrading, tones: Option<&[[f32; 3]; 3]>, r: usize, g: usize, b: usize) -> [f32; 3] {
     let mut c = [r as f32 / 16.0, g as f32 / 16.0, b as f32 / 16.0];
     if grading.enabled {
         if let Some(curves) = &grading.curves {
@@ -303,8 +308,8 @@ pub fn grade_entry(grading: &ColorGrading, r: usize, g: usize, b: usize) -> [f32
                 *v = (1.0 + contrast) * (*v - 0.5) + 0.5;
             }
         }
-        if let Some(balance) = &grading.balance {
-            color_balance(&color_balance_tones(balance), &mut c);
+        if let Some(tones) = tones {
+            color_balance(tones, &mut c);
         }
         let mut hsl = rgb_to_hsl(c[0], c[1], c[2]);
         if let Some([hue, sat, light, vibrance]) = grading.hslv {
@@ -339,10 +344,11 @@ pub fn grade_entry(grading: &ColorGrading, r: usize, g: usize, b: usize) -> [f32
 /// each channel `(v·255)` truncated to a byte.
 pub fn grading_lut(grading: &ColorGrading) -> Vec<[u8; 3]> {
     let mut out = Vec::with_capacity(4096);
+    let tones = grading.balance.as_ref().map(color_balance_tones);
     for b in 0..16 {
         for g in 0..16 {
             for r in 0..16 {
-                out.push(grade_entry(grading, r, g, b).map(|v| (v * 255.0) as u8));
+                out.push(grade_lattice(grading, tones.as_ref(), r, g, b).map(|v| (v * 255.0) as u8));
             }
         }
     }

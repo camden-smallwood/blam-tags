@@ -16,7 +16,7 @@
 //! has the struct.
 
 use blam_tags_definitions::render::camera_fx_settings::SelectiveColor;
-use blam_tags_definitions::runtime::{FlagStorage, TagFlags, TagOptionList, fold};
+use blam_tags_definitions::runtime::{FlagStorage, TagFlags, TagOptionList, TagReference, TagStructDecode, fold};
 
 /// A `camera_fx_settings` tag, decoded (the generated root type takes its
 /// name from a struct the merge folded into it).
@@ -267,9 +267,19 @@ pub fn parameter_flag<E: TagOptionList, S: FlagStorage>(flags: &TagFlags<E, S>, 
 // adaptation, and the constants the lightshaft and SSAO passes read of the
 // view. The passes themselves are the renderer's.
 
+use std::sync::Arc;
+
+use blam_tags::TagLoadError;
+use blam_tags::game::GameId;
+use crate::render::camera_fx_settings_halo4::{H4CameraFx, H4GradingTransition, H4PostLayer};
 use crate::render::color_grading::{ColorGrading, grading_from_tag};
+use crate::render::rasterizer_performance_throttles::StepGate;
 use crate::render::render_view::View;
-use crate::render::render_view::{DepthConvention, mat_vec};
+use crate::render::render_view::mat_vec;
+use crate::scenario::scenario_zone_state::LoadedLevel;
+use crate::structures::structure_cluster_palettes::CameraFxRow;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::tag_files::{TagAddress, Tags};
 
 /// `tone_curve_white_point / 1.4938016` with the white point at 1: the
 /// constant every exposure carries (C.2.6).
@@ -395,6 +405,7 @@ pub struct CameraFxLayer {
     pub bloom_point: Param<f32>,
     pub bloom_inherent: Param<f32>,
     pub bloom_intensity: Param<f32>,
+    pub bloom_self_illum: Param<f32>,
     /// Large, medium, small.
     pub bloom_colors: [Param<[f32; 3]>; 3],
     pub self_illum_preferred: Param<f32>,
@@ -404,6 +415,10 @@ pub struct CameraFxLayer {
     pub ssao: Param<Ssao>,
     pub grading: Param<ColorGrading>,
     pub lightshafts: Param<Lightshafts>,
+    movement: Param<ExposureMove>,
+    self_illum_motion: [[f32; 2]; 2],
+    bloom_motion: [[f32; 2]; 3],
+    grading_time: f32,
 }
 
 impl CameraFxLayer {
@@ -443,6 +458,7 @@ impl CameraFxLayer {
                 parameter_flag(&cfxs.bloom_intensity.flags, USE_DEFAULT),
                 cfxs.bloom_intensity.bloom_intensity,
             ),
+            bloom_self_illum: Param::new(true, 0.0),
             bloom_colors: [
                 Param::new(parameter_flag(&cfxs.bloom_large_color.flags, USE_DEFAULT), color(&cfxs.bloom_large_color.large_color)),
                 Param::new(parameter_flag(&cfxs.bloom_medium_color.flags, USE_DEFAULT), color(&cfxs.bloom_medium_color.medium_color)),
@@ -479,6 +495,16 @@ impl CameraFxLayer {
                     },
                 )
             }),
+            movement: Param::new(parameter_flag(&e.flags, USE_DEFAULT), ExposureMove::Clamped {
+                most: e.maximum_change,
+                relative: parameter_flag(&e.flags, "maximum change is relative"),
+            }),
+            self_illum_motion: [
+                [cfxs.self_illum_preferred.maximum_change, cfxs.self_illum_preferred.m_blend_speed],
+                [cfxs.self_illum_scale.maximum_change, cfxs.self_illum_scale.m_blend_speed],
+            ],
+            bloom_motion: [[0.05, 0.05]; 3],
+            grading_time: cfxs.color_grading.as_ref().and_then(|grading| grading.m_blend_time).unwrap_or(0.5),
         }
     }
 
@@ -498,6 +524,7 @@ impl CameraFxLayer {
             bloom_point: p(1.5),
             bloom_inherent: p(0.06),
             bloom_intensity: p(1.0),
+            bloom_self_illum: p(0.0),
             bloom_colors: [p([1.0; 3]); 3],
             self_illum_preferred: p(0.0),
             self_illum_scale: p(1.0),
@@ -507,6 +534,10 @@ impl CameraFxLayer {
             ssao: p(Ssao::filled(true)),
             grading: p(ColorGrading::OFF),
             lightshafts: p(Lightshafts::defaults(false)),
+            movement: p(ExposureMove::Clamped { most: 0.05, relative: false }),
+            self_illum_motion: [[0.05, 0.25]; 2],
+            bloom_motion: [[0.05, 0.05]; 3],
+            grading_time: 0.5,
         }
     }
 }
@@ -514,12 +545,11 @@ impl CameraFxLayer {
 /// `choose_valid_parameter` over the levels in order (cluster, scenario,
 /// default): the first whose struct does not say `use default`, else the
 /// last level present (taken whatever its flag).
-pub(crate) fn choose<T: Copy>(levels: &[Option<&CameraFxLayer>], get: impl Fn(&CameraFxLayer) -> Param<T>) -> Option<Param<T>> {
+fn choose_struct<T>(levels: impl IntoIterator<Item = Param<T>>) -> Option<T> {
     let mut chosen = None;
-    for layer in levels.iter().flatten() {
-        let p = get(layer);
-        chosen = Some(p);
-        if !p.use_default {
+    for param in levels {
+        chosen = Some(param.value);
+        if !param.use_default {
             break;
         }
     }
@@ -533,11 +563,13 @@ pub struct PaletteOverride {
     pub force_auto_exposure: bool,
     pub override_exposure_bounds: bool,
     pub override_inherent_bloom: bool,
+    pub override_bloom_intensity: bool,
     pub forced_exposure: f32,
     pub exposure_min: f32,
     pub exposure_max: f32,
     pub inherent_bloom: f32,
     pub bloom_intensity: f32,
+    pub bloom_self_illum: f32,
 }
 
 impl PaletteOverride {
@@ -550,6 +582,7 @@ impl PaletteOverride {
             force_auto_exposure: bits & 2 != 0,
             override_exposure_bounds: bits & 4 != 0,
             override_inherent_bloom: bits & 8 != 0,
+            override_bloom_intensity: bits & 8 != 0,
             forced_exposure,
             exposure_min: bounds.0,
             exposure_max: bounds.1,
@@ -586,60 +619,12 @@ pub struct CameraFxValues {
     /// What the SSAO and lightshaft passes read of the view
     /// ([`Self::with_view`]); without it neither pass is made.
     pub view: Option<PostView>,
-    /// What the view's area screen effects give the frame
-    /// ([`ScreenFx`]); none by default.
-    pub screen: ScreenFx,
-}
-
-/// What `screen_effect_sample`'s settings give a level's frame (H3-SCREENFX,
-/// fx-audit G.1; Ares `render_player_view.cpp:1427-1428`,
-/// `screen_postprocess.cpp:1786-1801`, `camera_fx_settings.inl:162-174`;
-/// kit `final_composite_base.hlsl` `default_ps`):
-///
-/// - `exposure_boost` (stops): `setup_camera_fx_parameters(boost)` stores it
-///   as `m_exposure_boost`, which `get_render_exposure` adds to the stops
-///   (`2^(S + boost)` × the white point scale) and `postprocess_player_view`
-///   adds to the bloom point's exposure. `get_illum_render_scale` does not
-///   read it.
-/// - `hue_saturation`: `set_hue_saturaton_and_color_filters`'
-///   `ps_postprocess_hue_saturation_matrix` (rows as
-///   `Gen3ScreenSettings::color_matrix` gives them, a colour on the left).
-/// - `contrast`: `ps_postprocess_contrast`, `clamp(1 + gamma enhance −
-///   gamma reduce, 0.01, 10)`.
-///
-/// The composite applies the last two between the bloom's add and the tone
-/// curve. Read from Ares and the kit's HLSL; halo3.dll not read for this.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScreenFx {
-    pub exposure_boost: f32,
-    pub hue_saturation: [[f32; 4]; 4],
-    pub contrast: f32,
-}
-
-impl Default for ScreenFx {
-    /// No screen effect (`set_defaults`): no boost, the identity, contrast 1.
-    fn default() -> Self {
-        Self {
-            exposure_boost: 0.0,
-            hue_saturation: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
-            contrast: 1.0,
-        }
-    }
-}
-
-impl ScreenFx {
-    /// What `settings` give the frame (Halo 3's and ODST's definitions have
-    /// no `exposure deboost`, so their stops are the boost).
-    pub fn from_settings(settings: &crate::effects::screen_effect::Gen3ScreenSettings) -> Self {
-        Self { exposure_boost: settings.stops(), hue_saturation: settings.color_matrix(), contrast: settings.gamma() }
-    }
-
-    /// Whether the composite changes the picture by it (the default writes
-    /// the composite as it was, bit for bit).
-    pub fn colours(&self) -> bool {
-        let none = Self::default();
-        self.hue_saturation != none.hue_saturation || self.contrast != none.contrast
-    }
+    pub h4: H4CameraFx,
+    pub exposure_move: Option<ExposureMove>,
+    pub grading_from: ColorGrading,
+    pub grading_weight: f32,
+    pub scalar_motion: [[f32; 2]; 5],
+    pub grading_time: f32,
 }
 
 impl Default for CameraFxValues {
@@ -655,6 +640,7 @@ impl Default for CameraFxValues {
             bloom_point: 1.2,
             bloom_inherent: 0.2,
             bloom_intensity: 0.2,
+            bloom_self_illum: 0.0,
             bloom_colors: [[1.0; 3]; 3],
             self_illum_preferred: 0.0,
             self_illum_scale: 0.3,
@@ -666,7 +652,12 @@ impl Default for CameraFxValues {
             lightshafts: Lightshafts::defaults(false),
             ssao_console: SsaoConsole::Off,
             view: None,
-            screen: ScreenFx::default(),
+            h4: H4CameraFx::default(),
+            exposure_move: None,
+            grading_from: ColorGrading::OFF,
+            grading_weight: 1.0,
+            scalar_motion: [[0.05, 0.05]; 5],
+            grading_time: 0.5,
         }
     }
 }
@@ -674,16 +665,16 @@ impl Default for CameraFxValues {
 /// `c_camera_fx_values::update` for a still view: each parameter chosen
 /// over `cluster`, `scenario` and `default` (each `None` when the level has
 /// no tag), then the cluster palette entry's overrides.
-pub fn camera_fx_values(
-    cluster: Option<&CameraFxLayer>,
-    scenario: Option<&CameraFxLayer>,
-    default: Option<&CameraFxLayer>,
+pub(super) fn choose_values(
+    levels: &[Option<&CameraFxLayer>],
     palette: Option<&PaletteOverride>,
+    rules: &ExposureRules,
 ) -> CameraFxValues {
     let engine = CameraFxLayer::engine_defaults();
-    let levels = [cluster, scenario, default.or(Some(&engine))];
-    let pick = |get: fn(&CameraFxLayer) -> Param<f32>| choose(&levels, get).map_or(0.0, |p| p.value);
-    let mut exposure = choose(&levels, |l| l.exposure).map_or(engine.exposure.value, |p| p.value);
+    let pick = |get: fn(&CameraFxLayer) -> Param<f32>| pick_layer(levels, &engine, get);
+    let (mut exposure, movement) = pick_layer(levels, &engine, |l| {
+        Param::new(l.exposure.use_default, (l.exposure.value, l.movement.value))
+    });
     let mut bloom_inherent = pick(|l| l.bloom_inherent);
     let mut bloom_intensity = pick(|l| l.bloom_intensity);
     if let Some(palette) = palette {
@@ -699,30 +690,255 @@ pub fn camera_fx_values(
             exposure.min = palette.exposure_min;
             exposure.max = palette.exposure_max;
         }
-        if palette.override_inherent_bloom {
+        if rules.camera_fx.bloom_override && palette.override_inherent_bloom {
             bloom_inherent = palette.inherent_bloom;
+        }
+        if rules.camera_fx.bloom_override && palette.override_bloom_intensity {
             bloom_intensity = palette.bloom_intensity;
         }
     }
-    let color = |i: usize| choose(&levels, |l| l.bloom_colors[i]).map_or([1.0; 3], |p| p.value);
-    CameraFxValues {
+    let color = |i: usize| pick_layer(levels, &engine, |l| l.bloom_colors[i]);
+    let (grading, grading_time) = pick_layer(levels, &engine, |l| {
+        Param::new(l.grading.use_default, (l.grading.value, l.grading_time))
+    });
+    let bloom_motion = |get: fn(&CameraFxLayer) -> Param<f32>, index: usize| {
+        pick_layer(levels, &engine, |l| Param::new(get(l).use_default, l.bloom_motion[index]))
+    };
+    let mut values = CameraFxValues {
         exposure,
         exposure_sensitivity: pick(|l| l.exposure_sensitivity),
-        metered: None,
         anti_bloom: pick(|l| l.anti_bloom),
         bloom_point: pick(|l| l.bloom_point),
         bloom_inherent,
         bloom_intensity,
+        bloom_self_illum: pick(|l| l.bloom_self_illum),
         bloom_colors: [color(0), color(1), color(2)],
         self_illum_preferred: pick(|l| l.self_illum_preferred),
         self_illum_scale: pick(|l| l.self_illum_scale),
-        // Each struct whole, by the same chooser (Ares `:749`, `:754`, `:781`).
-        ssao: choose(&levels, |l| l.ssao).map_or(engine.ssao.value, |p| p.value),
-        grading: choose(&levels, |l| l.grading).map_or(ColorGrading::OFF, |p| p.value),
-        lightshafts: choose(&levels, |l| l.lightshafts).map_or(engine.lightshafts.value, |p| p.value),
-        ssao_console: SsaoConsole::Off,
-        view: None,
-        screen: ScreenFx::default(),
+        ssao: pick_layer(levels, &engine, |l| l.ssao),
+        grading,
+        lightshafts: pick_layer(levels, &engine, |l| l.lightshafts),
+        exposure_move: rules.camera_fx.per_struct.then_some(movement),
+        grading_from: grading,
+        grading_time,
+        scalar_motion: [
+            bloom_motion(|l| l.bloom_point, 0),
+            bloom_motion(|l| l.bloom_inherent, 1),
+            bloom_motion(|l| l.bloom_intensity, 2),
+            pick_layer(levels, &engine, |l| Param::new(l.self_illum_preferred.use_default, l.self_illum_motion[0])),
+            pick_layer(levels, &engine, |l| Param::new(l.self_illum_scale.use_default, l.self_illum_motion[1])),
+        ],
+        ..CameraFxValues::default()
+    };
+    if !rules.camera_fx.bloom_override {
+        values = values.without_halo3_post();
+    }
+    values
+}
+
+fn pick_layer<T>(levels: &[Option<&CameraFxLayer>], engine: &CameraFxLayer, get: impl Fn(&CameraFxLayer) -> Param<T>) -> T {
+    choose_struct(levels.iter().flatten().map(|layer| get(layer))).unwrap_or_else(|| get(engine).value)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CameraFxTag {
+    layer: CameraFxLayer,
+    h4: H4PostLayer,
+}
+
+impl RuntimeTag for CameraFxTag {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let game = cx.game().unwrap_or(GameId::Halo3);
+        let (mut settings, _) = CameraFxSettings::decode_root(root, game);
+        let mut h4 = H4PostLayer::default();
+        match game {
+            GameId::Halo4 | GameId::Halo2Amp => {
+                halo4_camera_fx_settings_postprocess(&mut settings);
+                h4 = H4PostLayer::read(root);
+            }
+            GameId::HaloReach => {
+                super::camera_fx_settings_reach::postprocess(&mut settings);
+            }
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo5 | GameId::CampaignEvolved => {
+                camera_fx_settings_postprocess(&mut settings);
+            }
+        }
+        let mut layer = CameraFxLayer::from_tag(&settings);
+        for (motion, field) in layer.bloom_motion.iter_mut().zip(["bloom_point", "bloom_inherent", "bloom_intensity"]) {
+            if let Some(root) = root.descend(field) {
+                motion[0] = root.read_real("maximum change").unwrap_or(motion[0]);
+                motion[1] = root.read_real("blend speed (0-1)").unwrap_or(motion[1]);
+            }
+        }
+        if let Some(bloom) = root.descend("bloom_self_illum") {
+            layer.bloom_self_illum = Param::new(
+                bloom.has_flag("flags", USE_DEFAULT),
+                bloom.real("self-illum bloom bloom"),
+            );
+        }
+        Ok(Self { layer, h4 })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.h4.heap_bytes()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CameraFxTable {
+    scenario: Option<Arc<CameraFxTag>>,
+    default: Option<Arc<CameraFxTag>>,
+    vision: Option<Arc<CameraFxTag>>,
+    palette: Vec<(Option<Arc<CameraFxTag>>, PaletteOverride)>,
+}
+
+impl CameraFxTable {
+    pub fn load(tags: &Tags, level: &LoadedLevel, notes: &mut Vec<String>) -> Self {
+        let mut read = |reference: TagAddress<'_>| match tags.runtime::<CameraFxTag>(reference, &()) {
+            Ok(tag) => Some(tag),
+            Err(TagLoadError::NoReference | TagLoadError::Cancelled) => None,
+            Err(error) => {
+                notes.push(error.to_string());
+                None
+            }
+        };
+        let scenario = level.scenario.settings.camera_effects.as_ref().and_then(|reference| read(reference.into()));
+        let default = tags.tag((b"matg", "globals\\globals")).ok()
+            .and_then(|globals| globals.root().reference("default camera fx settings").and_then(|reference| read(reference.into())));
+        let vision = level.assembly.odst().and_then(|odst| odst.vision_mode.as_ref())
+            .and_then(|vision| vision.camera_fx_overlay.as_ref())
+            .and_then(|reference| read(reference.into()));
+        let palette = level.scenario.cluster_palettes.camera_fx.iter().map(|row| {
+            (row.tag.as_ref().and_then(|reference| read(reference.into())), PaletteOverride::from(row))
+        }).collect();
+        Self { scenario, default, vision, palette }
+    }
+
+    pub fn values(&self, palette: Option<u16>, rules: &ExposureRules) -> CameraFxValues {
+        self.values_with_vision(palette, rules, false)
+    }
+
+    /// ODST admits the vision mode's overlay above the cluster when vision
+    /// passes 0.9 (0x14093A8F0).
+    pub fn values_with_vision(&self, palette: Option<u16>, rules: &ExposureRules, vision: bool) -> CameraFxValues {
+        let palette = palette.and_then(|index| self.palette.get(usize::from(index)));
+        let overlay = self.vision.as_deref().filter(|_| vision);
+        let cluster = palette.and_then(|(tag, _)| tag.as_deref());
+        let tags = [overlay, cluster, self.scenario.as_deref(), self.default.as_deref()];
+        let levels = tags.map(|tag| tag.map(|tag| &tag.layer));
+        let mut values = choose_values(&levels, palette.map(|(_, overrides)| overrides), rules);
+        if rules.camera_fx.per_struct {
+            values.h4.filmic = choose_struct(tags.iter().flatten().filter_map(|tag| tag.h4.filmic)).flatten();
+        }
+        values
+    }
+
+    pub fn h4_grading(&self, palette: Option<u16>) -> Option<&TagReference> {
+        let cluster = palette.and_then(|index| self.palette.get(usize::from(index))).and_then(|(tag, _)| tag.as_deref());
+        let tags = [cluster, self.scenario.as_deref(), self.default.as_deref()];
+        choose_struct(tags.into_iter().flatten().filter_map(|tag| {
+            tag.h4.grading.as_ref().map(|param| Param::new(param.use_default, param.value.as_deref()))
+        })).flatten()
+    }
+
+    pub fn h4_grading_references(&self) -> impl Iterator<Item = &TagReference> {
+        std::iter::once(self.h4_grading(None)).chain(
+            self.palette.iter().enumerate().filter_map(|(index, _)| u16::try_from(index).ok())
+                .map(|index| self.h4_grading(Some(index))),
+        ).flatten()
+    }
+
+    pub fn grading_settings(&self, rules: &ExposureRules) -> impl Iterator<Item = ColorGrading> + '_ {
+        let rules = *rules;
+        std::iter::once(self.values(None, &rules).grading).chain(
+            self.palette.iter().enumerate().filter_map(|(index, _)| u16::try_from(index).ok())
+                .map(move |index| self.values(Some(index), &rules).grading),
+        )
+    }
+}
+
+impl From<&CameraFxRow> for PaletteOverride {
+    fn from(row: &CameraFxRow) -> Self {
+        Self {
+            force_exposure: row.force_exposure,
+            force_auto_exposure: row.force_auto_exposure,
+            override_exposure_bounds: row.override_exposure_bounds,
+            override_inherent_bloom: row.override_inherent_bloom,
+            override_bloom_intensity: row.override_inherent_bloom || row.override_bloom_intensity,
+            forced_exposure: row.forced_exposure,
+            exposure_min: row.exposure_bounds.0,
+            exposure_max: row.exposure_bounds.1,
+            inherent_bloom: row.inherent_bloom,
+            bloom_intensity: row.bloom_intensity,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct CameraFxEase {
+    gate: StepGate,
+    current: Option<CameraFxValues>,
+    pub h4_grading: H4GradingTransition,
+}
+
+impl CameraFxEase {
+    pub fn step(&mut self, to: &CameraFxValues, rules: &ExposureRules, dt: f32, game_dt: f32) -> CameraFxValues {
+        let Some(from) = self.current else {
+            self.current = Some(*to);
+            return *to;
+        };
+        let mut result = *to;
+        if self.gate.due(dt) {
+            let step = |from: f32, to: f32, motion: usize| {
+                let [maximum, speed] = result.scalar_motion[motion];
+                let delta = to - from;
+                let distance = maximum.max(0.0);
+                from + (delta * (speed / 2.0).clamp(0.0, 1.0)).clamp(-distance, distance)
+            };
+            let bloom_point = step(from.bloom_point, result.bloom_point, 0);
+            let bloom_inherent = step(from.bloom_inherent, result.bloom_inherent, 1);
+            let bloom_intensity = step(from.bloom_intensity, result.bloom_intensity, 2);
+            let preferred = step(from.self_illum_preferred, result.self_illum_preferred, 3);
+            let scale = step(from.self_illum_scale, result.self_illum_scale, 4);
+            result.bloom_point = bloom_point;
+            result.bloom_inherent = bloom_inherent;
+            result.bloom_intensity = bloom_intensity;
+            result.self_illum_preferred = preferred;
+            result.self_illum_scale = scale;
+            // Halo 3 Sapien 0x1407FF4A0 uses a fixed 5% per draw.
+            for (rgb, previous) in result.bloom_colors.iter_mut().zip(from.bloom_colors) {
+                for (channel, previous) in rgb.iter_mut().zip(previous) {
+                    *channel = previous + (*channel - previous) * rules.camera_fx.color_ease;
+                }
+            }
+        } else {
+            result.bloom_point = from.bloom_point;
+            result.bloom_inherent = from.bloom_inherent;
+            result.bloom_intensity = from.bloom_intensity;
+            result.self_illum_preferred = from.self_illum_preferred;
+            result.self_illum_scale = from.self_illum_scale;
+            result.bloom_colors = from.bloom_colors;
+        }
+        // Grading is driven by game ticks (Halo 3 0x140401C10).
+        let grading_changed = to.grading != from.grading;
+        result.grading_from = if grading_changed { from.grading } else { from.grading_from };
+        let weight = if grading_changed { 0.0 } else { from.grading_weight };
+        result.grading_weight = if game_dt > 0.0 {
+            (weight + game_dt / result.grading_time.max(f32::EPSILON)).min(1.0)
+        } else {
+            weight
+        };
+        self.current = Some(result);
+        result
     }
 }
 
@@ -738,17 +954,17 @@ impl CameraFxValues {
         }
     }
 
-    /// `m_render_exposure`: `2^(S + boost) / 1.4938016`, the boost the
-    /// view's screen effects' ([`ScreenFx`]).
+    /// `m_render_exposure` with no screen effects.
     pub fn render_exposure(&self) -> f32 {
-        2f32.powf(self.stops() + self.screen.exposure_boost) * WHITE_POINT_SCALE
+        self.stops().exp2() * WHITE_POINT_SCALE
     }
 
     /// `m_illum_render_scale`: `2^((S − p)·s + p − S)`.
     pub fn illum_scale(&self) -> f32 {
-        let s = self.stops();
-        let p = self.self_illum_preferred;
-        2f32.powf((s - p) * self.self_illum_scale + p - s)
+        ExposureStops {
+            stops: self.stops(),
+            illum: SelfIllum { preferred: self.self_illum_preferred, scale: self.self_illum_scale },
+        }.alt_exposure()[0]
     }
 
     /// `g_exposure` (and `v_exposure`).
@@ -764,8 +980,13 @@ impl CameraFxValues {
 
     /// The bloom threshold `T` (C.4 steps 3–4).
     pub fn bloom_threshold(&self) -> f32 {
+        self.bloom_threshold_at(self.stops(), 0.0)
+    }
+
+    /// Halo 3 Sapien 0x140844BB9: use the drawn view's exposure and boost.
+    pub fn bloom_threshold_at(&self, stops: f32, boost: f32) -> f32 {
         // `bloom_point_exposure`: the stops with the screen effects' boost.
-        let a = 2f32.powf((self.stops() + self.screen.exposure_boost) * self.anti_bloom).max(1.0);
+        let a = ((stops + boost) * self.anti_bloom).exp2().max(1.0);
         a * WHITE_POINT_SCALE * self.bloom_point
     }
 
@@ -807,7 +1028,7 @@ impl CameraFxValues {
 /// luminance `I`, and `C × max(I·inherent, I − T)/I`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn bloom_threshold(color: [f32; 3], threshold: f32, inherent: f32) -> [f32; 3] {
-    let i = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2];
+    let i = blam_tags::math::color_math::luma_601(color);
     if i <= 0.0 {
         return [0.0; 3];
     }
@@ -815,233 +1036,225 @@ pub fn bloom_threshold(color: [f32; 3], threshold: f32, inherent: f32) -> [f32; 
     color.map(|c| c * luma / i)
 }
 
-/// The CPU twin of the composite (`final_composite_base`): `c = min(LDR +
-/// bloom, 1)`, `1.5c − 0.5c³`, × 15/16. Linear in and out.
-#[cfg(any(test, feature = "test-support"))]
-pub fn composite(ldr: [f32; 3], bloom: [f32; 3]) -> [f32; 3] {
-    std::array::from_fn(|i| {
-        let c = (ldr[i].clamp(0.0, 1.0) + bloom[i]).min(1.0);
-        (1.5 * c - 0.5 * c * c * c) * (15.0 / 16.0)
-    })
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraFxRules {
+    pub per_struct: bool,
+    pub bloom_override: bool,
+    pub color_ease: f32,
 }
 
-/// The composite's screen colouring on the CPU, the shader's twin
-/// (`default_ps`): the added colour `blend` (LDR plus bloom) through the
-/// hue and saturation matrix and the contrast, before the tone curve.
-#[cfg(any(test, feature = "test-support"))]
-pub fn screen_colour(screen: &ScreenFx, blend: [f32; 3]) -> [f32; 3] {
-    let m = screen.hue_saturation;
-    let row = [blend[0], blend[1], blend[2], 1.0];
-    let mut out: [f32; 3] = std::array::from_fn(|j| (0..4).map(|i| row[i] * m[i][j]).sum());
-    let luminance = (out[0] + out[1] + out[2]) * 0.333;
-    if luminance > 0.0 {
-        let scale = luminance.powf(screen.contrast) / luminance;
-        out = out.map(|c| c * scale);
-    }
-    out
+#[derive(Debug, Clone, Copy)]
+pub struct ExposureRules {
+    pub history: usize,
+    pub movement: ExposureMove,
+    pub snap: SnapRule,
+    pub camera_fx: CameraFxRules,
 }
 
-/// The 11-tap binomial both blurs apply per axis (`gaussian_blur_fixed`,
-/// MCC `sub_180299CB4`): (1, 10, 45, 120, 210, 252, 210, 120, 45, 10, 1)/1024.
-/// The bloom now reads it as five bilinear taps ([`BloomChain`]); the tests
-/// keep the full kernel.
-#[cfg(any(test, feature = "test-support"))]
-pub const BLUR_WEIGHTS: [f32; 11] = [1.0, 10.0, 45.0, 120.0, 210.0, 252.0, 210.0, 120.0, 45.0, 10.0, 1.0];
+impl ExposureRules {
+    pub const NONE: Self = Self { history: 0, ..Self::HALO3 };
+    pub const HALO1: Self = Self::NONE;
+    pub const HALO2: Self = Self::NONE;
+    pub const HALO3: Self = Self {
+        history: 60,
+        movement: ExposureMove::Blend { divisor: 2.0 },
+        snap: SnapRule::Average,
+        camera_fx: CameraFxRules { per_struct: false, bloom_override: true, color_ease: 0.05 },
+    };
+    pub const ODST: Self = Self {
+        camera_fx: CameraFxRules { bloom_override: false, ..Self::HALO3.camera_fx },
+        ..Self::HALO3
+    };
+    pub const REACH: Self = Self { history: 120, ..Self::HALO3 };
+    pub const HALO4: Self = Self {
+        history: 120,
+        movement: ExposureMove::Clamped { most: 0.05, relative: false },
+        snap: SnapRule::Bracket,
+        camera_fx: CameraFxRules { per_struct: true, ..Self::HALO3.camera_fx },
+    };
+    pub const H2A: Self = Self::HALO4;
+    pub const PLAIN: Self = Self::NONE;
+}
 
-/// `MAX_EXPOSURE_BUFFER`: the targets the adaptation remembers.
-const EXPOSURE_HISTORY: usize = 60;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExposureMove {
+    Blend { divisor: f32 },
+    Clamped { most: f32, relative: bool },
+}
 
-/// MCC Reach's `MAX_EXPOSURE_BUFFER`: 120 (Reach Sapien
-/// `calculate_new_value` `sub_140B30760` wraps at 120; the X360 build's is
-/// 60).
-pub const REACH_EXPOSURE_HISTORY: usize = 120;
+#[derive(Debug, Clone, Copy)]
+pub enum SnapRule {
+    Average,
+    Bracket,
+}
 
-/// `c_exposure::m_render_target_queue`'s length: the exposure surface the
-/// meter reads is the one drawn three frames before (a measurement a frame
-/// late or more, never a stall).
-pub const EXPOSURE_QUEUE: usize = 3;
+#[derive(Debug, Clone, Copy)]
+pub struct Measured {
+    pub intensity: f32,
+    pub at: f32,
+}
 
-/// The game tick rate the adaptation's history counts in
-/// (`game_seconds_to_ticks_real`, Ares `camera_fx_settings.cpp:502`): MCC's
-/// 60 for Halo 3, ODST and Reach (`game_rules::MCC_TICK_RATE`).
-const EXPOSURE_TICK_RATE: f32 = crate::game::game_rules::MCC_TICK_RATE;
-
-/// An auto level's exposure (`c_exposure`, its update
-/// `s_real_exposure_parameter::calculate_new_value`, Ares
-/// `camera_fx_settings.cpp:428-480`, MCC `0x180686F50`). Each frame:
-/// 1. the target is `prev + brightness − measured`, `measured` the
-///    exposure surface three frames back (none yet: no offset), then
-///    clamped into `[min, max]` (`MAX(t, min) < max ? MAX(t, min) : max`);
-/// 2. the target joins the history;
-/// 3. the exposure moves toward it, `blend = min(blend speed, |e − t| ×
-///    0.05)`, only when it is below the target and below the history's
-///    least over the `auto-exposure delay`, or above it and above its
-///    greatest; otherwise it holds.
-///
-/// The exposure feeds `g_exposure` (`2^S / 1.4938`), the self-illum scale
-/// and the bloom threshold's anti-bloom term through
-/// [`CameraFxValues::stops`] ([`CameraFxValues::metered`]).
-///
-/// A still view has no frames to adapt over: `Self::settle` draws until
-/// the target stops moving, the exposure an unchanging view converges to.
 #[derive(Debug, Clone)]
 pub struct ExposureMeter {
-    /// `m_prev_exposure`.
-    pub prev: f32,
-    /// `m_exposure`, stops.
-    pub exposure: f32,
-    history: [f32; REACH_EXPOSURE_HISTORY],
-    /// The entries the history wraps at: [`EXPOSURE_HISTORY`], or
-    /// [`REACH_EXPOSURE_HISTORY`] ([`Self::reach`]).
-    capacity: usize,
+    rules: ExposureRules,
+    movement: ExposureMove,
+    history: Vec<f32>,
     index: usize,
-    /// Measurements drawn and not yet read, oldest first.
-    queue: std::collections::VecDeque<f32>,
-    /// Before a view is first shown ([`Self::snap`]): measurements still to
-    /// come of frames drawn before the last snap.
-    snap_wait: usize,
-    /// Snaps taken; the view's first frame is shown once one moved less than
-    /// a hundredth of a stop, or after [`MAX_SNAPS`].
+    stops: Option<f32>,
+    measurement: Option<Measured>,
+    bracket: crate::render::camera_fx_settings_halo4::Bracket,
     snaps: u8,
-    /// Whether the snapping has converged ([`Self::snap`]).
-    pub settled: bool,
-    /// What the blend speed divides by: 1 for Halo 3's and ODST's, Reach's
-    /// `game_tick_rate_scalar` ([`Self::reach`]).
-    blend_divisor: f32,
-}
-
-/// The snaps [`ExposureMeter::snap`] takes at most before the view shows.
-const MAX_SNAPS: u8 = 8;
-
-/// Frames a snap waits out: read-backs of frames drawn before it may still
-/// be in flight (`exposure::ExposureReadback` keeps up to four).
-const SNAP_WAIT: usize = 4;
-
-impl Default for ExposureMeter {
-    /// `initialize_for_new_map`'s 0 stops, an empty history and queue.
-    fn default() -> Self {
-        Self { prev: 0.0, exposure: 0.0, history: [0.0; REACH_EXPOSURE_HISTORY], capacity: EXPOSURE_HISTORY, index: 0, queue: std::collections::VecDeque::new(), snap_wait: 0, snaps: 0, settled: false, blend_divisor: 1.0 }
-    }
-}
-
-/// The clamp `calculate_new_value` takes (`min` first, then `max`).
-fn exposure_clamp(target: f32, min: f32, max: f32) -> f32 {
-    let t = target.max(min);
-    if t < max { t } else { max }
-}
-
-/// The auto target from the exposure `prev` a frame was drawn at and its
-/// exposure surface `measured`: `prev + brightness − measured`, clamped.
-pub fn exposure_target(exposure: &Exposure, prev: f32, measured: Option<f32>) -> f32 {
-    exposure_clamp(prev + exposure.brightness - measured.unwrap_or(0.0), exposure.min, exposure.max)
+    settled: bool,
 }
 
 impl ExposureMeter {
-    /// MCC Reach's meter (`sub_140B30760`): the same rule over a 120-entry
-    /// history. Its search counts game ticks, as Halo 3's does, and its
-    /// blend speed divides by `game_tick_rate_scalar` (`ticks / 30`), 2 at
-    /// MCC's 60 (`game_rules::MCC_TICK_RATE`; Reach `sub_18005CC0C`).
-    pub fn reach() -> Self {
-        let blend_divisor = crate::game::game_rules::game_tick_rate_scalar(EXPOSURE_TICK_RATE);
-        Self { capacity: REACH_EXPOSURE_HISTORY, blend_divisor, ..Self::default() }
-    }
-
-    /// The exposure surface just drawn (`update_sampled_exposure`): queued
-    /// until [`EXPOSURE_QUEUE`] are in flight.
-    pub fn sampled(&mut self, measured: f32) {
-        self.queue.push_back(measured);
-        if self.queue.len() > EXPOSURE_QUEUE {
-            self.queue.pop_front();
+    pub fn new(rules: ExposureRules) -> Self {
+        Self {
+            rules,
+            movement: rules.movement,
+            history: vec![0.0; rules.history],
+            index: 0,
+            stops: None,
+            measurement: None,
+            bracket: Default::default(),
+            snaps: 0,
+            settled: false,
         }
     }
 
-    /// One frame's update for `exposure` (an auto level's; the caller keeps
-    /// a fixed level at its target): the measurement read is the oldest of
-    /// a full queue (`get_next_exposure_surface`), none before.
-    pub fn update(&mut self, exposure: &Exposure) {
-        let measured = if self.queue.len() == EXPOSURE_QUEUE { self.queue.front().copied() } else { None };
-        let target = exposure_target(exposure, self.prev, measured);
-        self.prev = self.exposure;
+    pub fn set_movement(&mut self, movement: Option<ExposureMove>) {
+        self.movement = movement.unwrap_or(self.rules.movement);
+    }
+
+    pub fn update(&mut self, settings: &Exposure, measured: &[Measured]) -> f32 {
+        let target = self.current(settings);
+        let mut stops = self.stops.unwrap_or(target);
+        if self.history.is_empty() {
+            self.hold(target);
+            return target;
+        }
+        if !settings.auto {
+            stops += exposure_movement(self.movement, settings.blend_speed, target - stops);
+            self.hold(stops);
+            self.measurement = None;
+            return stops;
+        }
+        stops = target;
+        // Earlier frames carry their own exposure, which can differ from the
+        // value this step changes. A burst still gets only one movement.
+        if let Some(reading) = latest_measurement(measured) {
+            self.measurement = Some(reading);
+        }
+        let Some(reading) = self.measurement else { return stops };
+        let target = exposure_target(settings, reading);
+        let capacity = self.history.len();
         self.history[self.index] = target;
-        let capacity = self.capacity;
         self.index = (self.index + 1) % capacity;
-        let search = ((exposure.delay * EXPOSURE_TICK_RATE) as usize).clamp(1, capacity);
-        let recent = (0..search).map(|k| self.history[(self.index + capacity - 1 - k) % capacity]);
-        let (least, most) = recent.fold((f32::MAX, f32::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
-        let e = self.exposure;
-        if (e < target && e < least) || (e > target && e > most) {
-            let blend = (exposure.blend_speed / self.blend_divisor).min((e - target).abs() * 0.05);
-            self.exposure = (1.0 - blend) * e + blend * target;
+        let delay = (settings.delay * crate::game::game_rules::MCC_TICK_RATE) as usize;
+        let recent = (0..delay.clamp(1, capacity)).map(|k| self.history[(self.index + capacity - 1 - k) % capacity]);
+        let (least, most) = recent.fold((target, target), |(lo, hi), t| (lo.min(t), hi.max(t)));
+        if stops < least || stops > most {
+            stops += exposure_movement(self.movement, settings.blend_speed, target - stops);
         }
+        self.stops = Some(stops);
+        stops
     }
 
-    /// The surfaces read back since the last call (`measured`, oldest
-    /// first), each in its turn: it joins the queue, then the meter takes
-    /// one update, as the game updates once a frame with that frame's
-    /// surface (`get_next_exposure_surface`). None read back: no update
-    /// (POP-IN). One update a drawn frame instead reused the queue's oldest
-    /// surface while read-backs lagged, and skipped surfaces when several
-    /// landed at once, so the meter's steps followed the GPU's timing.
-    pub fn step(&mut self, exposure: &Exposure, measured: &[f32]) {
-        for &m in measured {
-            self.sampled(m);
-            self.update(exposure);
+    pub fn snap(&mut self, settings: &Exposure, measured: &[Measured]) -> (f32, bool) {
+        let stops = self.current(settings);
+        if self.stops.is_none() {
+            self.hold(stops);
         }
+        if !settings.auto || self.history.is_empty() {
+            self.hold(stops);
+            return (stops, true);
+        }
+        if self.settled {
+            return (stops, true);
+        }
+        // No fixed wait for stale copies: use only a picture drawn at the
+        // current search point.
+        let reading = measured.iter().rev().copied().find(|reading| {
+            reading.intensity.is_finite() && (reading.at - stops).abs() < 1e-4
+        });
+        let Some(reading) = reading else {
+            return (stops, false);
+        };
+        let target = exposure_target(settings, reading);
+        self.snaps += 1;
+        let (next, settled) = match self.rules.snap {
+            SnapRule::Average => (target, (target - stops).abs() < 0.01 || self.snaps >= 8),
+            SnapRule::Bracket => match self.bracket.next(stops, target) {
+                Ok(next) => (next, self.snaps >= 16),
+                Err(next) => (next, true),
+            },
+        };
+        self.hold(next);
+        self.measurement = Some(reading);
+        self.settled = settled;
+        (next, settled)
     }
 
-    /// A view not yet shown (FIRST-FRAME: a still camera's first shown
-    /// frame holds the converged exposure, not a ramp up from 0): what
-    /// `Self::settle` does for a still, over live read-backs. Each
-    /// measurement of a frame drawn at the meter's exposure `e` sets `e` to
-    /// its target (`e + brightness − measured`, clamped), the fixed point
-    /// `calculate_new_value` converges to, then waits out the frames still
-    /// in flight; it has settled once a snap moves under a hundredth of a
-    /// stop, or after [`MAX_SNAPS`]. The history is filled with it, so the
-    /// game's adaptation continues from there once the view shows.
-    pub fn snap(&mut self, exposure: &Exposure, measured: &[f32]) {
-        for &m in measured {
-            if self.settled {
-                break;
-            }
-            if self.snap_wait > 0 {
-                self.snap_wait -= 1;
-                continue;
-            }
-            let target = exposure_target(exposure, self.exposure, Some(m));
-            let moved = (target - self.exposure).abs();
-            self.exposure = target;
-            self.prev = target;
-            self.history = [target; REACH_EXPOSURE_HISTORY];
-            self.queue.clear();
-            self.snaps += 1;
-            self.snap_wait = SNAP_WAIT;
-            self.settled = moved < 0.01 || self.snaps >= MAX_SNAPS;
-        }
+    fn current(&self, settings: &Exposure) -> f32 {
+        let stops = if settings.auto { self.stops.unwrap_or(settings.stops) } else { settings.stops };
+        stops.clamp(settings.min.min(settings.max), settings.min.max(settings.max))
     }
 
-    /// The exposure a still view settles at: from the meter's exposure,
-    /// `measure(e)` the exposure surface of the view drawn at `e`; the
-    /// target recomputed from each measurement until it moves less than a
-    /// hundredth of a stop (at most eight draws). The meter is left there,
-    /// its history and queue filled with it, so a live view continues from
-    /// the settled exposure.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn settle(&mut self, exposure: &Exposure, mut measure: impl FnMut(f32) -> Option<f32>) -> f32 {
-        let mut e = self.exposure;
-        for _ in 0..8 {
-            let Some(measured) = measure(e) else { break };
-            let target = exposure_target(exposure, e, Some(measured));
-            let moved = (target - e).abs();
-            e = target;
-            if moved < 0.01 {
-                break;
-            }
+    fn hold(&mut self, stops: f32) {
+        self.stops = Some(stops);
+        self.history.fill(stops);
+    }
+}
+
+fn latest_measurement(measured: &[Measured]) -> Option<Measured> {
+    measured.iter().rev().copied().find(|reading| reading.intensity.is_finite() && reading.at.is_finite())
+}
+
+fn exposure_target(settings: &Exposure, reading: Measured) -> f32 {
+    (reading.at + settings.brightness - reading.intensity).max(settings.min).min(settings.max)
+}
+
+fn exposure_movement(rule: ExposureMove, speed: f32, difference: f32) -> f32 {
+    match rule {
+        // Halo 3 Sapien 0x1407FE5C1: MCC's 60 Hz tick rate gives a divisor of 2.
+        ExposureMove::Blend { divisor } => difference * (speed / divisor).clamp(0.0, 1.0).min(difference.abs() * 0.05),
+        // Halo 4 Sapien 0x140C01F10 limits the change in stops.
+        ExposureMove::Clamped { most, relative } => {
+            let scale = if relative { (speed / 2.0).clamp(0.0, 1.0) } else { 1.0 };
+            let limit = most.max(0.0);
+            (difference * scale).clamp(-limit, limit)
         }
-        self.prev = e;
-        self.exposure = e;
-        self.history = [e; REACH_EXPOSURE_HISTORY];
-        self.queue.clear();
-        e
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ExposureStops {
+    pub stops: f32,
+    pub illum: SelfIllum,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelfIllum {
+    pub preferred: f32,
+    pub scale: f32,
+}
+
+impl Default for SelfIllum {
+    fn default() -> Self {
+        Self { preferred: 0.0, scale: 0.3 }
+    }
+}
+
+impl ExposureStops {
+    pub fn exposure(&self) -> [f32; 4] {
+        let exposure = self.stops.exp2();
+        [exposure / 8.0, 8.0, exposure, 1.0]
+    }
+
+    pub fn alt_exposure(&self) -> [f32; 4] {
+        let [dark, _, exposure, _] = self.exposure();
+        let illum = ((self.stops - self.illum.preferred) * self.illum.scale + self.illum.preferred - self.stops).exp2();
+        [illum, illum * dark, exposure, 0.0]
     }
 }
 
@@ -1056,10 +1269,9 @@ fn view_frustum(view: &View) -> (f32, f32, f32) {
     let aspect = view.size[0].max(1) as f32 / view.size[1].max(1) as f32;
     // The free camera's reversed infinite projection holds its near plane
     // at [3][2]; another projection's near is not read [inferred: 0.05].
-    let near = match view.depth {
-        DepthConvention::Direct if view.projection[3][2] > 0.0 => view.projection[3][2],
-        _ => 0.05,
-    };
+    let [a, b, c, d] = view.depth_to_distance();
+    let near = (a + b) / (c + d);
+    let near = if near.is_finite() && near > 0.0 { near } else { 0.05 };
     (tan_v, tan_v * aspect, near)
 }
 
@@ -1120,7 +1332,7 @@ pub fn lightshaft_mask(c: &LightshaftConstants, color: [f32; 3], depth: f32, uv:
     let offs = [offs[0] * c.sun_pos[2], offs[1] * c.sun_pos[3]];
     let falloff = (1.0 - (offs[0] * offs[0] + offs[1] * offs[1])).clamp(0.0, 1.0).powi(2);
     let inner_falloff = (inner[0] * inner[0] + inner[1] * inner[1]).clamp(0.0, 1.0).powi(2).clamp(0.0, 1.0);
-    let lum = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2];
+    let lum = blam_tags::math::color_math::luma_601(color);
     let scale = ((lum - c.intensity_clamp) * 10.0).clamp(0.0, 1.0) * (depth * c.inner_size[2] + c.inner_size[3]).clamp(0.0, 1.0) * falloff * inner_falloff;
     color.map(|v| v * scale)
 }
@@ -1185,10 +1397,10 @@ mod camera_fx_values_tests {
             position: blam_tags::math::RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
             yaw: 0.0,
             pitch: 0.0,
-            fov_y: 1.2,
+            field_of_view: 70.0,
             speed: 1.0,
         };
-        camera.view([640, 360])
+        camera.view(&crate::camera::camera_rules::CameraRules::HALO3, [640, 360])
     }
 
     /// The default tag's numbers (C.5.1): fixed 0 stops gives
@@ -1208,7 +1420,7 @@ mod camera_fx_values_tests {
     #[test]
     fn an_auto_level_is_held_inside_its_bounds() {
         let guardian = layer(0.0, true, 1.25, 2.5);
-        let v = camera_fx_values(None, Some(&guardian), Some(&layer(0.0, false, -6.0, 6.0)), None);
+        let v = choose_values(&[None, Some(&guardian), Some(&layer(0.0, false, -6.0, 6.0))], None, &ExposureRules::HALO3);
         assert!(v.exposure.auto);
         assert_eq!(v.stops(), 1.25);
         assert!((v.render_exposure() - 1.592).abs() < 2e-3, "{}", v.render_exposure());
@@ -1230,12 +1442,12 @@ mod camera_fx_values_tests {
         scenario.bloom_point = Param::new(false, 2.0);
         let mut default = layer(0.0, false, -6.0, 6.0);
         default.bloom_point = Param::new(true, 1.2);
-        let v = camera_fx_values(Some(&cluster), Some(&scenario), Some(&default), None);
+        let v = choose_values(&[Some(&cluster), Some(&scenario), Some(&default)], None, &ExposureRules::HALO3);
         assert_eq!(v.exposure.stops, 5.0, "the cluster's exposure does not say use default");
         assert_eq!(v.bloom_point, 2.0, "the cluster's bloom point does");
         // Everything saying use default: the default level's value stands.
         scenario.bloom_point.use_default = true;
-        let v = camera_fx_values(Some(&cluster), Some(&scenario), Some(&default), None);
+        let v = choose_values(&[Some(&cluster), Some(&scenario), Some(&default)], None, &ExposureRules::HALO3);
         assert_eq!(v.bloom_point, 1.2);
     }
 
@@ -1246,20 +1458,20 @@ mod camera_fx_values_tests {
     fn palette_overrides_apply_in_the_engine_order() {
         let base = layer(0.0, true, 0.5, 3.3);
         let underwater = PaletteOverride::from_bits(0x09, -10.0, (0.0, 0.0), 1.5, 0.0);
-        let v = camera_fx_values(None, Some(&base), None, Some(&underwater));
+        let v = choose_values(&[None, Some(&base), None], Some(&underwater), &ExposureRules::HALO3);
         assert!(!v.exposure.auto);
         assert_eq!(v.exposure.stops, -10.0);
         assert_eq!((v.bloom_inherent, v.bloom_intensity), (1.5, 0.0));
         // Bounds not overridden: the still view clamps the forced −10 to 0.5.
         assert_eq!(v.stops(), 0.5);
         let both = PaletteOverride::from_bits(0x03, -2.0, (0.0, 0.0), 0.0, 0.0);
-        let v = camera_fx_values(None, Some(&base), None, Some(&both));
+        let v = choose_values(&[None, Some(&base), None], Some(&both), &ExposureRules::HALO3);
         assert!(v.exposure.auto, "bit 1 wins over bit 0");
         assert_eq!(v.exposure.brightness, -2.0);
     }
 
     #[test]
-    fn the_threshold_keeps_hue_and_the_composite_follows_the_curve() {
+    fn the_threshold_keeps_hue() {
         let c = bloom_threshold([2.0, 1.0, 0.5], 0.8, 0.2);
         let i = 0.299 * 2.0 + 0.587 + 0.114 * 0.5;
         let expect = (i - 0.8) / i;
@@ -1267,27 +1479,7 @@ mod camera_fx_values_tests {
         // Dim colour: the inherent share.
         let dim = bloom_threshold([0.1, 0.1, 0.1], 0.8, 0.2);
         assert!((dim[0] - 0.02).abs() < 1e-6);
-        // White saturates at 15/16 (the identity LUT), half is 1.5·0.5 − 0.5·0.125.
-        assert!((composite([1.0; 3], [0.0; 3])[0] - 15.0 / 16.0).abs() < 1e-6);
-        assert!((composite([0.5; 3], [0.0; 3])[0] - (0.75 - 0.0625) * 15.0 / 16.0).abs() < 1e-6);
-        assert!((BLUR_WEIGHTS.iter().sum::<f32>() - 1024.0).abs() < 1e-3);
-    }
 
-    /// H3-SCREENFX: a screen effect's boost raises the render exposure and
-    /// the bloom point's exposure by its stops, never the illum scale
-    /// (`get_illum_render_scale`); the control: no screen effect leaves the
-    /// values as they were.
-    #[test]
-    fn a_screen_boost_raises_the_render_exposure_not_the_illum_scale() {
-        let base = CameraFxValues { anti_bloom: 0.5, exposure: Exposure { stops: 2.0, ..CameraFxValues::default().exposure }, ..CameraFxValues::default() };
-        let boosted = CameraFxValues { screen: ScreenFx { exposure_boost: 3.0, ..ScreenFx::default() }, ..base };
-        assert!((boosted.render_exposure() / base.render_exposure() - 8.0).abs() < 1e-4);
-        assert_eq!(boosted.illum_scale(), base.illum_scale());
-        assert_eq!(boosted.stops(), base.stops(), "the held stops are the level's");
-        let expected = 2f32.powf((2.0 + 3.0) * 0.5) * WHITE_POINT_SCALE * base.bloom_point;
-        assert!((boosted.bloom_threshold() - expected).abs() < 1e-4);
-        assert!((boosted.g_alt_exposure()[1] / base.g_alt_exposure()[1] - 8.0).abs() < 1e-4);
-        assert_eq!(CameraFxValues { screen: ScreenFx::default(), ..base }, base);
     }
 
     /// `render_lightshafts`' constants: a sun straight ahead (pitch 90°,
@@ -1329,72 +1521,72 @@ mod camera_fx_values_tests {
         assert_eq!(lightshaft_mask(&c, [1.0; 3], 0.2, uv), [0.0; 3], "under the clamp");
     }
 
-    /// The auto target (`calculate_new_value`): `prev + brightness −
-    /// measured`, clamped min first then max. Construct's numbers: 0.045
-    /// brightness (−4.474 stops), bounds −0.5…1.
     #[test]
-    fn the_auto_target_is_the_games_formula() {
-        let construct = Exposure { auto: true, stops: 0.0, min: -0.5, max: 1.0, brightness: 0.045f32.log2(), blend_speed: 0.02, delay: 1.0 / 30.0 };
-        // A surface of −4.0 at 0 stops: −0.474.
-        assert!((exposure_target(&construct, 0.0, Some(-4.0)) - (0.045f32.log2() + 4.0)).abs() < 1e-6);
-        // Brighter surfaces clamp at the minimum, dimmer at the maximum.
-        assert_eq!(exposure_target(&construct, 0.0, Some(0.0)), -0.5);
-        assert_eq!(exposure_target(&construct, 0.0, Some(-9.0)), 1.0);
-        // No surface yet: no offset, `prev + brightness`.
-        assert_eq!(exposure_target(&construct, 0.0, None), -0.5);
-        // min above max: the max wins (`MAX(t, min) < max ? … : max`).
-        let inverted = Exposure { min: 2.0, max: 1.0, ..construct };
-        assert_eq!(exposure_target(&inverted, 0.0, Some(-6.0)), 1.0);
+    fn exposure_steps_once_per_call_using_the_newest_readbacks_own_stops() {
+        let settings = Exposure { auto: true, stops: 0.0, min: -6.0, max: 6.0, brightness: 0.0, blend_speed: 0.02, delay: 1.0 / 60.0 };
+        let readings = [Measured { intensity: 3.0, at: 0.0 }, Measured { intensity: 1.0, at: 3.0 }];
+        for rules in [ExposureRules::HALO3, ExposureRules::ODST, ExposureRules::REACH] {
+            let mut meter = ExposureMeter::new(rules);
+            assert!((meter.update(&settings, &readings) - 0.02).abs() < 1e-6);
+        }
     }
 
-    /// Settling a still: with a surface that follows the exposure (the
-    /// scene's intensity scales by `2^e`, so its log2 by `e`), a bright
-    /// scene settles darker than a dim one, each at `brightness − (surface
-    /// at 0 stops)` clamped, and the view's stops follow the metered value.
-    /// The control: a fixed level ignores a metered value.
     #[test]
-    fn a_bright_scene_settles_darker_than_a_dim_one() {
-        let auto = Exposure { auto: true, stops: 0.0, min: -3.0, max: 3.0, brightness: 0.045f32.log2(), blend_speed: 0.02, delay: 1.0 / 30.0 };
-        let settle = |at_zero: f32| ExposureMeter::default().settle(&auto, |e| Some(at_zero + e));
-        let (bright, dim) = (settle(-3.0), settle(-6.0));
-        assert!((bright - (0.045f32.log2() + 3.0)).abs() < 1e-4, "{bright}");
-        assert!((dim - (0.045f32.log2() + 6.0)).abs() < 1e-4, "{dim}");
-        assert!(bright < dim);
-        let values = CameraFxValues { exposure: auto, metered: Some(bright), ..CameraFxValues::default() };
-        assert_eq!(values.stops(), bright);
-        assert_eq!(CameraFxValues { metered: None, ..values }.stops(), 0.0, "unmetered: the starting target");
-        let fixed = CameraFxValues { exposure: Exposure { auto: false, ..auto }, metered: Some(bright), ..CameraFxValues::default() };
-        assert_eq!(fixed.stops(), 0.0, "the control: a fixed level holds its target");
+    fn a_fixed_target_eases_after_the_initial_snap() {
+        let settings = Exposure { stops: 1.0, min: -6.0, max: 6.0, blend_speed: 0.02, ..Exposure::default() };
+        let mut meter = ExposureMeter::new(ExposureRules::HALO3);
+        assert_eq!(meter.snap(&settings, &[]), (1.0, true));
+        let darker = Exposure { stops: -1.0, ..settings };
+        assert_eq!(meter.update(&darker, &[]), 0.98);
     }
 
-    /// A live view's adaptation: the target from the surface three frames
-    /// back; each frame the exposure moves `min(blend speed, |e − t| ×
-    /// 0.05)` of the way, never past it, and reaches it in the limit.
     #[test]
-    fn the_live_meter_reads_three_frames_back_and_blends() {
-        // A delay of one tick at MCC's 60 searches the newest target alone
-        // (1/30 would search two, the empty history's 0 among them).
-        let auto = Exposure { auto: true, stops: 0.0, min: -3.0, max: 3.0, brightness: -4.0, blend_speed: 0.02, delay: 1.0 / 60.0 };
-        let mut meter = ExposureMeter::default();
-        // No surface for the first frames: `prev + brightness` clamped (−3).
-        meter.update(&auto);
-        let first = meter.exposure;
-        assert!(first < 0.0 && first > -0.1, "one blended step toward −3 ({first})");
-        let blend = (0.0f32 - -3.0).abs() * 0.05;
-        assert!((first - (-3.0 * blend.min(0.02))).abs() < 1e-6);
-        // Surfaces arrive; the one read is three frames back.
-        let mut meter = ExposureMeter::default();
-        for m in [-6.0, -5.0, -4.0] {
-            meter.sampled(m);
-        }
-        meter.update(&auto);
-        // Target from −6: 0 + (−4) − (−6) = 2.
-        assert!(meter.exposure > 0.0, "toward +2 ({})", meter.exposure);
-        let mut meter = ExposureMeter::default();
-        for _ in 0..4000 {
-            meter.sampled(meter.exposure - 5.0);
-            meter.update(&auto);
-        }
-        assert!((meter.exposure - 1.0).abs() < 0.05, "converges to brightness − (surface − e) = 1 ({})", meter.exposure);
+    fn halo4_brackets_the_fixed_point_without_waiting_for_stale_copies() {
+        let settings = Exposure { auto: true, stops: 0.0, min: -4.0, max: 4.0, brightness: -8.0, ..Exposure::default() };
+        let mut meter = ExposureMeter::new(ExposureRules::HALO4);
+        assert_eq!(meter.snap(&settings, &[]), (0.0, false));
+        let reading = |at| Measured { intensity: -9.0 + 2.0 * at, at };
+        assert_eq!(meter.snap(&settings, &[reading(0.0)]), (1.0, false));
+        assert_eq!(meter.snap(&settings, &[reading(0.0)]), (1.0, false));
+        assert_eq!(meter.snap(&settings, &[reading(1.0), reading(0.0)]), (0.5, false));
+        assert_eq!(meter.snap(&settings, &[reading(0.5)]), (0.5, true));
+    }
+
+    #[test]
+    fn halo4_relative_movement_is_halved_then_limited_in_stops() {
+        let settings = Exposure { auto: true, min: -4.0, max: 4.0, blend_speed: 0.6, ..Exposure::default() };
+        let reading = Measured { intensity: -1.0, at: 0.0 };
+        let mut relative = ExposureMeter::new(ExposureRules::HALO4);
+        relative.set_movement(Some(ExposureMove::Clamped { most: 0.5, relative: true }));
+        assert_eq!(relative.update(&settings, &[reading]), 0.3);
+        let mut absolute = ExposureMeter::new(ExposureRules::H2A);
+        absolute.set_movement(Some(ExposureMove::Clamped { most: 0.5, relative: false }));
+        assert_eq!(absolute.update(&settings, &[reading]), 0.5);
+    }
+
+    #[test]
+    fn reach_illumination_uses_both_authored_parameters() {
+        let exposure = ExposureStops { stops: 2.0, illum: SelfIllum { preferred: -1.0, scale: 0.5 } };
+        assert_eq!(exposure.exposure(), [0.5, 8.0, 4.0, 1.0]);
+        assert_eq!(exposure.alt_exposure(), [(-1.5f32).exp2(), (-1.5f32).exp2() / 2.0, 4.0, 0.0]);
+    }
+
+    #[test]
+    fn the_camera_eases_bloom_during_a_pause_and_grading_by_game_time() {
+        let mut ease = CameraFxEase::default();
+        let from = CameraFxValues::default();
+        let to = CameraFxValues {
+            bloom_colors: [[0.0; 3]; 3],
+            grading: ColorGrading { enabled: true, ..ColorGrading::OFF },
+            ..from
+        };
+        let rules = &ExposureRules::HALO3;
+        assert_eq!(ease.step(&from, rules, 0.0, 0.0), from);
+        let paused = ease.step(&to, rules, 0.0, 0.0);
+        assert_eq!(paused.bloom_colors, [[0.95; 3]; 3]);
+        assert_eq!(paused.grading_weight, 0.0);
+        let resumed = ease.step(&to, rules, 1.0 / 120.0, 1.0 / 60.0);
+        assert_eq!(resumed.bloom_colors, paused.bloom_colors);
+        assert!(resumed.grading_weight > 0.0);
     }
 }

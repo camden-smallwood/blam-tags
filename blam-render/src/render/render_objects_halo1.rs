@@ -1,964 +1,380 @@
-//! A Halo CE level's placed objects and skies on the wgpu renderer: each
-//! object's gbxmodel loaded as the object preview loads it, its shaders
-//! resolved by the GL preview's CE resolve into dx9 passes
-//! ([`CePassMaterial`]), one mesh per model shared by every object of it,
-//! placed by the placement's matrix and lit by CE-E's object lighting
-//! (`Halo1LevelAssembly::object_lights`, `lights_prepare_for_object_static`
-//! MCC `0x7FAEE0`); and each sky's model, drawn first, at the camera.
+//! What Halo CE's objects and skies draw with: which materials a part of a
+//! gbxmodel asks for, and how they are made. The meshes are the common
+//! builder's ([`render_object_model`](crate::render::render_object_model)), a
+//! level's and an object preview's alike.
 //!
-//! The game:
-//! - Objects (pass 3, `render_objects` MCC `0x830B60`) draw their opaque
-//!   parts with depth written; their transparent parts queue into the
-//!   shared transparent sort (1-ce §1.2, §8.2). A lit model stage takes the
-//!   object's `render_lighting`: ambient, two distant lights (c21–c25 of
-//!   `model.vsh`, the GL preview's rows 4–7; [`CeLighting`]).
-//! - The sky (pass 1, `render_sky` MCC `0x831FC0`, 1-ce §4.3): the camera
-//!   cluster's sky when it has a model; its node orientations the default
-//!   ones with the sky's `animations` overlays applied on the scene clock
-//!   (`sky_animation`, G-CE2); placed at `camera + (p −
-//!   camera) / 1024`; drawn immediately in part order with the depth test
-//!   off (geometry flag bit 3) and each pass's own blend, white lighting.
+//! **More passes than one.** A transparent shader draws the passes of its extra
+//! layers and then its own, a counter one for each digit, and all of them answer
+//! one entry. A part stands in its mesh once for each of them
+//! ([`Dx9Material::turns`]), in that order.
 //!
-//! Region permutations follow the placement's `desired permutation`
-//! ([`ce_region_permutation`], `object_choose_random_region_permutations`
-//! MCC `0x8068A0`, 2-ce §1.4): a region takes its permutation named
-//! `-<variant>`, else one with no number; where the game draws at random
-//! (no variant, or several candidates, on the global seed) the first
-//! candidate is taken. The objects' fog constants come from the level view
-//! per draw (3-ce §A.2.5).
+//! **Decals.** A transparent shader flagged `decal` is not sorted: it draws in
+//! the object's own pass, in part order (Sapien `0x620890`, `0x601D30`).
 //!
-//! W10b: each object's functions run on the scene clock
-//! (`object_compute_function_values`, the GL preview's `CeObjectFunctions`,
-//! inputs at rest with a device's power and position as the scenario places
-//! it, 57 ticks a datum apart); its `modifier shader` draws over every part
-//! as the GL preview's hologram layer does (`render_object_list`); its
-//! dynamic `light` attachments are placed at their markers
-//! (`dynamic_lights`) and the two that reach it light it (c15–c20); a
-//! shadow caster gets a mirror mesh for its shadow map (`shadows`). G-CE3:
-//! its lights with a `lens flare` (dynamic or not) submit a flare at every
-//! instance of their marker (`dynamic_light::ce_object_lights`).
+//! **Objects that hide their own inside.** For one flagged `transparent
+//! self-occlusion` the game lays the depth of all its see-through parts before
+//! it draws the first (`0x753E10`), and sorts all of them by the object's middle
+//! instead of their own (`0x620890`). So each such part stands in the mesh a
+//! second time, for its depth alone, and sorts a little farther away.
 //!
-//! P3-F1: each object is built by [`ce_build_level_object`], alone or in
-//! the level's loop (the same call), from a placement and its creation
-//! passed in, so an edit rebuilds one object from the document's
-//! placement; [`CeObjectLighting`](blam_sim::render::render_objects_static_lighting_halo1::CeObjectLighting) resamples one object's lighting with
-//! the engine's per-object rule, and
-//! [`CeFollowers`](crate::render::views::render_player_view_halo1::followers::CeFollowers)
-//! puts the build in the level's tables.
-//!
-//! Not here (noted): the bind pose for objects (no animation), a pass's
-//! `numeric` show test at the object's outputs (taken at
-//! rest, outputs 0, when the shared mesh is built).
+//! **Skies.** A sky's parts draw in their own order with the depth test off,
+//! whatever their shader (`0x673290`).
 
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use blam_sim::objects::object_placement::CreatedObject;
-use blam_sim::scenario::scenario::Placement;
-use blam_sim::objects::object_attachments_halo1::Halo1ShadowMatrix;
-use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, Halo1Sky, halo1_camera_cluster};
-use blam_sim::scenario::scenario_zone_state::Level;
+use blam_sim::objects::object_definitions::object_struct;
+use blam_sim::render_methods::render_method_forms::MethodPlace;
+use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
+use blam_sim::tag_files::Tags;
+use blam_sim::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use blam_tags::{TagLoadError, TagReferenceAt};
+use blam_tags_definitions::runtime::TagReference;
 
-use blam_sim::objects::lights_halo1::dynamic_light::{CeDynamicLight, CeLightLooks, ce_object_lights, ce_object_point_lights};
-use blam_sim::objects::lights_halo1::level_flare::{CeLightFlare, CeSkyMarker};
-use blam_sim::visibility::hidden_objects::HiddenObjects;
-use blam_sim::objects::object_definitions_halo1::{DefinitionFacts, ce_region_permutation, change_colors, definition_facts, function_state};
-use blam_sim::render::render_objects_static_lighting_halo1::{Halo1LightingBsp, Halo1ObjectLight, halo1_definition_flags_read, halo1_object_light_at};
-use blam_sim::render::render_sky_halo1::{CeSkyAnimation, SkyAnimationRead, animation_weights, scenery_draw, scenery_permutation};
-use crate::render::render_picking::skinned_vertex_position;
-use blam_tags::math::RealPoint3d;
-use crate::render::render_lightmap_shadows_halo1::CasterInput;
-use crate::render::render_lightmap_shadows_halo1::CeShadowMapMaterial;
-use crate::render::render_lightmap_shadows_halo1::shadow_map_source;
-use blam_sim::render::render_objects_static_lighting_halo1::object_may_cast_shadow;
-use blam_sim::objects::object_markers_halo1::CeMarker;
-use blam_sim::objects::object_markers_halo1::CeObjectMarkers;
-use blam_sim::models::models::RenderModelMaterial;
+use crate::main::preview_load::{LoadCx, LoadError};
+use crate::render::render_mesh::{PartKind, SortPoint};
+use crate::render::render_object_layer::ObjectLayer;
+use crate::render::render_object_model::{ModelRules, ModelSpec, PartMaterial, PartRequest, PartRole};
+use crate::render::render_scene::Scene;
+use crate::render::render_surface_library::SurfaceKey;
+use crate::render_methods::dressed::{Dressed, EntryRest};
+use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::material_refresh::MaterialOrigin;
+use crate::render_methods::render_method_submit::{MaterialEntry, MaterialPasses, MaterialSort, SortLayer};
+use crate::render_methods::render_method_submit_halo1::{SELF_OCCLUSION, TRANSPARENT};
 
-use crate::render::views::render_player_view_halo1::level_view::CeLevelView;
-use crate::render_methods::render_method_submit_halo1::materials::CeLighting;
-use crate::render_methods::render_method_submit_halo1::materials::CeObjectValues;
-use crate::render_methods::render_method_submit_halo1::materials::CePassMaterial;
-use crate::render_methods::render_method_submit_halo1::materials::DECAL;
-use crate::render_methods::render_method_submit_halo1::materials::OPAQUE;
-use crate::render_methods::render_method_submit_halo1::materials::TRANSPARENT;
-use crate::render_methods::render_method_submit_halo1::materials::complex_fog;
-use crate::rasterizer::dx9::compile_vertex_shaders::Dx9VertexStage;
-use crate::render::views::object_view_halo1::object_vertices;
-use crate::render_methods::render_method_submit_halo1::plain_fallback::CePlainFallback;
-use crate::render_methods::render_method_submit_halo1::plain_fallback::DRAWN_PLAINLY;
-use crate::render_methods::render_method_submit_halo1::plain_fallback::fallback_map;
-use crate::render_methods::render_method_submit_halo1::special::draw_water_in_sky;
-use blam_sim::bitmaps::bitmap_images::Image;
-use blam_sim::render_methods::material_resolve::slots::TextureSlot;
-use blam_sim::models::models::LoadedRenderModel;
-use blam_sim::models::models::RenderModelLayer;
-use blam_sim::render::render_transparents_dx9::sort_points;
-use crate::render_methods::render_method_submit_dx9::Dx9DrawPass;
-use crate::render_methods::render_method_submit_dx9::Dx9Fragment;
-use blam_sim::render::render_layers_dx9::Dx9Layer;
-use blam_sim::tag_files::tag_loader::TagLoader;
-use crate::host::RenderLoader as _;
-use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
-use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
-use blam_sim::objects::object_placement::placement_transform;
-use crate::rasterizer::rasterizer_states::CompareKey;
-use blam_tags::math::real_math::Aabb;
-use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-use crate::render::render_instance::DrawableTags;
-use blam_sim::visibility::visibility_collection::FadeRange;
-use crate::render::render_instance::Instance;
-use crate::render::render_instance::InstanceLighting;
-use crate::render_methods::render_method_submit::MaterialEntry;
-use crate::render_methods::render_method_submit::MaterialId;
-use crate::render::render_mesh::MeshDesc;
-use crate::render::render_mesh::MeshEntry;
-use crate::render::render_mesh::MeshId;
-use crate::render::render_mesh::MeshPart;
-use crate::render::render_mesh::PartKind;
-use crate::render::render_instance::PickId;
-use crate::render::render_objects::MeshSortNodes;
-use crate::render::render_scene::{InstanceMotion, Scene};
-use crate::render::render_mesh::SortPoint;
-use blam_tags::tag_file_backends::TagSource;
+/// The model vertex shaders hold 44 node matrices. Every vertex of a gbxmodel
+/// has a weight.
+static SPEC: ModelSpec = ModelSpec { node_slots: 44, unweighted_slot: false };
 
-/// The pick kind of a sky's instances (objects are `PickId::object`).
-pub const SKY_PICK_KIND: u8 = 7;
+/// How much farther away the depth of a part sorts than the part, so that all of
+/// an object's depth is there before its first color.
+const DEPTH_FIRST: f32 = 0.001;
 
-/// What a model's materials became: its preview material index → the
-/// scene materials of its passes, in pass order, each with its part kind.
-type BuiltMaterials = HashMap<usize, Vec<(MaterialId, PartKind)>>;
-
-/// A gbxmodel as the object preview loads it, and its records.
-struct LoadedModel {
-    preview: Arc<LoadedRenderModel>,
-    vertices: Arc<[u8]>,
-    indices: Arc<[u32]>,
+/// The object rules of Halo CE, for placed objects or for skies.
+pub struct CeModelRules {
+    place: Dx9Place,
+    /// What a load found out about the shaders of its models. Only looked up,
+    /// never walked.
+    shaders: HashMap<(ShaderName, i16), ShaderUse>,
+    /// The models of objects flagged `transparent self-occlusion`.
+    self_occluding: Vec<TagReference>,
 }
 
-/// (model, sky, variant, modifier shader): what one object mesh is built from.
-type MeshKey = (String, bool, Option<i32>, Option<String>);
-
-/// The objects and skies of a level, built.
-#[derive(Default)]
-pub struct CeLevelObjects {
-    /// Scene instances of the objects, in order.
-    pub instances: std::ops::Range<u32>,
-    /// Objects placed (with at least one part drawn).
-    pub placed: usize,
-    /// Distinct models meshed.
-    pub models: usize,
-    pub materials: Vec<Arc<CePassMaterial>>,
-    /// Per level object (`Level::objects` order): what its draws read.
-    pub values: Arc<Vec<Arc<CeObjectValues>>>,
-    /// Per scenario sky with a model that built: its index and its scene
-    /// instances.
-    pub skies: Vec<(u16, Vec<u32>)>,
-    /// The skies whose `animations` the game applies: index and overlays.
-    pub sky_animations: Vec<(u16, Arc<CeSkyAnimation>)>,
-    /// The placed objects' light datums, including flare-only lights.
-    pub lights: Vec<Arc<CeDynamicLight>>,
-    /// The lens flares the placed objects' lights submit, one per marker
-    /// instance (`dynamic_light::ce_object_lights`; G-CE3), which
-    /// `flares::ce_place_flares` takes.
-    pub light_flares: Vec<CeLightFlare>,
-    /// The shadow casters' inputs (`shadows::ce_place_shadows` places them).
-    pub casters: Vec<CasterInput>,
-    /// Objects drawn with a `modifier shader` over them.
-    pub modified: usize,
-    /// Per level object: its bounding sphere `(centre, radius)`
-    /// (`halo1_object_sphere`), which the lights and the shadows read.
-    pub spheres: Vec<([f32; 3], f32)>,
-    /// The objects kept out of the view, whose lights reach no other object.
-    pub hidden: HiddenObjects,
-    pub notes: Vec<String>,
-}
-
-impl CeLevelObjects {
-    /// The marker `name` of `sky`'s model (the scenario's sky `index`),
-    /// moved by the sky's animations; `None` when the model has none.
-    pub fn sky_marker(&self, builder: &mut CeObjectBuilder<'_>, index: usize, sky: &Halo1Sky, name: &str) -> Option<CeSkyMarker> {
-        let marker = builder.sky_marker(&sky.model.as_ref()?.path, name)?;
-        let animation = self.sky_animations.iter().find(|(animated, _)| usize::from(*animated) == index).map(|(_, animation)| Arc::clone(animation));
-        Some(CeSkyMarker { position: marker.position, node: marker.node, animation })
-    }
-}
-
-/// Loads, resolves and meshes the level's models once each.
-pub struct CeObjectBuilder<'a> {
-    source: &'a TagSource,
-    names: Option<Rc<blam_tags::text::TagNameIndex>>,
-    reader: TagLoader,
-    caches: ResolveCaches,
-    models: HashMap<String, Option<Rc<LoadedModel>>>,
-    /// (model, sky, variant, modifier shader) → its mesh, or nothing when no
-    /// part built.
-    meshes: HashMap<MeshKey, Option<MeshId>>,
-    /// The nodes the meshes' parts sort by.
-    sort_nodes: MeshSortNodes,
-    /// (model, variant) → its shadow mirror (`shader_model` parts' map pass).
-    shadow_meshes: HashMap<(String, Option<i32>), Option<MeshId>>,
-    /// The mirrors' map passes by material, for an animated caster's posed
-    /// copies ([`Self::posed_shadow_mesh`]).
-    shadow_materials: HashMap<MaterialId, Arc<CeShadowMapMaterial>>,
-    shadow_source: Option<Arc<str>>,
-    pub materials: Vec<Arc<CePassMaterial>>,
-    /// The level's view fog: object passes built with it take their fog
-    /// constants per draw.
-    pub fog: Option<Arc<CeLevelView>>,
-    /// Units' integrated lights switched on (the function inputs
-    /// `integrated light toggle` and `integrated light power` 1, a light
-    /// turned on with a full charge); off by default (their resting
-    /// inputs, at which the kit's flashlights and headlights are black), as
-    /// a level starts.
-    pub integrated_lights_on: bool,
-    pub notes: Vec<String>,
-}
-
-impl<'a> CeObjectBuilder<'a> {
-    /// [`Self::in_kit`] for a kit laid out by default.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new(host: &crate::host::Host, source: &'a TagSource) -> Self {
-        Self::in_kit(host, source, None)
-    }
-
-    /// A builder reading `source`, for a kit whose root folder is `kit_root`
-    /// (`None`: the tags folder's parent), where Game Shaders find Halo CE's
-    /// shader source.
-    pub fn in_kit(host: &crate::host::Host, source: &'a TagSource, kit_root: Option<std::path::PathBuf>) -> Self {
-        Self {
-            source,
-            names: None,
-            reader: {
-                let mut reader = crate::host::loader_for(host, source, true);
-                crate::host::set_kit_root(&mut reader, kit_root);
-                reader
-            },
-            caches: crate::host::resolve_caches(source),
-            models: HashMap::new(),
-            meshes: HashMap::new(),
-            sort_nodes: MeshSortNodes::default(),
-            shadow_meshes: HashMap::new(),
-            shadow_materials: HashMap::new(),
-            shadow_source: None,
-            materials: Vec::new(),
-            fog: None,
-            integrated_lights_on: false,
-            notes: Vec::new(),
+impl CeModelRules {
+    /// The rules for everything that `cx` places. An edit can bring a shader
+    /// absent from this table; in that case the part reads its tag.
+    pub fn of(cx: &LoadCx<'_>, sky: bool) -> Result<Self, LoadError> {
+        let place = if sky { Dx9Place::Sky } else { Dx9Place::Object };
+        let objects = &**cx.states.objects();
+        // A model that cannot be read has its note from the builder.
+        let lists = cx.map(&objects.models, |model| Ok(cx.tags.runtime::<ModelShaders>(&model.render_model, &()).ok()))?;
+        let mut seen = HashSet::new();
+        let mut wanted: Vec<(TagReference, i16)> = Vec::new();
+        for (shader, permutation) in lists.iter().flatten().flat_map(|list| &list.0) {
+            if seen.insert((ShaderName::of(shader), *permutation)) {
+                wanted.push((shader.clone(), *permutation));
+            }
         }
+        let uses = cx.map(&wanted, |(shader, permutation)| Ok(ShaderUse::read(cx.tags, shader, *permutation, place)))?;
+        let shaders = wanted.iter().zip(uses).map(|((shader, permutation), found)| {
+            ((ShaderName::of(shader), *permutation), found)
+        }).collect();
+        let mut self_occluding = Vec::new();
+        for definition in &objects.definitions {
+            if let Some(model) = &definition.model
+                && !self_occluding.contains(&model.render_model)
+                && occludes_itself(cx.tags, &definition.tag)
+            {
+                self_occluding.push(model.render_model.clone());
+            }
+        }
+        Ok(Self { place, shaders, self_occluding })
     }
 
-    fn model(&mut self, path: &str) -> Option<Rc<LoadedModel>> {
-        if let Some(known) = self.models.get(path) {
-            return known.clone();
+    /// The materials of one part, in drawing order.
+    fn materials(&self, model: &TagReference, shader_use: ShaderUse, permutation: i16, kind: PartKind) -> Vec<PartMaterial> {
+        let ShaderUse { turns, decal } = shader_use;
+        let kind = if decal { PartKind::Opaque } else { kind };
+        // The builder puts the shader's key in.
+        let key = |turn, depth| SurfaceKey { shader: None, at: MethodPlace::Tag, place: Surface { permutation, turn, depth }.to_place() };
+        let role = |turn| match (turn, decal) {
+            (0, true) => PartRole::Decal,
+            (0, false) => PartRole::Drawn,
+            _ => PartRole::Twin,
+        };
+        let mut materials: Vec<PartMaterial> = (0..turns).map(|turn| PartMaterial { key: key(turn, false), kind, role: role(turn) }).collect();
+        if kind != PartKind::Opaque && self.place == Dx9Place::Object && self.self_occluding.contains(model) {
+            materials.extend((0..turns).map(|turn| PartMaterial { key: key(turn, true), kind, role: PartRole::Twin }));
         }
-        let loaded = match self.load_model(path) {
-            Ok(loaded) => Some(Rc::new(loaded)),
+        materials
+    }
+}
+
+impl ModelRules for CeModelRules {
+    fn spec(&self) -> &ModelSpec {
+        &SPEC
+    }
+
+    fn requests(&self, part: &PartRequest<'_>) -> Vec<PartMaterial> {
+        // The game draws nothing for a material without a shader.
+        let Some(shader) = part.shader else { return Vec::new() };
+        let permutation = part.shader_permutation;
+        let shader_use = self.shaders.get(&(ShaderName::of(shader), permutation)).copied()
+            .unwrap_or_else(|| ShaderUse::read(part.tags, shader, permutation, self.place));
+        self.materials(&part.model.render_model, shader_use, permutation, part.part_kind)
+    }
+
+    fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey) -> Option<MaterialEntry> {
+        let slot = key.shader.as_ref().map(|shader| TagReferenceAt { group: shader.group, name: shader.name.as_str() });
+        let shader = surface_shader(cx.tags, slot);
+        if matches!(shader, SurfaceShader::Failed { .. }) {
+            // It has its note.
+            return None;
+        }
+        let Surface { permutation, turn, depth } = Surface::from_place(key.place);
+        let first = Dx9Part { permutation, ..Dx9Part::default() };
+        // A live shader replacement can remove a turn of an existing part.
+        let exists = turn < Dx9Material::turns(&shader, self.place, &first);
+        let part = if exists { Dx9Part { turn, ..first } } else { first };
+        let made = match Dx9Material::for_part(cx, &shader, self.place, part, SurfaceInputs::default()) {
+            Ok(made) => made,
             Err(why) => {
-                self.notes.push(format!("{path}: {why}"));
-                None
+                cx.tags.note(why);
+                return None;
             }
         };
-        self.models.insert(path.to_owned(), loaded.clone());
-        loaded
-    }
-
-    fn load_model(&mut self, path: &str) -> Result<LoadedModel, String> {
-        let root = self.source.loose_root().ok_or("only a loose kit's objects are read")?;
-        if self.names.is_none() {
-            let definitions = self.source.definitions_root().ok_or("the source names no definitions")?;
-            let names = blam_tags::tag_file_backends::single_tag_file_backend::game_group_names(definitions, blam_tags::game::GameId::HaloCe).map_err(|error| error.to_string())?;
-            self.names = Some(Rc::new(names));
-        }
-        let names = self.names.clone().expect("loaded above");
-        // The load's one parse of it, as its other readers see it.
-        let tag = crate::host::RenderLoader::host(&self.reader).read_shared_tag(self.source, path, "gbxmodel", *b"mod2")?;
-        let key = format!("{path}.gbxmodel");
-        let entry = blam_tags::tag_file_backends::TagEntry {
-            display_path: key.clone(),
-            group_tag: u32::from_be_bytes(*b"mod2"),
-            group_name: Some(blam_tags::tag_file_backends::intern_group_name("gbxmodel")),
-            location: blam_tags::tag_file_backends::TagEntryLocation::LooseFile(root.join(key.replace('\\', "/"))),
-            key,
+        let passes: Arc<dyn MaterialPasses> = if !exists {
+            let mut nothing = Dressed::new(made);
+            nothing.rest = EntryRest::Nothing;
+            nothing.build()
+        } else if depth {
+            let mut alone = Dressed::new(made);
+            alone.entries = Box::new([(TRANSPARENT, SELF_OCCLUSION)]);
+            alone.rest = EntryRest::Nothing;
+            alone.sort = Some(MaterialSort { layer: SortLayer::NORMAL, offset: DEPTH_FIRST });
+            alone.build()
+        } else {
+            made
         };
-        let settings = blam_sim::tag_files::object_load::ObjectLoadSettings { game_shaders: true, kit_root: self.reader.kit_root(), ..Default::default() };
-        let data = crate::host::RenderLoader::host(&self.reader).load_object(&tag, &entry, &names, self.source, &settings)?;
-        let model = &data.object().model;
-        let vertices = object_vertices(&model.vertices)?;
-        Ok(LoadedModel { vertices: Arc::from(vertices), indices: Arc::from(model.indices.as_slice()), preview: model.clone() })
+        let origin = key.shader.clone().map(|shader| MaterialOrigin { shader, place: key.at.clone() });
+        Some(MaterialEntry { passes, origin, wants_scope_camera: false })
     }
+}
 
-    /// The scene materials of `preview`'s materials the drawn batches name:
-    /// each pass of the opaque layer (`Dx9Layer::Lightmap`: the object path
-    /// with the engine's lighting; blended passes as decals) and of the
-    /// transparent layer. A sky's every pass draws in the sky stage, its
-    /// depth test off, and its water unblended ([`draw_water_in_sky`]).
-    fn build_materials(&mut self, scene: &mut Scene, preview: &LoadedRenderModel, wanted: &[usize], sky: bool, modifier: Option<&RenderModelMaterial>) -> BuiltMaterials {
-        let indices: Vec<usize> = wanted.iter().copied().filter(|&index| index < preview.materials.len()).collect();
-        let mut subset: Vec<_> = indices.iter().map(|&index| preview.materials[index].clone()).collect();
-        // The object's `modifier shader`, last: the resolve's finish hands its
-        // transparent passes to every material's hologram layer
-        // (`share_object_layers`), drawn over each part.
-        subset.extend(modifier.cloned());
-        let resolved = crate::host::RenderLoader::host(&self.reader).resolve_model_textures(&self.reader, &mut self.caches, &subset);
-        let layout = skinned_layout().id();
-        let outputs = [0.0f32; 4];
-        let shows = |pass: &&Dx9DrawPass| pass.numeric.as_ref().is_none_or(|numeric| numeric.shows(&outputs));
-        let mut built = BuiltMaterials::new();
-        for ((&index, material), textures) in indices.iter().zip(&subset).zip(&resolved) {
-            if material.overlays_object() {
-                self.notes.push(format!("{}: a modifier shader, not drawn", material.shader_path));
-                continue;
-            }
-            let opaque = textures.dx9_layers[Dx9Layer::Lightmap as usize].iter().filter(shows).map(|pass| {
-                let entry = if sky { TRANSPARENT } else if pass.blend.is_some() { DECAL } else { OPAQUE };
-                (pass, entry, PartKind::Opaque)
-            });
-            let transparent = textures.dx9_layers[Dx9Layer::Transparent as usize].iter().filter(shows).map(|pass| (pass, TRANSPARENT, PartKind::Transparent));
-            let overlay = textures.dx9_layers[Dx9Layer::Hologram as usize].iter().filter(|_| !sky).filter(shows).map(|pass| (pass, TRANSPARENT, PartKind::Transparent));
-            let mut made = Vec::new();
-            let mut failed = None;
-            for (pass, entry, kind) in opaque.chain(transparent).chain(overlay) {
-                let mut pass = pass.clone();
-                if !sky
-                    && self.fog.is_some()
-                    && pass.stage == Dx9VertexStage::CeModel
-                    && let Some(text) = complex_fog(&pass.fragment)
-                {
-                    pass.fragment = Dx9Fragment::from(text);
-                }
-                if sky && material.shader_group.to_be_bytes() == *b"swat" {
-                    draw_water_in_sky(&mut pass);
-                }
-                match CePassMaterial::new(pass, entry, layout, false) {
-                    Ok(material) => {
-                        if let Some(fog) = self.fog.as_ref().filter(|_| !sky) {
-                            material.set_fog(Arc::clone(fog));
-                        }
-                        let material = if sky {
-                            // Geometry flag bit 3: no depth test, no write.
-                            material.with_state(|state| {
-                                state.depth_compare = CompareKey::new(wgpu::CompareFunction::Always);
-                                state.depth_write = false;
-                            })
-                        } else {
-                            material
-                        };
-                        made.push((material, kind));
-                    }
-                    Err(why) => {
-                        failed = Some(why);
-                        break;
-                    }
-                }
-            }
-            // A material whose passes could not be made (one failed, or Game
-            // Shaders could not translate its shader at all) is drawn
-            // plainly rather than not at all (issue 18).
-            let untranslated = textures.dx9_layers.iter().all(Vec::is_empty).then(|| textures.game_shaders_error.clone()).flatten();
-            if let Some(why) = failed.or(untranslated) {
-                self.notes.push(format!("{}: {why}{DRAWN_PLAINLY}", material.shader_path));
-                // Its resolved base map, else the shader's first map (a sky's
-                // generic shader has no base slot).
-                let base = textures.slots[TextureSlot::Base as usize].as_ref().map(|image| Arc::new(Image::Flat(image.clone()))).or_else(|| {
-                    let path = fallback_map(&self.reader, material.shader_group.to_be_bytes(), &material.shader_path)?;
-                    blam_sim::bitmaps::bitmap_images::decode_game_image(&self.reader, &path, blam_tags::bitmap::SamplerKind::Texture2D, 0)
-                });
-                let entry = if sky { TRANSPARENT } else { OPAQUE };
-                let mut fallback = CePlainFallback::new(entry, layout, base.as_ref());
-                if sky {
-                    // As the sky's own passes: no depth test, no write.
-                    fallback = fallback.with_state(|state| {
-                        state.depth_compare = CompareKey::new(wgpu::CompareFunction::Always);
-                        state.depth_write = false;
-                    });
-                }
-                let id = MaterialId(scene.materials.len() as u32);
-                scene.materials.push(MaterialEntry { passes: Arc::new(fallback) });
-                built.insert(index, vec![(id, PartKind::Opaque)]);
-                continue;
-            }
-            if made.is_empty() {
-                continue;
-            }
-            let ids = made
-                .into_iter()
-                .map(|(material, kind)| {
-                    let id = MaterialId(scene.materials.len() as u32);
-                    let material = Arc::new(material);
-                    scene.materials.push(MaterialEntry { passes: material.clone() });
-                    self.materials.push(material);
-                    (id, kind)
-                })
-                .collect();
-            built.insert(index, ids);
-        }
-        built
+/// Gives all see-through parts of an object flagged `transparent self-occlusion`
+/// one place in the sort: the middle of the object. `scene`: the one that
+/// `layer` was built into.
+pub(crate) fn share_sort_points(cx: &LoadCx<'_>, scene: &mut Scene, layer: &ObjectLayer<CeModelRules>) {
+    let objects = &**cx.states.objects();
+    let flagged: Vec<bool> = objects.definitions.iter().map(|definition| occludes_itself(cx.tags, &definition.tag)).collect();
+    if !flagged.contains(&true) {
+        return;
     }
-
-    /// `path`'s mesh (once per model and sky flag): the batches of each
-    /// region's first permutation, a part per pass, transparent parts
-    /// sorting from their batch's point.
-    pub fn mesh(&mut self, scene: &mut Scene, path: &str, sky: bool) -> Option<MeshId> {
-        self.mesh_of_variant(scene, path, sky, None, None)
-    }
-
-    /// [`Self::mesh`] with each region at the permutation `variant` (the
-    /// placement's `desired permutation`) picks, and the object's `modifier
-    /// shader` (group, path) drawn over every part.
-    pub fn mesh_of_variant(&mut self, scene: &mut Scene, path: &str, sky: bool, variant: Option<i32>, modifier: Option<&(u32, String)>) -> Option<MeshId> {
-        let key = (path.to_owned(), sky, variant.filter(|v| *v > 0), modifier.map(|(_, path)| path.to_ascii_lowercase()));
-        if let Some(known) = self.meshes.get(&key) {
-            return *known;
-        }
-        let overlay = modifier.map(|(group, shader)| RenderModelMaterial {
-            shader_path: shader.clone(),
-            shader_group: *group,
-            ce: blam_sim::render::render_method_resolve_halo1::CeMaterialLook { overlay: true, permutation: 0 },
-            ..RenderModelMaterial::default()
-        });
-        let made = self.make_mesh(scene, path, sky, key.2, overlay.as_ref());
-        self.meshes.insert(key, made);
-        made
-    }
-
-    /// The reader every model and shader is read through.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn reader(&self) -> &TagLoader {
-        &self.reader
-    }
-
-    /// `path`'s model's nodes as the object preview loads them (the order
-    /// its vertices' node indices name).
-    pub fn nodes(&mut self, path: &str) -> Option<Vec<blam_sim::models::render_model_markers::RenderModelPreviewNode>> {
-        Some(self.model(path)?.preview.nodes.clone())
-    }
-
-    /// The markers of `path`'s model under its first permutations
-    /// (`object_get_marker_by_name`), its origin where a name finds none.
-    pub fn markers(&mut self, path: &str) -> Option<CeObjectMarkers> {
-        let loaded = self.model(path)?;
-        let preview = &*loaded.preview;
-        let picks = blam_sim::models::models::selection_of(preview, None);
-        Some(CeObjectMarkers::of_markers(&preview.markers, &preview.regions, &picks, CeMarker::ORIGIN))
-    }
-
-    /// The first marker `name` of the sky model `path`, of any permutation;
-    /// `None` when it has none.
-    fn sky_marker(&mut self, path: &str, name: &str) -> Option<CeMarker> {
-        let loaded = self.model(path)?;
-        let preview = &*loaded.preview;
-        let markers = CeObjectMarkers::of_every_permutation(&preview.markers, &preview.regions, CeMarker::ORIGIN);
-        markers.get(name, 1).found().first().copied()
-    }
-
-    /// `path`'s shadow mirror (once per model and variant): its drawn
-    /// batches' `shader_model` parts, each through its shader's map pass
-    /// (`rasterizer_environment_shadow_model_draw` MCC `0x85D370`: base map
-    /// alpha-tested at 127 unless `not alpha-tested`, culled unless
-    /// `two-sided`, the maps' `map u-scale`/`v-scale` as the shader's
-    /// postprocess leaves them, `ce::shaders::map_scale`).
-    pub fn shadow_mesh(&mut self, scene: &mut Scene, path: &str, variant: Option<i32>) -> Option<MeshId> {
-        let key = (path.to_owned(), variant.filter(|v| *v > 0));
-        if let Some(known) = self.shadow_meshes.get(&key) {
-            return *known;
-        }
-        let made = self.make_shadow_mesh(scene, path, key.1);
-        self.shadow_meshes.insert(key, made);
-        made
-    }
-
-    /// [`Self::shadow_mesh`] for one animated caster: the same vertices and
-    /// parts (no new GPU buffers: the mesh cache keys on the data), each part
-    /// on its own copy of the map pass skinned by `animation`.
-    pub fn posed_shadow_mesh(&mut self, scene: &mut Scene, path: &str, variant: Option<i32>, animation: &Arc<CeSkyAnimation>) -> Option<MeshId> {
-        let still = self.shadow_mesh(scene, path, variant)?;
-        let mut desc = scene.meshes[still.0 as usize].desc.clone();
-        for part in &mut desc.parts {
-            let plain = self.shadow_materials.get(&part.material)?;
-            let id = MaterialId(scene.materials.len() as u32);
-            scene.materials.push(MaterialEntry { passes: Arc::new(plain.posed(Arc::clone(animation))) });
-            part.material = id;
-        }
-        let id = MeshId(scene.meshes.len() as u32);
-        scene.meshes.push(MeshEntry { desc });
-        Some(id)
-    }
-
-    fn make_shadow_mesh(&mut self, scene: &mut Scene, path: &str, variant: Option<i32>) -> Option<MeshId> {
-        use blam_sim::tag_files::tag_fields::has_flag_in_any;
-        let loaded = self.model(path)?;
-        let preview = &*loaded.preview;
-        let source = Arc::clone(self.shadow_source.get_or_insert_with(|| Arc::from(shadow_map_source())));
-        let mut by_material: HashMap<usize, Option<MaterialId>> = HashMap::new();
-        let mut parts = Vec::new();
-        for batch in preview.batches.iter().filter(|batch| batch.layer == RenderModelLayer::Render) {
-            let drawn = match preview.regions.iter().find(|r| r.name.eq_ignore_ascii_case(&batch.region_name)) {
-                Some(r) => ce_region_permutation(&r.permutations, variant).is_some_and(|chosen| chosen.eq_ignore_ascii_case(&batch.permutation_name)),
-                None => true,
-            };
-            if !drawn {
-                continue;
-            }
-            let index = usize::from(batch.material_index);
-            let material = *by_material.entry(index).or_insert_with(|| {
-                let shader = preview.materials.get(index)?;
-                if shader.shader_group != u32::from_be_bytes(*b"soso") || shader.shader_path.is_empty() {
-                    return None;
-                }
-                let tag = self.reader.load(&shader.shader_path, "shader_model", *b"soso").ok()?;
-                let root = tag.root();
-                let raw = |name: &str| root.read_real(name).unwrap_or(0.0);
-                let base = root
-                    .read_tag_ref_path("base map")
-                    .filter(|p| !p.is_empty())
-                    .and_then(|p| blam_sim::bitmaps::bitmap_images::decode_image(&self.reader, &p, blam_tags::bitmap::SamplerKind::Texture2D, 0))
-                    .map(Arc::new);
-                let made = Arc::new(CeShadowMapMaterial::new(
-                    &source,
-                    base,
-                    blam_sim::render::render_method_resolve_halo1::map_scale(raw("map u-scale"), raw("map v-scale")),
-                    !has_flag_in_any(root, "flags", "not alpha-tested"),
-                    has_flag_in_any(root, "flags", "two-sided"),
-                ));
-                let id = MaterialId(scene.materials.len() as u32);
-                scene.materials.push(MaterialEntry { passes: made.clone() });
-                self.shadow_materials.insert(id, made);
-                Some(id)
-            });
-            if let Some(material) = material {
-                parts.push(MeshPart { index_start: batch.index_start, index_count: batch.index_count, material, kind: PartKind::Opaque, sort: None });
+    for (object, row) in objects.iter() {
+        let Some(definition) = row.definition.map(|at| at as usize).filter(|at| flagged.get(*at) == Some(&true)) else { continue };
+        let Some(model) = &layer.slots(object).model else { continue };
+        let position = objects.definitions[definition].cull_bounds.center;
+        for mesh in &model.meshes {
+            let Some(entry) = scene.meshes.get_mut(mesh.mesh.0 as usize) else { continue };
+            for part in entry.desc.parts.iter_mut().filter(|part| part.kind != PartKind::Opaque) {
+                part.sort = Some(SortPoint { position, farther: 0.0, plane: None });
             }
         }
-        if parts.is_empty() {
-            return None;
-        }
-        let id = MeshId(scene.meshes.len() as u32);
-        scene.meshes.push(MeshEntry {
-            desc: MeshDesc {
-                layout: skinned_layout(),
-                vertices: Arc::clone(&loaded.vertices),
-                indices: Arc::clone(&loaded.indices),
-                parts,
-                streams: Vec::new(),
-                bounds: Aabb { min: preview.bounds_min, max: preview.bounds_max },
-            },
-        });
-        Some(id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which material
+
+/// Which of a shader's materials a key asks for: [`SurfaceKey::place`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Surface {
+    /// Of the model's material.
+    permutation: i16,
+    turn: u16,
+    /// The depth of a see-through part alone.
+    depth: bool,
+}
+
+impl Surface {
+    const DEPTH: u32 = 1 << 31;
+
+    fn to_place(self) -> u32 {
+        let [low, high] = self.permutation.to_le_bytes();
+        let depth = if self.depth { Self::DEPTH } else { 0 };
+        u32::from(u16::from_le_bytes([low, high])) | (u32::from(self.turn) << 16) | depth
     }
 
-    fn make_mesh(&mut self, scene: &mut Scene, path: &str, sky: bool, variant: Option<i32>, modifier: Option<&RenderModelMaterial>) -> Option<MeshId> {
-        let loaded = self.model(path)?;
-        let preview = &*loaded.preview;
-        let drawn = |region: &str, permutation: &str| match preview.regions.iter().find(|r| r.name.eq_ignore_ascii_case(region)) {
-            Some(r) => ce_region_permutation(&r.permutations, variant).is_some_and(|chosen| chosen.eq_ignore_ascii_case(permutation)),
-            None => true,
+    /// Only [`Self::to_place`] makes the numbers.
+    fn from_place(place: u32) -> Self {
+        let [low, high, turn, more] = place.to_le_bytes();
+        Self {
+            permutation: i16::from_le_bytes([low, high]),
+            turn: u16::from_le_bytes([turn, more & 0x7F]),
+            depth: place & Self::DEPTH != 0,
+        }
+    }
+}
+
+/// A shader tag as a table finds it: paths differ in letter case alone.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShaderName(Option<u32>, String);
+
+impl ShaderName {
+    fn of(shader: &TagReference) -> Self {
+        Self(shader.group, shader.path.to_ascii_lowercase())
+    }
+}
+
+/// How often a part with this shader draws, and whether it is a decal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShaderUse {
+    turns: u16,
+    decal: bool,
+}
+
+impl ShaderUse {
+    fn read(tags: &Tags, shader: &TagReference, permutation: i16, place: Dx9Place) -> Self {
+        let slot = shader.group.map(|group| TagReferenceAt { group, name: &shader.path });
+        let shader = surface_shader(tags, slot);
+        let decal = match &shader {
+            SurfaceShader::Halo1(shader) => shader.decal(),
+            SurfaceShader::Method(_) | SurfaceShader::Material(_) | SurfaceShader::Halo2(_) => false,
+            // One request is enough to hear that it draws nothing.
+            SurfaceShader::Failed { .. } => return Self { turns: 1, decal: false },
         };
-        let batches: Vec<(usize, &blam_sim::models::models::RenderModelBatch)> = preview
-            .batches
-            .iter()
-            .enumerate()
-            .filter(|(_, batch)| batch.layer == RenderModelLayer::Render && drawn(&batch.region_name, &batch.permutation_name))
-            .collect();
-        let mut wanted: Vec<usize> = batches.iter().map(|(_, batch)| usize::from(batch.material_index)).collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-        let built = self.build_materials(scene, preview, &wanted, sky, modifier);
-        let points = sort_points(preview);
-        let mut parts = Vec::new();
-        // The node each part's sort point follows.
-        let mut nodes = Vec::new();
-        for (batch_index, batch) in batches {
-            let Some(materials) = built.get(&usize::from(batch.material_index)) else { continue };
-            let (point, node) = match batch.sort_position {
-                Some(sort) => (sort.point, sort.node),
-                None => points.get(batch_index).map_or(([0.0; 3], 0), |(point, node)| (*point, node.unwrap_or(0))),
-            };
-            for &(material, kind) in materials {
-                nodes.push(node);
-                parts.push(MeshPart {
-                    index_start: batch.index_start,
-                    index_count: batch.index_count,
-                    material,
-                    kind,
-                    sort: (kind == PartKind::Transparent && !sky).then_some(SortPoint { position: point, farther: 0.0, plane: None }),
-                });
+        Self { turns: Dx9Material::turns(&shader, place, &Dx9Part { permutation, ..Dx9Part::default() }), decal }
+    }
+
+}
+
+// ---------------------------------------------------------------------------
+// What the tags say
+
+/// The `shaders` of a gbxmodel, each with the permutation that its material
+/// takes of the shader's bitmaps.
+#[derive(Debug, PartialEq)]
+struct ModelShaders(Vec<(TagReference, i16)>);
+
+impl RuntimeTag for ModelShaders {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let shaders = tag.root().elements("shaders").into_iter().filter_map(|element| {
+            let shader = element.reference("shader")?;
+            let permutation = i16::try_from(element.int("permutation")).unwrap_or(0);
+            Some((TagReference { group: Some(shader.group), path: shader.name.to_owned() }, permutation))
+        });
+        Ok(Self(shaders.collect()))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.0) + self.0.iter().map(|(shader, _)| shader.path.capacity()).sum::<usize>()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+/// `transparent self-occlusion` in the flags of an object's tag.
+#[derive(Debug, PartialEq)]
+struct SelfOcclusion(bool);
+
+impl RuntimeTag for SelfOcclusion {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        // A sky and a model opened alone have no object in them.
+        Ok(Self(object_struct(tag.root(), 0).is_some_and(|object| object.has_flag("flags", "transparent self-occlusion"))))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+fn occludes_itself(tags: &Tags, object: &TagReference) -> bool {
+    tags.runtime::<SelfOcclusion>(object, &()).is_ok_and(|flag| flag.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tag(group: &[u8; 4], path: &str) -> TagReference {
+        TagReference { group: Some(u32::from_be_bytes(*group)), path: path.to_owned() }
+    }
+
+    fn rules(place: Dx9Place) -> CeModelRules {
+        let known = [
+            (tag(b"schi", r"characters\cortana\shaders\glow"), ShaderUse { turns: 3, decal: false }),
+            (tag(b"schi", r"vehicles\banshee\shaders\marks"), ShaderUse { turns: 1, decal: true }),
+        ];
+        CeModelRules {
+            place,
+            shaders: known.iter().map(|(shader, found)| ((ShaderName::of(shader), 2), *found)).collect(),
+            self_occluding: vec![tag(b"mod2", r"characters\cortana\cortana")],
+        }
+    }
+
+    fn asked(rules: &CeModelRules, model: &str, shader: &TagReference) -> Vec<(Surface, PartKind, PartRole)> {
+        let shader_use = rules.shaders[&(ShaderName::of(shader), 2)];
+        let materials = rules.materials(&tag(b"mod2", model), shader_use, 2, PartKind::Transparent);
+        materials.into_iter().map(|material| (Surface::from_place(material.key.place), material.kind, material.role)).collect()
+    }
+
+    /// The material is made from the number in the key alone.
+    #[test]
+    fn a_place_names_its_surface() {
+        for permutation in [0, 7, -1, i16::MIN, i16::MAX] {
+            for turn in [0, 1, 300] {
+                for depth in [false, true] {
+                    let surface = Surface { permutation, turn, depth };
+                    assert_eq!(Surface::from_place(surface.to_place()), surface);
+                }
             }
         }
-        if parts.is_empty() {
-            return None;
+    }
+
+    /// Passes of one entry are parts that follow each other, and only the first
+    /// of them counts as the part.
+    #[test]
+    fn a_part_draws_once_for_each_pass() {
+        let glow = tag(b"schi", r"Characters\Cortana\Shaders\Glow");
+        let of = |turn, role| (Surface { permutation: 2, turn, depth: false }, PartKind::Transparent, role);
+        let passes = [of(0, PartRole::Drawn), of(1, PartRole::Twin), of(2, PartRole::Twin)];
+        assert_eq!(asked(&rules(Dx9Place::Object), r"characters\captain\captain", &glow), passes);
+        assert_eq!(asked(&rules(Dx9Place::Sky), r"characters\cortana\cortana", &glow), passes, "a sky lays no depth");
+    }
+
+    /// Cortana's inner layers are hidden by her own depth.
+    #[test]
+    fn a_self_occluding_object_lays_its_depth_too() {
+        let glow = tag(b"schi", r"characters\cortana\shaders\glow");
+        let found = asked(&rules(Dx9Place::Object), r"characters\cortana\cortana", &glow);
+        let depth: Vec<bool> = found.iter().map(|(surface, ..)| surface.depth).collect();
+        assert_eq!(depth, [false, false, false, true, true, true]);
+        assert!(found[3..].iter().all(|(_, kind, role)| (*kind, *role) == (PartKind::Transparent, PartRole::Twin)));
+    }
+
+    /// It keeps its place among the object's own parts.
+    #[test]
+    fn a_decal_is_not_sorted() {
+        let marks = tag(b"schi", r"vehicles\banshee\shaders\marks");
+        for model in [r"vehicles\banshee\banshee", r"characters\cortana\cortana"] {
+            let surface = Surface { permutation: 2, turn: 0, depth: false };
+            assert_eq!(asked(&rules(Dx9Place::Object), model, &marks), [(surface, PartKind::Opaque, PartRole::Decal)]);
         }
-        let id = MeshId(scene.meshes.len() as u32);
-        self.sort_nodes.record(id, &parts, nodes);
-        scene.meshes.push(MeshEntry {
-            desc: MeshDesc {
-                layout: skinned_layout(),
-                vertices: Arc::clone(&loaded.vertices),
-                indices: Arc::clone(&loaded.indices),
-                parts,
-                streams: Vec::new(),
-                bounds: Aabb { min: preview.bounds_min, max: preview.bounds_max },
-            },
-        });
-        Some(id)
     }
 }
-
-/// Definition facts and light looks read once each: shared by every
-/// object of one build (a patch's fresh caches read the same tags again,
-/// with the same result).
-#[derive(Default)]
-pub struct CeObjectCaches {
-    facts_of: HashMap<String, Option<Rc<DefinitionFacts>>>,
-    looks: CeLightLooks,
-    /// Per (model, animation graph): the scenery loop, decoded once
-    /// ([`CeSkyAnimation::read_scenery`] at offset 0), `None` when it applies
-    /// nothing.
-    scenery_animations: HashMap<(String, String, usize), Option<Arc<CeSkyAnimation>>>,
-    /// Per graph: each animation's (`weight`, `next animation`).
-    animation_weights: HashMap<String, Vec<(f32, i16)>>,
-    /// Per (mesh, graph, animation): the mesh with its bounds over every
-    /// frame of the loop ([`posed_mesh`]).
-    posed_meshes: HashMap<(MeshId, String, usize), MeshId>,
-}
-
-/// Object `index`'s looping animation, a scenery of `model` whose definition
-/// names `graph`: the permutation of animation 0 it runs
-/// ([`scenery_permutation`] at the stand-in draw [`scenery_draw`]), decoded
-/// once per (model, graph, animation), at the object's clock offset.
-fn scenery_animation(builder: &mut CeObjectBuilder<'_>, caches: &mut CeObjectCaches, model: &str, graph: &str, index: usize, notes: &mut Vec<String>) -> Option<Arc<CeSkyAnimation>> {
-    let key = graph.to_ascii_lowercase();
-    if !caches.animation_weights.contains_key(&key) {
-        let weights = builder.reader.load(graph, "model_animations", *b"antr").map(|antr| animation_weights(&antr)).unwrap_or_default();
-        caches.animation_weights.insert(key.clone(), weights);
-    }
-    let Some(chosen) = scenery_permutation(&caches.animation_weights[&key], scenery_draw(index as u64)) else {
-        notes.push(format!("{model}: animation graph {graph}: no permutation of animation 0 chosen"));
-        return None;
-    };
-    let shared = caches
-        .scenery_animations
-        .entry((model.to_ascii_lowercase(), key, chosen))
-        .or_insert_with(|| {
-            let nodes = builder.nodes(model)?;
-            match CeSkyAnimation::read_scenery(&builder.reader, model, graph, &nodes, 0, chosen) {
-                Ok(SkyAnimationRead::Animated(animation)) => Some(Arc::from(animation)),
-                Ok(SkyAnimationRead::Still(why)) => {
-                    notes.push(format!("{model}: its animation graph {graph} loops nothing ({why})"));
-                    None
-                }
-                Err(why) => {
-                    notes.push(format!("{model}: animation graph {graph}: {why}"));
-                    None
-                }
-            }
-        })
-        .clone()?;
-    shared.with_offset(index as u64).map(Arc::new)
-}
-
-/// `mesh` for an object posed by `animation`: a copy (the same vertex and
-/// index data, so no new GPU buffers) whose bounds hold every frame of the
-/// loop, so the partition and the cull, which read the mesh's sphere, keep
-/// the object wherever the loop takes it. Made once per (mesh, graph,
-/// animation).
-fn posed_mesh(scene: &mut Scene, caches: &mut CeObjectCaches, mesh: MeshId, graph: &str, animation: &CeSkyAnimation) -> MeshId {
-    let key = (mesh, graph.to_ascii_lowercase(), animation.animation_index());
-    if let Some(&known) = caches.posed_meshes.get(&key) {
-        return known;
-    }
-    let mut desc = scene.meshes[mesh.0 as usize].desc.clone();
-    let used: std::collections::BTreeSet<usize> = desc
-        .parts
-        .iter()
-        .flat_map(|part| {
-            let start = part.index_start as usize;
-            desc.indices.get(start..(start + part.index_count as usize).min(desc.indices.len())).unwrap_or(&[]).iter().map(|&i| i as usize)
-        })
-        .collect();
-    let frames = animation.every_frame_bones();
-    let mut bounds = desc.bounds;
-    for bones in &frames {
-        bounds = bounds.union(Aabb::from_points(used.iter().map(|&i| skinned_vertex_position(&desc, i, bones))));
-    }
-    desc.bounds = bounds;
-    let id = MeshId(scene.meshes.len() as u32);
-    scene.meshes.push(MeshEntry { desc });
-    caches.posed_meshes.insert(key, id);
-    id
-}
-
-/// What the level build makes for one level object
-/// ([`ce_build_level_object`]): its instance (not yet in the scene), its
-/// values, sphere, dynamic lights, light flares and shadow caster.
-pub struct CeObjectBuild {
-    /// Its `Level::objects` index (`PickId::object(index)`).
-    pub index: usize,
-    /// Its instance; `None` when nothing draws (no definition, no model,
-    /// or no part built). Its value counts either way.
-    pub instance: Option<Instance>,
-    /// How its transparent parts' sort points move with its animation, for
-    /// [`Scene::moving`]; `None` for one that stands still or sorts nothing.
-    pub motion: Option<Arc<dyn InstanceMotion>>,
-    /// What its draws read. `level_points` (the dynamic lights reaching it)
-    /// are left out: they depend on every object's lights
-    /// ([`ce_object_point_lights`] over the level's).
-    pub value: CeObjectValues,
-    /// Its bounding sphere as CE-E read it (`halo1_object_sphere`).
-    pub sphere: ([f32; 3], f32),
-    /// Its light datums, at their first marker or at its origin.
-    pub lights: Vec<Arc<CeDynamicLight>>,
-    /// Its lights' lens flares, one per marker instance.
-    pub light_flares: Vec<CeLightFlare>,
-    /// Its shadow caster (its mirror mesh already in the scene).
-    pub caster: Option<CasterInput>,
-    /// Drawn under a `modifier shader`.
-    pub modified: bool,
-}
-
-/// One level object, `level.objects[index]`, built alone exactly as
-/// [`ce_place_level_objects`] builds it in the level (that loop calls
-/// this): its model's mesh and materials appended to `scene` through
-/// `builder` (one mesh per model, variant and modifier shader, shared
-/// with every object of it this builder built), its instance returned,
-/// not pushed: a [`DrawableTags::OBJECT`] instance of the cluster its
-/// origin lies in, picked as `PickId::object(index)`. `placement` and
-/// `object` are what it is built from: the level's own
-/// (`level.scenario.placements[object.placement]`, `level.objects[index]`)
-/// in a level build, the document's placement and its creation after an
-/// edit (nothing else of them is read from `level`). `light` is its
-/// object-lighting record: the assembly's (`object_lights[index]`) in a
-/// level build, a fresh [`CeObjectLighting::sample`](blam_sim::render::render_objects_static_lighting_halo1::CeObjectLighting::sample) after an edit.
-/// `scene.bounds` is left to the caller.
-#[allow(clippy::too_many_arguments)]
-pub fn ce_build_level_object(
-    level: &Level,
-    assembly: &Halo1LevelAssembly,
-    index: usize,
-    placement: Option<&Placement>,
-    object: &CreatedObject,
-    light: Option<&Halo1ObjectLight>,
-    builder: &mut CeObjectBuilder<'_>,
-    provider: &mut blam_sim::tag_files::BackendTags,
-    caches: &mut CeObjectCaches,
-    scene: &mut Scene,
-    notes: &mut Vec<String>,
-) -> CeObjectBuild {
-    let lighting = light.map(|light| CeLighting::of(&light.lighting));
-    let change = placement.map_or([[1.0; 3]; 4], change_colors);
-    // The object's sphere as CE-E read it (the definition's bounding
-    // offset and radius: the placement carries none in Halo CE).
-    let sphere = light.map_or(([0.0; 3], 0.0), |light| light.sphere);
-    let facts = placement.and_then(|p| p.definition.as_ref()).and_then(|definition| {
-        caches
-            .facts_of
-            .entry(format!("{}.{}", definition.path.to_ascii_lowercase(), blam_sim::tag_files::reference_group_name(definition)))
-            .or_insert_with(|| match provider.read_reference(definition) {
-                Ok(tag) => Some(Rc::new(definition_facts(&tag))),
-                Err(error) => {
-                    notes.push(format!("{}: {error:?}", definition.path));
-                    None
-                }
-            })
-            .clone()
-    });
-    let functions = facts.as_ref().zip(placement).and_then(|(facts, placement)| function_state(facts, level, placement, object, index, builder.integrated_lights_on));
-    let mut out = CeObjectBuild {
-        index,
-        instance: None,
-        motion: None,
-        value: CeObjectValues { lighting, change_colors: change, object_functions: functions.clone(), ..CeObjectValues::default() },
-        sphere,
-        lights: Vec::new(),
-        light_flares: Vec::new(),
-        caster: None,
-        modified: false,
-    };
-    let (Some(placement), Some(facts)) = (placement, facts) else { return out };
-    let transform = placement_transform(placement);
-    // An attachment exists as soon as its object does, even if the object
-    // has no render mesh. Script-created objects have no attachments yet.
-    if facts.attachments.iter().any(|a| a.tag.group == Some(u32::from_be_bytes(*b"ligh")))
-        && blam_sim::effects::effect_scenery::runs_at_rest(blam_tags::game::GameId::HaloCe, placement)
-    {
-        let markers = facts.model.as_deref().and_then(|model| builder.markers(model)).unwrap_or_default();
-        (out.lights, out.light_flares) = ce_object_lights(index, &facts.attachments, assembly, &markers, &transform, change, functions.as_ref(), &builder.reader, &mut caches.looks);
-    }
-    let Some(model) = facts.model.clone() else { return out };
-    let variant = placement.variant.as_deref().and_then(|v| v.trim().parse::<i32>().ok());
-    let Some(mesh) = builder.mesh_of_variant(scene, &model, false, variant, facts.modifier.as_ref()) else { return out };
-    out.modified = facts.modifier.is_some();
-    // Scenery with an animation graph loops a permutation of its animation
-    // 0 on the level clock (`scenery_new`, `sky_animation` module doc),
-    // offset by the object's index as its functions' clock is.
-    let mut mesh = mesh;
-    let mut posed_light = None;
-    if placement.kind == blam_sim::objects::object_placement::ObjectType::Scenery
-        && let Some(graph) = facts.animation_graph.as_ref()
-        && let Some(animation) = scenery_animation(builder, caches, &model, graph, index, notes)
-    {
-        // The game sorts a part by its node's matrix, the one its vertices
-        // are skinned by.
-        let posing = Arc::clone(&animation);
-        out.motion = builder.sort_nodes.motion(mesh, move |time| posing.bones_at(time));
-        mesh = posed_mesh(scene, caches, mesh, graph, &animation);
-        // The bounding centre follows node 0 (`object_compute_node_matrices`);
-        // the static lighting is sampled once, when the object first takes a
-        // render-state slot (`object_render_state_refresh` MCC `0x82F860`):
-        // here at the level's start.
-        let shift = animation.root_shift(facts.bounding_offset, 0.0);
-        if shift.iter().any(|v| v.abs() > 1e-4)
-            && let Some(definition) = placement.definition.as_ref()
-        {
-            let mut warnings = Vec::new();
-            let mut flags = halo1_definition_flags_read(provider, definition, &mut warnings);
-            notes.extend(warnings);
-            flags.bounds = flags.bounds.map(|(p, r)| (RealPoint3d { x: p.x + shift[0], y: p.y + shift[1], z: p.z + shift[2] }, r));
-            let samplers: Vec<&Halo1LightingBsp> = assembly.bsps.iter().map(|b| &b.lighting).collect();
-            let posed = halo1_object_light_at(level, &samplers, &HashMap::from([(definition.path.to_ascii_lowercase(), flags)]), placement, object);
-            out.value.lighting = Some(CeLighting::of(&posed.lighting));
-            out.sphere = posed.sphere;
-            posed_light = Some(posed);
-        }
-        out.value.animation = Some(animation);
-    }
-    let light = posed_light.as_ref().or(light);
-    let sphere = out.sphere;
-    let origin = [transform[9], transform[10], transform[11]];
-    let cluster = halo1_camera_cluster(level, origin).map(|c| (c.bsp, c.cluster));
-    out.instance = Some(Instance {
-        mesh,
-        transform,
-        lighting: InstanceLighting::None,
-        cubemap: None,
-        fade: FadeRange::default(),
-        cluster,
-        tags: DrawableTags::OBJECT,
-        pick: PickId::object(index as u32),
-    });
-    // A shadow caster's mirror for its map. A placed object has no parent,
-    // and is hidden only when its definition has no model (`object_new`).
-    if let Some(light) = light.filter(|l| object_may_cast_shadow(l.casts_shadow, facts.model.is_none(), false))
-        && sphere.1 > 0.0
-        && let Some(mirror_mesh) = match out.value.animation.as_ref() {
-            Some(animation) => builder.posed_shadow_mesh(scene, &model, variant, animation),
-            None => builder.shadow_mesh(scene, &model, variant),
-        }
-    {
-        out.caster = Some(CasterInput {
-            object: index,
-            matrix: Halo1ShadowMatrix::new(sphere.0, sphere.1, light.lighting.shadow_vector),
-            shadow_color: light.lighting.shadow_color,
-            mirror_mesh,
-            placement: transform,
-        });
-    }
-    out
-}
-
-/// `level`'s objects and skies into `scene` (module doc): each object
-/// through [`ce_build_level_object`] with its assembly lighting, its
-/// instance pushed, its values in the returned table (which every built
-/// material reads: lighting, change colours, functions, the two dynamic
-/// lights that reach them); their dynamic lights and shadow casters
-/// gathered; each sky with a model as [`DrawableTags::SKY`] instances in
-/// no cluster, drawn by the view's sky stage.
-pub fn ce_place_level_objects(
-    level: &Level,
-    assembly: &Halo1LevelAssembly,
-    builder: &mut CeObjectBuilder<'_>,
-    provider: &mut blam_sim::tag_files::BackendTags,
-    scene: &mut Scene,
-) -> CeLevelObjects {
-    let mut out = CeLevelObjects::default();
-    let first = scene.instances.len() as u32;
-    let mut values = Vec::with_capacity(level.objects.len());
-    let mut caches = CeObjectCaches::default();
-    let mut spheres: Vec<([f32; 3], f32)> = Vec::with_capacity(level.objects.len());
-    for (index, object) in level.objects.iter().enumerate() {
-        let placement = level.scenario.placements.get(object.placement as usize);
-        let built = ce_build_level_object(level, assembly, index, placement, object, assembly.object_lights.get(index), builder, provider, &mut caches, scene, &mut out.notes);
-        spheres.push(built.sphere);
-        values.push(built.value);
-        out.lights.extend(built.lights);
-        out.light_flares.extend(built.light_flares);
-        let Some(instance) = built.instance else { continue };
-        out.modified += usize::from(built.modified);
-        let bounds = scene.meshes[instance.mesh.0 as usize].desc.bounds;
-        scene.bounds = scene.bounds.union(bounds.transformed(&instance.transform));
-        if let Some(motion) = built.motion {
-            scene.moving.insert(scene.instances.len() as u32, motion);
-        }
-        scene.instances.push(instance);
-        out.placed += 1;
-        out.casters.extend(built.caster);
-    }
-    out.instances = first..scene.instances.len() as u32;
-    // The two dynamic lights reaching each object, at rest (time 0): the
-    // objects stand still, so the game's choice holds.
-    for (index, value) in values.iter_mut().enumerate() {
-        let (center, reach) = spheres[index];
-        value.level_points = Some(ce_object_point_lights(&out.lights, index, center, reach, 0.0, &out.hidden));
-    }
-    out.spheres = spheres;
-    let values = Arc::new(values.into_iter().map(Arc::new).collect::<Vec<_>>());
-    for material in &builder.materials {
-        material.set_objects(Arc::clone(&values));
-    }
-    out.values = values;
-
-    // Skies, after the objects' materials took the table (a sky's values
-    // are its own).
-    for (sky_index, sky) in assembly.skies.iter().enumerate() {
-        let Some(sky) = sky.as_ref() else { continue };
-        let Some(model) = sky.model.as_ref() else { continue };
-        let first_material = builder.materials.len();
-        let Some(mesh) = builder.mesh(scene, &model.path, true) else { continue };
-        // Its animations (`render_sky`): the overlays the game applies, on
-        // this sky's own materials (a model another sky built first keeps
-        // that sky's).
-        let animation = match (&sky.animation_graph, sky.animations.is_empty()) {
-            (Some(graph), false) => match builder.nodes(&model.path).map(|nodes| CeSkyAnimation::read(&builder.reader, &model.path, &graph.path, &sky.animations, &nodes)) {
-                Some(Ok(SkyAnimationRead::Animated(animation))) => Some(Arc::from(animation)),
-                Some(Ok(SkyAnimationRead::Still(why))) => {
-                    out.notes.push(format!("{}: its animations apply nothing ({why})", sky.tag.path));
-                    None
-                }
-                Some(Err(why)) => {
-                    out.notes.push(format!("{}: animation graph {}: {why}", sky.tag.path, graph.path));
-                    None
-                }
-                None => None,
-            },
-            _ => None,
-        };
-        for material in &builder.materials[first_material..] {
-            material.set_object(CeObjectValues { sky: true, animation: animation.clone(), ..CeObjectValues::default() });
-        }
-        if let Some(animation) = animation {
-            if builder.materials.len() == first_material {
-                out.notes.push(format!("{}: its model's materials were built for another sky first: drawn with that sky's pose", sky.tag.path));
-            }
-            out.sky_animations.push((sky_index as u16, animation));
-        }
-        let instance = scene.instances.len() as u32;
-        scene.instances.push(Instance {
-            mesh,
-            transform: IDENTITY_TRANSFORM,
-            lighting: InstanceLighting::None,
-            cubemap: None,
-            fade: FadeRange::default(),
-            cluster: None,
-            tags: DrawableTags::SKY,
-            pick: PickId::new(SKY_PICK_KIND, sky_index as u32),
-        });
-        out.skies.push((sky_index as u16, vec![instance]));
-    }
-    out.models = builder.meshes.values().filter(|mesh| mesh.is_some()).count();
-    out.materials.clone_from(&builder.materials);
-    out.notes.append(&mut builder.notes);
-    out
-}
-
-

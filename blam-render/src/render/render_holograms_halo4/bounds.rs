@@ -1,8 +1,9 @@
 //! Where a hologram lands on the picture: its sphere, the camera it is seen
 //! from, and its screen bounds, coverage and bloom scale.
 
-use crate::render::render::ModelGpuFrame;
-use super::Gen3Material;
+use blam_sim::render::render_view::{View, view_frame_of};
+use blam_tags::math::matrix_math::transform_point;
+use blam_tags::math::real_math::BoundingSphere;
 
 /// `g_hologramBoundsScale` and `g_hologramBoundsExpand`'s defaults.
 const BOUNDS_SCALE: f32 = 1.0;
@@ -136,81 +137,44 @@ pub fn hologram_screen(
     })
 }
 
-/// `GenerateHologramBipedBoundsCallback`'s sphere for the opened object:
-/// `object_compute_bounding_sphere_recursive` (X360 0x84A489C0) puts its
-/// `bounding offset` through node 0's matrix and takes its `bounding radius`
-/// (at scale 1), then `GetScaledBounds` scales the radius by node
-/// `min(1, count - 1)`'s skinning matrix, which carries an animation's scale.
-/// With no bounding sphere read, the preview's bounds stand in.
-pub fn hologram_sphere(frame: &ModelGpuFrame) -> ([f32; 3], f32) {
-    let preview = &frame.preview;
-    let Some((offset, radius)) = preview.h4.bounding_sphere else {
-        let (low, high) = (preview.bounds_min, preview.bounds_max);
-        let center: [f32; 3] = std::array::from_fn(|axis| (low[axis] + high[axis]) * 0.5);
-        return (
-            center,
-            (0..3)
-                .map(|axis| (high[axis] - center[axis]).powi(2))
-                .sum::<f32>()
-                .sqrt(),
-        );
+/// The game hands the screen shader its own upward UVs. The viewport scissor
+/// below converts those same bounds to the rasterizer's row order.
+pub(super) fn screen_of(view: &View, sphere: BoundingSphere) -> Option<HologramScreen> {
+    let [width, height] = view.size;
+    if width == 0 || height == 0 || sphere.radius <= 0.0 || !sphere.radius.is_finite() {
+        return None;
+    }
+    let basis = view_frame_of(view);
+    let project = |point| {
+        let [x, y, _, w] = view.clip(point);
+        let depth = view.depth_of(point);
+        (w > 1.0e-4 && depth > 1.0e-4).then(|| {
+            ([(x / w * 0.5 + 0.5) * width as f32, (y / w * 0.5 + 0.5) * height as f32], depth)
+        })
     };
-    let bones = frame.bones.as_deref();
-    let skinning = |node: usize| -> Option<[[f32; 4]; 3]> {
-        bones?.get(node * 3..node * 3 + 3)?.try_into().ok()
-    };
-    let node_count = preview.nodes.len();
-    let root_bind = preview.nodes.first().map(|node| node.inverse_bind);
-    scaled_sphere(
-        offset,
-        radius,
-        root_bind,
-        skinning(0),
-        skinning(1.min(node_count.saturating_sub(1))),
+    let inside = (0..3).all(|axis| (basis.eye[axis] - sphere.center[axis]).abs() <= sphere.radius);
+    let vertical_fov = 2.0 * view.projection[1][1].abs().recip().atan();
+    hologram_screen(
+        sphere.center, sphere.radius, project,
+        HologramCamera { right: basis.right, up: basis.up, inside, vertical_fov, size: [width as i32, height as i32] },
     )
 }
 
-/// The sphere from the tag's offset and radius, node 0's inverse bind and
-/// skinning rows (none at rest), and the scaled node's skinning rows.
-pub fn scaled_sphere(
-    offset: [f32; 3],
-    radius: f32,
-    root_inverse_bind: Option<[[f32; 4]; 3]>,
-    root_skinning: Option<[[f32; 4]; 3]>,
-    scaled_skinning: Option<[[f32; 4]; 3]>,
-) -> ([f32; 3], f32) {
-    use blam_tags::math::matrix_math::place_of;
-    use blam_tags::math::matrix_math::rigid_inverse;
-    use blam_tags::math::matrix_math::Matrix4;
-    let rows = |rows: [[f32; 4]; 3]| Matrix4 {
-        m: [rows[0], rows[1], rows[2], [0.0, 0.0, 0.0, 1.0]],
-    };
-    // Node 0's world matrix is its skinning matrix times its bind pose.
-    let bind = root_inverse_bind.map_or(Matrix4::IDENTITY, |inverse| rigid_inverse(&rows(inverse)));
-    let world = root_skinning.map_or(bind, |skinning| rows(skinning) * bind);
-    let point = Matrix4 {
-        m: [
-            [1.0, 0.0, 0.0, offset[0]],
-            [0.0, 1.0, 0.0, offset[1]],
-            [0.0, 0.0, 1.0, offset[2]],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-    };
-    let center = place_of(&(world * point));
-    // `real_matrix4x3`'s scale: the length of an axis.
-    let scale = scaled_skinning.map_or(1.0, |rows| {
-        (0..3)
-            .map(|row| rows[row][0] * rows[row][0])
-            .sum::<f32>()
-            .sqrt()
-    });
-    (center, radius * scale)
+pub(super) fn scissor_of([x0, y0, x1, y1]: [i32; 4], height: u32) -> [u32; 4] {
+    let [x0, y0, x1, y1] = [x0.max(0), y0.max(0), x1.max(0), y1.max(0)].map(|side| side as u32);
+    [x0, height.saturating_sub(y1), x1.saturating_sub(x0), y1.saturating_sub(y0)]
 }
 
-/// A hologram's material is drawn by `RenderHolograms` when its screen
-/// materials were read.
-pub fn draws_as_hologram(material: &Gen3Material) -> bool {
-    material
-        .h4()
-        .is_some_and(|submit| submit.is_hologram() && submit.post().is_some())
+/// Node 0 places the offset, and node `min(1, count - 1)` scales the
+/// radius (`GetScaledBounds`, after X360 0x84A489C0).
+pub(super) fn scaled_sphere(
+    offset: [f32; 3],
+    radius: f32,
+    root: &[f32; 12],
+    scaled_node: &[f32; 12],
+) -> BoundingSphere {
+    let center = transform_point(root, offset);
+    let scale = [0, 4, 8].map(|axis| scaled_node[axis].powi(2)).into_iter().sum::<f32>().sqrt();
+    BoundingSphere { center, radius: radius * scale }
 }
+

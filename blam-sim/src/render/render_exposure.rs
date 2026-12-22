@@ -1,13 +1,10 @@
-//! The later engines' exposure model (Reach's, which Halo 4's effects and
-//! the cheap particles share): the default light probe sample as effects
-//! light by it, and the render target's exposure, `g_exposure` and
-//! `g_alt_exposure`.
+//! Effect-lighting probes for Reach, Halo 4 and Halo 2 Anniversary.
 
 /// `final_composite_base`'s factor on the lit target and on the bloom.
 pub const REACH_DARK_MULTIPLIER: f32 = 8.0;
 
 /// Halo 3's `get_render_exposure` at no stops and a white point of one.
-pub const H3_RENDER_EXPOSURE: f32 = 0.669_432_94;
+pub const H3_RENDER_EXPOSURE: f32 = super::camera_fx_settings::WHITE_POINT_SCALE;
 
 /// `c_geometry_sampler::m_default_lightprobe_sample` (MCC 0x14201E920, the
 /// 360's 0x8527C000, the same floats): its dual vMF, as
@@ -129,56 +126,6 @@ pub fn probe_of_lighting(lighting: &[[f32; 4]; 10]) -> ProbeParticleLight {
     ProbeParticleLight { direction: xyz(lighting[0]), bright: xyz(lighting[1]), dark: xyz(lighting[2]), ambient: xyz(lighting[3]) }
 }
 
-/// `c_camera_fx_values::g_HDR_target_stops`: the lit target holds light this
-/// many stops down, and the final composite brings it back.
-const HDR_TARGET_STOPS: f32 = 3.0;
-
-/// `2^HDR_TARGET_STOPS`, what the lit target divides light by. The stops are
-/// whole, so the power is a shift.
-const HDR_TARGET_DARK: f32 = (1u32 << (HDR_TARGET_STOPS as u32)) as f32;
-
-/// Reach's `get_render_exposure` at the default `camera_fx_settings`' 0 stops
-/// and a white point of 1 (the 360's 0x8272B0F8; MCC's not located).
-pub const DEFAULT_RENDER_EXPOSURE: f32 = 1.0;
-
-/// `globals\defaults\default.camera_fx_settings`' `self illum preferred` and
-/// `self illum scale`, both fixed.
-const SELF_ILLUM_PREFERRED: f32 = 0.0;
-const SELF_ILLUM_SCALE: f32 = 0.3;
-
-/// `get_render_exposure` (the 360's 0x8272B0F8) with an area screen effect's
-/// `stops` (boost less deboost), which `c_player_view::render` hands
-/// `setup_camera_fx_parameters` before the scene draws: `2^stops` up on the
-/// default's, with no adaptation.
-fn render_exposure(stops: f32) -> f32 {
-    DEFAULT_RENDER_EXPOSURE * 2f32.powf(stops)
-}
-
-/// `get_illum_render_scale` (the 360's 0x8272B198): self-illumination moves
-/// by `self illum scale` of the stops, so it scales by
-/// `2^(illum − stops)`. 1 at no stops.
-fn illum_render_scale(stops: f32) -> f32 {
-    let illum = (stops - SELF_ILLUM_PREFERRED) * SELF_ILLUM_SCALE + SELF_ILLUM_PREFERRED;
-    2f32.powf(illum - stops)
-}
-
-/// `restore_render_target_globals_with_exposure` (the 360's 0x82666F08):
-/// `g_exposure`, and the vertex shaders' `v_exposure` alike. Exposure brought
-/// down by the target's stops, the stops' factor, exposure, alpha. `stops`
-/// is what the area screen effects come to; 0 without one.
-pub fn stops_exposure(stops: f32) -> [f32; 4] {
-    let exposure = render_exposure(stops);
-    [exposure / HDR_TARGET_DARK, HDR_TARGET_DARK, exposure, 1.0]
-}
-
-/// The same's `g_alt_exposure` and `v_alt_exposure`: self-illumination's
-/// scale, and it under the same. That `.x` is the illum scale itself is
-/// lighting.md's reading of 0x82666F08, not re-read with stops on.
-pub fn stops_alt_exposure(stops: f32) -> [f32; 4] {
-    let (illum, exposure) = (illum_render_scale(stops), render_exposure(stops));
-    [illum, illum * exposure / HDR_TARGET_DARK, exposure, 0.0]
-}
-
 // ---------------------------------------------------------------------------
 // Halo 4's effect lightprobe
 
@@ -230,35 +177,6 @@ pub fn effect_probe_intensity(sample: Option<&crate::geometry::geometry_sampling
     let analytic = sample.and_then(|s| s.analytic).map_or([0.0; 3], |light| light.colour);
     let rgb: [f32; 3] = std::array::from_fn(|k| vmf[0][3] * vmf[1][k] + vmf[2][3] * vmf[3][k] + vmf[1][3] * analytic[k]);
     rgb[0] * 0.3 + rgb[1] * 0.59 + rgb[2] * 0.11
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::render::render_exposure::REACH_DARK_MULTIPLIER;
-    use crate::render::render_exposure::*;
-
-    /// `get_render_exposure` and `get_illum_render_scale` at the screen
-    /// effects' stops: everything lit by `2^s`, self-illumination by
-    /// `2^(0.3s)`; at none, as before.
-    #[test]
-    fn reach_exposure_moves_by_the_stops_and_illumination_by_less() {
-        assert_eq!(stops_exposure(0.0), [1.0 / 8.0, 8.0, 1.0, 1.0]);
-        assert_eq!(stops_alt_exposure(0.0), [1.0, 1.0 / 8.0, 1.0, 0.0]);
-        assert_eq!(stops_exposure(1.0), [2.0 / 8.0, 8.0, 2.0, 1.0]);
-        let alt = stops_alt_exposure(1.0);
-        assert!((alt[0] - 2f32.powf(-0.7)).abs() < 1e-6, "{alt:?}");
-        assert!((alt[1] - 2f32.powf(0.3) / 8.0).abs() < 1e-6, "{alt:?}");
-        assert_eq!(alt[2], 2.0);
-        assert!(
-            stops_alt_exposure(-2.0)[1] < stops_alt_exposure(0.0)[1],
-            "a deboost darkens"
-        );
-    }
-    #[test]
-    fn the_lit_target_is_three_stops_down_and_comes_back_up_by_as_much() {
-        assert_eq!(HDR_TARGET_DARK, 2f32.powf(HDR_TARGET_STOPS));
-        assert_eq!(HDR_TARGET_DARK, REACH_DARK_MULTIPLIER);
-    }
 }
 
 #[cfg(test)]

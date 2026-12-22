@@ -1,30 +1,29 @@
 use super::*;
+use super::bounds::{HologramCamera, hologram_screen, scaled_sphere};
+
+#[test]
+fn the_scissor_starts_at_the_top_of_the_crop() {
+    assert_eq!(scissor_of([10, 20, 110, 70], 360), [10, 290, 100, 50]);
+}
+
+#[test]
+fn both_visible_spheres_are_covered() {
+    let a = BoundingSphere { center: [0.0, 0.0, 0.0], radius: 2.0 };
+    let b = BoundingSphere { center: [8.0, 0.0, 0.0], radius: 4.0 };
+    assert_eq!(enclose(a, b), BoundingSphere { center: [5.0, 0.0, 0.0], radius: 7.0 });
+    assert_eq!(enclose(a, a), a);
+}
 
 /// The sphere rides node 0 and shrinks with node 1's scale: at rest it is
 /// the offset from node 0's bind place; posed half size and moved up, the
 /// radius halves and the centre follows.
 #[test]
 fn the_sphere_follows_the_root_and_the_animations_scale() {
-    // Node 0 bound one unit up: its inverse bind takes it back down.
-    let inverse_bind = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, -1.0],
-    ];
-    let (center, radius) = scaled_sphere([0.0, 0.0, 0.3], 0.35, Some(inverse_bind), None, None);
+    let root = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0];
+    let BoundingSphere { center, radius } = scaled_sphere([0.0, 0.0, 0.3], 0.35, &root, &root);
     assert!((center[2] - 1.3).abs() < 1e-6 && radius == 0.35);
-    let half = [
-        [0.5, 0.0, 0.0, 0.0],
-        [0.0, 0.5, 0.0, 0.0],
-        [0.0, 0.0, 0.5, 2.0],
-    ];
-    let (center, radius) = scaled_sphere(
-        [0.0, 0.0, 0.3],
-        0.35,
-        Some(inverse_bind),
-        Some(half),
-        Some(half),
-    );
+    let half = [0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 2.5];
+    let BoundingSphere { center, radius } = scaled_sphere([0.0, 0.0, 0.3], 0.35, &half, &half);
     assert!((radius - 0.175).abs() < 1e-6, "{radius}");
     assert!((center[2] - (0.5 * 1.3 + 2.0)).abs() < 1e-5, "{center:?}");
 }

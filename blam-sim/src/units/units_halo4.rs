@@ -1,22 +1,30 @@
-//! How a Halo 4 unit holds a weapon.
+//! Halo 4's optional weapon-specific hand markers.
 
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::holder_of;
-use crate::units::unit_animation::string_id_in;
-use blam_tags::TagFile;
+use blam_tags::TagStruct;
 
-/// Halo 4's `unit_show_weapon_from_inventory` (X360 0x84AB9B40): the unit's
-/// `weapon specific markers` entry for the weapon's class and name gives the
-/// hand's marker before `right_hand_node` / `left_hand_node` do. No kit unit
-/// fills the block.
-pub fn weapon_specific_marker(unit: &TagFile, weapon: &TagFile, left_hand: bool) -> Option<String> {
-    let holder = holder_of(unit.root(), "weapon specific markers")?;
-    let (class, name) = (string_id_in(weapon, "weapon class"), string_id_in(weapon, "weapon name"));
-    let entry = elements(holder, "weapon specific markers").into_iter().find(|entry| {
-        entry.read_string_id("weapon class").unwrap_or_default() == class
-            && entry.read_string_id("weapon name").unwrap_or_default() == name
-    })?;
-    entry
-        .read_string_id(if left_hand { "left hand marker" } else { "right hand marker" })
-        .filter(|marker| !marker.is_empty())
+#[derive(Debug, Clone)]
+pub(super) struct WeaponHand {
+    class: String,
+    name: String,
+    hands: [String; 2],
+}
+
+impl WeaponHand {
+    pub(super) fn marker(&self, class: &str, name: &str, hand: usize) -> Option<&str> {
+        if self.class != class || self.name != name {
+            return None;
+        }
+        self.hands.get(hand).map(String::as_str).filter(|marker| !marker.is_empty())
+    }
+}
+
+/// `unit_show_weapon_from_inventory` checks these before the unit's ordinary
+/// hand markers (Halo 4 X360 0x84AB9B40).
+pub(super) fn weapon_specific_markers(root: &TagStruct<'_>) -> Vec<WeaponHand> {
+    root.holder_of("weapon specific markers").map(|holder| holder.elements("weapon specific markers"))
+        .unwrap_or_default().iter().map(|entry| WeaponHand {
+            class: entry.string_id("weapon class").to_owned(),
+            name: entry.string_id("weapon name").to_owned(),
+            hands: [entry.string_id("right hand marker").to_owned(), entry.string_id("left hand marker").to_owned()],
+        }).collect()
 }

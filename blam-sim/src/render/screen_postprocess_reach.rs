@@ -2,10 +2,6 @@
 //! gamma and the bright and dark noise with its map (the dark multiplier is
 //! [`REACH_DARK_MULTIPLIER`](crate::render::render_exposure::REACH_DARK_MULTIPLIER)).
 
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_loader::TagLoader;
-use blam_tags::bitmap::SamplerKind;
-
 /// `rasterizer_globals`' `default bitmaps` element the final composite's
 /// noise reads: `monochrome noise for screen effect` (its element label).
 pub const REACH_SCREEN_NOISE_BITMAP: usize = 15;
@@ -33,22 +29,6 @@ pub fn reach_noise_offset(frame: u32, random: [f32; 2]) -> [f32; 2] {
         (step(frame) + random[0]) * 0.5,
         (step(frame.wrapping_add(1)) + random[1]) * 0.5,
     ]
-}
-
-/// `rasterizer_globals`' default bitmap that Reach's final composite reads
-/// its bright and dark noise from (sampler 7 of MCC `sub_140841DE0`).
-pub fn read_reach_screen_noise(
-    reader: &TagLoader,
-) -> Option<crate::bitmaps::bitmap_images::Gen3Bitmap> {
-    let globals = reader
-        .load("globals\\rasterizer_globals", "rasterizer_globals", *b"rasg")
-        .ok()?;
-    let defaults = elements(globals.root(), "default bitmaps");
-    let noise = defaults.get(REACH_SCREEN_NOISE_BITMAP)?;
-    let path = noise
-        .read_tag_ref_path("default bitmaps")
-        .filter(|path| !path.is_empty())?;
-    crate::bitmaps::bitmap_images::read_gen3_bitmap(reader, &path, 0, SamplerKind::Texture2D)
 }
 
 #[cfg(test)]

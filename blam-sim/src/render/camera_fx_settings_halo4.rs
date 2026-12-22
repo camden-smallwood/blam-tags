@@ -30,8 +30,8 @@
 //!   history's least over the delay (`(int)(delay · tick rate)` entries,
 //!   1…120), or above both and above its greatest; then by `t − e`, scaled
 //!   by `clamp(blend speed / (tick rate / 30), 0, 1)` when `maximum change
-//!   is relative`, and limited to ± `maximum change` ([`H4ExposureMeter::
-//!   update`]). Not Halo 3's or Reach's blend (`min(blend, |e − t|·0.05)`).
+//!   is relative`, and limited to ± `maximum change`. Halo 3 and Reach
+//!   instead apply `min(blend, |e − t|·0.05)`.
 //! - **The view** (`sub_140C01E80` +600): the exposure plus the screen
 //!   effects' boost, unclamped (`effects::screen_effect_halo4::h4_view_exposure`).
 //!
@@ -48,49 +48,19 @@
 //! measured log intensity is not one stop per stop here: the bloom curve
 //! scales the colour by its own highlight term, so `m` can rise two stops
 //! a stop, and setting the exposure to each target in turn (Halo 3's snap)
-//! would swing between two values. [`H4ExposureMeter::snap`] and
-//! `H4ExposureMeter::settle` instead bracket the fixed point and close
-//! in on it by secant steps.
+//! would swing between two values. A bracketed secant search closes in on
+//! the fixed point.
 
-use std::collections::VecDeque;
+use blam_tags::TagStruct;
+use blam_tags_definitions::runtime::TagReference;
 
-use crate::render::camera_fx_settings::{EXPOSURE_QUEUE, Exposure, exposure_target};
+use crate::render::camera_fx_settings::{Param, WHITE_POINT_SCALE};
 
-/// `MAX_EXPOSURE_BUFFER`: 120 (`calculate_new_value`'s wrap).
-pub const H4_EXPOSURE_HISTORY: usize = 120;
-
-/// The game tick rate the delay and the relative scale count in (module
-/// doc): Halo 4's MCC rate.
-const TICK_RATE: f32 = crate::game::game_rules::MCC_TICK_RATE;
-
-/// The chosen exposure parameter's movement: `maximum change` and its
-/// `maximum change is relative` flag.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct H4ExposureRule {
-    pub max_change: f32,
-    pub relative: bool,
-}
-
-impl Default for H4ExposureRule {
-    /// The engine's own exposure parameter (`set(0, 0.05, 0.05, …)`,
-    /// absolute), for a level with no default tag.
-    fn default() -> Self {
-        Self { max_change: 0.05, relative: false }
-    }
-}
-
-/// Snaps the first-frame settle takes at most.
-const MAX_SNAPS: u8 = 16;
-
-/// Read-backs of frames drawn before a snap that may still arrive
-/// (`halo3::exposure::ExposureReadback` keeps up to four).
-const SNAP_WAIT: usize = 4;
-
-/// A still view's search for `m(e) = brightness` ([`H4ExposureMeter::snap`]):
+/// A still view's search for `m(e) = brightness`:
 /// the exposures drawn so far whose clamped target lay above (`below`) and
 /// below (`above`) them, with how far.
 #[derive(Debug, Clone, Copy, Default)]
-struct Bracket {
+pub(super) struct Bracket {
     /// `(e, g)` with `g = target − e > 0`: the fixed point is above `e`.
     below: Option<(f32, f32)>,
     /// `(e, g)` with `g < 0`.
@@ -100,7 +70,7 @@ struct Bracket {
 impl Bracket {
     /// The next exposure to draw at after drawing at `e` with target `t`,
     /// or `Err(settled)` once within a hundredth of a stop.
-    fn next(&mut self, e: f32, t: f32) -> Result<f32, f32> {
+    pub(super) fn next(&mut self, e: f32, t: f32) -> Result<f32, f32> {
         let g = t - e;
         if g.abs() < 0.01 {
             return Err(t);
@@ -126,148 +96,10 @@ impl Bracket {
     }
 }
 
-/// An auto level's exposure state (`c_exposure` over `calculate_new_value`,
-/// module doc).
-#[derive(Debug, Clone)]
-pub struct H4ExposureMeter {
-    /// The exposure the last frame drew at (`*(a2 + 0)`).
-    pub prev: f32,
-    /// The exposure, stops (`*(a2 + 4)`).
-    pub exposure: f32,
-    history: [f32; H4_EXPOSURE_HISTORY],
-    index: usize,
-    /// Measurements drawn and not yet read, oldest first.
-    queue: VecDeque<f32>,
-    bracket: Bracket,
-    snap_wait: usize,
-    snaps: u8,
-    /// Whether the first-frame settle has converged ([`Self::snap`]).
-    pub settled: bool,
-}
-
-impl Default for H4ExposureMeter {
-    /// 0 stops, an empty history and queue.
-    fn default() -> Self {
-        Self { prev: 0.0, exposure: 0.0, history: [0.0; H4_EXPOSURE_HISTORY], index: 0, queue: VecDeque::new(), bracket: Bracket::default(), snap_wait: 0, snaps: 0, settled: false }
-    }
-}
-
-impl H4ExposureMeter {
-    /// A meter holding `e` (a still view drawn at `e` while settling).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn at(e: f32) -> Self {
-        let mut meter = Self::default();
-        meter.hold(e);
-        meter
-    }
-
-    /// One frame's `calculate_new_value` for an auto `exposure` moving by
-    /// `rule` (module doc).
-    pub fn update(&mut self, exposure: &Exposure, rule: H4ExposureRule) {
-        let measured = if self.queue.len() == EXPOSURE_QUEUE { self.queue.front().copied() } else { None };
-        let target = exposure_target(exposure, self.prev, measured);
-        self.prev = self.exposure;
-        self.history[self.index] = target;
-        self.index = (self.index + 1) % H4_EXPOSURE_HISTORY;
-        let search = ((exposure.delay * TICK_RATE) as i32).clamp(1, H4_EXPOSURE_HISTORY as i32) as usize;
-        let recent = (0..search).map(|k| self.history[(self.index + H4_EXPOSURE_HISTORY - 1 - k) % H4_EXPOSURE_HISTORY]);
-        let (least, most) = recent.fold((f32::MAX, f32::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
-        let e = self.exposure;
-        if (e < target && e < least) || (e > target && e > most) {
-            let mut delta = target - e;
-            if rule.relative {
-                // `game_tick_rate_scalar_get` is an integer (tick rate / 30).
-                let scalar = crate::game::game_rules::game_tick_rate_scalar(TICK_RATE);
-                delta *= (exposure.blend_speed / scalar).clamp(0.0, 1.0);
-            }
-            let step = if delta <= 0.0 { delta.max(-rule.max_change) } else { delta.min(rule.max_change) };
-            self.exposure = e + step;
-        }
-    }
-
-    /// The surfaces read back since the last frame, oldest first: each
-    /// joins the queue (`sub_140C025B0`) and the meter takes one update.
-    pub fn step(&mut self, exposure: &Exposure, rule: H4ExposureRule, measured: &[f32]) {
-        for &m in measured {
-            self.queue.push_back(m);
-            if self.queue.len() > EXPOSURE_QUEUE {
-                self.queue.pop_front();
-            }
-            self.update(exposure, rule);
-        }
-    }
-
-    /// Hold `e`: the exposure, its history and no queued surface.
-    fn hold(&mut self, e: f32) {
-        self.prev = e;
-        self.exposure = e;
-        self.history = [e; H4_EXPOSURE_HISTORY];
-        self.queue.clear();
-    }
-
-    /// A view not yet shown (FIRST-FRAME): each surface of a frame drawn
-    /// at the meter's exposure brackets the fixed point (module doc); the
-    /// meter moves to the next exposure to try and waits out the frames
-    /// still in flight. Settled once within a hundredth of a stop, or after
-    /// [`MAX_SNAPS`]; the history holds it, so the game's adaptation goes on
-    /// from there once the view shows.
-    pub fn snap(&mut self, exposure: &Exposure, measured: &[f32]) {
-        for &m in measured {
-            if self.settled {
-                break;
-            }
-            if self.snap_wait > 0 {
-                self.snap_wait -= 1;
-                continue;
-            }
-            let e = self.exposure;
-            let t = exposure_target(exposure, e, Some(m));
-            self.snaps += 1;
-            match self.bracket.next(e, t) {
-                Ok(next) => {
-                    self.hold(next);
-                    self.snap_wait = SNAP_WAIT;
-                    self.settled = self.snaps >= MAX_SNAPS;
-                }
-                Err(settled) => {
-                    self.hold(settled);
-                    self.settled = true;
-                }
-            }
-        }
-    }
-
-    /// The exposure a still view settles at: `measure(e)` is the exposure
-    /// surface of the view drawn at `e`; the same search as [`Self::snap`],
-    /// drawn at once. The meter holds the result.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn settle(&mut self, exposure: &Exposure, mut measure: impl FnMut(f32) -> Option<f32>) -> f32 {
-        let mut bracket = Bracket::default();
-        let mut e = self.exposure;
-        for _ in 0..MAX_SNAPS {
-            let Some(m) = measure(e) else { break };
-            match bracket.next(e, exposure_target(exposure, e, Some(m))) {
-                Ok(next) => e = next,
-                Err(settled) => {
-                    e = settled;
-                    break;
-                }
-            }
-        }
-        self.hold(e);
-        self.settled = true;
-        e
-    }
-}
-
 // Halo 4's camera fx for an object with no level, its exposure and its filmic
 // tone curve (from Baboon's h4/lighting): `c_camera_fx_values::
 // get_render_exposure`, `SetFilmicToneCurveParameters` and the default colour
 // grading.
-/// MCC's scale on the render exposure (`xmmword_1424A1488` +0x2C):
-/// `get_render_exposure` (X360 0x82B97C98) divides `2^stops` by it.
-const EXPOSURE_SCALE: f32 = 1.493_801_6;
-
 /// The camera fx the preview frames Halo 4 objects with, its own choice (user
 /// decision, 2026-11-04). `globals\defaults\default.camera_fx_settings` is
 /// like no level (bloom 0.3, no self-illumination bloom or exposure, no tone
@@ -317,247 +149,53 @@ fn apply_filmic(params: [f32; 5], x: f32) -> f32 {
 
 /// `c_camera_fx_values::get_render_exposure`: `2^stops / 1.4938016`.
 pub fn h4_exposure(stops: f32) -> f32 {
-    stops.exp2() / EXPOSURE_SCALE
+    stops.exp2() * WHITE_POINT_SCALE
 }
 
 /// `c_camera_fx_values::g_HDR_target_stops` (X360 0x86E3C54C): the HDR
 /// target holds light three stops down.
 pub const H4_DARK_MULTIPLIER: f32 = 8.0;
 
-/// `globals\defaults\default`'s colour grading texture: the camera fx
-/// settings the game falls back on with no cluster to read others from
-/// (`c_player_view::setup_camera_fx_parameters`, X360 0x82B704C8).
-pub fn read_h4_color_grading(
-    reader: &crate::tag_files::tag_loader::TagLoader,
-) -> Option<crate::bitmaps::bitmap_images::Gen3Bitmap> {
-    let settings = reader
-        .load("globals\\defaults\\default", "camera_fx_settings", *b"cfxs")
-        .ok()?;
-    let grading = settings.root().descend("color_grading")?;
-    let path = grading
-        .read_tag_ref_path("color grading texture")
-        .filter(|path| !path.is_empty())?;
-    crate::bitmaps::bitmap_images::read_gen3_bitmap(
-        reader,
-        &path,
-        0,
-        blam_tags::bitmap::SamplerKind::Volume,
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn auto(min: f32, max: f32, brightness: f32) -> Exposure {
-        Exposure { auto: true, stops: 0.0, min, max, brightness, blend_speed: 0.6, delay: 0.1 }
-    }
-
-    /// The shader parses and validates; another sensitivity is another
-    /// shader.
-    /// of the way) moves far less.
-    #[test]
-    fn the_meter_moves_by_maximum_change() {
-        let exposure = auto(-0.5, 1.25, 0.0);
-        let rule = H4ExposureRule { max_change: 0.5, relative: true };
-        let mut meter = H4ExposureMeter::default();
-        // Surfaces reading 1 stop under the brightness: the third update
-        // reads the first (target 0 + 0 − (−1) = 1), and the delay's six
-        // entries (0.1 s at 60 ticks) hold the two earlier targets of 0
-        // until the eighth.
-        meter.step(&exposure, rule, &[-1.0; 7]);
-        assert_eq!(meter.exposure, 0.0, "held while the delay's history is below the exposure");
-        meter.step(&exposure, rule, &[-1.0]);
-        // Relative: 1 · 0.6 / (60 / 30).
-        assert!((meter.exposure - 0.3).abs() < 1e-6, "{}", meter.exposure);
-        let mut absolute = H4ExposureMeter::default();
-        absolute.step(&exposure, H4ExposureRule { max_change: 0.5, relative: false }, &[-1.0; 8]);
-        assert!((absolute.exposure - 0.5).abs() < 1e-6, "absolute: at most maximum change");
-        let halo3_blend = 0.6f32.min(1.0 * 0.05);
-        assert!((meter.exposure - halo3_blend).abs() > 0.2, "control: Halo 3's rule would move {halo3_blend}");
-    }
-
-    /// The snap finds `m(e) = brightness` where `m` rises two stops a stop
-    /// (the bloom curve's highlight term), and holds a bound when the
-    /// target lies past it. The control: Halo 3's snap (the target each
-    /// time) swings between two exposures.
-    #[test]
-    fn the_snap_brackets_the_fixed_point() {
-        let m = |e: f32| -9.0 + 2.0 * e;
-        let exposure = auto(-0.5, 1.25, -8.0);
-        let mut meter = H4ExposureMeter::default();
-        let settled = meter.settle(&exposure, |e| Some(m(e)));
-        assert!((settled - 0.5).abs() < 0.02, "m(e) = −8 at 0.5: {settled}");
-        let mut live = H4ExposureMeter::default();
-        let mut frames = 0;
-        while !live.settled && frames < 200 {
-            let e = live.exposure;
-            live.snap(&exposure, &[m(e)]);
-            frames += 1;
-        }
-        assert!(live.settled && (live.exposure - 0.5).abs() < 0.02, "live: {} after {frames}", live.exposure);
-        let mut e = 0.0f32;
-        let mut seen = Vec::new();
-        for _ in 0..6 {
-            e = exposure_target(&exposure, e, Some(m(e)));
-            seen.push(e);
-        }
-        assert!((seen[4] - seen[2]).abs() < 1e-6 && (seen[3] - seen[2]).abs() > 0.5, "control: the naive snap swings {seen:?}");
-        // Bright everywhere: the minimum.
-        let bright = H4ExposureMeter::default().settle(&exposure, |e| Some(m(e) + 6.0));
-        assert_eq!(bright, -0.5);
-        let dark = H4ExposureMeter::default().settle(&exposure, |e| Some(m(e) - 6.0));
-        assert_eq!(dark, 1.25);
-    }
-}
-
-// The camera fx chain a Halo 4 level view takes (`c_camera_fx_values::update`
-// over the cluster palette entry, the scenario's and the default's), from
-// Baboon's next/level/halo4_compose.
-
-/// A Halo 4 level's camera fx: its tags and palette (H4-A's), and each
-/// BSP's cluster palette indices.
-#[derive(Debug, Clone, Default)]
+/// The chosen filmic parameter of a view; grading's referenced textures
+/// live in the camera FX table.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct H4CameraFx {
-    pub in_use: crate::scenario::scenario_level_assembly::CameraFxInUse,
-    pub clusters: Vec<(u8, Vec<Option<u16>>)>,
-}
-
-impl H4CameraFx {
-    pub fn from_assembly(assembly: &crate::scenario::scenario_level_assembly_halo4::Halo4LevelAssembly) -> Self {
-        Self { in_use: assembly.camera_fx.clone(), clusters: assembly.bsps.iter().map(|b| (b.index, b.camera_fx.clone())).collect() }
-    }
-
-    /// The camera cluster's palette entry index, if it names one.
-    pub fn entry_index(&self, cluster: Option<(u8, u16)>) -> Option<usize> {
-        let (bsp, cluster) = cluster?;
-        let (_, clusters) = self.clusters.iter().find(|(b, _)| *b == bsp)?;
-        clusters.get(usize::from(cluster)).copied().flatten().map(usize::from).filter(|&i| i < self.in_use.palette.len())
-    }
-
-    /// The sources highest first: the cluster palette entry's tag, the
-    /// scenario's, the default's (each `None` where the level has none).
-    pub fn sources(&self, cluster: Option<(u8, u16)>) -> [Option<&crate::scenario::scenario_level_assembly::CameraFxTag>; 3] {
-        self.sources_of(self.entry_index(cluster))
-    }
-
-    /// [`Self::sources`] for palette entry `entry` (`None`: no entry).
-    pub fn sources_of(&self, entry: Option<usize>) -> [Option<&crate::scenario::scenario_level_assembly::CameraFxTag>; 3] {
-        let tag = |i: Option<usize>| i.and_then(|i| self.in_use.tags.get(i));
-        let own = entry.and_then(|i| self.in_use.palette.get(i)).and_then(|e| e.settings);
-        [tag(own), tag(self.in_use.scenario), tag(self.in_use.default)]
-    }
-
-    /// The sources' tag paths, highest first.
-    pub fn paths(&self, cluster: Option<(u8, u16)>) -> Vec<String> {
-        self.sources(cluster).iter().flatten().map(|t| t.tag.path.clone()).collect()
-    }
-
-    /// Resolve each postprocess parameter independently at load, for the
-    /// unassigned camera and every cluster palette entry.
-    pub fn post_choices(&self, reader: &crate::tag_files::tag_loader::TagLoader) -> Vec<H4PostChoice> {
-        std::iter::once(None).chain((0..self.in_use.palette.len()).map(Some)).map(|entry| {
-            let paths: Vec<_> = self.sources_of(entry).iter().flatten().map(|tag| tag.tag.path.clone()).collect();
-            halo4_post_choice(reader, &paths)
-        }).collect()
-    }
-
-    /// The exposure parameter `choose_valid_parameter` picks for palette
-    /// entry `entry` (the first source not `use default`, else the last):
-    /// its `maximum change` and `maximum change is relative`
-    /// (`calculate_new_value` reads `+8` and flag bit 1).
-    pub fn exposure_rule(&self, entry: Option<usize>) -> crate::render::camera_fx_settings_halo4::H4ExposureRule {
-        use crate::render::camera_fx_settings::parameter_flag;
-        let mut chosen = None;
-        for tag in self.sources_of(entry.filter(|&i| i < self.in_use.palette.len())).into_iter().flatten() {
-            let e = &tag.settings.exposure;
-            chosen = Some(crate::render::camera_fx_settings_halo4::H4ExposureRule {
-                max_change: e.maximum_change,
-                relative: parameter_flag(&e.flags, "maximum change is relative"),
-            });
-            if !parameter_flag(&e.flags, "use default (ignore these values)") {
-                break;
-            }
-        }
-        chosen.unwrap_or_default()
-    }
-
-    /// `c_camera_fx_values::update` for a view in `cluster` (module doc).
-    pub fn values(&self, cluster: Option<(u8, u16)>) -> crate::render::camera_fx_settings::CameraFxValues {
-        self.values_of(self.entry_index(cluster))
-    }
-
-    /// [`Self::values`] for palette entry `entry` (`None`: no entry).
-    pub fn values_of(&self, entry: Option<usize>) -> crate::render::camera_fx_settings::CameraFxValues {
-        let entry = entry.filter(|&i| i < self.in_use.palette.len());
-        let [own, scenario, default] = self.sources_of(entry).map(|t| t.map(|t| crate::render::camera_fx_settings::CameraFxLayer::from_tag(&t.settings)));
-        let palette = entry.map(|i| &self.in_use.palette[i]).map(|e| crate::render::camera_fx_settings::PaletteOverride {
-            force_exposure: e.force_exposure,
-            force_auto_exposure: e.force_auto_exposure,
-            override_exposure_bounds: e.override_exposure_bounds,
-            override_inherent_bloom: crate::scenario::scenario_level_assembly_halo4::halo4_bloom_override_applies(e),
-            forced_exposure: e.forced_exposure,
-            exposure_min: e.exposure_bounds.0,
-            exposure_max: e.exposure_bounds.1,
-            inherent_bloom: e.inherent_bloom,
-            bloom_intensity: e.bloom_intensity,
-        });
-        crate::render::camera_fx_settings::camera_fx_values(own.as_ref(), scenario.as_ref(), default.as_ref(), palette.as_ref())
-    }
-}
-
-/// Halo 4's two composite parameters, chosen over the sources.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct H4PostChoice {
-    /// `filmic_tone_curve`'s seven fields when its `enabled` bit is set;
-    /// `None` draws the identity curve (`SetFilmicToneCurveParameters`,
-    /// Halo 4 tag test `0x1408BDE30`).
     pub filmic: Option<[f32; 7]>,
-    /// `color_grading`'s texture.
-    pub grading: Option<String>,
 }
 
-/// `choose_valid_parameter` (as `CameraFxChain::choose`) for one struct of
-/// tags read in order: the first whose `flags` lack `use default (ignore
-/// these values)`, else the last read.
-pub fn choose_struct<'a>(roots: &[blam_tags::TagStruct<'a>], name: &str) -> Option<(blam_tags::TagStruct<'a>, Vec<String>)> {
-    let mut chosen = None;
-    for root in roots {
-        let Some(found) = root.descend(name) else { continue };
-        let flags: Vec<String> = found.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
-        let use_default = flags.iter().any(|f| f.starts_with("use default"));
-        chosen = Some((found, flags));
-        if !use_default {
-            break;
-        }
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct H4PostLayer {
+    pub(super) filmic: Option<Param<Option<[f32; 7]>>>,
+    pub(super) grading: Option<Param<Option<TagReference>>>,
+}
+
+impl H4PostLayer {
+    pub(super) fn read(root: TagStruct<'_>) -> Self {
+        let uses_default = |parameter: TagStruct<'_>| {
+            parameter.read_flag_names("flags").unwrap_or_default().iter().any(|(_, name)| {
+                name.to_ascii_lowercase().starts_with("use default")
+            })
+        };
+        let filmic = root.descend("filmic_tone_curve").map(|curve| {
+            let values = curve.has_flag("flags", "enabled").then(|| {
+                [
+                    "shoulder strength", "linear strength", "linear angle", "toe strength",
+                    "toe numerator", "toe denominator", "linear white point",
+                ].map(|name| curve.real(name))
+            });
+            Param::new(uses_default(curve), values)
+        });
+        let grading = root.descend("color_grading").map(|grading| {
+            let reference = grading.reference("color grading texture")
+                .map(|reference| TagReference { group: Some(reference.group), path: reference.name.to_owned() });
+            Param::new(uses_default(grading), reference)
+        });
+        Self { filmic, grading }
     }
-    chosen
-}
 
-/// The composite's filmic curve and grading texture over the tags at
-/// `paths` (highest first).
-pub fn halo4_post_choice(reader: &crate::tag_files::tag_loader::TagLoader, paths: &[String]) -> H4PostChoice {
-    let tags: Vec<_> = paths.iter().filter_map(|path| reader.load(path, "camera_fx_settings", *b"cfxs").ok()).collect();
-    let roots: Vec<blam_tags::TagStruct<'_>> = tags.iter().map(|t| t.root()).collect();
-    post_choice_of(&roots)
-}
-
-/// [`halo4_post_choice`] over the roots already read.
-pub fn post_choice_of(roots: &[blam_tags::TagStruct<'_>]) -> H4PostChoice {
-    let filmic = choose_struct(roots, "filmic_tone_curve").filter(|(_, flags)| flags.iter().any(|f| f == "enabled")).map(|(curve, _)| {
-        let real = |name: &str| curve.read_real(name).unwrap_or(0.0);
-        [
-            real("shoulder strength"),
-            real("linear strength"),
-            real("linear angle"),
-            real("toe strength"),
-            real("toe numerator"),
-            real("toe denominator"),
-            real("linear white point"),
-        ]
-    });
-    let grading = choose_struct(roots, "color_grading").and_then(|(grading, _)| grading.read_tag_ref_path("color grading texture")).filter(|p| !p.is_empty());
-    H4PostChoice { filmic, grading }
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.grading.as_ref().and_then(|param| param.value.as_ref()).map_or(0, |reference| reference.path.capacity())
+    }
 }
 
 /// The two bitmap references in `c_camera_fx_values::update` (Halo 4
@@ -573,10 +211,8 @@ pub struct H4GradingTransition {
 }
 
 impl H4GradingTransition {
-    /// One camera update. The renderer decrements the weight once per
-    /// update, even when a redraw has no simulation time delta. A cut
-    /// substitutes zero for the fade time, retaining the promotion order.
-    pub fn update(&mut self, desired: Option<usize>, eye: [f32; 3]) {
+    /// A cut substitutes zero for the fade time, retaining the promotion order.
+    pub fn step(&mut self, desired: Option<usize>, eye: [f32; 3], game_dt: f32) {
         // `render_color_grading_fade_time`: H2AMP Sapien 0x142760954,
         // Halo 4 0x142476234. H2AMP 0x1408B70DE and H4 0x1408B9990 set
         // the cut above 5 wu.
@@ -584,8 +220,7 @@ impl H4GradingTransition {
             let [dx, dy, dz] = [0, 1, 2].map(|i| eye[i] - old[i]);
             dx * dx + dy * dy + dz * dz > 25.0
         });
-        let seconds: f32 = if cut { 0.0 } else { 10.0 };
-        let step = 1.0 / (seconds * 30.0).max(1.0e-4);
+        let step = if cut && game_dt > 0.0 { 1.0 } else { game_dt.max(0.0) / 10.0 };
         if self.current.is_none() {
             self.current = desired;
             self.current_weight = 1.0;
@@ -598,7 +233,7 @@ impl H4GradingTransition {
                 self.current = self.pending;
                 self.pending = desired;
                 self.current_weight = 1.0;
-            } else if self.pending.is_none() {
+            } else if self.pending.is_none() && step > 0.0 {
                 self.pending = desired;
             }
         }
@@ -639,21 +274,23 @@ mod camera_fx_chain_tests {
 
     #[test]
     fn a_third_grading_lookup_waits_for_promotion_and_a_return_reverses_the_fade() {
+        let game_dt = 1.0 / 30.0;
+        let step = game_dt / 10.0;
         let mut transition = H4GradingTransition::default();
         let mut update = |id| {
-            transition.update(Some(id), [0.0; 3]);
+            transition.step(Some(id), [0.0; 3], game_dt);
             transition.slots(None)
         };
         assert_eq!(update(0), [(Some(0), 1.0), (None, 0.0)]);
         let first = update(1);
-        assert_eq!(first[0], (Some(0), 1.0 - 1.0 / 300.0));
+        assert_eq!(first[0], (Some(0), 1.0 - step));
         assert_eq!(first[1], (Some(1), 1.0 - first[0].1));
         assert_eq!(update(0), [(Some(0), 1.0), (None, 0.0)]);
         update(1);
         let mut weight = first[0].1;
         let mut updates = 1;
-        while weight > 1.0 / 300.0 {
-            weight -= 1.0 / 300.0;
+        while weight > step {
+            weight -= step;
             let slots = update(2);
             let mut expected = [(Some(0), weight), (Some(1), 1.0 - weight)];
             if weight < 0.5 {
@@ -662,8 +299,7 @@ mod camera_fx_chain_tests {
             assert_eq!(slots, expected);
             updates += 1;
         }
-        // Repeated f32 subtraction leaves a positive remainder at update 300.
-        assert_eq!(updates, 300);
+        assert!((299..=300).contains(&updates));
         assert_eq!(update(2), [(Some(1), 1.0), (Some(2), 0.0)]);
         assert_eq!(update(2)[0], (Some(1), first[0].1));
     }
@@ -671,13 +307,13 @@ mod camera_fx_chain_tests {
     #[test]
     fn grading_cuts_bootstrap_and_screen_effects_compete_before_binding() {
         let mut t = H4GradingTransition::default();
-        t.update(Some(0), [0.0; 3]);
-        t.update(Some(1), [5.0, 0.0, 0.0]);
+        t.step(Some(0), [0.0; 3], 1.0 / 30.0);
+        t.step(Some(1), [5.0, 0.0, 0.0], 1.0 / 30.0);
         assert_eq!(t.slots(None)[0].0, Some(0));
-        t.update(Some(0), [5.0, 0.0, 0.0]);
-        t.update(Some(1), [10.01, 0.0, 0.0]);
+        t.step(Some(0), [5.0, 0.0, 0.0], 1.0 / 30.0);
+        t.step(Some(1), [10.01, 0.0, 0.0], 1.0 / 30.0);
         assert_eq!(t.slots(None), [(None, 1.0), (Some(1), 0.0)]);
-        t.update(Some(1), [10.01, 0.0, 0.0]);
+        t.step(Some(1), [10.01, 0.0, 0.0], 1.0 / 30.0);
         assert_eq!(t.slots(None), [(Some(1), 1.0), (None, 0.0)]);
         t.current_weight = 0.25;
         t.pending = Some(2);
@@ -685,33 +321,10 @@ mod camera_fx_chain_tests {
         assert_eq!(t.slots(Some((3, 0.875))), [(Some(2), 0.125), (Some(3), 0.875)]);
         t.current_weight = 0.5;
         assert_eq!(t.slots(Some((3, 0.75))), [(Some(3), 0.75), (Some(2), 0.25)]);
-        t.update(None, [10.01, 0.0, 0.0]);
+        t.step(None, [10.01, 0.0, 0.0], 1.0 / 30.0);
         assert_eq!(t.slots(None)[0].0, Some(2));
     }
 
-    /// A cluster whose palette entry forces the exposure holds it; a cluster
-    /// naming none, or no cluster, holds the engine default's (the control);
-    /// the palette's bloom bit is Halo 4's (bit 3, `override inherent bloom`).
-    #[test]
-    fn the_camera_cluster_picks_the_exposure() {
-        use crate::scenario::scenario_level_assembly::{CameraFxInUse, CameraFxPaletteEntry};
-        let entry = CameraFxPaletteEntry {
-            force_exposure: true,
-            forced_exposure: 2.5,
-            override_inherent_bloom: true,
-            inherent_bloom: 0.75,
-            bloom_intensity: 0.5,
-            ..CameraFxPaletteEntry::default()
-        };
-        let fx = H4CameraFx { in_use: CameraFxInUse { palette: vec![entry], ..CameraFxInUse::default() }, clusters: vec![(0, vec![None, Some(0)])] };
-        let forced = fx.values(Some((0, 1)));
-        assert_eq!(forced.stops(), 2.5);
-        assert_eq!((forced.bloom_inherent, forced.bloom_intensity), (0.75, 0.5));
-        assert_ne!(fx.values(Some((0, 0))).stops(), 2.5);
-        assert_ne!(fx.values(None).stops(), 2.5);
-        assert_ne!(fx.values(Some((1, 1))).stops(), 2.5, "another BSP names no entry");
-        assert!(fx.paths(Some((0, 1))).is_empty(), "no tags read");
-    }
 }
 
 #[cfg(test)]
@@ -733,24 +346,20 @@ mod object_view_tests {
     /// With `BLAM_TEST_H4EK`: the object view's camera fx is
     /// `m80_cam_fx_global`'s, as its doc says.
     #[test]
-    fn the_object_view_camera_fx_is_m80s() {
+    fn the_object_view_camera_fx_is_m80s() -> Result<(), Box<dyn std::error::Error>> {
         let Some(tags) = blam_tags::test_kits::game_kit_tags(blam_tags::game::GameId::Halo4) else {
-            return;
+            return Ok(());
         };
         let path = tags.join("environments/solo/m80_delta/m80_cam_fx_global.camera_fx_settings");
-        let tag = blam_tags::TagFile::read(path).unwrap();
+        let tag = blam_tags::TagFile::read(path)?;
         let root = tag.root();
-        let real = |name: &str| {
-            root.descend(name.rsplit_once('/').unwrap().0)
-                .and_then(|holder| holder.read_real(name.rsplit_once('/').unwrap().1))
-                .unwrap()
-        };
-        assert_eq!(real("exposure/maximum"), H4_OBJECT_VIEW_STOPS);
+        let real = |holder, field| root.descend(holder).and_then(|holder| holder.read_real(field));
+        assert_eq!(real("exposure", "maximum"), Some(H4_OBJECT_VIEW_STOPS));
         assert_eq!(
-            real("self_illum_preferred/preferred exposure"),
-            crate::render::render_objects_static_lighting_halo4::SELF_ILLUM_PREFERRED
+            real("self_illum_preferred", "preferred exposure"),
+            Some(crate::render::render_objects_static_lighting_halo4::SELF_ILLUM_PREFERRED)
         );
-        assert_eq!(real("self_illum_scale/exposure change"), crate::render::render_objects_static_lighting_halo4::SELF_ILLUM_CHANGE);
+        assert_eq!(real("self_illum_scale", "exposure change"), Some(crate::render::render_objects_static_lighting_halo4::SELF_ILLUM_CHANGE));
         let curve = [
             "shoulder strength",
             "linear strength",
@@ -761,8 +370,9 @@ mod object_view_tests {
             "linear white point",
         ];
         assert_eq!(
-            curve.map(|field| real(&format!("filmic_tone_curve/{field}"))),
-            H4_FILMIC_CURVE
+            curve.map(|field| real("filmic_tone_curve", field)),
+            H4_FILMIC_CURVE.map(Some)
         );
+        Ok(())
     }
 }

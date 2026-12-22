@@ -1,120 +1,273 @@
-//! A level's performance throttle (Ares `rasterizer/rasterizer_performance_throttles.cpp`): the
-//! particle terms and raster flags of its current entry, and MCC's video-setting scale of the
-//! effect LOD distance.
+//! Per-level performance throttles and per-view draw budgets.
 
+use blam_tags::{TagLoadError, TagStruct};
+use blam_tags::game::GameId;
 
-/// The particle terms of a level's current performance throttle, as
-/// `c_performance_throttles::update_current_performance_throttles` picks it
-/// for one view (Ares `rasterizer_performance_throttles.cpp:127`; Halo 4 MCC
-/// tag_test `sub_1408883E0`): entry 0 of the scenario's `performance
-/// throttles`, else of `globals\globals`' rasterizer globals' `default
-/// performance throttles`, else the built-in entry 0 (Halo 3: flags 0, scale
-/// 1, Ares `m_default_throttles[0]`; Halo 4: the same, MCC 0x142492EB0: so
-/// [`crate::effects::particles::ParticleThrottle::NONE`]; Reach's built-in table not read, taken as
-/// the same). Halo 4's `disable particles continue offscreen` is read where
-/// the layout has it.
-///
-/// The scale is MCC's ([`mcc_effect_lod_distance_scale`]) for `game`.
-pub fn level_particle_throttle(reader: &crate::tag_files::tag_loader::TagLoader, scenario: &str, game: blam_tags::game::GameId) -> crate::effects::particles::ParticleThrottle {
-    use crate::tag_files::tag_fields::elements;
-    use crate::tag_files::tag_fields::has_flag;
-    use crate::effects::particles::ParticleThrottle;
-    let Some(tag) = level_throttles_tag(reader, scenario) else { return ParticleThrottle::NONE };
-    let Some(first) = elements(tag.root(), "Performance Throttles").into_iter().next() else { return ParticleThrottle::NONE };
-    let scale = mcc_effect_lod_distance_scale(game, first.read_real("effect lod distance scale").unwrap_or(1.0));
-    ParticleThrottle::of(scale, has_flag(first, "flags", "disable particles continue offscreen"))
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::tag_files::{LoadedTag, Tags};
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PerformanceThrottles {
+    pub sets: Vec<ThrottleSet>,
 }
 
-/// MCC's video setting the effect LOD scale is drawn at: 2, the default
-/// (Halo 3 `0x182D3A24C`, Reach `0x1829F5908`: `0x02020202`) and highest.
-pub const MCC_EFFECTS_SETTING: u8 = 2;
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ThrottleSet {
+    pub flags: ThrottleFlags,
+    pub max_shadow_casters: Option<u16>,
+    pub shadow_quality_lod: Option<f32>,
+    pub max_screen_lights: Option<u16>,
+    pub max_cpu_lights: Option<u16>,
+    pub max_gpu_lights: Option<u16>,
+    pub max_forward_lights: Option<u16>,
+    pub effect_lod_scale: Option<f32>,
+    pub object_lod_scale: Option<f32>,
+    pub instance_lod_scale: Option<f32>,
+    pub decorator_fade_scale: Option<f32>,
+    pub object_imposter_cutoff_offset: Option<f32>,
+    pub object_detail_fade_modifier: Option<f32>,
+    pub max_ragdolls: Option<u16>,
+    pub water_tessellation: Option<f32>,
+    pub anisotropy_level: Option<f32>,
+}
 
-/// The throttle's `effect lod distance scale` as MCC draws it: Halo 3 MCC
-/// (`performance_throttles_apply_video_settings_mcc` `0x1800D862C`, field
-/// +12) and Reach MCC (`sub_18003AEF8`, +12) multiply it by 0.5, 1 or 3 for
-/// setting 0, 1 or 2 and keep it in [0, 8]: the tags' 1 is 3, so particle
-/// LOD distances reach 3 times as far. ODST, Halo 4 and Halo 2 Anniversary
-/// multiplayer: as the tag holds it (their MCC game DLLs are not on hand;
-/// Halo 4's tag_test copies the throttle unchanged, `sub_1408883E0`, and
-/// H2AMP's MCC Sapien the same way, `sub_140C098A0`).
-#[allow(clippy::manual_clamp, reason = "max then min sends NaN to the lower bound; clamp would keep it NaN")]
-pub fn mcc_effect_lod_distance_scale(game: blam_tags::game::GameId, tag: f32) -> f32 {
-    use blam_tags::game::GameId;
-    match game {
-        GameId::Halo3 | GameId::HaloReach => {
-            let f = match MCC_EFFECTS_SETTING {
-                0 => 0.5,
-                2 => 3.0,
-                _ => 1.0,
-            };
-            (tag * f).max(0.0).min(8.0)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThrottleFlags {
+    pub disable_fxaa: bool,
+    pub disable_light_shafts: bool,
+    pub disable_patchy_fog: bool,
+    pub disable_dynamic_lights: bool,
+    pub disable_dynamic_light_shadows: bool,
+    pub disable_ssao: bool,
+    pub disable_blob_shadows: bool,
+    pub all_shadows_blob: bool,
+    pub disable_self_shadow: bool,
+    pub disable_decorator_type_instances: bool,
+    pub disable_object_attachment_lights: bool,
+    pub disable_particles_continue_offscreen: bool,
+}
+
+impl ThrottleSet {
+    fn read(row: TagStruct<'_>) -> Self {
+        let flag = |name| row.has_flag("flags", name);
+        let real = |name| row.read_real(name);
+        let count = |name| row.read_int_any(name).and_then(|n| u16::try_from(n).ok());
+        Self {
+            flags: ThrottleFlags {
+                disable_fxaa: flag("disable anti aliasing") || flag("disable fxaa"),
+                disable_light_shafts: flag("disable light shafts"),
+                disable_patchy_fog: flag("disable patchy fog"),
+                disable_dynamic_lights: flag("disable dynamic lights"),
+                disable_dynamic_light_shadows: flag("disable dynamic lights shadow"),
+                disable_ssao: flag("disable ssao"),
+                disable_blob_shadows: flag("disable blob shadows"),
+                all_shadows_blob: flag("all shadows blob"),
+                disable_self_shadow: flag("disable self shadow"),
+                disable_decorator_type_instances: flag("disable decorator type instances"),
+                disable_object_attachment_lights: flag("disable object attachment lights"),
+                disable_particles_continue_offscreen: flag("disable particles continue offscreen"),
+            },
+            max_shadow_casters: count("max shadow casting objects"),
+            shadow_quality_lod: real("shadow quality lod"),
+            max_screen_lights: count("max screenspace dynamic lights"),
+            max_cpu_lights: count("max cpu dynamic lights"),
+            max_gpu_lights: count("max gpu dynamic lights"),
+            max_forward_lights: count("max forward dynamic lights"),
+            effect_lod_scale: real("effect lod distance scale"),
+            object_lod_scale: real("object lod threshold modifier").or_else(|| real("object fade modifier")),
+            instance_lod_scale: real("structure instance lod modifier").or_else(|| real("IO fade modifier")),
+            decorator_fade_scale: real("decorator fade dist scale"),
+            object_imposter_cutoff_offset: real("object imposter cutoff offset"),
+            object_detail_fade_modifier: real("object detail fade modifier"),
+            max_ragdolls: count("max ragdolls"),
+            water_tessellation: real("water tessellation scale").or_else(|| real("water lod")),
+            anisotropy_level: real("anisotropy level"),
         }
-        _ => tag,
     }
 }
 
-/// The level's `performance_throttles` tag as
-/// `update_current_performance_throttles` finds it: the scenario's
-/// `performance throttles`, else `globals\globals`' rasterizer globals'
-/// `default performance throttles` ([`level_particle_throttle`]).
-pub fn level_throttles_tag(reader: &crate::tag_files::tag_loader::TagLoader, scenario: &str) -> Option<std::sync::Arc<blam_tags::TagFile>> {
-    let tag_at = |path: Option<String>| path.filter(|path| !path.is_empty()).and_then(|path| reader.load(&path, "performance_throttles", *b"perf").ok());
-    let from_scenario = reader.load(scenario, "scenario", *b"scnr").ok().and_then(|tag| tag.root().read_tag_ref_path("performance throttles"));
-    tag_at(from_scenario).or_else(|| {
-        let globals = reader.load("globals\\globals", "globals", *b"matg").ok()?;
-        let rasterizer = globals.root().read_tag_ref_path("rasterizer_globals_ref").filter(|path| !path.is_empty())?;
-        let rasterizer = reader.load(&rasterizer, "rasterizer_globals", *b"rasg").ok()?;
-        tag_at(rasterizer.root().read_tag_ref_path("default performance throttles"))
-    })
+impl RuntimeTag for PerformanceThrottles {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        Ok(Self {
+            sets: cx.own()?.root().elements("Performance Throttles").into_iter().map(ThrottleSet::read).collect(),
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.sets.capacity() * std::mem::size_of::<ThrottleSet>()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
 }
 
-/// A real of the level's current throttle (entry 0, one view), as the tag
-/// holds it (before MCC's video settings); `None` with no throttle tag.
-pub fn level_throttle_real(reader: &crate::tag_files::tag_loader::TagLoader, scenario: &str, field: &str) -> Option<f32> {
-    let tag = level_throttles_tag(reader, scenario)?;
-    let first = crate::tag_files::tag_fields::elements(tag.root(), "Performance Throttles").into_iter().next()?;
-    first.read_real(field)
+impl PerformanceThrottles {
+    pub fn level(tags: &Tags, scenario: &LoadedTag) -> LevelThrottles {
+        let read = |root: TagStruct<'_>, field| {
+            let reference = root.reference(field)?;
+            let tag = tags.noted(tags.runtime::<Self>(reference, &()))?;
+            tag.sets.first().cloned()
+        };
+        let set = read(scenario.root(), "performance throttles").or_else(|| {
+            let globals = tags.tag((b"matg", "globals\\globals")).ok()?;
+            let rasterizer = tags.noted(tags.tag(globals.root().reference("rasterizer_globals_ref")?))?;
+            read(rasterizer.root(), "default performance throttles")
+        }).unwrap_or_default();
+        LevelThrottles::from_set(tags.game(), set)
+    }
 }
 
-/// Ordinary single-view level rendering, outside screenshot mode. Both
-/// titles initialize `mlaa_mode` to 2 (H2AMP Sapien `0x140BD2681`, H4 tag
-/// test `0x140847601`). The first throttle's `disable anti aliasing` flag
-/// suppresses the composite redirect (`0x140C4AF6B`, `0x1408C0B6B`); the
-/// built-in single-view rows have this flag clear.
-pub fn level_fxaa_enabled(reader: &crate::tag_files::tag_loader::TagLoader, scenario: &str) -> bool {
-    level_throttles_tag(reader, scenario).is_none_or(|tag| !first_throttle_has_flag(&tag, "disable anti aliasing"))
+#[derive(Debug, Clone)]
+pub struct LevelThrottles {
+    pub set: ThrottleSet,
+    pub shadow_casters: usize,
+    pub shadow_quality: f32,
+    pub screen_lights: usize,
+    pub rerender_lights: usize,
+    pub inline_lights: usize,
+    pub forward_lights: usize,
 }
 
-/// Ordinary single-view shaft admission, before looking up the fog light.
-/// Halo 4 Sapien `0x140C491A0 → 0x140C0A5D0` and H2AMP tag test
-/// `0x1408BA4D0 → 0x140885670` both check `disable light shafts` on the
-/// selected throttle. The built-in one-view row leaves the flag clear.
-pub fn level_light_shafts_enabled(reader: &crate::tag_files::tag_loader::TagLoader, scenario: &str) -> bool {
-    level_throttles_tag(reader, scenario).is_none_or(|tag| !first_throttle_has_flag(&tag, "disable light shafts"))
+impl LevelThrottles {
+    fn from_set(game: Option<GameId>, mut set: ThrottleSet) -> Self {
+        let (shadows, quality, screen, rerender, inline, forward) = match game {
+            Some(GameId::Halo3 | GameId::Halo3Odst) => (5, 0.7, 0, 2, 6, 0),
+            Some(GameId::HaloReach) => (5, 1.0, 32, 2, 6, 0),
+            Some(GameId::Halo4 | GameId::Halo2Amp) => (4, 1.0, 20, 0, 0, 20),
+            Some(GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5) | None => (0, 1.0, 0, 0, 0, 0),
+        };
+        // Reach's fog passes do not consult this bit (Sapien 0x140B718A0).
+        if game == Some(GameId::HaloReach) {
+            set.flags.disable_patchy_fog = false;
+        }
+        Self {
+            shadow_casters: usize::from(set.max_shadow_casters.unwrap_or(shadows)),
+            shadow_quality: set.shadow_quality_lod.unwrap_or(quality),
+            screen_lights: usize::from(set.max_screen_lights.unwrap_or(screen)),
+            rerender_lights: usize::from(set.max_cpu_lights.unwrap_or(rerender)),
+            inline_lights: usize::from(set.max_gpu_lights.unwrap_or(inline)),
+            forward_lights: usize::from(set.max_forward_lights.unwrap_or(forward)),
+            set,
+        }
+    }
+
+    pub fn anisotropy_level(&self) -> f32 {
+        self.set.anisotropy_level.unwrap_or(1.0)
+    }
 }
 
-/// Explicit 56 tests the current throttle after the fog density and bitmap
-/// gates (H2AMP Sapien `0x140C9D8B0 → 0x140C09070`, H4 tag_test `0x14090D980`).
-/// ODST tests it before it queues the fog (ODST Sapien `0x1408746C0`).
-/// Halo 3's layout has no such flag, so its fog is always on. Reach's has
-/// one its Sapien never reads (queue `0x140B718A0`, draw `0x140BD5620`), so
-/// Reach does not ask here.
-pub fn level_patchy_fog_enabled(reader: &crate::tag_files::tag_loader::TagLoader, scenario: &str) -> bool {
-    level_throttles_tag(reader, scenario).is_none_or(|tag| !first_throttle_has_flag(&tag, "disable patchy fog"))
+impl Default for LevelThrottles {
+    fn default() -> Self {
+        Self::from_set(None, ThrottleSet::default())
+    }
 }
 
-/// Halo 4's `disable dynamic lights`: Sapien then collects no light
-/// (`0x140C5C520`) and its light renderer returns before drawing one,
-/// screen-space, shadowed or forward (`0x140C5E6A0`). H2AMP's layout has no
-/// such flag and its Sapien no such test, so its lights are always on.
-pub fn level_dynamic_lights_enabled(reader: &crate::tag_files::tag_loader::TagLoader, scenario: &str) -> bool {
-    level_throttles_tag(reader, scenario).is_none_or(|tag| !first_throttle_has_flag(&tag, "disable dynamic lights"))
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StepGate {
+    waited: f32,
 }
 
-fn first_throttle_has_flag(tag: &blam_tags::TagFile, flag: &str) -> bool {
-    use crate::tag_files::tag_fields::{elements, has_flag};
-    elements(tag.root(), "Performance Throttles").first()
-        .is_some_and(|&row| has_flag(row, "flags", flag))
+impl StepGate {
+    pub fn due(&mut self, dt: f32) -> bool {
+        const STEP: f32 = 1.0 / 60.0;
+        if dt == 0.0 {
+            return true;
+        }
+        if !dt.is_finite() || dt < 0.0 {
+            return false;
+        }
+        self.waited += dt;
+        if self.waited < STEP {
+            return false;
+        }
+        self.waited %= STEP;
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BudgetRules {
+    pub limit: usize,
+    pub over_twice: f32,
+    pub over: f32,
+    pub restore: BudgetRestore,
+    pub least: f32,
+    pub most: f32,
+    pub dead_band: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BudgetRestore {
+    Blend { keep: f32, add: f32 },
+    Times(f32),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BudgetState {
+    pub scale: f32,
+    pub started: bool,
+    pub gate: StepGate,
+}
+
+impl Default for BudgetState {
+    fn default() -> Self {
+        Self { scale: 1.0, started: false, gate: StepGate::default() }
+    }
+}
+
+impl BudgetState {
+    pub fn step(&mut self, count: usize, rules: &BudgetRules) {
+        self.started = true;
+        let next = if count > rules.limit.saturating_mul(2) {
+            self.scale * rules.over_twice
+        } else if count > rules.limit {
+            self.scale * rules.over
+        } else if rules.dead_band > 0 && count >= rules.limit.saturating_sub(rules.dead_band) {
+            self.scale
+        } else {
+            match rules.restore {
+                BudgetRestore::Blend { keep, add } => keep * self.scale + add,
+                BudgetRestore::Times(factor) => self.scale * factor,
+            }
+        };
+        self.scale = next.clamp(rules.least, rules.most);
+    }
+
+    pub fn settle(&mut self, frames: usize, rules: &BudgetRules, mut count: impl FnMut(f32) -> usize) {
+        for _ in 0..frames {
+            let previous = self.scale;
+            self.step(count(previous), rules);
+            if self.scale == previous {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DistanceRange {
+    pub start: f32,
+    pub end: f32,
+}
+
+impl DistanceRange {
+    pub fn alpha(&self, distance: f32) -> f32 {
+        if self.end == 0.0 && self.start == 0.0 || distance <= self.start {
+            1.0
+        } else if distance >= self.end {
+            0.0
+        } else {
+            (self.end - distance) / (self.end - self.start)
+        }
+    }
+
+    pub fn scaled(self, by: f32) -> Self {
+        Self { start: self.start * by, end: self.end * by }
+    }
 }
 
 #[cfg(test)]
@@ -122,139 +275,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_single_view_throttle_can_disable_level_fxaa() {
-        assert_only_first_throttle_controls("disable anti aliasing", &["halo4_mcc", "halo2amp_mcc"]);
+    fn half_rate_frames_are_gated_and_late_frames_do_not_catch_up() {
+        let mut gate = StepGate::default();
+        assert!(!gate.due(1.0 / 120.0));
+        assert!(gate.due(1.0 / 120.0));
+        assert!(gate.due(4.0 / 60.0));
+        assert!(!gate.due(1.0 / 120.0));
+        assert!(gate.due(0.0));
     }
 
     #[test]
-    fn only_the_single_view_throttle_can_disable_level_light_shafts() {
-        assert_only_first_throttle_controls("disable light shafts", &["halo4_mcc", "halo2amp_mcc"]);
+    fn halo4_holds_at_one_under_budget_and_recovers_below_that() {
+        let rules = BudgetRules {
+            limit: 4,
+            over_twice: 1.1,
+            over: 1.01,
+            restore: BudgetRestore::Blend { keep: 0.99, add: 0.01 },
+            least: 1.0,
+            most: f32::MAX,
+            dead_band: 1,
+        };
+        let mut budget = BudgetState::default();
+        budget.step(9, &rules);
+        assert_eq!(budget.scale, 1.1);
+        budget.step(4, &rules);
+        budget.step(3, &rules);
+        assert_eq!(budget.scale, 1.1);
+        budget.step(2, &rules);
+        assert!(budget.scale < 1.1 && budget.scale >= 1.0);
     }
 
     #[test]
-    fn only_the_single_view_throttle_can_disable_level_patchy_fog() {
-        assert_only_first_throttle_controls("disable patchy fog", &["halo3odst_mcc", "halo4_mcc", "halo2amp_mcc"]);
-        assert_layout_lacks("disable patchy fog", "halo3_mcc");
-    }
-
-    #[test]
-    fn only_the_single_view_throttle_can_disable_level_dynamic_lights() {
-        assert_only_first_throttle_controls("disable dynamic lights", &["halo4_mcc"]);
-        assert_layout_lacks("disable dynamic lights", "halo2amp_mcc");
-    }
-
-    /// A game whose layout has no `flag` never disables what it names.
-    fn assert_layout_lacks(flag: &str, game: &str) {
-        let schema = blam_tags::test_kits::definitions_root().join(game).join("performance_throttles.json");
-        let mut tag = blam_tags::TagFile::new(schema).unwrap();
-        tag.root_mut().field_mut("Performance Throttles").unwrap().as_block_mut().unwrap().resize(1);
-        let row = tag.root().field_path("Performance Throttles[0]/flags").unwrap();
-        assert!(row.flag(flag).is_none(), "{game}");
-        assert!(!first_throttle_has_flag(&tag, flag), "{game}");
-    }
-
-    fn assert_only_first_throttle_controls(flag: &str, games: &[&str]) {
-        for game in games {
-            let schema = blam_tags::test_kits::definitions_root().join(game).join("performance_throttles.json");
-            let mut tag = blam_tags::TagFile::new(schema).unwrap();
-            assert!(!first_throttle_has_flag(&tag, flag));
-            tag.root_mut().field_mut("Performance Throttles").unwrap().as_block_mut().unwrap().resize(2);
-            let set = |tag: &mut blam_tags::TagFile, row, on| {
-                tag.root_mut().field_path_mut(&format!("Performance Throttles[{row}]/flags")).unwrap()
-                    .flag_mut(flag).unwrap().set(on).unwrap();
-            };
-            set(&mut tag, 1, true);
-            assert!(!first_throttle_has_flag(&tag, flag));
-            set(&mut tag, 0, true);
-            assert!(first_throttle_has_flag(&tag, flag));
-            set(&mut tag, 0, false);
-            assert!(!first_throttle_has_flag(&tag, flag));
-        }
-    }
-
-    #[test]
-    fn the_installed_one_view_throttles_admit_zanzibar_and_fortsw_shafts() {
-        use crate::tag_files::test_kits::{kit_loader, kit_root, kit_source_at};
-        use blam_tags::game::GameId;
-
-        for (game, scenario, lod_scale) in [
-            (GameId::Halo2Amp, r"levels\sway\ca_zanzibar\ca_zanzibar", 1.0),
-            (GameId::Halo4, r"levels\firefight\ff90_fortsw\ff90_fortsw", 0.75),
-        ] {
-            let Some(root) = kit_root(game) else {
-                eprintln!("{game:?} throttle fixture skipped (no kit)");
-                continue;
-            };
-            let source = kit_source_at(&root, game);
-            let reader = kit_loader(&source);
-            let tag = level_throttles_tag(&reader, scenario).expect("scenario throttle tag");
-            assert_eq!(level_throttle_real(&reader, scenario, "effect lod distance scale"), Some(lod_scale));
-            assert!(level_light_shafts_enabled(&reader, scenario));
-            if game == GameId::Halo2Amp {
-                let rows = crate::tag_files::tag_fields::elements(tag.root(), "Performance Throttles");
-                assert!(crate::tag_files::tag_fields::has_flag(rows[2], "flags", "disable light shafts"));
-            }
-        }
-    }
-
-    /// With the Reach and Halo 3 kits: a level's throttle is entry 0 of its
-    /// scenario's `performance throttles` (`level_particle_throttle`).
-    /// Reach's ff45_corvette sets `effect lod distance scale` 0.9, so its
-    /// LOD distances read 1/0.9 as far; riverworld's entry 0 is 1, as is the
-    /// rasterizer globals' default a scenario without one falls back to (the
-    /// controls: a different answer from the same reader).
-    #[test]
-    fn a_levels_particle_throttle_is_its_scenarios_first_entry() {
-        use crate::tag_files::test_kits::kit_root;
-        use crate::tag_files::test_kits::kit_source_at;
-        use crate::effects::particles::ParticleThrottle;
-        use blam_tags::game::GameId;
-        if let Some(root) = kit_root(GameId::HaloReach) {
-            let source = kit_source_at(&root, GameId::HaloReach);
-            let reader = crate::tag_files::test_kits::kit_loader(&source);
-            let corvette = level_particle_throttle(&reader, "levels\\firefight\\ff45_corvette\\ff45_corvette", GameId::HaloReach);
-            assert!((corvette.lod_distance_scale - 1.0 / (0.9 * 3.0)).abs() < 1e-4, "{corvette:?}");
-            assert!(!corvette.continue_offscreen_disabled, "Reach's throttles have no such flag");
-            assert_eq!(level_particle_throttle(&reader, "levels\\no_such\\level", GameId::HaloReach), ParticleThrottle::of(3.0, false), "the control: the rasterizer default's entry 0, at MCC's 3");
-        }
-        if let Some(root) = kit_root(GameId::Halo3) {
-            let source = kit_source_at(&root, GameId::Halo3);
-            let reader = crate::tag_files::test_kits::kit_loader(&source);
-            assert_eq!(level_particle_throttle(&reader, "levels\\multi\\riverworld\\riverworld", GameId::Halo3), ParticleThrottle::of(3.0, false), "riverworld's entry 0 is 1, MCC's 3");
-        }
-    }
-
-    /// With the Reach kit: the level throttle's reals are the scenario's
-    /// own entry 0. m05 sets `decorator fade dist scale` 7 (MCC: ×3 into
-    /// [0, 8] = 8: blam-render's Reach decorator tests), m70 0.95; the control: a scenario without one falls back
-    /// to the rasterizer globals' default (1).
-    #[test]
-    fn a_levels_throttle_reals_are_its_scenarios() {
-        use crate::tag_files::test_kits::kit_root;
-        use crate::tag_files::test_kits::kit_source_at;
-        use blam_tags::game::GameId;
-        let Some(root) = kit_root(GameId::HaloReach) else { return };
-        let source = kit_source_at(&root, GameId::HaloReach);
-        let reader = crate::tag_files::test_kits::kit_loader(&source);
-        let field = "decorator fade dist scale";
-        assert_eq!(level_throttle_real(&reader, "levels\\solo\\m05\\m05", field), Some(7.0));
-        assert_eq!(level_throttle_real(&reader, "levels\\solo\\m70\\m70", field), Some(0.95));
-        assert_eq!(level_throttle_real(&reader, "levels\\no_such\\level", field), Some(1.0), "the control: the default throttle");
-    }
-
-    /// MCC's effect LOD scale: Halo 3's and Reach's tag 1 is 3 at the
-    /// default setting, 4 clamps to 8, 0 stays 0; the controls: Halo 4 and
-    /// ODST keep the tag's, and setting 1 would too.
-    #[test]
-    fn the_effect_lod_scale_is_mccs() {
-        use blam_tags::game::GameId;
-        assert_eq!(mcc_effect_lod_distance_scale(GameId::Halo3, 1.0), 3.0);
-        assert_eq!(mcc_effect_lod_distance_scale(GameId::HaloReach, 0.9), 0.9 * 3.0);
-        assert_eq!(mcc_effect_lod_distance_scale(GameId::HaloReach, 4.0), 8.0);
-        assert_eq!(mcc_effect_lod_distance_scale(GameId::Halo3, 0.0), 0.0);
-        assert_eq!(mcc_effect_lod_distance_scale(GameId::Halo4, 0.5), 0.5, "control: Halo 4 unscaled");
-        // H2AMP's throttle copy (MCC Sapien `sub_140C098A0`) is Halo 4's.
-        assert_eq!(mcc_effect_lod_distance_scale(GameId::Halo2Amp, 0.5), 0.5, "H2AMP unscaled");
-        assert_eq!(mcc_effect_lod_distance_scale(GameId::Halo3Odst, 1.0), 1.0, "control: ODST unscaled");
+    fn only_missing_fields_get_defaults() {
+        let raw = ThrottleSet { effect_lod_scale: Some(0.9), max_shadow_casters: Some(0), ..ThrottleSet::default() };
+        let level = LevelThrottles::from_set(Some(GameId::Halo3Odst), raw);
+        assert_eq!(level.shadow_casters, 0);
+        assert_eq!(level.set.effect_lod_scale, Some(0.9));
+        assert_eq!(level.rerender_lights, 2);
+        assert_eq!(level.inline_lights, 6);
+        assert_eq!(level.anisotropy_level(), 1.0);
     }
 }

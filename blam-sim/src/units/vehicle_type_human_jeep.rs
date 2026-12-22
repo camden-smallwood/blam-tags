@@ -3,8 +3,9 @@
 //! authored functions, including its `sound_engine_power` mapping.
 
 use crate::game::game_time::AUTHORED_TICK_RATE;
+use crate::tag_files::LoadedTag;
 use crate::tag_files::tag_fields::elements;
-use blam_tags::{TagFile, game::GameId};
+use blam_tags::TagStruct;
 
 const SHIFT_SECONDS: f32 = 0.45;
 
@@ -32,8 +33,7 @@ pub struct FakeAudioSpeed {
 
 impl FakeAudioSpeed {
     /// A field an older layout lacks reads 0, as in a tag made without it.
-    fn read(tag: &TagFile) -> Self {
-        let root = tag.root();
+    fn read(root: TagStruct<'_>) -> Self {
         let read = |name| root.read_real(name).filter(|v| v.is_finite()).unwrap_or(0.0);
         Self {
             increase: read("fake audio speed - speed increase amount"),
@@ -136,20 +136,40 @@ impl JeepExports {
 }
 
 impl JeepEngine {
-    pub fn read(game: GameId, tag: &TagFile) -> Option<Self> {
-        if !matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
-            || tag.header.group_tag != u32::from_be_bytes(*b"vehi")
-            || elements(tag.root().descend("unit")?, "powered seats").is_empty()
-        {
+    pub fn read(tag: &LoadedTag) -> Option<Self> {
+        if tag.header.group_tag != u32::from_be_bytes(*b"vehi") {
             return None;
         }
-        let types = tag.root().descend("physics types")?;
+        Self::read_vehicle(tag.root())
+    }
+
+    fn read_vehicle(root: TagStruct<'_>) -> Option<Self> {
+        // Halo 2 stores the type and maximum on the vehicle itself and its
+        // preview feeds normalized RPM directly, without Gen3 powered seats.
+        if let Some(kind) = root.read_enum_option("type") {
+            if kind != "human jeep" {
+                return None;
+            }
+            let maximum_angular_velocity = root.read_real("engine max angular velocity")?;
+            return (maximum_angular_velocity.is_finite() && maximum_angular_velocity >= 0.0).then_some(Self {
+                maximum_angular_velocity,
+                audio_speed: None,
+                gear_ratios: Vec::new(),
+                exports_throttle: false,
+            });
+        }
+        if elements(root.descend("unit")?, "powered seats").is_empty() {
+            return None;
+        }
+        let types = root.descend("physics types")?;
         let jeeps = elements(types, "type-human_jeep");
         let [jeep] = jeeps.as_slice() else { return None };
         let definition = jeep.descend("engine")?;
         let maximum_angular_velocity = definition.read_real("engine max angular velocity")?;
-        let audio_speed = matches!(game, GameId::Halo4 | GameId::Halo2Amp).then(|| FakeAudioSpeed::read(tag));
-        let exports_throttle = !matches!(game, GameId::Halo3 | GameId::Halo3Odst);
+        let audio_speed = root.field("fake audio speed - max speed scale").map(|_| FakeAudioSpeed::read(root));
+        // Reach adds this field to the engine struct in the same layout that
+        // first exports throttle (Sapien 0x1410F6A20).
+        let exports_throttle = definition.field("load and cruise sound").is_some();
         let gear_ratios = elements(definition, "gears").iter()
             .map(|gear| gear.read_real("gear ratio").filter(|v| v.is_finite()).unwrap_or(0.0)).collect();
         (maximum_angular_velocity.is_finite() && maximum_angular_velocity >= 0.0)
@@ -184,14 +204,15 @@ impl JeepEngine {
             forward.signum() * forward.hypot(side).min(1.0) * drive.seat_power
         };
         let force_active = drive.seat_power > 0.0;
+        let fake_speed_runs = self.audio_speed.is_some_and(FakeAudioSpeed::runs);
         JeepExports {
             controlled: drive.controlled,
             seat_power: drive.seat_power,
             rpm,
             engine_power: if force_active { rpm } else { 0.0 },
             force_active,
-            audio_speed: self.audio_speed.map(|_| drive.fake_audio_speed),
-            rtpc_audio_speed: drive.rtpc_audio_speed,
+            audio_speed: self.audio_speed.map(|_| if fake_speed_runs { drive.fake_audio_speed } else { 0.0 }),
+            rtpc_audio_speed: if fake_speed_runs { drive.rtpc_audio_speed } else { 0.0 },
             speed_absolute,
             signed_throttle: self.exports_throttle.then_some(signed_throttle),
             cruising: (ratio * (1.0-drive.cruising_to_loaded).clamp(0.0, 1.0)).clamp(0.0, 1.0),
@@ -223,6 +244,7 @@ impl JeepDrive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags::{TagFile, game::GameId};
 
     #[test]
     fn jeep_seat_gates_power_without_scaling_or_claiming_control() {
@@ -320,26 +342,20 @@ mod tests {
         assert_eq!(drive,previous);
     }
 
-    /// While a reload settles, the page before it reads its own sample, which
-    /// goes with it. What the panel sets by hand is carried by name; a live
-    /// sample never passes for that.
     #[test]
-    fn a_live_sample_stays_with_its_own_geometry() {
-        use crate::objects::object_functions::FunctionInputs;
-        let engine = JeepEngine { maximum_angular_velocity: 8.0, audio_speed: None, gear_ratios: vec![], exports_throttle: false };
-        let sample = |angular_velocity| Some(engine.sample(JeepDrive { angular_velocity, ..Default::default() }, 60.0));
-        let mut inputs = FunctionInputs::new();
-        inputs.set_jeep(7, sample(2.0));
-        inputs.insert(7, JeepExports::SEAT, 0.75);
-        inputs.carry(7, 8);
-        assert_eq!((inputs.get(8, JeepExports::SEAT), inputs.get(8, JeepExports::RPM)), (Some(0.75), None));
-        inputs.set_jeep(8, sample(4.0));
-        assert_eq!((inputs.get(7, JeepExports::RPM), inputs.get(8, JeepExports::RPM)), (Some(0.25), Some(0.5)));
-        assert!(!inputs.contains(8, JeepExports::RPM), "a live sample is no override");
-        inputs.retain_objects(&[8]);
-        assert_eq!((inputs.get(7, JeepExports::RPM), inputs.get(8, JeepExports::RPM)), (None, Some(0.5)));
-        inputs.set_jeep(8, None);
-        assert_eq!(inputs.get(8, JeepExports::RPM), None);
+    fn a_reloaded_engine_resamples_the_same_drive() {
+        let running = FakeAudioSpeed { max_speed_scale: 4.0, ..Default::default() };
+        let before = JeepEngine { maximum_angular_velocity: 8.0, audio_speed: Some(running), gear_ratios: vec![], exports_throttle: true };
+        let after = JeepEngine {
+            maximum_angular_velocity: 4.0,
+            audio_speed: Some(FakeAudioSpeed { max_speed_scale: 0.0, ..running }),
+            ..before.clone()
+        };
+        let drive = JeepDrive { angular_velocity: 2.0, seat_power: 0.75, fake_audio_speed: 0.4, rtpc_audio_speed: 0.3, ..Default::default() };
+        let old = before.sample(drive, 60.0);
+        let new = after.sample(drive, 60.0);
+        assert_eq!((old.rpm, old.audio_speed), (0.25, Some(0.4)));
+        assert_eq!((new.rpm, new.engine_power, new.audio_speed, new.rtpc_audio_speed), (0.5, 0.5, Some(0.0), 0.0));
     }
 
     /// A vehicle of `game` with one powered seat and a two-gear jeep engine.
@@ -362,6 +378,23 @@ mod tests {
         tag.root_mut().field_path_mut(path).expect(path).set(blam_tags::TagFieldData::Real(value)).expect(path);
     }
 
+    #[test]
+    fn halo2_uses_the_root_jeep_type_and_maximum_without_powered_seats() {
+        let mut vehicle = TagFile::new(blam_tags::test_kits::definitions_root().join("halo2_mcc").join("vehicle.json"))
+            .expect("the Halo 2 vehicle definition");
+        let set_type = |vehicle: &mut TagFile, value| {
+            vehicle.root_mut().field_path_mut("type").expect("vehicle type")
+                .set(blam_tags::TagFieldData::ShortEnum { value, name: None }).expect("set vehicle type");
+        };
+        set_real(&mut vehicle, "engine max angular velocity", 9.5);
+        set_type(&mut vehicle, 0);
+        assert!(JeepEngine::read_vehicle(vehicle.root()).is_none(), "a human tank is not a jeep");
+        set_type(&mut vehicle, 1);
+        let jeep = JeepEngine::read_vehicle(vehicle.root()).expect("human jeep");
+        assert_eq!(jeep.maximum_angular_velocity, 9.5);
+        assert!(jeep.audio_speed.is_none() && !jeep.exports_throttle && jeep.gear_ratios.is_empty());
+    }
+
     /// The names each game's jeep exports while driven, whatever its fake
     /// audio speed: a mongoose or a mammoth has no max speed scale.
     #[test]
@@ -378,7 +411,7 @@ mod tests {
             (GameId::Halo2Amp, true, true),
         ] {
             let mut tag = jeep_tag(game);
-            let engine = JeepEngine::read(game, &tag).unwrap_or_else(|| panic!("{game:?}: a jeep with no fake audio speed settings"));
+            let engine = JeepEngine::read_vehicle(tag.root()).unwrap_or_else(|| panic!("{game:?}: a jeep with no fake audio speed settings"));
             assert_eq!(engine.audio_speed, fakes_speed.then_some(FakeAudioSpeed::default()), "{game:?}");
             let sample = engine.sample(drive, 60.0);
             for (name, value) in [
@@ -399,7 +432,7 @@ mod tests {
             if fakes_speed {
                 assert!(!engine.audio_speed.is_some_and(FakeAudioSpeed::runs), "{game:?}");
                 set_real(&mut tag, "fake audio speed - max speed scale", 5.0);
-                let engine = JeepEngine::read(game, &tag).expect("a jeep");
+                let engine = JeepEngine::read_vehicle(tag.root()).expect("a jeep");
                 assert!(engine.audio_speed.is_some_and(FakeAudioSpeed::runs), "{game:?}");
             }
         }

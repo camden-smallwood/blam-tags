@@ -16,138 +16,30 @@
 //! frame does not draw either. The exposure maths, the bloom chain and the
 //! still view's clamp are Halo 3's (the same `2^S / 1.4938016`).
 
-use crate::render::camera_fx_settings::{CameraFxLayer, CameraFxValues, PaletteOverride, Param, camera_fx_values, choose};
-
-/// The palette entry as ODST applies it: its bloom override dropped.
-pub fn odst_palette(palette: &PaletteOverride) -> PaletteOverride {
-    PaletteOverride { override_inherent_bloom: false, ..*palette }
-}
-
-/// ODST's `c_camera_fx_values::update` for a still view: `overlay` (the
-/// vision mode's tag, `Some` only while vision mode is on) before the
-/// cluster's, scenario's and default levels; then the palette's exposure
-/// overrides, its bloom override never.
-pub fn odst_camera_fx_values(
-    overlay: Option<&CameraFxLayer>,
-    cluster: Option<&CameraFxLayer>,
-    scenario: Option<&CameraFxLayer>,
-    default: Option<&CameraFxLayer>,
-    palette: Option<&PaletteOverride>,
-) -> CameraFxValues {
-    let palette = palette.map(odst_palette);
-    // Halo 3's selection over the three levels and its palette rules: what
-    // the overlay does not decide.
-    // ODST's engine has no SSAO, colour grading or lightshafts (module doc).
-    let Some(overlay) = overlay else { return camera_fx_values(cluster, scenario, default, palette.as_ref()).without_halo3_post() };
-    let engine = CameraFxLayer::engine_defaults();
-    let levels = [Some(overlay), cluster, scenario, default.or(Some(&engine))];
-    let pick = |get: fn(&CameraFxLayer) -> Param<f32>| choose(&levels, get).map_or(0.0, |p| p.value);
-    let mut exposure = choose(&levels, |l| l.exposure).map_or(engine.exposure.value, |p| p.value);
-    if let Some(palette) = &palette {
-        if palette.force_exposure {
-            exposure.stops = palette.forced_exposure;
-            exposure.auto = false;
-        }
-        if palette.force_auto_exposure {
-            exposure.auto = true;
-            exposure.brightness = palette.forced_exposure;
-        }
-        if palette.override_exposure_bounds {
-            exposure.min = palette.exposure_min;
-            exposure.max = palette.exposure_max;
-        }
-    }
-    let color = |i: usize| choose(&levels, |l| l.bloom_colors[i]).map_or([1.0; 3], |p| p.value);
-    CameraFxValues {
-        exposure,
-        exposure_sensitivity: pick(|l| l.exposure_sensitivity),
-        anti_bloom: pick(|l| l.anti_bloom),
-        bloom_point: pick(|l| l.bloom_point),
-        bloom_inherent: pick(|l| l.bloom_inherent),
-        bloom_intensity: pick(|l| l.bloom_intensity),
-        bloom_colors: [color(0), color(1), color(2)],
-        self_illum_preferred: pick(|l| l.self_illum_preferred),
-        self_illum_scale: pick(|l| l.self_illum_scale),
-        ..CameraFxValues::default().without_halo3_post()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-
-    use super::*;
-    use crate::render::camera_fx_settings::Exposure;
-
-    /// ODST has none of Halo 3's three later passes, whatever its levels
-    /// say: the engine defaults (SSAO `enable`) and a Halo 3-style layer with
-    /// grading and lightshafts on both come out off; the control is Halo 3's
-    /// own selection, which keeps them.
-    #[test]
-    fn odst_turns_off_halo3_post() {
-        use crate::render::color_grading::ColorGrading;
-        use crate::render::camera_fx_settings::Lightshafts;
-        let mut l = CameraFxLayer::engine_defaults();
-        l.grading = Param::new(false, ColorGrading { enabled: true, ..ColorGrading::OFF });
-        l.lightshafts = Param::new(false, Lightshafts::defaults(true));
-        let halo3 = camera_fx_values(Some(&l), None, None, None);
-        assert!(halo3.grading.enabled && halo3.lightshafts.enabled && halo3.ssao.enabled, "the control");
-        for v in [odst_camera_fx_values(None, Some(&l), None, None, None), odst_camera_fx_values(Some(&l), None, None, None, None)] {
-            assert!(!v.grading.enabled && !v.lightshafts.enabled && !v.ssao.enabled);
-        }
-    }
-
-    fn layer(stops: f32, bloom_point: f32) -> CameraFxLayer {
-        let mut l = CameraFxLayer::engine_defaults();
-        l.exposure = Param::new(false, Exposure { auto: false, stops, min: -6.0, max: 6.0, brightness: 0.0, blend_speed: 0.05, delay: 0.5 });
-        l.bloom_point = Param::new(false, bloom_point);
-        l
-    }
-
-    /// The overlay wins over every other level while it is passed; a
-    /// parameter it leaves at `use default` falls through to the cluster;
-    /// without it the values are Halo 3's selection less Halo 3's later
-    /// passes (the control; `odst_turns_off_halo3_post` gates those).
-    #[test]
-    fn the_vision_overlay_comes_before_the_cluster() {
-        let cluster = layer(2.0, 3.0);
-        let scenario = layer(1.0, 1.5);
-        let mut overlay = layer(-1.0, 9.0);
-        overlay.bloom_point.use_default = true;
-        let on = odst_camera_fx_values(Some(&overlay), Some(&cluster), Some(&scenario), None, None);
-        assert_eq!(on.exposure.stops, -1.0, "the overlay's exposure");
-        assert_eq!(on.bloom_point, 3.0, "its use-default bloom point falls to the cluster");
-        let off = odst_camera_fx_values(None, Some(&cluster), Some(&scenario), None, None);
-        assert_eq!(off.exposure.stops, 2.0);
-        assert_eq!(off, camera_fx_values(Some(&cluster), Some(&scenario), None, None).without_halo3_post());
-    }
+    use super::super::camera_fx_settings::{CameraFxLayer, Exposure, ExposureRules, PaletteOverride, Param, choose_values};
 
     #[test]
-    fn vision_overlay_uses_the_same_parameter_order_for_exposure_sensitivity() {
-        // Atlas 0x14091C830 chooses the sensitivity at tag offset 32,
-        // independently of the exposure block and its palette overrides.
-        let mut cluster = layer(2.0, 3.0);
-        cluster.exposure_sensitivity = Param::new(false, 0.6);
-        let mut overlay = layer(-1.0, 9.0);
+    fn vision_precedes_cluster_and_falls_through_by_parameter() {
+        let mut overlay = CameraFxLayer::engine_defaults();
+        overlay.exposure = Param::new(false, Exposure { stops: -1.0, ..overlay.exposure.value });
         overlay.exposure_sensitivity = Param::new(true, 0.2);
-        let with_overlay = |overlay: &CameraFxLayer| odst_camera_fx_values(Some(overlay), Some(&cluster), None, None, None).exposure_sensitivity;
-        assert_eq!(with_overlay(&overlay), 0.6, "use-default falls through to the cluster");
-        overlay.exposure_sensitivity.use_default = false;
-        assert_eq!(with_overlay(&overlay), 0.2, "an authored overlay value wins");
-        assert_eq!(odst_camera_fx_values(None, Some(&cluster), None, None, None).exposure_sensitivity, 0.6);
+        let mut cluster = CameraFxLayer::engine_defaults();
+        cluster.exposure_sensitivity = Param::new(false, 0.6);
+        let values = choose_values(&[Some(&overlay), Some(&cluster)], None, &ExposureRules::ODST);
+        assert_eq!(values.exposure.stops, -1.0);
+        assert_eq!(values.exposure_sensitivity, 0.6);
+        assert!(!values.ssao.enabled && !values.grading.enabled && !values.lightshafts.enabled);
     }
 
-    /// ODST never applies the palette's bloom override, Halo 3 does (the
-    /// control); its exposure overrides still apply.
     #[test]
-    fn the_palette_bloom_override_is_not_applied() {
-        let base = layer(0.0, 1.2);
-        let underwater = PaletteOverride::from_bits(0x09, -3.0, (0.0, 0.0), 1.5, 0.0);
-        let halo3 = camera_fx_values(None, Some(&base), None, Some(&underwater));
+    fn odst_ignores_palette_bloom_but_honors_forced_exposure() {
+        let palette = PaletteOverride::from_bits(0x09, -3.0, (0.0, 0.0), 1.5, 0.0);
+        let odst = choose_values(&[], Some(&palette), &ExposureRules::ODST);
+        let halo3 = choose_values(&[], Some(&palette), &ExposureRules::HALO3);
+        assert_eq!((odst.bloom_inherent, odst.bloom_intensity), (0.06, 1.0));
         assert_eq!((halo3.bloom_inherent, halo3.bloom_intensity), (1.5, 0.0));
-        for overlay in [None, Some(&base)] {
-            let odst = odst_camera_fx_values(overlay, None, Some(&base), None, Some(&underwater));
-            assert_eq!((odst.bloom_inherent, odst.bloom_intensity), (base.bloom_inherent.value, base.bloom_intensity.value));
-            assert_eq!(odst.exposure.stops, -3.0, "force exposure still applies");
-        }
+        assert_eq!(odst.exposure.stops, -3.0);
     }
 }
