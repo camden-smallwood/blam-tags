@@ -618,6 +618,9 @@ pub struct FrameDesc {
 /// [`StageDesc::reads`]), in the encoder that holds what came before; nothing
 /// is submitted for it.
 pub trait FrameHook: Send + Sync + std::fmt::Debug {
+    /// Prepare device pipelines without recording commands or advancing view history.
+    fn warm(&self, _gpu: &Gpu, _depth: wgpu::TextureFormat) {}
+
     fn record(&self, cx: &mut HookContext<'_>) -> Result<(), String>;
 }
 

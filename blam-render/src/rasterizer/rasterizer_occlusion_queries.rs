@@ -703,6 +703,7 @@ pub struct FlareCounter {
     queries: Arc<[FlareQuery]>,
     reflected: Arc<[FlareCurveRead]>,
     classic_taps: bool,
+    paced: bool,
 }
 
 impl std::fmt::Debug for FlareCounter {
@@ -714,11 +715,12 @@ impl std::fmt::Debug for FlareCounter {
 impl FlareCounter {
     /// This counter for `queries`.
     pub(crate) fn of(&self, queries: Vec<FlareQuery>) -> Self {
-        Self { ways: Arc::clone(&self.ways), queries: queries.into(), reflected: Arc::clone(&self.reflected), classic_taps: self.classic_taps }
+        Self { queries: queries.into(), ..self.clone() }
     }
 
-    pub(crate) fn for_game(classic_taps: bool) -> Self {
-        Self { classic_taps, ..Self::default() }
+    pub(crate) fn for_game(game: blam_tags::game::GameId) -> Self {
+        let paced = blam_sim::game::game_rules::GameRules::of(Some(game)).flares.easing.is_some();
+        Self { classic_taps: game == blam_tags::game::GameId::HaloCe, paced, ..Self::default() }
     }
 
     pub(crate) fn with_reflections(mut self, reflected: Vec<FlareCurveRead>) -> Self {
@@ -896,6 +898,13 @@ fn into(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>>
 }
 
 impl FrameHook for FlareCounter {
+    fn warm(&self, gpu: &Gpu, depth: wgpu::TextureFormat) {
+        // The opening view may see no flare. The first turn still needs
+        // both the counting pipeline and the pass that writes visibility.
+        // `way` caches validation failures and retries allocation failures.
+        let _ = self.way(gpu, depth, self.paced);
+    }
+
     fn record(&self, cx: &mut HookContext<'_>) -> Result<(), String> {
         let depth = cx.texture(TargetRef::Depth).clone();
         let out = cx.texture(TargetRef::Frame(TargetId::FlareCounts)).clone();
@@ -1107,6 +1116,20 @@ mod tests {
         assert!(shares[count..].iter().all(|share| *share == 0.0), "no share past the last patch");
         shares.truncate(count);
         shares
+    }
+
+    #[test]
+    fn an_empty_opening_view_prepares_the_first_flare_query() {
+        let Some(gpu) = crate::harness::device::gpu_for("an_empty_opening_view_prepares_the_first_flare_query") else { return };
+        let depth = crate::rasterizer::rasterizer_render_targets::depth_format(gpu);
+        for (game, paced) in [(blam_tags::game::GameId::HaloReach, false), (blam_tags::game::GameId::Halo2, true)] {
+            let counter = FlareCounter::for_game(game);
+            counter.of(Vec::new()).warm(gpu, depth);
+            let ways = counter.ways.lock().unwrap();
+            assert_eq!(ways.made.len(), 1);
+            assert_eq!(ways.made[0].0, (depth, paced));
+            assert!(ways.made[0].1.is_ok());
+        }
     }
 
     /// The GPU's shares are the CPU's, in every depth format a scene has, and

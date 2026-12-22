@@ -272,7 +272,7 @@ impl FlareFeature {
                 FlareMaterial { _definition: Arc::clone(definition), reflections }
             });
         }
-        Ok((!definitions.is_empty()).then_some(Self { game, level, counter: FlareCounter::for_game(game == GameId::HaloCe), definitions, slots }))
+        Ok((!definitions.is_empty()).then_some(Self { game, level, counter: FlareCounter::for_game(game), definitions, slots }))
     }
 
     fn view_of<G: FeatureGame>(&self, cx: &ViewContext<'_>, out: &G::View, sky: Option<u16>, sky_fade: f32) -> FlaresView {

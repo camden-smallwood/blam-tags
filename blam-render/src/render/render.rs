@@ -845,6 +845,11 @@ impl WarmWork {
             .inspect_err(|errors| eprintln!("Cannot warm the preview frame: {errors:?}")).ok()?;
         let pixel = |target: &PhysicalTarget| make_target(cx.gpu, "warm-up target", target.format, [1, 1], target.usage);
         let targets = compiled.targets.iter().map(pixel).collect::<Result<Vec<_>, _>>().ok()?;
+        for stage in stages {
+            if let StageKind::Hook(hook) = &stage.kind {
+                hook.warm(cx.gpu, caps.depth);
+            }
+        }
         // Also stages the graph left out: of several variants that write one
         // target only the last is read. What such a stage samples has to be
         // there, though.
