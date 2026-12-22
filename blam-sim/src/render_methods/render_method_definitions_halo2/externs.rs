@@ -7,6 +7,7 @@
 use super::H2ShaderLighting;
 use super::passes::ACTIVE_CAMO_AMOUNT;
 use crate::render::render_objects_static_lighting_halo2::Halo2RenderLighting;
+use crate::render::render_view::{View, view_frame_of};
 use crate::scenario::scenario_fog_halo2::Halo2RenderFog;
 use blam_tags::math::color_math::luma_601;
 
@@ -15,6 +16,10 @@ use blam_tags::math::color_math::luma_601;
 /// (0, 0, 0, 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum H2Extern {
+    /// The world-space camera basis (`GLOBAL eye ... vector`).
+    EyeForward,
+    EyeRight,
+    EyeUp,
     /// `LIGHTMAP object direct vector` and the three after it: the light
     /// record as it is.
     DirectVector,
@@ -41,8 +46,12 @@ pub enum H2Extern {
     ChangeColor(u8),
     /// `LIGHT diffuse color`, `LIGHT specular color`.
     LightColor { specular: bool },
+    /// `LIGHT shadow fade`, supplied by the shadow draw.
+    LightShadowFade,
     /// `OBJECT active camo amount`.
     CamouflageAmount,
+    /// `OBJECT active camo RGB`: the amount in each color channel.
+    CamouflageColor,
     /// The options that begin with `FOG`, but for the two of the patchy fog's
     /// plane.
     Fog(H2FogExtern),
@@ -98,13 +107,18 @@ impl H2Extern {
     /// once, when a material is built.
     pub fn named(option: &str) -> Option<Self> {
         Some(match option {
+            "GLOBAL eye forward vector (Z)" => Self::EyeForward,
+            "GLOBAL eye right vector (X)" => Self::EyeRight,
+            "GLOBAL eye up vector (Y)" => Self::EyeUp,
             "OBJECT change color primary" => Self::ChangeColor(0),
             "OBJECT change color secondary" => Self::ChangeColor(1),
             "OBJECT change color tertiary" => Self::ChangeColor(2),
             "OBJECT change color quaternary" => Self::ChangeColor(3),
             ACTIVE_CAMO_AMOUNT => Self::CamouflageAmount,
+            "OBJECT active camo RGB" => Self::CamouflageColor,
             "LIGHT diffuse color" => Self::LightColor { specular: false },
             "LIGHT specular color" => Self::LightColor { specular: true },
+            "LIGHT shadow fade" => Self::LightShadowFade,
             "LIGHTMAP object ambient factor" => Self::AmbientFactor,
             "LIGHTMAP object direct vector" => Self::DirectVector,
             "LIGHTMAP object direct color" => Self::DirectColor,
@@ -123,6 +137,17 @@ impl H2Extern {
             "HUD global fade" => Self::HudFade,
             _ => Self::Fog(H2FogExtern::named(option)?),
         })
+    }
+
+    /// The kit's pixel shaders expand the eye axes with `2 * rgb - 1`.
+    /// Sapien 0xA7FA80 packs these signed pixel constants before upload.
+    /// Vertex constants take the unencoded vectors.
+    pub fn encode_pixel(self, value: [f32; 4]) -> [f32; 4] {
+        if matches!(self, Self::EyeForward | Self::EyeRight | Self::EyeUp) {
+            value.map(|channel| (channel * 0.5 + 0.5).clamp(0.0, 1.0))
+        } else {
+            value
+        }
     }
 }
 
@@ -198,6 +223,8 @@ impl H2FogExtern {
 /// What [`extern_value`] answers from: the draw's object, its shader, and the
 /// view.
 pub struct H2ExternInputs<'a> {
+    /// The active draw's camera. HUD widgets built without a 3D view have none.
+    pub view: Option<&'a View>,
     /// The object's light record. `None` is the empty record a level surface
     /// draws with: black colors and vectors, an environment brightness of 1.
     pub light: Option<&'a Halo2RenderLighting>,
@@ -208,6 +235,7 @@ pub struct H2ExternInputs<'a> {
     pub fog: Option<&'a Halo2RenderFog>,
     /// Diffuse and specular color of the light a light pass draws.
     pub pass_light: Option<[[f32; 3]; 2]>,
+    pub shadow_fade: f32,
     /// What a HUD widget hands its shader. `None` outside the HUD: no fading,
     /// and black.
     pub hud: Option<&'a H2HudValues>,
@@ -237,6 +265,11 @@ pub fn extern_value(which: H2Extern, inputs: &H2ExternInputs<'_>) -> [f32; 4] {
     let direct = || light(|light| light.primary_color);
     let brightness = inputs.shader.specular_brightness;
     match which {
+        // Sapien 0xAAFE60, color extern 0, uploads render_camera.forward
+        // verbatim, including negative components.
+        H2Extern::EyeForward => opaque(inputs.view.map_or([0.0; 3], |view| view.forward)),
+        H2Extern::EyeRight => opaque(inputs.view.map_or([0.0; 3], |view| view_frame_of(view).right)),
+        H2Extern::EyeUp => opaque(inputs.view.map_or([0.0; 3], |view| view_frame_of(view).up)),
         H2Extern::DirectVector => opaque(light(|light| light.primary_direction)),
         H2Extern::DirectColor => opaque(direct()),
         H2Extern::IndirectVector => opaque(light(|light| light.secondary_direction)),
@@ -254,7 +287,9 @@ pub fn extern_value(which: H2Extern, inputs: &H2ExternInputs<'_>) -> [f32; 4] {
         }
         H2Extern::ChangeColor(at) => opaque(inputs.change_colors.get(usize::from(at)).copied().unwrap_or([1.0; 3])),
         H2Extern::LightColor { specular } => opaque(inputs.pass_light.map_or([0.0; 3], |[diffuse, highlight]| if specular { highlight } else { diffuse })),
+        H2Extern::LightShadowFade => [inputs.shadow_fade; 4],
         H2Extern::CamouflageAmount => [inputs.camouflage; 4],
+        H2Extern::CamouflageColor => opaque([inputs.camouflage; 3]),
         H2Extern::Fog(fog) => fog.value(inputs.fog),
         H2Extern::HudFade => [inputs.hud.map_or(1.0, |hud| hud.fade); 4],
         H2Extern::HudColor(at) => opaque(inputs.hud.and_then(|hud| hud.colors.get(usize::from(at)).copied()).unwrap_or_default()),
@@ -268,7 +303,10 @@ mod tests {
     const PLAIN: H2ShaderLighting = H2ShaderLighting { specular_brightness: 1.0, ambient_bias: 0.0 };
 
     fn inputs(light: Option<&Halo2RenderLighting>, shader: H2ShaderLighting) -> H2ExternInputs<'_> {
-        H2ExternInputs { light, shader, change_colors: [[1.0; 3]; 4], camouflage: 1.0, fog: None, pass_light: None, hud: None }
+        H2ExternInputs {
+            view: None, light, shader, change_colors: [[1.0; 3]; 4], camouflage: 1.0,
+            fog: None, pass_light: None, shadow_fade: 0.0, hud: None,
+        }
     }
 
     fn near(value: [f32; 4], expected: [f32; 4]) {
@@ -318,8 +356,8 @@ mod tests {
         near(value("FOG planar color", None), [0.0, 0.0, 0.0, 1.0]);
     }
 
-    /// The names are those of the definitions: every fog and lightmap option
-    /// is a value here, and 44 of the 94 are in all.
+    /// The names are those of the definitions, including the eye axes,
+    /// the fog layers and blends, and the lightmap externs.
     #[test]
     fn the_names_are_the_definitions_options() {
         let mut tag = blam_tags::TagFile::new(blam_tags::test_kits::definition("halo2_mcc/shader_pass.json")).unwrap();
@@ -331,8 +369,8 @@ mod tests {
             panic!("no options")
         };
         let options: Vec<_> = names.into_iter().map(blam_tags::option_display_name).collect();
-        assert_eq!(options.iter().filter(|option| H2Extern::named(option).is_some()).count(), 44);
-        for option in options[56..=76].iter().chain(options.iter().filter(|option| option.starts_with("LIGHTMAP "))) {
+        assert_eq!(options.iter().filter(|option| H2Extern::named(option).is_some()).count(), 49);
+        for option in options[1..=3].iter().chain(&options[56..=76]).chain(options.iter().filter(|option| option.starts_with("LIGHTMAP "))) {
             assert!(H2Extern::named(option).is_some(), "{option}");
         }
     }

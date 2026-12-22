@@ -235,12 +235,14 @@ impl H2Shading {
             .collect();
         let owner = AnimationOwner::Object { functions: FunctionsAt::fixed(&functions), number: 0.0, interpolators: FunctionsAt::EMPTY };
         let externs = H2ExternInputs {
+            view: None,
             light: None,
             shader: self.lighting,
             change_colors: [[1.0; 3]; 4],
             camouflage: 0.0,
             fog: None,
             pass_light: None,
+            shadow_fade: 0.0,
             hud: Some(hud),
         };
         let mut constants: Vec<(u32, [f32; 4])> = Vec::with_capacity(self.constants.len());
@@ -249,7 +251,7 @@ impl H2Shading {
                 ConstantSource::Value(value) => constant.animation.as_ref().map_or(*value, |animation| {
                     ConstantPrecision::Unorm8.pixel_constant(animation.vector(seconds, owner), true)
                 }),
-                ConstantSource::Extern(which) => extern_value(*which, &externs),
+                ConstantSource::Extern(which) => which.encode_pixel(extern_value(*which, &externs)),
                 ConstantSource::Fade => [hud.fade; 4],
             };
             if constants.last().is_none_or(|(register, _)| *register != constant.register) {

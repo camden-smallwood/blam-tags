@@ -51,7 +51,7 @@ use crate::render_methods::render_method_submit_dx9::{
     ALWAYS, DX9_REFLECTION_SCALE, Dx9Address, Dx9Compare, Dx9Cull, Dx9Depth, Dx9DepthBias, Dx9DrawPass, Dx9DrawTexture, Dx9Target, Dx9TextureSource,
 };
 use crate::render_methods::render_method_submit_halo1::{self as ce, halo1_passes};
-use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, TEXACCUM_TARGET, WATER_REFRACTION_TARGET, fill_template, halo2_passes, sky_passes, vertex_for};
+use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, TEXACCUM_TARGET, WATER_REFRACTION_TARGET, fill_template, halo2_passes, sky_passes, vertex_for, water_grid_pass};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dx9Place {
@@ -411,6 +411,17 @@ impl Dx9Material {
         Self::build(cx, shader, Dx9Place::Effect, part, SurfaceInputs::default()).map(Arc::new)
     }
 
+    /// `render_water` submits its indirect pass directly with implementation 0.
+    /// It uses the rigid vertex classification but has no structure lightmap.
+    pub(crate) fn for_water_grid(
+        cx: &MaterialBuild<'_>, shader: &SurfaceShader, form: &Dx9Pass, layout: VertexLayoutId,
+    ) -> Result<Arc<Self>, String> {
+        let place = Dx9Place::Structure;
+        let part = Dx9Part { layout: Some(layout), classification: Some(1), ..Dx9Part::default() };
+        let description = water_grid_pass(form);
+        Self::from_descriptions(cx, shader, place, part, SurfaceInputs::default(), [description]).map(Arc::new)
+    }
+
     pub fn turns(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Part) -> u16 {
         descriptions(shader, place, part).iter().map(|(turn, _)| turn.saturating_add(1)).max().unwrap_or(0)
     }
@@ -453,6 +464,15 @@ impl Dx9Material {
     }
 
     fn build(cx: &MaterialBuild<'_>, shader: &SurfaceShader, place: Dx9Place, part: Dx9Part, inputs: SurfaceInputs) -> Result<Self, String> {
+        let selected = descriptions(shader, place, &part).into_iter()
+            .filter_map(|(turn, description)| (turn == part.turn).then_some(description));
+        Self::from_descriptions(cx, shader, place, part, inputs, selected)
+    }
+
+    fn from_descriptions(
+        cx: &MaterialBuild<'_>, shader: &SurfaceShader, place: Dx9Place, part: Dx9Part, inputs: SurfaceInputs,
+        descriptions: impl IntoIterator<Item = Dx9DrawPass>,
+    ) -> Result<Self, String> {
         let (rules, receives) = match shader {
             SurfaceShader::Halo1(shader) => {
                 let environment = matches!(&**shader, Halo1Shader::Environment(_));
@@ -469,7 +489,7 @@ impl Dx9Material {
         let mut sort = shader.sort();
         let mut entries = Vec::new();
         let mut faults = Vec::new();
-        for (_, mut description) in descriptions(shader, place, &part).into_iter().filter(|(turn, _)| *turn == part.turn) {
+        for mut description in descriptions {
             if description.entry == ce::TRANSPARENT_WATER {
                 sort.layer = u8::from(matches!(shader, SurfaceShader::Halo1(shader) if matches!(&**shader, Halo1Shader::Water(_))));
             }
@@ -581,7 +601,7 @@ fn same_textures(left: &Dx9PassPlan, right: &Dx9PassPlan) -> bool {
     })
 }
 
-pub(super) fn descriptions(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Part) -> Vec<(u16, Dx9DrawPass)> {
+pub(crate) fn descriptions(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Part) -> Vec<(u16, Dx9DrawPass)> {
     let have_lightmap = part.light == LightKind::PerPixel;
     let levels = match shader {
         SurfaceShader::Halo1(shader) => {
@@ -601,6 +621,15 @@ pub(super) fn descriptions(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Pa
                 passes.retain(|draw| draw.template.as_ref().is_some_and(|pass| pass.place == 0 && pass.implementation == 0));
                 passes.truncate(1);
             } else {
+                if place == Dx9Place::Object && part.light == LightKind::PerVertex {
+                    for pass in &mut passes {
+                        if pass.layer == Dx9Layer::LightmapPerVertex {
+                            // Baked scenery draws lightmap implementation 1
+                            // in the object stage, using its bucket stream.
+                            pass.entry = crate::render::views::render_player_view_halo2::entries::OBJECT_LIGHTMAP;
+                        }
+                    }
+                }
                 add_h2_entry_variants(&mut passes, shader.flags, place);
             }
             (below..level.max_pixels, passes)
@@ -641,7 +670,9 @@ fn add_h2_entry_variants(passes: &mut Vec<Dx9DrawPass>, flags: u16, place: Dx9Pl
         }
         if place == Dx9Place::Object {
             let entry = match pass.layer {
-                Dx9Layer::ObjectLightmap => Some(entries::LIGHTMAP_SHADOWED),
+                Dx9Layer::ObjectLightmap | Dx9Layer::LightmapPerVertex if pass.entry == entries::OBJECT_LIGHTMAP => {
+                    Some(entries::LIGHTMAP_SHADOWED)
+                }
                 Dx9Layer::Prt => Some(entries::PRT_SHADOWED),
                 _ => None,
             };
@@ -729,8 +760,8 @@ fn uses_layer(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Part, layer: Dx
     match layer {
         Dx9Layer::Lightmap => place != Dx9Place::Structure || matches!(part.light, LightKind::None | LightKind::Probe),
         Dx9Layer::LightmapPerPixel => place == Dx9Place::Structure && part.light == LightKind::PerPixel,
-        Dx9Layer::LightmapPerVertex => place == Dx9Place::Structure && part.light == LightKind::PerVertex,
-        Dx9Layer::ObjectLightmap => place == Dx9Place::Object,
+        Dx9Layer::LightmapPerVertex => matches!(place, Dx9Place::Structure | Dx9Place::Object) && part.light == LightKind::PerVertex,
+        Dx9Layer::ObjectLightmap => place == Dx9Place::Object && part.light != LightKind::PerVertex,
         Dx9Layer::Prt => part.prt == PrtKind::Halo2,
         _ => true,
     }
@@ -1256,12 +1287,14 @@ impl<'a> Moment<'a> {
 
     fn extern_value(&self, which: H2Extern) -> [f32; 4] {
         extern_value(which, &H2ExternInputs {
+            view: Some(self.draw.view),
             light: self.h2_light.as_ref(),
             shader: self.h2_shader,
             change_colors: self.colors,
             camouflage: self.camouflage,
             fog: self.draw.frame.game.halo2().and_then(|view| view.fog.render.as_deref()),
             pass_light: self.pass_light,
+            shadow_fade: override_row(self.draw, "shadow_fade").map_or(0.0, |row| row[0]),
             hud: self.hud.as_ref(),
         })
     }
@@ -1410,7 +1443,7 @@ impl<'a> Moment<'a> {
                     }
                 }
                 RegisterChange::Camo(lane) => value[*lane] = self.camouflage,
-                RegisterChange::Extern(lane, which) => value[*lane] = self.extern_value(*which)[*lane],
+                RegisterChange::Extern(lane, which) => value[*lane] = which.encode_pixel(self.extern_value(*which))[*lane],
                 RegisterChange::CarriedBump(stage) => {
                     let stage = usize::from(*stage);
                     let names = ["carried_bumpenv_0", "carried_bumpenv_1", "carried_bumpenv_2"];
@@ -1852,7 +1885,28 @@ impl MaterialPasses for Dx9Material {
     }
 
     fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+        self.visit_images(None, visit);
+    }
+
+    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
         for plan in &self.entries {
+            visit(plan.entry, plan.vertex, &plan.pass);
+        }
+    }
+
+    fn sort(&self) -> MaterialSort {
+        self.sort
+    }
+}
+
+impl Dx9Material {
+    /// A material that exposes only one entry must also report only its images.
+    pub(crate) fn visit_images(&self, entry: Option<EntryName>, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+        let plans = match entry {
+            Some(entry) => self.plan(entry).map_or(&[][..], std::slice::from_ref),
+            None => &self.entries,
+        };
+        for plan in plans {
             let Some(interface) = plan.pass.interface.as_deref() else { continue };
             for (at, (binding, texture)) in interface.textures.iter().zip(&plan.textures).enumerate() {
                 match texture {
@@ -1880,16 +1934,6 @@ impl MaterialPasses for Dx9Material {
                 }
             }
         }
-    }
-
-    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
-        for plan in &self.entries {
-            visit(plan.entry, plan.vertex, &plan.pass);
-        }
-    }
-
-    fn sort(&self) -> MaterialSort {
-        self.sort
     }
 }
 

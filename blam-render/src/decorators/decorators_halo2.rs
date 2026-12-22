@@ -86,6 +86,7 @@ use crate::render::render_mesh::{StreamDesc, layout_id_with};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{DrawOrder, DrawStage, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
 use crate::render::views::game_views::Halo2Game;
+use crate::render::views::render_player_view_halo2::layer_stage;
 use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place, Dx9Rules, layer_entry};
 use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
 use crate::render_methods::render_method_submit::{EntryFacts, MaterialSort, Pass, next_revision};
@@ -367,7 +368,9 @@ impl MaterialPasses for DecoratorMaterial {
         });
     }
 
-    fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) { self.inner.images(visit); }
+    fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+        self.inner.visit_images(Some(self.entry), visit);
+    }
 
     fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
         visit(self.entry, VertexKind::World, &self.pass);
@@ -798,11 +801,16 @@ impl Halo2DecoratorLayer {
             (Dx9Layer::SelfIllumination, Halo2Slot::SelfIllumination, StageId::SelfIllumination, TargetRef::Ldr, DrawOrder::StateSorted),
             (Dx9Layer::Overlay, Halo2Slot::Overlay, StageId::Overlay, TargetRef::Ldr, DrawOrder::StateSorted),
         ] {
-            out.push(slot, StageDesc {
-                targets: TargetSet { color: vec![color], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-                view: Some(Arc::clone(&view)),
-                ..StageDesc::draw(id, DrawStage { select: Select { tags: DrawableTags::DECORATOR, pass: PassFilter::Opaque }, entry: layer_entry(layer), order, ..DrawStage::default() })
-            });
+            let draw = DrawStage { select: Select { tags: DrawableTags::DECORATOR, pass: PassFilter::Opaque }, entry: layer_entry(layer), order, ..DrawStage::default() };
+            let stage = if color == TargetRef::Ldr {
+                layer_stage(id, draw)
+            } else {
+                StageDesc {
+                    targets: TargetSet { color: vec![color], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+                    ..StageDesc::draw(id, draw)
+                }
+            };
+            out.push(slot, StageDesc { view: Some(Arc::clone(&view)), ..stage });
         }
     }
 }

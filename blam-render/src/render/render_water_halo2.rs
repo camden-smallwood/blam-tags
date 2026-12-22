@@ -34,8 +34,8 @@ use crate::render::render_visibility::{VisibleLevel, VisibleSet};
 use crate::render::screen_postprocess_halo2::{BlobQuad, H2AlphaFill, TARGET_FORMAT, in_view, into_color, into_picture, view_planes};
 use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
 use crate::render::views::render_player_view_halo2::SkyPlace;
-use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place, layer_entry};
-use crate::render_methods::material_build::SurfaceInputs;
+use crate::render_methods::dx9_material::{Dx9Material, layer_entry};
+use crate::render_methods::material_build::request_ahead;
 use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, Pass, PassRef, VertexKind, next_revision};
 use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, WATER_REFRACTION_TARGET};
 
@@ -233,8 +233,10 @@ impl Halo2Water {
         let overrides = Arc::new(DrawOverrides { textures, ..DrawOverrides::default() });
         let copy_before = grid.copy.into_iter().map(|when| CopyBefore { from: TargetRef::Ldr, to: copy_target(when), when }).collect();
         let draw = DrawStage { select: select(DrawableTags::WATER), entry: WATER, overrides: Some(overrides), copy_before, ..DrawStage::default() };
-        let reads = grid.reflection.then_some(REFLECTION).into_iter().chain(grid.copy.map(copy_target))
-            .map(|target| (target, Read::Material)).collect();
+        // Reflection is a DX9 extern bound at draw time, so it isn't one of
+        // the material's enumerated frame textures.
+        let reads = grid.reflection.then_some((REFLECTION, Read::Sample)).into_iter()
+            .chain(grid.copy.map(|when| (copy_target(when), Read::Material))).collect();
         out.push(Halo2Slot::Water, StageDesc {
             targets: into_picture(),
             reads,
@@ -348,10 +350,12 @@ fn make_grid(cx: &LoadCx<'_>, sink: &mut SceneSink, bsp: BspIndex, definition: &
     let shader = surface_shader(cx.tags, Some(TagReferenceAt { group, name: &reference.path }));
     let SurfaceShader::Halo2(tag) = &shader else { return Err(format!("{}: no Halo 2 water shader", reference.path)) };
     let level = tag.levels.first().ok_or_else(|| format!("{}: no water shader level", reference.path))?;
-    let form = level.layers[Dx9Layer::Lightmap as usize].first().ok_or_else(|| format!("{}: no water lightmap pass", reference.path))?;
+    // `LightmapPerPixel` holds indirect implementation 0. The unlit BSP
+    // material's `Lightmap` entry selects implementation 3 instead.
+    let form = level.layers[Dx9Layer::LightmapPerPixel as usize].first().ok_or_else(|| format!("{}: no water lightmap pass", reference.path))?;
     let materials = cx.materials().map_err(|error| error.to_string())?;
-    let part = Dx9Part { layout: Some(decorator_layout().id()), classification: Some(1), ..Dx9Part::default() };
-    let inner = Dx9Material::for_part(materials, &shader, Dx9Place::Structure, part, SurfaceInputs::default())?;
+    let inner = Dx9Material::for_water_grid(materials, &shader, form, decorator_layout().id())
+        .map_err(|why| format!("{}: {why}", reference.path))?;
     let source = layer_entry(Dx9Layer::Lightmap);
     let pass = inner.pass(source, VertexKind::World).ok_or_else(|| format!("{}: no drawable water pass", reference.path))?;
     let reflection = inner.uses_texture_role(source, ExternTexture::WaterReflection);
@@ -370,6 +374,7 @@ fn make_grid(cx: &LoadCx<'_>, sink: &mut SceneSink, bsp: BspIndex, definition: &
     let copy = inner.facts(source).copies_frame;
     let water = WaterMaterial::new(inner, &pass, definition.clone(), source)
         .map_err(|why| format!("{}: {why}", reference.path))?;
+    request_ahead(materials.sink, &water);
     let material = sink.material(MaterialEntry {
         passes: Arc::new(water),
         origin: None,

@@ -3,7 +3,6 @@
 use blam_sim::render::render_globals_dx9::{
     DEFAULT_AMBIENT, DEFAULT_DIRECT_COLOR, DEFAULT_DIRECT_VECTOR, DEFAULT_INDIRECT_COLOR, DEFAULT_INDIRECT_VECTOR,
 };
-use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::render::render_objects_static_lighting_halo2::Halo2RenderLighting;
 use blam_sim::render_methods::render_method_forms::MethodPlace;
 use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
@@ -18,10 +17,10 @@ use crate::render::render_structure::LightKind;
 use crate::render::render_surface_library::SurfaceKey;
 use crate::render::views::render_player_view_halo2::entries::{self, TRANSPARENT};
 use crate::render_methods::dressed::{Dressed, EntryRest};
-use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place};
+use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place, descriptions};
 use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
 use crate::render_methods::material_refresh::MaterialOrigin;
-use crate::render_methods::render_method_submit::MaterialEntry;
+use crate::render_methods::render_method_submit::{EntryName, MaterialEntry};
 
 /// The Halo 2 skinned vertex shader's bank holds 64 node matrices.
 static SPEC: ModelSpec = ModelSpec { node_slots: 64, unweighted_slot: false };
@@ -61,33 +60,24 @@ impl ModelRules for H2ModelRules {
         let slot = reference.group.map(|group| TagReferenceAt { group, name: reference.path.as_str() });
         let shader = surface_shader(part.tags, slot);
         let piece = ObjectMaterial::of(part.mesh);
-        let SurfaceShader::Halo2(shader) = shader else { return Vec::new() };
+        let SurfaceShader::Halo2(h2) = &shader else { return Vec::new() };
         let request = |turn, transparent| PartMaterial {
             key: SurfaceKey { shader: None, at: MethodPlace::Tag, place: ObjectMaterial { turn, transparent, ..piece }.key() },
             kind: if transparent { PartKind::Transparent } else { PartKind::Opaque },
             role: PartRole::Drawn,
         };
-        if self.place == Dx9Place::Sky {
-            let count = shader.levels.first().map_or(0, |level| level.layers[Dx9Layer::Transparent as usize].len());
-            let turns = u16::try_from(count).unwrap_or(u16::MAX);
-            return (0..turns).map(|turn| request(turn, false)).collect();
-        }
-        // A turn gets its own material if any level of detail uses it.
-        let turns = |transparent| {
-            shader.levels.iter().flat_map(|level| {
-                Dx9Layer::ALL.into_iter()
-                    .filter(move |&layer| (layer == Dx9Layer::Transparent) == transparent)
-                    .map(|layer| level.layers[layer as usize].len())
-            }).max().map_or(0, |count| u16::try_from(count).unwrap_or(u16::MAX))
-        };
-        let transparent_turns = turns(true);
-        let opaque_turns = turns(false);
-        let mut requests = Vec::with_capacity(usize::from(opaque_turns) + usize::from(transparent_turns));
-        if shader.opaque_layers() {
-            requests.extend((0..opaque_turns).map(|turn| request(turn, false)));
-        }
-        requests.extend((0..transparent_turns).map(|turn| request(turn, true)));
-        requests
+        let sky = self.place == Dx9Place::Sky;
+        // Pass ordinals run across every shader LOD, including entries added
+        // for the draw stages. Use the same ordinals as material construction.
+        let mut turns: Vec<_> = descriptions(&shader, self.place, &piece.dx9()).into_iter()
+            .filter_map(|(turn, pass)| {
+                let transparent = !sky && is_transparent_entry(pass.entry);
+                (sky || transparent || h2.opaque_layers()).then_some((transparent, turn))
+            })
+            .collect();
+        turns.sort_unstable();
+        turns.dedup();
+        turns.into_iter().map(|(transparent, turn)| request(turn, transparent)).collect()
     }
 
     fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey) -> Option<MaterialEntry> {
@@ -187,11 +177,10 @@ pub(super) fn h2_material(
 /// Keep only the entries that draw this copy of the triangles. Some stages,
 /// such as bloom, visit both queues and must not draw the part twice.
 pub(super) fn queue_material(mut material: MaterialEntry, transparent: bool) -> Option<MaterialEntry> {
-    let group = entries::hologram_group_entry(TRANSPARENT);
     let mut kept = Vec::new();
     let mut removed = false;
     material.passes.passes(&mut |entry, _, _| {
-        if (entry == TRANSPARENT || Some(entry) == group) == transparent {
+        if is_transparent_entry(entry) == transparent {
             if !kept.contains(&(entry, entry)) {
                 kept.push((entry, entry));
             }
@@ -209,6 +198,10 @@ pub(super) fn queue_material(mut material: MaterialEntry, transparent: bool) -> 
         material.passes = dressed.build();
     }
     Some(material)
+}
+
+fn is_transparent_entry(entry: EntryName) -> bool {
+    entry == TRANSPARENT || Some(entry) == entries::hologram_group_entry(TRANSPARENT)
 }
 
 #[cfg(test)]

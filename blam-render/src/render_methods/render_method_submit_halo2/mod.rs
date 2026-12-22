@@ -1,7 +1,7 @@
 //! Draw descriptions of the finished Halo 2 shader form.
 
 use blam_sim::render::render_layers_dx9::Dx9Layer;
-use blam_sim::render_methods::render_method_definitions_halo2::Halo2ShaderLevel;
+use blam_sim::render_methods::render_method_definitions_halo2::{Dx9Pass, Halo2ShaderLevel};
 
 use crate::rasterizer::rasterizer_states::StencilKey;
 use crate::render::render_frame_ids::TargetId;
@@ -52,6 +52,10 @@ pub(crate) fn halo2_passes(level: &Halo2ShaderLevel, place: Dx9Place) -> Vec<Dx9
     Dx9Layer::ALL.into_iter().flat_map(|layer| {
         level.layers[layer as usize].iter().map(move |pass| prepare::draw_pass(pass, layer, place))
     }).collect()
+}
+
+pub(super) fn water_grid_pass(form: &Dx9Pass) -> Dx9DrawPass {
+    prepare::draw_pass(form, Dx9Layer::Lightmap, Dx9Place::Structure)
 }
 
 /// The sky submits layer 15 with culling and depth writes off. Its vertices

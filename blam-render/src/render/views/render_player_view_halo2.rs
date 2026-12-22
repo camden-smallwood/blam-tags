@@ -83,7 +83,7 @@ use crate::render::views::game_views::{H2PrtRow, Halo2Game, Halo2View};
 use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture};
-use crate::render_methods::render_method_submit_halo2::WATER_REFRACTION_TARGET;
+use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, WATER_REFRACTION_TARGET};
 
 /// What the level's own solid stages and those of its objects select.
 const WORLD: DrawableTags = STRUCTURE.union(DrawableTags::OBJECT);
@@ -815,7 +815,14 @@ fn draw(entry: EntryName, tags: DrawableTags, pass: PassFilter) -> DrawStage {
 
 /// A stage on the picture. Its materials may sample the layers before it; the
 /// frame graph counts a read only where one does.
-fn layer_stage(id: StageId, draw: DrawStage) -> StageDesc {
+pub(crate) fn layer_stage(id: StageId, mut draw: DrawStage) -> StageDesc {
+    if id == StageId::Overlay {
+        // An overlay can also use a picture extern. Like the transparent
+        // queue, copy only when the ordered draws ask for it.
+        draw.copy_before.extend([CopyWhen::EachDraw, CopyWhen::EachGroup].map(|when| {
+            CopyBefore { from: TargetRef::Ldr, to: FRAME_COPY_TARGET, when }
+        }));
+    }
     let mut reads = [TargetId::TexAccum, TargetId::Behind, TargetId::DepthAsColor].map(|id| (TargetRef::Frame(id), Read::Material)).to_vec();
     if draw.copy_before.iter().any(|copy| copy.to == WATER_REFRACTION_TARGET) {
         reads.push((WATER_REFRACTION_TARGET, Read::Material));
