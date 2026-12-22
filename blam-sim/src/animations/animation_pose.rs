@@ -1072,6 +1072,7 @@ mod tests {
             movement: RootMovement::default(),
             solvers: layer.into_iter().map(|layer| Arc::new(layer) as Arc<dyn PoseSolver>).collect(),
             offsets: None,
+            facial: None,
         }
     }
 

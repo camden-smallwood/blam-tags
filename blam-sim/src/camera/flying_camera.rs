@@ -1,44 +1,24 @@
 //! The flying camera (Ares `camera/flying_camera`, `c_flying_camera`): a
 //! fly-through for levels, in Halo's axes (z up; yaw 0 looks down +x and
-//! turns towards +y; pitch up is positive), with a reversed infinite
-//! projection, so a level of any size fits its depth range; and Sapien's
-//! camera tools (fly-to, stand-off, orbit, per-game pitch clamps, the Ctrl
-//! boost). Its result is an [`ObserverResult`]; the view a renderer draws
-//! through is built from it ([`FlyingCamera::view`]).
+//! turns towards +y; pitch up is positive); and Sapien's camera tools
+//! (fly-to, stand-off, orbit, the Ctrl boost). Its result is an
+//! [`ObserverResult`]; the view a renderer draws through is built from it and
+//! the game's [`CameraRules`] ([`FlyingCamera::view`]).
 
-use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
 
+use crate::camera::camera_rules::CameraRules;
 use crate::camera::observer::ObserverResult;
 use blam_tags::math::real_math::{Aabb, cross, dot, length, unit_or_unchanged as normalize, minus as sub};
-use crate::render::render_view::{DepthConvention, View, look_along, reversed_infinite_projection};
-
-/// The flying camera's near plane, world units (about 3 cm). Depth is
-/// `near / distance` in the direct form, which loses nothing far away, so
-/// the near plane can be this close.
-pub const FLYING_CAMERA_NEAR: f32 = 0.01;
-
-/// The flying camera's default vertical field of view: 70°, Halo's default.
-pub const FLYING_CAMERA_FOV_Y: f32 = 70.0 * std::f32::consts::PI / 180.0;
+use crate::render::render_view::{View, look_along, reversed_projection};
 
 /// Pitch stops short of straight up or down, where yaw would be undefined.
 pub const PITCH_LIMIT: f32 = std::f32::consts::FRAC_PI_2 - 0.001;
 
 /// How far back from a point Sapien puts the camera: a double-click's hit,
-/// Go To Selection and Snap Camera's point all end 2.5 world units ahead
-/// (every census report, §5; H4 dlg 295).
+/// Go To Selection and Snap Camera's point all end 2.5 world units ahead, in
+/// every game.
 pub const STAND_OFF_DISTANCE: f32 = 2.5;
-
-/// The pitch limit of `game`'s Sapien: ±89.8° in Halo 2 (`halo2.md` §5),
-/// ±85.5° in H2AMP (`halo2amp.md` §5). The others' clamps were not read
-/// (plan §5): they keep Baboon's limit, just short of the pole.
-pub fn pitch_limit(game: Option<GameId>) -> f32 {
-    match game {
-        Some(GameId::Halo2) => 89.8_f32.to_radians(),
-        Some(GameId::Halo2Amp) => 85.5_f32.to_radians(),
-        _ => PITCH_LIMIT,
-    }
-}
 
 /// A fly-through camera.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -46,7 +26,9 @@ pub struct FlyingCamera {
     pub position: RealPoint3d,
     pub yaw: f32,
     pub pitch: f32,
-    pub fov_y: f32,
+    /// Horizontal, degrees, as the game's own settings count it. Zero is the
+    /// game's default ([`CameraRules::field_of_view`]).
+    pub field_of_view: f32,
     /// World units a second.
     pub speed: f32,
 }
@@ -86,28 +68,30 @@ impl FlyingCamera {
     }
 
     /// What the camera hands the view: its eye, frame and field of view.
-    pub fn observer(&self) -> ObserverResult {
+    pub fn observer(&self, rules: &CameraRules) -> ObserverResult {
         ObserverResult {
             position: self.position_array(),
             forward: self.forward(),
             up: self.up(),
-            vertical_field_of_view: if self.fov_y > 0.0 { self.fov_y } else { FLYING_CAMERA_FOV_Y },
+            field_of_view: if self.field_of_view > 0.0 { self.field_of_view } else { rules.field_of_view },
         }
     }
 
     /// The camera's view of a `size` pixel frame: its observer result,
-    /// levelled on the world's up (the camera never rolls) and projected
-    /// with no far plane.
-    pub fn view(&self, size: [u32; 2]) -> View {
+    /// leveled on the world's up (the camera never rolls) and projected with
+    /// the game's own planes. How far fog lets one see shortens the visibility
+    /// walk, not this.
+    pub fn view(&self, rules: &CameraRules, size: [u32; 2]) -> View {
         let aspect = size[0].max(1) as f32 / size[1].max(1) as f32;
-        let observer = self.observer();
+        let observer = self.observer(rules);
         View {
             position: observer.position,
             view: look_along(observer.position, observer.forward, [0.0, 0.0, 1.0]),
-            projection: reversed_infinite_projection(observer.vertical_field_of_view, aspect, FLYING_CAMERA_NEAR),
+            projection: reversed_projection(rules.vertical_fov(observer.field_of_view), aspect, rules.near, rules.far),
             size,
             forward: observer.forward,
-            depth: DepthConvention::Direct,
+            fov_scale: rules.fov_scale(observer.field_of_view),
+            observer_scale: rules.observer_scale(observer.field_of_view),
         }
     }
 
@@ -117,7 +101,8 @@ impl FlyingCamera {
         self.look_within(yaw, pitch, PITCH_LIMIT);
     }
 
-    /// [`Self::look`] with pitch held inside ±`limit` ([`pitch_limit`]).
+    /// [`Self::look`] with pitch held inside ±`limit`
+    /// ([`CameraRules::pitch_limit`]).
     pub fn look_within(&mut self, yaw: f32, pitch: f32, limit: f32) {
         let limit = limit.clamp(0.0, PITCH_LIMIT);
         self.yaw = (self.yaw + yaw).rem_euclid(std::f32::consts::TAU);
@@ -166,8 +151,8 @@ impl FlyingCamera {
 
     /// How far back a sphere of `radius` must be to fill no more than the
     /// view's height, and never nearer than Sapien's stand-off.
-    pub fn framing_distance(&self, radius: f32) -> f32 {
-        let fov = if self.fov_y > 0.0 { self.fov_y } else { FLYING_CAMERA_FOV_Y };
+    pub fn framing_distance(&self, rules: &CameraRules, radius: f32) -> f32 {
+        let fov = rules.vertical_fov(self.observer(rules).field_of_view);
         let fit = radius.max(0.0) / (fov * 0.5).sin().max(1e-3);
         fit.max(STAND_OFF_DISTANCE)
     }
@@ -201,14 +186,15 @@ impl FlyingCamera {
         dot(sub(point, self.position_array()), self.forward())
     }
 
-    /// A camera standing off `bounds` looking at its centre, a little from
-    /// above, with a speed that crosses the level in about eight seconds.
-    pub fn framing(bounds: &Aabb) -> FlyingCamera {
+    /// A camera with the game's own field of view standing off `bounds`
+    /// looking at its center, a little from above, with a speed that crosses
+    /// the level in about eight seconds.
+    pub fn framing(bounds: &Aabb, rules: &CameraRules) -> FlyingCamera {
         let center = bounds.center();
         let radius = bounds.radius().max(1.0);
         let yaw = std::f32::consts::FRAC_PI_4;
         let pitch = -0.35f32;
-        let mut camera = FlyingCamera { position: RealPoint3d::default(), yaw, pitch, fov_y: FLYING_CAMERA_FOV_Y, speed: radius / 4.0 };
+        let mut camera = FlyingCamera { position: RealPoint3d::default(), yaw, pitch, field_of_view: rules.field_of_view, speed: radius / 4.0 };
         let back = normalize(camera.forward()).map(|x| -x * radius * 1.2);
         camera.position = RealPoint3d { x: center[0] + back[0], y: center[1] + back[1], z: center[2] + back[2] };
         camera
@@ -222,7 +208,7 @@ mod tests {
 
     #[test]
     fn axes_follow_halo() {
-        let mut camera = FlyingCamera { fov_y: FLYING_CAMERA_FOV_Y, speed: 2.0, ..FlyingCamera::default() };
+        let mut camera = FlyingCamera { speed: 2.0, ..FlyingCamera::default() };
         let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
         assert!(near(camera.forward(), [1.0, 0.0, 0.0]));
         assert!(near(camera.right(), [0.0, -1.0, 0.0]), "right of +x is -y in Halo's right-handed axes");
@@ -253,7 +239,7 @@ mod tests {
 
     #[test]
     fn stand_off_keeps_the_view_and_puts_the_point_ahead() {
-        let mut camera = FlyingCamera { yaw: 0.6, pitch: -0.3, fov_y: FLYING_CAMERA_FOV_Y, speed: 2.0, ..FlyingCamera::default() };
+        let mut camera = FlyingCamera { yaw: 0.6, pitch: -0.3, speed: 2.0, ..FlyingCamera::default() };
         let (yaw, pitch) = (camera.yaw, camera.pitch);
         let hit = [10.0, -4.0, 2.0];
         camera.stand_off(hit, STAND_OFF_DISTANCE);
@@ -269,15 +255,16 @@ mod tests {
 
     #[test]
     fn framing_distance_is_never_nearer_than_sapiens() {
-        let camera = FlyingCamera { fov_y: FLYING_CAMERA_FOV_Y, ..FlyingCamera::default() };
-        assert_eq!(camera.framing_distance(0.1), STAND_OFF_DISTANCE);
-        let far = camera.framing_distance(10.0);
-        assert!(far > 10.0 && (far * (FLYING_CAMERA_FOV_Y * 0.5).sin() - 10.0).abs() < 1e-3);
+        let (camera, rules) = (FlyingCamera::default(), CameraRules::HALO3);
+        assert_eq!(camera.framing_distance(&rules, 0.1), STAND_OFF_DISTANCE);
+        let far = camera.framing_distance(&rules, 10.0);
+        let vertical = rules.vertical_fov(rules.field_of_view);
+        assert!(far > 10.0 && (far * (vertical * 0.5).sin() - 10.0).abs() < 1e-3);
     }
 
     #[test]
     fn orbit_keeps_the_distance_and_faces_the_pivot() {
-        let mut camera = FlyingCamera { position: RealPoint3d { x: -5.0, y: 0.0, z: 0.0 }, fov_y: FLYING_CAMERA_FOV_Y, ..FlyingCamera::default() };
+        let mut camera = FlyingCamera { position: RealPoint3d { x: -5.0, y: 0.0, z: 0.0 }, ..FlyingCamera::default() };
         let pivot = [0.0, 0.0, 0.0];
         camera.orbit(pivot, std::f32::consts::FRAC_PI_2, 0.0, PITCH_LIMIT);
         assert!((length(at(&camera)) - 5.0).abs() < 1e-3, "the distance is kept");
@@ -288,27 +275,41 @@ mod tests {
     #[test]
     fn pitch_clamps_follow_the_game() {
         let mut camera = FlyingCamera::default();
-        camera.look_within(0.0, 10.0, pitch_limit(Some(GameId::Halo2Amp)));
+        camera.look_within(0.0, 10.0, CameraRules::H2A.pitch_limit);
         assert!((camera.pitch.to_degrees() - 85.5).abs() < 1e-3);
-        camera.look_within(0.0, 10.0, pitch_limit(Some(GameId::Halo2)));
+        camera.look_within(0.0, 10.0, CameraRules::HALO2.pitch_limit);
         assert!((camera.pitch.to_degrees() - 89.8).abs() < 1e-3);
-        // Control: a game whose clamp was not read keeps Baboon's.
-        camera.look_within(0.0, 10.0, pitch_limit(Some(GameId::Halo3)));
+        // Control: a game whose clamp was not read stops short of the pole.
+        camera.look_within(0.0, 10.0, CameraRules::HALO3.pitch_limit);
         assert_eq!(camera.pitch, PITCH_LIMIT);
     }
 
     #[test]
     fn framing_sees_the_whole_level() {
         let bounds = Aabb { min: [-500.0, -300.0, -50.0], max: [700.0, 400.0, 150.0] };
-        let camera = FlyingCamera::framing(&bounds);
-        let view = camera.view([1280, 720]);
-        let planes = view.frustum();
-        let center = bounds.center();
-        assert!(planes.iter().all(|p| plane_distance(p, center) < 0.0), "the centre is in view");
-        // Far corners are kilometres away and still inside depth: there is
-        // no far plane, and depth stays above 0.
-        let corner = bounds.max;
-        let clip = view.clip(corner);
-        assert!(clip[3] > 0.0 && clip[2] / clip[3] > 0.0 && clip[2] / clip[3] < 1.0);
+        for rules in [CameraRules::HALO3, CameraRules::PLAIN] {
+            let camera = FlyingCamera::framing(&bounds, &rules);
+            let view = camera.view(&rules, [1280, 720]);
+            let planes = view.frustum();
+            let center = bounds.center();
+            assert!(planes.iter().all(|p| plane_distance(p, center) < 0.0), "the center is in view");
+            // The far corner is over a thousand units away and still nearer
+            // than the far plane, where there is one: depth stays above 0.
+            let clip = view.clip(bounds.max);
+            assert!(clip[3] > 0.0 && clip[2] / clip[3] > 0.0 && clip[2] / clip[3] < 1.0);
+        }
+    }
+
+    /// A camera that names no field of view has its game's, and the view
+    /// carries the scales every distance test takes from it.
+    #[test]
+    fn a_view_carries_its_games_scales() {
+        let view = |camera: &FlyingCamera, rules: &CameraRules| camera.view(rules, [1600, 900]);
+        let rest = FlyingCamera::default();
+        assert_eq!(view(&rest, &CameraRules::REACH), view(&FlyingCamera { field_of_view: 78.0, ..rest }, &CameraRules::REACH));
+        assert_eq!(view(&rest, &CameraRules::REACH).observer_scale, 1.0);
+        assert!((view(&rest, &CameraRules::ODST).fov_scale - 0.897_143).abs() < 1e-5);
+        let wide = view(&FlyingCamera { field_of_view: 90.0, ..rest }, &CameraRules::HALO3);
+        assert!((wide.observer_scale - 90.0 / 70.0).abs() < 1e-6 && (wide.fov_scale - 0.785 * 90.0 / 70.0).abs() < 1e-6);
     }
 }

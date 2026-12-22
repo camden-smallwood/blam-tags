@@ -81,6 +81,13 @@ impl<T: Send> ReadbackRing<T> {
         Self { label, limit: in_flight.max(1), copies: VecDeque::new(), free: Vec::new(), epoch: 0 }
     }
 
+    /// Bytes still allocated, including idle buffers available for reuse.
+    pub(crate) fn buffer_bytes(&self) -> u64 {
+        self.copies.iter().map(|copy| copy.buffer.size())
+            .chain(self.free.iter().map(wgpu::Buffer::size))
+            .sum()
+    }
+
     /// Record a copy of the first texel of `texture` into `encoder`, unless
     /// too many already wait. [`Self::collect`] hands out the texel's bytes.
     pub fn copy_texel(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, texture: &GpuTexture, tag: T) {

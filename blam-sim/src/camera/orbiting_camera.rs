@@ -29,9 +29,9 @@ pub struct OrbitProjection {
     /// zoomed and offset here, so clip `x' = x · clip_scale + clip_offset · w`.
     pub clip_offset: [f32; 2],
     pub depth_scale: f32,
-    /// Linear remap `z = t · x + y` (with `t = view.y · depth_scale`) that
-    /// spreads the extended render distance across NDC depth; see
-    /// [`OrbitingCamera::projection`].
+    /// Clip depth `z = t · x + y`, with `t = view.y · depth_scale`: wgpu's
+    /// `0..w`, reversed (near at `w`, far at 0), spread over the extended
+    /// render distance; see [`depth_map_coefficients`].
     pub depth_map: [f32; 2],
     /// `1 / eye` in scaled view units: `w = 1 + view.y · this`. 0.0 is the
     /// orthographic view.
@@ -80,7 +80,7 @@ pub const PERSPECTIVE_NEAR_FRACTION: f32 = 0.05;
 /// How many depth windows of render distance the clip range covers, beyond
 /// the one the framing math is built around. Depth clipping is remapped —
 /// not the eye — so a larger margin costs only depth-buffer precision and
-/// never flattens the perspective. See `depth_map` in [`OrbitingCamera::projection`].
+/// never flattens the perspective. See [`depth_map_coefficients`].
 pub const ORBIT_RENDER_DISTANCE: f32 = 8.0;
 
 /// Over the viewer's shoulder, so orbiting never leaves the near side unlit.
@@ -250,12 +250,10 @@ impl OrbitingCamera {
             pitch: self.pitch,
             clip_scale: [2.0 * fit / width, 2.0 * fit / height],
             clip_offset: [0.0; 2],
-            // Orthographic projection: smaller view-space Y is nearer. The
-            // focus-grown radius safely maps all depths inside NDC even when
-            // the orbit point sits far from the bounds center.
+            // Smaller view-space Y is nearer. The focus-grown radius safely
+            // maps all depths inside clip space even when the orbit point
+            // sits far from the bounds center.
             depth_scale: 1.0 / (self.depth_radius * self.scale * 1.05).max(0.001),
-            // Depth remap `z = t·x + y` with `t = view.y · depth_scale`;
-            // see `depth_map_coefficients`.
             depth_map: depth_map_coefficients(
                 self.perspective
                     .then(|| self.eye_distance() / (self.depth_radius * self.scale * 1.05).max(0.001)),
@@ -373,25 +371,25 @@ pub fn unrotate_view_vector(
     [vector[0] * cy + y * sy, -vector[0] * sy + y * cy, z]
 }
 
-/// The `[x, y]` of the shader's depth remap `z = t·x + y`, with `t = view.y ·
-/// depth_scale` (documented at the `depth_map` field of [`OrbitProjection`]).
+/// The `[x, y]` of the clip depth `z = t·x + y`, with `t = view.y ·
+/// depth_scale` ([`OrbitProjection::depth_map`]).
 ///
 /// `t` is depth in units of the depth window, and the far plane sits at
-/// `t = K` (`ORBIT_RENDER_DISTANCE`) in both projections. Orthographic maps
-/// `[-K, K]` straight onto NDC. Perspective takes `eye` — the eye's distance,
-/// in the same units — and solves the line through `z(n) = -w(n)` and
-/// `z(K) = w(K)`, with `w(t) = 1 + t / eye` and the near plane `n` just in
+/// `t = K` ([`ORBIT_RENDER_DISTANCE`]) in both projections. Orthographic maps
+/// `[-K, K]` straight onto depth 1 to 0. Perspective takes `eye` — the eye's
+/// distance, in the same units — and is the line through `z(n) = w(n)` and
+/// `z(K) = 0`, with `w(t) = 1 + t / eye` and the near plane `n` just in
 /// front of the eye. `z / w` is monotone in `t` between them, so the depth
 /// test orders correctly however close the dolly brings the eye.
 pub fn depth_map_coefficients(eye: Option<f32>) -> [f32; 2] {
     let k = ORBIT_RENDER_DISTANCE;
     let Some(eye) = eye.filter(|eye| eye.is_finite() && *eye > 0.0) else {
-        return [1.0 / k, 0.0];
+        return [-0.5 / k, 0.5];
     };
     let near = -eye * (1.0 - PERSPECTIVE_NEAR_FRACTION);
-    let w = |t: f32| 1.0 + t / eye;
-    let x = (w(k) + w(near)) / (k - near);
-    [x, -w(near) - x * near]
+    // Clip w at the near plane is the fraction itself.
+    let x = -PERSPECTIVE_NEAR_FRACTION / (k - near);
+    [x, -x * k]
 }
 
 
@@ -420,10 +418,11 @@ mod tests {
     fn depth_remap_clips_at_the_near_and_far_planes_for_any_eye() {
         let k = ORBIT_RENDER_DISTANCE;
 
-        // Orthographic: w = 1, so z = t·x + y must span NDC over t ∈ [-K, K].
+        // Orthographic: w = 1, so z = t·x + y must go from 1 to 0 over
+        // t ∈ [-K, K].
         let [x, y] = depth_map_coefficients(None);
-        assert!(((-k) * x + y - -1.0).abs() < 1e-5);
-        assert!((k * x + y - 1.0).abs() < 1e-5);
+        assert!(((-k) * x + y - 1.0).abs() < 1e-5);
+        assert!((k * x + y).abs() < 1e-5);
 
         // Perspective, from the default framing's eye down to a dolly deep
         // inside a level.
@@ -432,20 +431,13 @@ mod tests {
             let z = |t: f32| t * x + y;
             let w = |t: f32| 1.0 + t / eye;
             let near = -eye * (1.0 - PERSPECTIVE_NEAR_FRACTION);
-            let tolerance = 1e-4 * w(k);
-            assert!((z(near) + w(near)).abs() < tolerance, "eye {eye}: near plane moved");
-            assert!((z(k) - w(k)).abs() < tolerance, "eye {eye}: far plane short of K");
+            assert!((z(near) - w(near)).abs() < 1e-4 * PERSPECTIVE_NEAR_FRACTION, "eye {eye}: near plane moved");
+            assert!(z(k).abs() < 1e-6, "eye {eye}: far plane short of K");
             let samples = (0..=64)
                 .map(|step| near + (k - near) * step as f32 / 64.0)
                 .map(|t| z(t) / w(t))
                 .collect::<Vec<_>>();
-            // Strictly increasing wherever f32 can tell the samples apart;
-            // at the deepest dolly the far samples round together, so ties
-            // are allowed there but never a reversal.
-            assert!(
-                samples.windows(2).all(|pair| if eye >= 0.02 { pair[1] > pair[0] } else { pair[1] >= pair[0] }),
-                "eye {eye}: post-divide depth not monotone"
-            );
+            assert!(samples.windows(2).all(|pair| pair[1] < pair[0]), "eye {eye}: depth after the divide not monotone");
         }
     }
 

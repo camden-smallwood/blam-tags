@@ -1,11 +1,16 @@
-//! Rasterize Reach's box proxies against the completed albedo depth.
-//! Metal occlusion queries are Boolean, so count the passing pixels in WGSL.
+//! Rasterizes Reach's box proxies against the finished albedo depth and counts
+//! the pixels that pass, in WGSL: Metal's occlusion queries only answer whether
+//! any did.
+//!
+//! The pass has no color target. The depth is attached read-only, because a
+//! pass needs an attachment and because the same texture is sampled.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::rasterizer::rasterizer::Gpu;
+use crate::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_errors::with_error_scope;
+use crate::rasterizer::rasterizer_render_targets::depth_format;
 
 use super::MAX_QUERIES;
 
@@ -17,12 +22,6 @@ const CORNER_BYTES: usize = size_of::<[[f32; 4]; 8]>();
 const MAPPING: u8 = 0;
 const MAPPED: u8 = 1;
 const FAILED: u8 = 2;
-
-#[cfg(any(test, feature = "test-support"))]
-struct Timer {
-    queries: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
-}
 
 const COUNT_WGSL: &str = r"
 @group(0) @binding(0) var<storage, read> corners: array<vec4<f32>>;
@@ -66,8 +65,6 @@ struct Pending {
     frame: u64,
     scene_ids: Vec<u32>,
     status: Arc<AtomicU8>,
-    #[cfg(any(test, feature = "test-support"))]
-    encoded: std::time::Instant,
 }
 
 /// Dropping an unsubmitted encoder also drops its deferred map callback.
@@ -89,24 +86,30 @@ struct Slot {
     corners: wgpu::Buffer,
     readback: wgpu::Buffer,
     pending: Option<Pending>,
-    group: wgpu::BindGroup,
-    #[cfg(any(test, feature = "test-support"))]
-    timer: Option<Timer>,
+}
+
+/// The depth texture of a frame as the pass binds it. Kept while the frames
+/// give the same one.
+struct Bound {
+    depth: wgpu::Texture,
+    attached: wgpu::TextureView,
+    /// By [`Slot`].
+    groups: [wgpu::BindGroup; SLOT_COUNT],
 }
 
 pub(super) struct QueryGpu {
     device: u64,
-    depth: wgpu::Texture,
-    attached: wgpu::TextureView,
+    /// What the pipeline is made for.
+    format: wgpu::TextureFormat,
+    layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     counts: wgpu::Buffer,
     slots: [Slot; SLOT_COUNT],
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) timing: [u64; 4],
+    bound: Option<Bound>,
 }
 
-fn supports_depth(depth: &wgpu::Texture) -> bool {
-    depth.format().has_depth_aspect()
+fn supports_depth(depth: &wgpu::Texture, format: wgpu::TextureFormat) -> bool {
+    depth.format() == format
         && depth.dimension() == wgpu::TextureDimension::D2
         && depth.depth_or_array_layers() == 1
         && depth.mip_level_count() == 1
@@ -115,13 +118,17 @@ fn supports_depth(depth: &wgpu::Texture) -> bool {
 }
 
 impl QueryGpu {
-    pub(super) fn new(gpu: &Gpu, depth: &wgpu::Texture) -> Result<Self, String> {
-        if !supports_depth(depth) {
-            return Err("Reach instance queries require single-sampled, readable scene depth".into());
-        }
+    pub(super) fn buffers(&self) -> impl Iterator<Item = &wgpu::Buffer> {
+        std::iter::once(&self.counts).chain(self.slots.iter().flat_map(|slot| [&slot.corners, &slot.readback]))
+    }
 
+    /// For the scene's depth on this device.
+    pub(super) fn new(gpu: &Gpu) -> Result<Self, wgpu::Error> {
+        Self::for_format(gpu, depth_format(gpu))
+    }
+
+    fn for_format(gpu: &Gpu, format: wgpu::TextureFormat) -> Result<Self, wgpu::Error> {
         let device = &gpu.device;
-        let depth_format = depth.format();
         with_error_scope(gpu, || {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Reach instance query"),
@@ -175,7 +182,7 @@ impl QueryGpu {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format,
+                    format,
                     depth_write_enabled: Some(false),
                     depth_compare: Some(wgpu::CompareFunction::Always),
                     stencil: Default::default(),
@@ -204,43 +211,38 @@ impl QueryGpu {
                 COUNT_BYTES,
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             );
-            let attached = depth.create_view(&Default::default());
-            let sampled = depth.create_view(&wgpu::TextureViewDescriptor {
-                aspect: wgpu::TextureAspect::DepthOnly, ..Default::default()
+            let slots = std::array::from_fn(|_| Slot {
+                corners: buffer("Reach instance query corners", CORNER_BYTES, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
+                readback: buffer("Reach instance query readback", COUNT_BYTES, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+                pending: None,
             });
-            let slots = std::array::from_fn(|_| {
-                let corners = buffer("Reach instance query corners", CORNER_BYTES, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Reach instance query"),
-                    layout: &layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: corners.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: counts.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&sampled) },
-                    ],
-                });
-                #[cfg(any(test, feature = "test-support"))]
-                let timer = (gpu.has(wgpu::Features::TIMESTAMP_QUERY) && std::env::var_os("BABOON_QUERY_TIMING").is_some()).then(|| Timer {
-                    queries: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("instance query duration"), ty: wgpu::QueryType::Timestamp, count: 2 }),
-                    resolve: device.create_buffer(&wgpu::BufferDescriptor { label: Some("instance query timestamps"), size: 16,
-                        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
-                });
-                Slot {
-                    corners, group,
-                    readback: device.create_buffer(&wgpu::BufferDescriptor { label: Some("Reach instance query readback"),
-                        size: (MAX_QUERIES * COUNT_BYTES + 16) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false }),
-                    pending: None,
-                    #[cfg(any(test, feature = "test-support"))]
-                    timer,
-                }
-            });
-            Self { device: gpu.id, depth: depth.clone(), attached, pipeline, counts, slots,
-                #[cfg(any(test, feature = "test-support"))]
-                timing: [0; 4],
-            }
+            Self { device: gpu.id, format, layout, pipeline, counts, slots, bound: None }
         })
-        .map_err(|error| error.to_string())
+    }
+
+    /// Binds `depth`, unless it is what the last pass read. `false`: it cannot
+    /// be read by the shader, or the pipeline is for another format.
+    fn bind(&mut self, gpu: &Gpu, depth: &wgpu::Texture) -> bool {
+        if self.bound.as_ref().is_some_and(|bound| bound.depth == *depth) {
+            return true;
+        }
+        if !supports_depth(depth, self.format) {
+            return false;
+        }
+        let sampled = depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
+        let groups = std::array::from_fn(|i| {
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Reach instance query"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.slots[i].corners.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.counts.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&sampled) },
+                ],
+            })
+        });
+        self.bound = Some(Bound { depth: depth.clone(), attached: depth.create_view(&Default::default()), groups });
+        true
     }
 
     /// Leave pending maps alone until the GPU releases the slot. A fresh
@@ -251,19 +253,9 @@ impl QueryGpu {
         }
     }
 
-    /// One batch per view per frame. Check readiness once before preparing
-    /// the expensive lighting pass, without mapping or advancing the cache.
-    pub(super) fn ready(&self, gpu: &Gpu, frame: u64) -> bool {
-        let Some(batch) = self.slots.iter().filter_map(|slot| slot.pending.as_ref()).find(|batch| batch.frame == frame) else { return false };
-        if batch.status.load(Ordering::Acquire) == MAPPING {
-            let _ = gpu.device.poll(wgpu::PollType::Poll);
-        }
-        batch.status.load(Ordering::Acquire) == MAPPED
-    }
-
+    /// The answers that are here by now, oldest frame first: frame, instance
+    /// slot, samples. Never waits.
     pub(super) fn collect(&mut self, gpu: &Gpu, mut receive: impl FnMut(u64, u32, u32)) {
-        #[cfg(any(test, feature = "test-support"))]
-        { self.timing = [0; 4]; }
         if self.device != gpu.id || self.slots.iter().all(|slot| slot.pending.is_none()) {
             return;
         }
@@ -276,34 +268,20 @@ impl QueryGpu {
         slots.sort_by_key(|&i| self.slots[i].pending.as_ref().map(|pending| pending.frame));
         for i in slots {
             let slot = &mut self.slots[i];
-            let Some(pending) = &slot.pending else { continue };
+            let Some(pending) = slot.pending.take() else { continue };
             let status = pending.status.load(Ordering::Acquire);
             if status == MAPPING {
+                slot.pending = Some(pending);
                 continue;
             }
-            let pending = slot.pending.take().expect("slot has a pending query batch");
             if status == MAPPED {
                 if pending.scene_ids.is_empty() {
                     slot.readback.unmap();
                     continue;
                 }
                 let bytes = (pending.scene_ids.len() * COUNT_BYTES) as u64;
-                #[cfg(any(test, feature = "test-support"))]
-                let length = if slot.timer.is_some() { bytes + 16 } else { bytes };
-                #[cfg(not(any(test, feature = "test-support")))]
-                let length = bytes;
-                if let Ok(mapped) = slot.readback.slice(..length).get_mapped_range() {
-                    #[cfg(any(test, feature = "test-support"))]
-                    {
-                        self.timing[0] += 1;
-                        self.timing[1] += pending.encoded.elapsed().as_micros() as u64;
-                        if slot.timer.is_some() {
-                            let stamps = mapped[bytes as usize..].as_chunks::<8>().0;
-                            let ticks = u64::from_le_bytes(stamps[1]).saturating_sub(u64::from_le_bytes(stamps[0]));
-                            self.timing[2] += (ticks as f64 * f64::from(gpu.queue.get_timestamp_period())) as u64;
-                        }
-                    }
-                    for (scene_id, stripes) in pending.scene_ids.into_iter().zip(mapped[..bytes as usize].as_chunks::<COUNT_BYTES>().0) {
+                if let Ok(mapped) = slot.readback.slice(..bytes).get_mapped_range() {
+                    for (scene_id, stripes) in pending.scene_ids.into_iter().zip(mapped[..].as_chunks::<COUNT_BYTES>().0) {
                         let count = stripes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).sum();
                         receive(pending.frame, scene_id, count);
                     }
@@ -313,6 +291,8 @@ impl QueryGpu {
         }
     }
 
+    /// Draws the boxes of `queries` (instance slot, corners in clip space)
+    /// against `depth`. `false`: nothing was asked this frame.
     pub(super) fn encode(
         &mut self,
         gpu: &Gpu,
@@ -321,13 +301,15 @@ impl QueryGpu {
         frame: u64,
         queries: &[(u32, [[f32; 4]; 8])],
     ) -> bool {
-        if self.device != gpu.id || depth != &self.depth || queries.len() > MAX_QUERIES {
+        if self.device != gpu.id || queries.is_empty() || queries.len() > MAX_QUERIES {
             return false;
         }
-        let Some(slot) = self.slots.iter_mut().find(|slot| slot.pending.is_none()) else { return false };
-        if queries.is_empty() {
-            return true;
+        let Some(free) = self.slots.iter().position(|slot| slot.pending.is_none()) else { return false };
+        if !self.bind(gpu, depth) {
+            return false;
         }
+        let Some(bound) = &self.bound else { return false };
+        let slot = &mut self.slots[free];
 
         // Input slots are held until their submission completes.
         let corners: Vec<_> = queries.iter().map(|(_, corners)| *corners).collect();
@@ -335,43 +317,28 @@ impl QueryGpu {
 
         let bytes = (queries.len() * COUNT_BYTES) as u64;
         encoder.clear_buffer(&self.counts, 0, Some(bytes));
-        #[cfg(any(test, feature = "test-support"))]
-        let timestamp_writes = slot.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
-            query_set: &t.queries, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1),
-        });
-        #[cfg(not(any(test, feature = "test-support")))]
-        let timestamp_writes = None;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Reach instance query"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.attached,
+                    view: &bound.attached,
                     depth_ops: None,
                     stencil_ops: None,
                 }),
-                timestamp_writes,
+                timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &slot.group, &[]);
+            pass.set_bind_group(0, &bound.groups[free], &[]);
             pass.draw(0..36, 0..queries.len() as u32);
         }
         encoder.copy_buffer_to_buffer(&self.counts, 0, &slot.readback, 0, bytes);
-        #[cfg(any(test, feature = "test-support"))]
-        let bytes = if let Some(t) = &slot.timer {
-            encoder.resolve_query_set(&t.queries, 0..2, &t.resolve, 0);
-            encoder.copy_buffer_to_buffer(&t.resolve, 0, &slot.readback, bytes, 16);
-            bytes + 16
-        } else { bytes };
         let status = Arc::new(AtomicU8::new(MAPPING));
         let completion = MapCompletion(Arc::clone(&status));
         encoder.map_buffer_on_submit(&slot.readback, wgpu::MapMode::Read, ..bytes, move |result| completion.finish(result.is_ok()));
-        slot.pending = Some(Pending { frame, scene_ids: queries.iter().map(|&(id, _)| id).collect(), status,
-            #[cfg(any(test, feature = "test-support"))]
-            encoded: std::time::Instant::now(),
-        });
+        slot.pending = Some(Pending { frame, scene_ids: queries.iter().map(|&(id, _)| id).collect(), status });
         true
     }
 }
@@ -399,7 +366,7 @@ mod tests {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let mut query_gpu = QueryGpu::new(gpu, &depth).expect("instance query pipeline");
+        let mut query_gpu = QueryGpu::for_format(gpu, format).expect("instance query pipeline");
         let view = depth.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
@@ -432,7 +399,7 @@ mod tests {
     #[test]
     fn reach_instance_queries_count_visible_and_occluded_box_samples() {
         let Some(gpu) = gpu_for("reach_instance_queries_count_visible_and_occluded_box_samples") else { return };
-        let format = crate::rasterizer::rasterizer_render_targets::depth_format(gpu);
+        let format = depth_format(gpu);
         let queries = [
             (11, proxy([16, 48], [8, 24], [0.625, 0.75])),
             (23, proxy([16, 48], [8, 24], [0.125, 0.25])),

@@ -147,6 +147,7 @@ impl CeSkyAnimation {
             movement: RootMovement::default(),
             solvers: Vec::new(),
             offsets: None,
+            facial: None,
         };
         Self {
             skeleton: SkeletonCache::of(nodes),
@@ -234,6 +235,7 @@ mod tests {
             movement: RootMovement::default(),
             solvers: Vec::new(),
             offsets: None,
+            facial: None,
         })
     }
 

@@ -1,4 +1,4 @@
-//! Draw ordering: sort layer, then distance. Owned by B-2.
+//! Draw ordering: sort layer, region, then distance.
 //!
 //! Transparents follow `c_transparency_renderer` (Ares
 //! `render/render_transparents.cpp`): `add_element` (MCC `0x1806CCFD0`)
@@ -6,7 +6,12 @@
 //! offset`, and `transparent_layer_and_z_sort_proc` (MCC `0x1806CE870`)
 //! orders by sort layer ascending, then `z_sort` ascending: far first. The
 //! engine's qsort is not stable; ties here keep submission order, as Halo 2's
-//! comparator does (1-h2-level §2.5).
+//! comparator does.
+//!
+//! The offset is a distance added to the element's own, so a positive one
+//! sorts it farther and it draws earlier. Every game counts it that way:
+//! Halo 2 `0xA6FCB0`, Halo 3 `0x14084ADB0`, ODST `0x1408D6070`, Reach
+//! `0x140BB51C0`, Halo 4 `0x140C77905`, Halo 2 Anniversary `0x140C75F75`.
 //!
 //! Then the default method (`_transparent_sort_method_bsp`) splits each
 //! layer by the elements' planes ([`back_to_front_split`]): `sort`
@@ -27,29 +32,40 @@ use blam_tags::math::real_math::length;
 use blam_tags::math::real_math::unit_or_unchanged as normalize;
 use blam_tags::math::real_math::plane_distance;
 use blam_tags::math::real_math::minus as sub;
-use crate::render_methods::render_method_submit::SortLayer;
+use crate::render_methods::render_method_submit::{MaterialSort, SortLayer};
 
-/// One transparent element's sort key.
+/// Where an element sorts. Ascending by `layer`, then `region`, then farthest first; ties in the order given.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SortKey {
     pub layer: SortLayer,
+    /// `MeshPart::sort_region` of the model, 0 when it has none. Only for a
+    /// list of one model's parts: among other elements a region would put a
+    /// part in front of what is nearer. There the games exchange the parts of
+    /// one model after the sort (ODST `0x1408D7000`, Reach `0x140BB6890`,
+    /// Halo 2 Anniversary `0x140C78300`), and the key's region stays 0.
+    pub region: u8,
     /// `add_element`'s `z_sort`: smaller is farther.
     pub z_sort: f32,
 }
 
 impl SortKey {
-    /// The key of an element at `centroid` with the render method's sort
-    /// `offset`, seen from `view`.
-    pub fn new(view: &View, layer: SortLayer, centroid: [f32; 3], offset: f32) -> SortKey {
-        SortKey { layer, z_sort: -dot(view.forward, sub(centroid, view.position)) - offset }
+    /// The key of an element that sorts from `center`, seen from `view`.
+    /// `sort.offset` positive is **farther** in every game.
+    pub fn new(view: &View, sort: &MaterialSort, region: u8, center: [f32; 3]) -> Self {
+        Self { layer: sort.layer, region, z_sort: -dot(view.forward, sub(center, view.position)) - sort.offset }
+    }
+
+    /// The elements that sort among each other by distance and planes.
+    fn group(&self) -> (SortLayer, u8) {
+        (self.layer, self.region)
     }
 }
 
-/// The order to draw `keys` in: layer ascending, then far to near, ties
-/// in the order given.
+/// The order to draw `keys` in: layer ascending, then region, then far to
+/// near, ties in the order given.
 pub fn back_to_front(keys: &[SortKey]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..keys.len()).collect();
-    order.sort_by(|&a, &b| keys[a].layer.cmp(&keys[b].layer).then(keys[a].z_sort.total_cmp(&keys[b].z_sort)));
+    order.sort_by(|&a, &b| keys[a].group().cmp(&keys[b].group()).then(keys[a].z_sort.total_cmp(&keys[b].z_sort)));
     order
 }
 
@@ -148,42 +164,9 @@ fn most_important_plane<'a>(planes: impl Iterator<Item = &'a PlaneElement>) -> O
 /// are plane elements and the rest points: the most important plane splits
 /// the rest into what lies behind it (drawn first: planes, then points), it,
 /// and what lies ahead (planes, then points), and each side is split again.
-fn sort_plane_and_point(order: &mut [usize], plane_count: usize, planes: &[Option<PlaneElement>], centroids: &[[f32; 3]]) {
-    if order.len() <= 1 || plane_count == 0 {
-        return;
-    }
-    let element = |index: usize| planes[index].as_ref().expect("the list's first entries are plane elements");
-    let Some(split) = most_important_plane(order[..plane_count].iter().copied().map(element)) else { return };
-    let splitter = order[split];
-    let (mut left_planes, mut left_points, mut right_planes, mut right_points) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (at, &index) in order[..plane_count].iter().enumerate() {
-        if at == split {
-            continue;
-        }
-        if plane_ahead(element(index), element(splitter)) {
-            right_planes.push(index);
-        } else {
-            left_planes.push(index);
-        }
-    }
-    for &index in &order[plane_count..] {
-        if plane_distance(&element(splitter).plane, centroids[index]) >= 0.0 {
-            right_points.push(index);
-        } else {
-            left_points.push(index);
-        }
-    }
-    let (left_plane_count, left_len, right_plane_count) = (left_planes.len(), left_planes.len() + left_points.len(), right_planes.len());
-    let written: Vec<usize> = left_planes.into_iter().chain(left_points).chain([splitter]).chain(right_planes).chain(right_points).collect();
-    order.copy_from_slice(&written);
-    let (left, right) = order.split_at_mut(left_len);
-    sort_plane_and_point(left, left_plane_count, planes, centroids);
-    sort_plane_and_point(&mut right[1..], right_plane_count, planes, centroids);
-}
-
-/// The same stable partition, using one buffer for all splits. Write the
-/// near side backwards and reverse it before visiting either child.
-fn sort_plane_and_point_with_scratch<'a>(
+/// One buffer does for all splits: the near side is written backwards and
+/// reversed before either side is visited.
+fn sort_plane_and_point<'a>(
     mut order: &mut [usize],
     mut plane_count: usize,
     element: impl Fn(usize) -> &'a PlaneElement + Copy,
@@ -225,33 +208,25 @@ fn sort_plane_and_point_with_scratch<'a>(
         let (behind, ahead) = order.split_at_mut(left);
         let ahead = &mut ahead[1..];
         if behind.len() < ahead.len() {
-            sort_plane_and_point_with_scratch(behind, left_plane_count, element, centroids, scratch);
+            sort_plane_and_point(behind, left_plane_count, element, centroids, scratch);
             (order, plane_count) = (ahead, right_plane_count);
         } else {
-            sort_plane_and_point_with_scratch(ahead, right_plane_count, element, centroids, scratch);
+            sort_plane_and_point(ahead, right_plane_count, element, centroids, scratch);
             (order, plane_count) = (behind, left_plane_count);
         }
     }
 }
 
 /// The order to draw `keys` in as the engine's default method does:
-/// [`back_to_front`], then each sort layer of two or more elements split by
-/// its elements' planes (`planes`: each element's world-space sorting
-/// plane, `None` for a point; `centroids`: where each sorts from, which
-/// `keys` were made at). With no plane element it is [`back_to_front`]'s
-/// order.
+/// [`back_to_front`], then each sort layer and region of two or more elements
+/// split by its elements' planes (`planes`: each element's world-space sorting
+/// plane, `None` for a point; `centroids`: where each sorts from, which `keys`
+/// were made at). With no plane element it is [`back_to_front`]'s order, and
+/// so it is when the three lists are not of one length.
 pub fn back_to_front_split(view: &View, keys: &[SortKey], centroids: &[[f32; 3]], planes: &[Option<SortPlane>]) -> Vec<usize> {
-    // Keep the original handling of unequal slices as well as the A/B path.
-    if crate::render::render::frame_caches_off("campaign_sort") || keys.len() != centroids.len() || keys.len() != planes.len() {
-        back_to_front_split_dense(view, keys, centroids, planes)
-    } else {
-        back_to_front_split_compact(view, keys, centroids, planes)
-    }
-}
-
-fn back_to_front_split_compact(view: &View, keys: &[SortKey], centroids: &[[f32; 3]], planes: &[Option<SortPlane>]) -> Vec<usize> {
     let mut order = back_to_front(keys);
-    if order.len() < 2 || planes.iter().all(Option::is_none) {
+    let one_length = keys.len() == centroids.len() && keys.len() == planes.len();
+    if order.len() < 2 || !one_length || planes.iter().all(Option::is_none) {
         return order;
     }
     let mut elements = Vec::new();
@@ -260,12 +235,12 @@ fn back_to_front_split_compact(view: &View, keys: &[SortKey], centroids: &[[f32;
     const POINT: usize = usize::MAX;
     let mut start = 0;
     while start < order.len() {
-        let layer = keys[order[start]].layer;
-        let end = start + order[start..].iter().take_while(|&&i| keys[i].layer == layer).count();
+        let group = keys[order[start]].group();
+        let end = start + order[start..].iter().take_while(|&&i| keys[i].group() == group).count();
         let list = &mut order[start..end];
         if list.len() >= 2 {
-            // Build anchors only for valid planes in layers we can split.
-            // Keep at most one layer's anchors live; a point-only stage
+            // Build anchors only for valid planes in groups we can split.
+            // Keep at most one group's anchors live; a point-only stage
             // never allocates a slot table or scratch space.
             elements.clear();
             for &index in list.iter() {
@@ -289,37 +264,13 @@ fn back_to_front_split_compact(view: &View, keys: &[SortKey], centroids: &[[f32;
                     let (plane_slots, point_slots) = scratch.split_at_mut(plane_count);
                     let (mut plane_slots, mut point_slots) = (plane_slots.iter_mut(), point_slots.iter_mut());
                     for &index in list.iter() {
-                        let group = if slots[index] == POINT { &mut point_slots } else { &mut plane_slots };
-                        *group.next().expect("the plane and point counts match the layer") = index;
+                        let side = if slots[index] == POINT { &mut point_slots } else { &mut plane_slots };
+                        *side.next().expect("the plane and point counts match the group") = index;
                     }
                     list.copy_from_slice(scratch);
                 }
-                sort_plane_and_point_with_scratch(list, plane_count, |index| &elements[slots[index]], centroids, scratch);
+                sort_plane_and_point(list, plane_count, |index| &elements[slots[index]], centroids, scratch);
             }
-        }
-        start = end;
-    }
-    order
-}
-
-fn back_to_front_split_dense(view: &View, keys: &[SortKey], centroids: &[[f32; 3]], planes: &[Option<SortPlane>]) -> Vec<usize> {
-    let mut order = back_to_front(keys);
-    let elements: Vec<Option<PlaneElement>> = planes.iter().zip(centroids).map(|(plane, &centroid)| plane.as_ref().and_then(|plane| PlaneElement::new(view, centroid, plane))).collect();
-    if elements.iter().all(Option::is_none) {
-        return order;
-    }
-    let mut start = 0;
-    while start < order.len() {
-        let layer = keys[order[start]].layer;
-        let end = start + order[start..].iter().take_while(|&&i| keys[i].layer == layer).count();
-        if end - start >= 2 {
-            // `group_plane_and_point_of_sublist`: planes first, then points,
-            // each in the order they had.
-            let list = &mut order[start..end];
-            let grouped: Vec<usize> = list.iter().copied().filter(|&i| elements[i].is_some()).chain(list.iter().copied().filter(|&i| elements[i].is_none())).collect();
-            let plane_count = grouped.iter().filter(|&&i| elements[i].is_some()).count();
-            list.copy_from_slice(&grouped);
-            sort_plane_and_point(list, plane_count, &elements, centroids);
         }
         start = end;
     }
@@ -338,13 +289,82 @@ pub fn front_to_back(depths: &[f32]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_sim::camera::camera_rules::CameraRules;
     use blam_sim::camera::flying_camera::FlyingCamera;
+
+    /// Looking down +x from the origin.
+    fn ahead() -> View {
+        FlyingCamera { speed: 1.0, ..FlyingCamera::default() }.view(&CameraRules::HALO3, [100, 100])
+    }
+
+    fn key(view: &View, layer: SortLayer, center: [f32; 3], offset: f32) -> SortKey {
+        SortKey::new(view, &MaterialSort { layer, offset }, 0, center)
+    }
+
+    /// [`sort_plane_and_point`] written as the engine has it, with lists of
+    /// its own at each split.
+    fn split_lists(order: &mut [usize], plane_count: usize, planes: &[Option<PlaneElement>], centroids: &[[f32; 3]]) {
+        if order.len() <= 1 || plane_count == 0 {
+            return;
+        }
+        let element = |index: usize| planes[index].as_ref().expect("the list's first entries are plane elements");
+        let Some(split) = most_important_plane(order[..plane_count].iter().copied().map(element)) else { return };
+        let splitter = order[split];
+        let (mut left_planes, mut left_points, mut right_planes, mut right_points) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (at, &index) in order[..plane_count].iter().enumerate() {
+            if at == split {
+                continue;
+            }
+            if plane_ahead(element(index), element(splitter)) {
+                right_planes.push(index);
+            } else {
+                left_planes.push(index);
+            }
+        }
+        for &index in &order[plane_count..] {
+            if plane_distance(&element(splitter).plane, centroids[index]) >= 0.0 {
+                right_points.push(index);
+            } else {
+                left_points.push(index);
+            }
+        }
+        let (left_plane_count, left_len, right_plane_count) = (left_planes.len(), left_planes.len() + left_points.len(), right_planes.len());
+        let written: Vec<usize> = left_planes.into_iter().chain(left_points).chain([splitter]).chain(right_planes).chain(right_points).collect();
+        order.copy_from_slice(&written);
+        let (left, right) = order.split_at_mut(left_len);
+        split_lists(left, left_plane_count, planes, centroids);
+        split_lists(&mut right[1..], right_plane_count, planes, centroids);
+    }
+
+    /// [`back_to_front_split`] over [`split_lists`].
+    fn split_plainly(view: &View, keys: &[SortKey], centroids: &[[f32; 3]], planes: &[Option<SortPlane>]) -> Vec<usize> {
+        let mut order = back_to_front(keys);
+        let elements: Vec<Option<PlaneElement>> = planes.iter().zip(centroids).map(|(plane, &centroid)| plane.as_ref().and_then(|plane| PlaneElement::new(view, centroid, plane))).collect();
+        if elements.iter().all(Option::is_none) {
+            return order;
+        }
+        let mut start = 0;
+        while start < order.len() {
+            let group = keys[order[start]].group();
+            let end = start + order[start..].iter().take_while(|&&i| keys[i].group() == group).count();
+            if end - start >= 2 {
+                // `group_plane_and_point_of_sublist`: planes first, then points,
+                // each in the order they had.
+                let list = &mut order[start..end];
+                let grouped: Vec<usize> = list.iter().copied().filter(|&i| elements[i].is_some()).chain(list.iter().copied().filter(|&i| elements[i].is_none())).collect();
+                let plane_count = grouped.iter().filter(|&&i| elements[i].is_some()).count();
+                list.copy_from_slice(&grouped);
+                split_lists(list, plane_count, &elements, centroids);
+            }
+            start = end;
+        }
+        order
+    }
 
     #[test]
     fn transparents_sort_by_layer_then_far_to_near() {
-        // Looking down +x from the origin.
-        let view = FlyingCamera { fov_y: 1.2, speed: 1.0, ..FlyingCamera::default() }.view([100, 100]);
-        let key = |layer, x: f32, offset| SortKey::new(&view, layer, [x, 3.0, -2.0], offset);
+        let view = ahead();
+        let key = |layer, x: f32, offset| key(&view, layer, [x, 3.0, -2.0], offset);
         let keys = [
             key(SortLayer::NORMAL, 10.0, 0.0), // 0
             key(SortLayer::NORMAL, 50.0, 0.0), // 1: farther, first in its layer
@@ -360,6 +380,37 @@ mod tests {
         assert_ne!(back_to_front(&keys)[0], 3);
     }
 
+    /// A positive offset is farther, in the key itself and in the order.
+    #[test]
+    fn a_positive_offset_draws_earlier() {
+        let view = ahead();
+        let at = |offset| key(&view, SortLayer::NORMAL, [10.0, 0.0, 0.0], offset);
+        assert_eq!([at(-0.5), at(0.0), at(0.5)].map(|key| key.z_sort), [-9.5, -10.0, -10.5]);
+        assert_eq!(back_to_front(&[at(-0.5), at(0.0), at(0.5)]), vec![2, 1, 0]);
+    }
+
+    /// The region orders within a layer, before distance and planes.
+    #[test]
+    fn a_region_sorts_after_the_layer_and_before_the_distance() {
+        let view = ahead();
+        let part = |layer, region, x| SortKey::new(&view, &MaterialSort { layer, offset: 0.0 }, region, [x, 0.0, 0.0]);
+        let keys = [
+            part(SortLayer::NORMAL, 2, 50.0),
+            part(SortLayer::NORMAL, 1, 10.0),
+            part(SortLayer::NORMAL, 1, 20.0),
+            part(SortLayer::PRE, 3, 5.0),
+            part(SortLayer::NORMAL, 0, 1.0),
+        ];
+        let expected = vec![3, 4, 2, 1, 0];
+        assert_eq!(back_to_front(&keys), expected);
+        // The wall of region 2 lies behind everything else and may not split
+        // the other regions.
+        let centroids = [[50.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0], [5.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        let wall = Some(SortPlane { plane: [-1.0, 0.0, 0.0, -50.0], radius: 2.0 });
+        assert_eq!(back_to_front_split(&view, &keys, &centroids, &[wall, None, None, None, None]), expected);
+        assert_eq!(back_to_front_split(&view, &keys, &centroids[..2], &[wall]), expected, "lists of different lengths");
+    }
+
     /// `sort_plane_and_point` within a layer: a wall facing the eye at 10
     /// and a point behind it that a sort bias of −5 brings nearer (`z_sort`
     /// −7 against −10). The split draws the point first, as it lies behind
@@ -368,13 +419,13 @@ mod tests {
     /// false), and the distance order stands.
     #[test]
     fn a_plane_orders_its_layer_by_side_not_distance() {
-        let view = FlyingCamera { fov_y: 1.2, speed: 1.0, ..FlyingCamera::default() }.view([100, 100]);
+        let view = ahead();
         let wall = |radius| Some(SortPlane { plane: [-1.0, 0.0, 0.0, -10.0], radius });
         let centroids = [[10.0, 0.0, 0.0], [12.0, 0.0, 0.0], [11.0, 0.0, 0.0]];
         let keys = [
-            SortKey::new(&view, SortLayer::NORMAL, centroids[0], 0.0),
-            SortKey::new(&view, SortLayer::NORMAL, centroids[1], -5.0),
-            SortKey::new(&view, SortLayer::POST, centroids[2], 0.0),
+            key(&view, SortLayer::NORMAL, centroids[0], 0.0),
+            key(&view, SortLayer::NORMAL, centroids[1], -5.0),
+            key(&view, SortLayer::POST, centroids[2], 0.0),
         ];
         assert_eq!(back_to_front(&keys), vec![0, 1, 2]);
         assert_eq!(back_to_front_split(&view, &keys, &centroids, &[wall(2.0), None, None]), vec![1, 0, 2], "the point behind the wall draws first");
@@ -382,7 +433,7 @@ mod tests {
         // A wall seen from its back faces the eye all the same: the plane
         // turns, and the point (now on the eye's side) draws after it.
         let behind = [[10.0, 0.0, 0.0], [8.0, 0.0, 0.0], [11.0, 0.0, 0.0]];
-        let back = [SortKey::new(&view, SortLayer::NORMAL, behind[0], 0.0), SortKey::new(&view, SortLayer::NORMAL, behind[1], 5.0), keys[2]];
+        let back = [key(&view, SortLayer::NORMAL, behind[0], 0.0), key(&view, SortLayer::NORMAL, behind[1], 5.0), keys[2]];
         assert_eq!(back_to_front(&back), vec![1, 0, 2], "by distance (a bias of 5 sorts it at 13) the point draws first");
         let facing_away = Some(SortPlane { plane: [1.0, 0.0, 0.0, 10.0], radius: 2.0 });
         assert_eq!(back_to_front_split(&view, &back, &behind, &[facing_away, None, None]), vec![0, 1, 2]);
@@ -393,20 +444,20 @@ mod tests {
     /// anchors in front) draws after it whatever their distances.
     #[test]
     fn the_most_important_plane_splits_the_other_planes() {
-        let view = FlyingCamera { fov_y: 1.2, speed: 1.0, ..FlyingCamera::default() }.view([100, 100]);
+        let view = ahead();
         // 0: a wall facing the eye at 10. 1: a floor (z = -1) from 2 to 6
         // ahead, nearer by distance but sorted far by a bias of 20; wholly
         // on the eye's side of the wall.
         let centroids = [[10.0, 0.0, 0.0], [4.0, 0.0, -1.0]];
         let planes = [Some(SortPlane { plane: [-1.0, 0.0, 0.0, -10.0], radius: 2.0 }), Some(SortPlane { plane: [0.0, 0.0, 1.0, -1.0], radius: 2.0 })];
-        let keys = [SortKey::new(&view, SortLayer::NORMAL, centroids[0], 0.0), SortKey::new(&view, SortLayer::NORMAL, centroids[1], 20.0)];
+        let keys = [key(&view, SortLayer::NORMAL, centroids[0], 0.0), key(&view, SortLayer::NORMAL, centroids[1], 20.0)];
         assert_eq!(back_to_front(&keys), vec![1, 0], "the control: the bias puts the floor first");
         assert_eq!(back_to_front_split(&view, &keys, &centroids, &planes), vec![0, 1]);
     }
 
     #[test]
-    fn compact_split_matches_dense_across_layers_and_mixed_planes() {
-        let view = FlyingCamera { fov_y: 1.2, speed: 1.0, ..FlyingCamera::default() }.view([100, 100]);
+    fn the_split_matches_the_plain_one_across_groups_and_mixed_planes() {
+        let view = ahead();
         let mut keys = Vec::new();
         let mut centroids = Vec::new();
         let mut planes = Vec::new();
@@ -422,41 +473,41 @@ mod tests {
                 (2, 3) => Some(SortPlane { plane: [0.25, 0.0, 0.0, x * 0.25], radius: 3.0 }),
                 _ => None,
             };
-            keys.push(SortKey { layer, z_sort });
+            keys.push(SortKey { layer, region: (i % 5 / 3) as u8, z_sort });
             centroids.push([x, y, 0.0]);
             planes.push(plane);
         }
         assert_eq!(
-            back_to_front_split_compact(&view, &keys, &centroids, &planes),
-            back_to_front_split_dense(&view, &keys, &centroids, &planes),
+            back_to_front_split(&view, &keys, &centroids, &planes),
+            split_plainly(&view, &keys, &centroids, &planes),
         );
         planes.fill(None);
-        assert_eq!(back_to_front_split_compact(&view, &keys, &centroids, &planes), back_to_front(&keys));
+        assert_eq!(back_to_front_split(&view, &keys, &centroids, &planes), back_to_front(&keys));
     }
 
     #[test]
     fn a_one_sided_chain_of_equal_planes_keeps_submission_ties() {
-        let view = FlyingCamera { fov_y: 1.2, speed: 1.0, ..FlyingCamera::default() }.view([100, 100]);
+        let view = ahead();
         let centroid = [8.0, 0.0, 0.0];
         let plane = SortPlane { plane: [-1.0, 0.0, 0.0, -8.0], radius: 2.0 };
-        let keys = vec![SortKey::new(&view, SortLayer::NORMAL, centroid, 0.0); 256];
+        let keys = vec![key(&view, SortLayer::NORMAL, centroid, 0.0); 256];
         let centroids = vec![centroid; keys.len()];
         let planes: Vec<_> = (0..keys.len()).map(|i| (i % 2 == 0).then_some(plane)).collect();
         let expected: Vec<_> = (0..keys.len()).step_by(2).chain((1..keys.len()).step_by(2)).collect();
-        assert_eq!(back_to_front_split_compact(&view, &keys, &centroids, &planes), expected);
-        assert_eq!(back_to_front_split_dense(&view, &keys, &centroids, &planes), expected);
+        assert_eq!(back_to_front_split(&view, &keys, &centroids, &planes), expected);
+        assert_eq!(split_plainly(&view, &keys, &centroids, &planes), expected);
     }
 
     #[test]
     fn a_plane_without_an_orderable_importance_still_groups_before_points() {
-        let view = FlyingCamera { fov_y: 1.2, speed: 1.0, ..FlyingCamera::default() }.view([100, 100]);
-        let keys = [SortKey { layer: SortLayer::NORMAL, z_sort: 0.0 }; 2];
+        let view = ahead();
+        let keys = [SortKey { layer: SortLayer::NORMAL, region: 0, z_sort: 0.0 }; 2];
         let centroids = [view.position; 2];
         let planes = [None, Some(SortPlane { plane: [0.0, 1.0, 0.0, 0.0], radius: 1.0 })];
         // With the plane centered at the eye, importance is NaN. There is
         // no splitter, but grouping still puts the plane first.
-        assert_eq!(back_to_front_split_compact(&view, &keys, &centroids, &planes), vec![1, 0]);
-        assert_eq!(back_to_front_split_dense(&view, &keys, &centroids, &planes), vec![1, 0]);
+        assert_eq!(back_to_front_split(&view, &keys, &centroids, &planes), vec![1, 0]);
+        assert_eq!(split_plainly(&view, &keys, &centroids, &planes), vec![1, 0]);
     }
 
     #[test]

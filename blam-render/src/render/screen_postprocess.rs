@@ -98,7 +98,7 @@ impl ScreenPass {
         StageDesc {
             targets: TargetSet { color: vec![to], depth: None, inputs: inputs.to_vec() },
             content: Content::Overwrite,
-            ..StageDesc::full_screen(id, FullScreenStage { shader: FullScreenShader::One(self.stage.id()), constants })
+            ..StageDesc::full_screen(id, FullScreenStage { shader: FullScreenShader::Pass(self.stage.clone()), constants })
         }
     }
 
@@ -647,6 +647,17 @@ impl ScreenPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_pass_survives_without_a_frame_shader_table() {
+        let pass = turned_copy_pass();
+        let program = Arc::downgrade(pass.stage());
+        let draw = pass.draw(StageId::Composite, &[TargetRef::Hdr], TargetRef::Ldr, &[]);
+        drop(pass);
+        let crate::render::render_stages::StageKind::FullScreen(stage) = draw.kind else { panic!("full-screen pass") };
+        let FullScreenShader::Pass(shader) = stage.shader else { panic!("retained program") };
+        assert!(Arc::ptr_eq(&shader, &program.upgrade().unwrap()));
+    }
 
     #[test]
     fn every_text_is_valid() {

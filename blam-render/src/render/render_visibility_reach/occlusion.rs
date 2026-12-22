@@ -1,20 +1,28 @@
-//! Reach structure-instance history. MCC retail 0x180293AB4 (admit),
-//! 0x180293400 (issue), 0x1802937CC (retrieve); Tag Test 0x140869A90,
-//! 0x14086A4E0 and 0x140869FC0. The history belongs to a single viewport
-//! and a single level, so the mapped scene ID uniquely identifies a BSP
-//! instance. Never carry results across a level or device switch.
+//! Which of Reach's structure instances the last frames showed to be hidden.
+//!
+//! Every instance in view has its box drawn against the finished albedo depth
+//! (`super::query_gpu`); the count of passing pixels comes back a frame later.
+//! A count of nothing leaves the mesh out while the camera stands where it was
+//! asked from. A small count only leaves it out of the depth prepass. MCC
+//! retail 0x180293AB4 (admit), 0x180293400 (issue), 0x1802937CC (retrieve);
+//! Tag Test 0x140869A90, 0x14086A4E0 and 0x140869FC0.
+//!
+//! One [`History`] belongs to one view. It starts anew with every other
+//! [`ReachInstanceOrder`], and an instance starts anew when its row changed:
+//! it is drawn until the answer for its new place is there.
 
-use super::{InstanceSphere, ReachInstanceOrder, query_gpu::QueryGpu};
-use crate::rasterizer::{Gpu, SceneTargets};
-use crate::render::render::FrameStats;
-use crate::render::render_stages::FrameDesc;
-use crate::render::render_visibility::VisibleSet;
-use crate::render::views::render_player_view_reach::{ALBEDO, SINGLE_PASS, SINGLE_PASS_FAR, STATIC_LIGHTING, TRANSPARENT, Z_PREPASS};
-use crate::rasterizer::rasterizer_stipple_reach::unfade;
-use crate::structures::structure_instance_imposters_reach::{IMPOSTER, IMPOSTER_STENCIL_REFERENCE, imposter_stage};
-use blam_sim::render::render_view::{DepthConvention, View};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+
+use blam_sim::render::render_view::{Mat4, View, mat_vec};
+use blam_sim::structures::structures::CompressionBounds;
+use blam_tags::math::matrix_math::transform_point;
+
+use super::query_gpu::QueryGpu;
+use super::{InstanceSphere, MAX_QUERIES, ReachInstanceOrder};
+use crate::rasterizer::Gpu;
+use crate::render::render_instance::InstanceTable;
+use crate::render::render_visibility::{OccluderFilter, SlotBits, VisibleSet};
 
 type ClipBox = [[f32; 4]; 8];
 
@@ -37,415 +45,466 @@ fn outside(corners: &ClipBox) -> bool {
     common != 0
 }
 
+/// The box that is drawn in an instance's place.
 #[derive(Clone, Debug)]
 pub(super) struct Proxy {
+    /// The mesh's stored bounds, each axis `[min, max]`.
+    bounds: [[f32; 2]; 3],
     sphere: InstanceSphere,
+    /// Of the widened box in the world, wound outward.
     corners: [[f32; 3]; 8],
 }
 
 impl Proxy {
-    pub(super) fn new(bounds: &blam_tags::geometry::CompressionBounds, transform: &blam_tags::math::RealMatrix4x3, sphere: InstanceSphere) -> Option<Self> {
-        let lo = [bounds.px_min, bounds.py_min, bounds.pz_min];
-        let hi = [bounds.px_max, bounds.py_max, bounds.pz_max];
-        if !(0..3).all(|i| hi[i] > lo[i]) || !sphere.radius.is_finite() || sphere.radius <= 0.0 {
+    /// `None`: the box has no volume, or the numbers are not finite.
+    pub(super) fn new(bounds: &CompressionBounds, transform: &[f32; 12], sphere: InstanceSphere) -> Option<Self> {
+        Self::placed(bounds.position, transform, sphere)
+    }
+
+    fn placed(bounds: [[f32; 2]; 3], transform: &[f32; 12], sphere: InstanceSphere) -> Option<Self> {
+        if !bounds.iter().all(|[lo, hi]| hi > lo) || !sphere.radius.is_finite() || sphere.radius <= 0.0 {
             return None;
         }
-        let m = crate::render::render_structure::transform_of(transform);
+        let m = transform;
         let det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[3] * (m[1] * m[8] - m[2] * m[7]) + m[6] * (m[1] * m[5] - m[2] * m[4]);
-        if !det.is_finite() || det == 0.0 { return None; }
+        if !det.is_finite() || det == 0.0 {
+            return None;
+        }
         // Tag Test 0x140808330 initializes all three axes to [-.1, 1.1].
         let corners = std::array::from_fn(|i| {
             let bits = i ^ usize::from(det < 0.0);
-            let point = std::array::from_fn(|j| lo[j] + (hi[j] - lo[j]) * if bits & (1 << j) == 0 { -0.1 } else { 1.1 });
-            blam_tags::math::matrix_math::transform_point(&m, point)
+            let point = std::array::from_fn(|j| {
+                let [lo, hi] = bounds[j];
+                lo + (hi - lo) * if bits & (1 << j) == 0 { -0.1 } else { 1.1 }
+            });
+            transform_point(m, point)
         });
-        corners.iter().flatten().all(|v| v.is_finite()).then_some(Self { sphere, corners })
+        corners.iter().flatten().all(|v| v.is_finite()).then_some(Self { bounds, sphere, corners })
     }
 
-    fn project(&self, view: &View, vp: &blam_sim::render::render_view::Mat4) -> Option<ClipBox> {
+    /// `None`: the eye is too near for the box to say anything.
+    fn project(&self, view: &View, vp: &Mat4) -> Option<ClipBox> {
         let radius = 3.0_f32.sqrt() * self.sphere.radius;
-        if self.sphere.distance_squared(view.position) < radius * radius { return None; }
-        let projected = self.corners.map(|[x, y, z]| {
-            let mut p = blam_sim::render::render_view::mat_vec(vp, [x, y, z, 1.0]);
-            if view.depth == DepthConvention::GlFixup { p[2] = (p[2] + p[3]) * 0.5; }
-            p
-        });
+        if self.sphere.distance_squared(view.position) < radius * radius {
+            return None;
+        }
+        let projected = self.corners.map(|[x, y, z]| mat_vec(vp, [x, y, z, 1.0]));
         projected.iter().flatten().all(|x| x.is_finite()).then_some(projected)
     }
 }
 
+/// How the camera went from the last frame to this one: how far that frame's
+/// answers still hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Motion {
+    Still,
+    /// On the spot: a turn uncovers things only at the edge of the picture.
+    Turned,
+    #[default]
+    Moved,
+}
+
+impl Motion {
+    fn between(before: Option<&View>, now: &View) -> Self {
+        match before {
+            Some(before) if before == now => Self::Still,
+            Some(before) if before.position == now.position && before.projection == now.projection => Self::Turned,
+            _ => Self::Moved,
+        }
+    }
+}
+
+/// One box that was drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Asked {
+    frame: u64,
+    /// It lay wholly inside the picture.
+    inside: bool,
+}
+
+/// What is known of one instance.
 #[derive(Default, Debug)]
 struct Entry {
+    /// `InstanceTable::row_revision` of the row the box stands for.
+    row: u64,
+    /// The newest answer.
     samples: u32,
+    /// Where that answer was 0: what it answers.
+    zero: Option<Asked>,
+    /// Frames until a visible instance is asked again.
     countdown: i8,
+    /// Frames since it was asked last.
     age: u8,
-    pending: Option<u64>,
-    zero: bool,
-    inside: bool,
-    clipped: bool,
+    pending: Option<Asked>,
+    /// Asked in the frame before [`Self::pending`]: a hidden instance is asked
+    /// again without waiting for the answer.
+    late: Option<Asked>,
+    /// Its box lay beside the picture when it was last looked at.
+    beside: bool,
 }
 
 impl Entry {
+    /// An answer to a question the entry no longer waits for changes nothing.
     fn complete(&mut self, sent: u64, samples: u32) {
-        // A late map must not update a slot retired and reused in between.
-        if self.pending == Some(sent) {
+        let waiting = [&mut self.pending, &mut self.late].into_iter().find_map(|asked| asked.take_if(|asked| asked.frame == sent));
+        if let Some(asked) = waiting {
             self.samples = samples;
-            self.zero = samples == 0;
-            self.pending = None;
+            self.zero = (samples == 0).then_some(asked);
         }
     }
 
+    /// One frame on. `false`: nobody saw it for so long that it is forgotten.
     fn tick(&mut self) -> bool {
         self.age = (self.age + 1).min(100);
-        // Recover a dropped map without accepting a late completion for
-        // its replacement. The native error path recreates its D3D query.
-        if self.age > 4 { self.pending = None; }
+        // An answer that never came, as when the commands were not submitted:
+        // the game makes its query anew.
+        if self.age > 4 {
+            self.pending = None;
+            self.late = None;
+        }
         self.countdown = (self.countdown - 1).max(-100);
         self.countdown >= -1 || self.age <= 4
     }
 
-    fn request(&mut self, reject: bool, rng: &mut u32) -> bool {
-        if reject { return true; }
-        if self.countdown > 0 { return false; }
-        // MCC 0x142059030[0]: a full single-player window. Other editor
-        // tabs are independent views, not split-screen player windows.
-        const D: u64 = 2_073_600;
-        let p = u64::from(self.samples);
+    /// Whether to look at the box in this frame. What is hidden is asked every
+    /// frame, what is seen the more seldom the more of it is seen.
+    fn asks(&mut self, motion: Motion, rng: &mut u32) -> bool {
+        if self.beside || (self.zero.is_some() && motion != Motion::Moved) {
+            return true;
+        }
+        if self.countdown > 0 {
+            return false;
+        }
+        // MCC 0x142059030[0]: a full single-player window. Every pane is one,
+        // not a part of a split screen.
+        const WINDOW: u64 = 2_073_600;
+        let samples = u64::from(self.samples);
         *rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let skip = (3 * D + 120 * p).min(20 * D + 5 * p) / D;
+        let skip = (3 * WINDOW + 120 * samples).min(20 * WINDOW + 5 * samples) / WINDOW;
         self.countdown = (skip + u64::from(*rng >> 31)).min(30) as i8;
         true
     }
 
-    fn issue(&mut self, frame: u64, inside: bool) {
+    fn issue(&mut self, asked: Asked) {
         self.age = 0;
-        self.zero = false;
-        self.pending = Some(frame);
-        self.inside = inside;
-        self.clipped = false;
+        self.late = self.pending.replace(asked);
     }
 
+    /// An instance of few pixels costs the depth prepass more than it saves.
     fn allows_prepass(&self) -> bool {
         self.samples >= 2000
     }
 
-    fn hidden(&self, previous: Option<View>, view: &View) -> bool {
-        // The per-window bypass producer is unresolved. For an editor
-        // camera, fail open on translation and when a turn uncovers an edge.
-        self.zero && self.age < 2 && previous.is_some_and(|old| {
-            old == *view || (self.inside && old.position == view.position && old.projection == view.projection)
+    /// What the game does while its camera moves is not known (the producer of
+    /// its per-window bypass was not found): a camera that moves draws
+    /// everything, and one that turns draws what it may uncover.
+    fn hidden(&self, frame: u64, motion: Motion) -> bool {
+        self.zero.is_some_and(|asked| {
+            asked.frame + 1 == frame
+                && match motion {
+                    Motion::Still => true,
+                    Motion::Turned => asked.inside,
+                    Motion::Moved => false,
+                }
         })
     }
 }
 
+/// What a view asked and learned. It keeps no more than [`MAX_QUERIES`]
+/// instances, the size of the game's pool.
 #[derive(Default)]
 pub(crate) struct History {
-    device: Option<Result<QueryGpu, String>>,
+    /// Made on first use; `Some(None)`: this device cannot, so everything
+    /// draws.
+    device: Option<Option<QueryGpu>>,
+    /// What the slots of `entries` mean.
+    order: Weak<ReachInstanceOrder>,
+    filter: OccluderFilter,
     entries: HashMap<u32, Entry>,
+    /// Boxes of instances whose row is not as loaded, with the row's revision.
+    moved: HashMap<u32, (u64, Option<Proxy>)>,
+    /// The view of the last frame prepared, and how this one differs from the
+    /// one before.
     previous: Option<View>,
+    motion: Motion,
+    /// Frames prepared.
     serial: u64,
     rng: u32,
+    /// Boxes to draw this frame.
     queries: Vec<(u32, ClipBox)>,
-    clipped: Vec<u32>,
-    after: usize,
-    rejected: HashSet<u32>,
-    skip_depth: HashSet<u32>,
-    returned: usize,
-    #[cfg(test)]
-    pub(crate) delay_poll: bool,
+    rejected: SlotBits,
+    skip_depth: SlotBits,
+    /// Instances whose answer of the last frame was not here yet.
     deferred: Vec<u32>,
-    prior_view: Option<View>,
+}
+
+/// The box of `slot` as it stands now.
+fn proxy_of<'a>(order: &'a ReachInstanceOrder, moved: &'a HashMap<u32, (u64, Option<Proxy>)>, slot: u32) -> Option<&'a Proxy> {
+    match moved.get(&slot) {
+        Some((_, proxy)) => proxy.as_ref(),
+        None => order.proxies.get(&slot),
+    }
 }
 
 impl History {
-    pub(crate) fn deferred(&self) -> bool { !self.deferred.is_empty() }
-
-    pub(crate) fn ready(&self, gpu: &Gpu) -> bool {
-        self.deferred() && matches!(&self.device, Some(Ok(device)) if device.ready(gpu, self.serial - 1))
+    pub(crate) fn buffers(&self) -> impl Iterator<Item = &wgpu::Buffer> {
+        self.device.iter().flatten().flat_map(QueryGpu::buffers)
     }
 
-    pub fn len(&self) -> usize { self.entries.len() }
-
-    pub fn rejects_meshes(&self) -> bool { !self.rejected.is_empty() }
-
-    pub fn initialize(&mut self, gpu: &Gpu, out: &SceneTargets) {
-        self.device.get_or_insert_with(|| QueryGpu::new(gpu, &out.depth.texture));
+    /// Instances wait for an answer that [`Self::finish_selection`] may find.
+    pub(crate) fn deferred(&self) -> bool {
+        !self.deferred.is_empty()
     }
 
-    pub fn clear(&mut self) {
-        if let Some(Ok(device)) = &mut self.device { device.discard_pending(); }
+    /// Makes the shader and the buffers, so that the first frame shown does not
+    /// have to.
+    pub(crate) fn warm(&mut self, gpu: &Gpu) {
+        self.device.get_or_insert_with(|| QueryGpu::new(gpu).ok());
+    }
+
+    /// Forgets every answer: after a frame that was drawn without the tests, or
+    /// for another level.
+    pub(crate) fn clear(&mut self) {
+        if let Some(Some(device)) = &mut self.device {
+            device.discard_pending();
+        }
         self.previous = None;
-        self.prior_view = None;
         self.entries.clear();
+        self.moved.clear();
         self.queries.clear();
-        self.clipped.clear();
         self.deferred.clear();
-    }
-
-    pub fn prepare(&mut self, gpu: &Gpu, out: &SceneTargets, order: &ReachInstanceOrder, view: &View,
-        visible: &VisibleSet, capacity: usize) -> bool {
-        self.initialize(gpu, out);
-        let Some(Ok(device)) = &mut self.device else { return false };
-        self.serial += 1;
-        self.returned = 0;
-        // An analytically empty query has the same issue age and lifetime
-        // as a zero returned by the GPU. Never use it on the issuing frame.
-        for id in self.clipped.drain(..) {
-            if let Some(entry) = self.entries.get_mut(&id) {
-                entry.complete(self.serial - 1, 0);
-            }
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        let mut fresh = 0;
-        #[cfg(test)]
-        let poll_now = !self.delay_poll;
-        #[cfg(not(test))]
-        let poll_now = true;
-        if poll_now {
-            device.collect(gpu, |sent, id, samples| {
-                if let Some(entry) = self.entries.get_mut(&id) {
-                    #[cfg(any(test, feature = "test-support"))]
-                    if entry.pending == Some(sent) && self.serial == sent + 1 { fresh += 1; }
-                    if entry.pending == Some(sent) { self.returned += 1; }
-                    entry.complete(sent, samples);
-                }
-            });
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        if poll_now { device.timing[3] = fresh; } else { device.timing = [0; 4]; }
-        self.entries.retain(|_, entry| entry.tick());
-        self.queries.clear();
         self.rejected.clear();
         self.skip_depth.clear();
-        let vp = view.view_projection();
-        self.deferred.clear();
-        self.prior_view = self.previous;
-        let late = !crate::render::render::frame_caches_off("query_latency");
-        for &(id, alpha) in &visible.instances {
-            if alpha <= 0.0 { continue; }
-            let Some(proxy) = order.proxies.get(&id) else { continue };
-            if self.entries.len() >= capacity.min(super::MAX_QUERIES) && !self.entries.contains_key(&id) { continue; }
-            let entry = self.entries.entry(id).or_default();
-            if late && entry.pending == Some(self.serial - 1) {
-                // Keep this mesh eligible until the last nonblocking poll.
-                self.deferred.push(id);
-            } else {
-                self.select(id, proxy, view, &vp);
-            }
-        }
-        self.previous = Some(*view);
-        true
     }
 
-    fn select(&mut self, id: u32, proxy: &Proxy, view: &View, vp: &blam_sim::render::render_view::Mat4) {
-        let entry = self.entries.get_mut(&id).expect("active query");
-        let projected = (entry.clipped && entry.zero && entry.age < 2).then(|| proxy.project(view, vp)).flatten();
-        let reject = if entry.clipped {
-            projected.as_ref().is_some_and(outside)
-        } else {
-            entry.hidden(self.prior_view, view)
-        };
-        if reject { self.rejected.insert(id); }
-        if !entry.allows_prepass() { self.skip_depth.insert(id); }
-        if entry.request(reject, &mut self.rng) && entry.pending.is_none()
-            && let Some(corners) = projected.or_else(|| proxy.project(view, vp))
-        {
-            if !crate::render::render::frame_caches_off("query_latency") && outside(&corners) {
-                self.clipped.push(id);
-            } else if corners.iter().all(|p| p[3] > 0.0 && p[2] < p[3]) {
-                self.queries.push((id, corners));
-            }
+    /// Before the draws of a frame are chosen: takes the answers that are here,
+    /// decides what [`Self::keep`] says and which boxes [`Self::record`] draws.
+    /// `visible`: the main camera's set.
+    pub(crate) fn prepare(&mut self, gpu: &Gpu, order: &Arc<ReachInstanceOrder>, instances: &InstanceTable, view: &View, visible: &VisibleSet) {
+        if !std::ptr::eq(self.order.as_ptr(), Arc::as_ptr(order)) {
+            self.clear();
+            self.order = Arc::downgrade(order);
         }
-    }
-
-    /// Finalize the *same* frame after CPU preparation. No extra age tick
-    /// and no wait. Older results may update sample counts but never reject.
-    pub(crate) fn finish_selection(&mut self, gpu: &Gpu, order: &ReachInstanceOrder, view: &View) {
-        let Some(Ok(device)) = &mut self.device else { return };
-        #[cfg(any(test, feature = "test-support"))]
-        let mut timing = device.timing;
-        device.collect(gpu, |sent, id, samples| {
-            if let Some(entry) = self.entries.get_mut(&id) && entry.pending == Some(sent) {
-                self.returned += 1;
-                #[cfg(any(test, feature = "test-support"))]
-                if sent + 1 == self.serial { timing[3] += 1; }
+        self.follow_filter(&visible.occluder_filter);
+        self.warm(gpu);
+        let Some(Some(device)) = &mut self.device else { return };
+        device.collect(gpu, |sent, slot, samples| {
+            if let Some(entry) = self.entries.get_mut(&slot) {
                 entry.complete(sent, samples);
             }
         });
-        #[cfg(any(test, feature = "test-support"))]
-        for (dst, value) in device.timing.iter_mut().zip(timing) { *dst += value; }
-        let vp = view.view_projection();
-        let mut pending = std::mem::take(&mut self.deferred);
-        for id in pending.drain(..) {
-            self.select(id, &order.proxies[&id], view, &vp);
-        }
-        self.deferred = pending;
-    }
-
-    pub(crate) fn keep(&self, id: u32, depth: bool) -> bool {
-        !self.rejected.contains(&id) && (!depth || !self.skip_depth.contains(&id))
-    }
-
-    pub(crate) fn mesh_stage(entry: crate::render_methods::render_method_submit::EntryName) -> Option<bool> {
-        let base = unfade(entry).0;
-        matches!(base, ALBEDO | STATIC_LIGHTING | SINGLE_PASS | SINGLE_PASS_FAR | Z_PREPASS | TRANSPARENT)
-            .then_some(base == Z_PREPASS)
-    }
-
-    /// Apply to private copies of the already-filtered main camera lists.
-    /// The editor's walk, picking, shadows and other views stay independent.
-    pub fn filter(&mut self, frame: &mut FrameDesc, visible: &mut VisibleSet, order: &ReachInstanceOrder, view: &View) {
-        if self.rejects_meshes() {
-            visible.instances.retain(|(i, _)| !self.rejected.contains(i));
-        }
-        for stage in &mut frame.stages {
-            let Some(depth) = Self::mesh_stage(stage.entry) else { continue };
-            if !self.rejects_meshes() && !depth { continue; }
-            if let Some(own) = &mut stage.view && own.view == *view && let Some(set) = Arc::make_mut(own).visible.as_mut() {
-                set.instances.retain(|(id, _)| self.keep(*id, depth));
-            }
-        }
-        if !self.deferred() {
-            self.select_cards(frame, order, view);
-        } else if !frame.stages.iter().any(|s| s.entry == IMPOSTER && s.stencil_reference == IMPOSTER_STENCIL_REFERENCE)
-            && let Some(i) = frame.stages.iter().position(|s| s.entry == IMPOSTER || s.entry == SINGLE_PASS)
-        {
-            // Reserve the stage in native order. Its draw list will be
-            // built once the pending visibility decisions are available.
-            frame.stages.insert(i, imposter_stage(view, Vec::new()));
-        }
-        self.after = frame.stages.iter().rposition(|s| unfade(s.entry).0 == ALBEDO).unwrap_or(usize::MAX);
-    }
-
-    pub(crate) fn select_cards(&self, frame: &mut FrameDesc, order: &ReachInstanceOrder, view: &View) {
-        // A zero mesh alpha takes the existing inverse-fade branch. Move
-        // partially faded replacements to level zero instead of drawing twice.
-        let cards: HashSet<_> = self.rejected.iter().filter_map(|id| order.replacements.get(id).copied()).collect();
-        if !cards.is_empty() {
-            let mut target = None;
-            for (i, stage) in frame.stages.iter_mut().enumerate().filter(|(_, s)| s.entry == IMPOSTER) {
-                if stage.stencil_reference == IMPOSTER_STENCIL_REFERENCE { target = Some(i); }
-                if let Some(own) = &mut stage.view && let Some(set) = Arc::make_mut(own).visible.as_mut() {
-                    set.instances.retain(|(id, _)| !cards.contains(id));
-                }
-            }
-            let mut add: Vec<_> = cards.into_iter().map(|id| (id, 1.0)).collect();
-            add.sort_unstable_by_key(|p| p.0);
-            if let Some(i) = target {
-                if let Some(own) = &mut frame.stages[i].view && let Some(set) = Arc::make_mut(own).visible.as_mut() {
-                    set.instances.extend(add);
-                }
-            } else if let Some(i) = frame.stages.iter().position(|s| s.entry == IMPOSTER || s.entry == SINGLE_PASS) {
-                frame.stages.insert(i, imposter_stage(view, add));
-            }
-        }
-    }
-
-    pub(crate) fn records_after(&self, stage: usize) -> bool {
-        stage == self.after
-    }
-
-    pub fn record(&mut self, stage: usize, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, out: &SceneTargets, stats: &mut FrameStats) {
-        if stage != self.after { return; }
-        stats.occlusion_rejected = self.rejected.len() as u32;
-        stats.occlusion_returned = self.returned as u32;
-        stats.occlusion_clipped = self.clipped.len() as u32;
-        for id in &self.clipped {
-            if let Some(entry) = self.entries.get_mut(id) {
-                entry.issue(self.serial, false);
-                entry.clipped = true;
-            }
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(Ok(device)) = &self.device {
-            stats.query_timing = device.timing;
-        }
-        if self.queries.is_empty() { return; }
-        if let Some(Ok(device)) = self.device.as_mut()
-            && device.encode(gpu, encoder, &out.depth.texture, self.serial, &self.queries)
-        {
-            stats.occlusion_issued = self.queries.len() as u32;
-            for (id, corners) in &self.queries {
-                let inside = corners.iter().all(|p| p[0].abs() < p[3] && p[1].abs() < p[3]);
-                if let Some(e) = self.entries.get_mut(id) { e.issue(self.serial, inside); }
-            }
-        }
-    }
-
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn keep_all_meshes(&mut self) {
+        self.entries.retain(|_, entry| entry.tick());
+        self.serial += 1;
+        self.motion = Motion::between(self.previous.as_ref(), view);
+        self.previous = Some(*view);
+        self.queries.clear();
         self.rejected.clear();
+        self.skip_depth.clear();
+        self.deferred.clear();
+        let vp = view.view_projection();
+        for &(slot, alpha) in &visible.instances {
+            if alpha <= 0.0 || !order.proxies.contains_key(&slot) || slot as usize >= instances.len() {
+                continue;
+            }
+            let row = instances.row_revision(slot);
+            self.follow(order, instances, slot, row);
+            let Some(proxy) = proxy_of(order, &self.moved, slot) else { continue };
+            if self.entries.len() >= MAX_QUERIES && !self.entries.contains_key(&slot) {
+                continue;
+            }
+            let entry = self.entries.entry(slot).or_default();
+            if entry.row != row {
+                *entry = Entry { row, ..Entry::default() };
+            }
+            if !entry.allows_prepass() {
+                self.skip_depth.insert(slot);
+            }
+            // The answer of the last frame can still come before the lighting.
+            let waits = entry.pending.is_some_and(|asked| asked.frame + 1 == self.serial);
+            if waits {
+                self.deferred.push(slot);
+            } else if entry.hidden(self.serial, self.motion) {
+                self.rejected.insert(slot);
+            }
+            let asks = if waits { entry.zero.is_some() && self.motion != Motion::Moved } else { entry.asks(self.motion, &mut self.rng) };
+            entry.beside = false;
+            if asks && let Some(corners) = proxy.project(view, &vp) {
+                if outside(&corners) {
+                    entry.beside = true;
+                    self.rejected.insert(slot);
+                } else if corners.iter().all(|p| p[3] > 0.0 && p[2] < p[3]) {
+                    self.queries.push((slot, corners));
+                }
+            }
+        }
+    }
+
+    fn follow_filter(&mut self, filter: &OccluderFilter) {
+        if self.filter != *filter {
+            self.clear();
+            self.filter = filter.clone();
+        }
+    }
+
+    /// Places the box of a row that changed since the load.
+    fn follow(&mut self, order: &ReachInstanceOrder, instances: &InstanceTable, slot: u32, row: u64) {
+        if row == 0 || self.moved.get(&slot).is_some_and(|(known, _)| *known == row) {
+            return;
+        }
+        let sphere = instances.sphere(slot);
+        let sphere = InstanceSphere { center: sphere.center, radius: sphere.radius };
+        let proxy = order.proxies.get(&slot).and_then(|loaded| Proxy::placed(loaded.bounds, &instances.get(slot).transform, sphere));
+        self.moved.insert(slot, (row, proxy));
+    }
+
+    /// The last look for answers, in the same frame and without waiting: what
+    /// they show to be hidden is left out of the stages still to come. Nothing
+    /// for another order or camera than [`Self::prepare`] was given.
+    pub(crate) fn finish_selection(&mut self, gpu: &Gpu, order: &ReachInstanceOrder, view: &View) {
+        if !std::ptr::eq(self.order.as_ptr(), order) || self.previous.as_ref() != Some(view) {
+            return;
+        }
+        let Some(Some(device)) = &mut self.device else { return };
+        device.collect(gpu, |sent, slot, samples| {
+            if let Some(entry) = self.entries.get_mut(&slot) {
+                entry.complete(sent, samples);
+            }
+        });
+        for slot in self.deferred.drain(..) {
+            if self.entries.get(&slot).is_some_and(|entry| entry.hidden(self.serial, self.motion)) {
+                self.rejected.insert(slot);
+            }
+        }
+    }
+
+    /// Whether a stage of the main camera draws `slot`; `prepass`: in the depth
+    /// prepass. The walk's set, picking, shadows and other cameras do not ask.
+    pub(crate) fn keep(&self, slot: u32, prepass: bool) -> bool {
+        !self.rejected.contains(slot) && (!prepass || !self.skip_depth.contains(slot))
+    }
+
+    /// Draws this frame's boxes against the finished albedo depth.
+    pub(crate) fn record(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::Texture) {
+        if let Some(Some(device)) = &mut self.device
+            && device.encode(gpu, encoder, depth, self.serial, &self.queries)
+        {
+            for (slot, corners) in &self.queries {
+                let inside = corners.iter().all(|p| p[0].abs() < p[3] && p[1].abs() < p[3]);
+                if let Some(entry) = self.entries.get_mut(slot) {
+                    entry.issue(Asked { frame: self.serial, inside });
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+
+    fn asked(frame: u64) -> Asked {
+        Asked { frame, inside: true }
+    }
 
     #[test]
-    fn fresh_zero_retests_immediately_but_a_late_zero_cannot_hide() {
+    fn a_solo_change_discards_answers_for_unchanged_structure() {
+        let mut history = History::default();
         let mut entry = Entry::default();
-        let view = View::default();
-        let mut rng = 1;
-        assert!(entry.request(false, &mut rng));
-        assert!((3..=4).contains(&entry.countdown));
-        entry.issue(9, true);
+        entry.issue(asked(9));
         entry.complete(9, 0);
-        assert!(entry.tick() && entry.hidden(Some(view), &view));
-        assert!(entry.request(true, &mut rng));
-        entry.issue(10, true);
-        assert!(!entry.hidden(Some(view), &view));
-        entry.tick();
-        entry.complete(10, 0);
-        entry.tick();
-        assert!(!entry.hidden(Some(view), &view));
-        entry.issue(11, true);
+        history.entries.insert(3, entry);
+        history.rejected.insert(3);
+        history.follow_filter(&OccluderFilter::default());
+        assert!(!history.keep(3, false));
+
+        history.follow_filter(&OccluderFilter { only: Some(Arc::from([8])), ..OccluderFilter::default() });
+        assert!(history.keep(3, false));
+        assert!(history.entries.is_empty());
+    }
+
+    /// An answer hides in the frame after the question and in no later one, and
+    /// what it hides is asked again at once.
+    #[test]
+    fn a_zero_hides_for_one_frame_and_is_asked_again() {
+        let mut entry = Entry::default();
+        let mut rng = 1;
+        assert!(entry.asks(Motion::Moved, &mut rng));
+        assert!((3..=4).contains(&entry.countdown));
+        entry.issue(asked(9));
+        assert!(!entry.hidden(10, Motion::Still), "nothing is known yet");
+        entry.complete(9, 0);
+        assert!(entry.tick() && entry.hidden(10, Motion::Still));
+        assert!(entry.asks(Motion::Still, &mut rng));
+        entry.issue(asked(10));
+        assert!(!entry.hidden(11, Motion::Still), "the older answer is too old");
+        entry.complete(10, 40);
+        assert!(!entry.hidden(11, Motion::Still));
+        assert!(!entry.asks(Motion::Still, &mut rng), "it is seen: the countdown rules again");
+    }
+
+    /// A hidden instance is asked in every frame although each answer comes only
+    /// after the next question.
+    #[test]
+    fn an_answer_counts_after_the_next_question() {
+        let mut entry = Entry::default();
+        entry.issue(asked(9));
+        entry.issue(asked(10));
+        entry.complete(9, 0);
+        assert!(entry.hidden(10, Motion::Still));
+        assert_eq!((entry.pending, entry.late), (Some(asked(10)), None));
+        entry.complete(8, 9999);
+        assert_eq!(entry.samples, 0, "an answer nobody waits for changes nothing");
+        for _ in 0..5 {
+            entry.tick();
+        }
         entry.complete(10, 9999);
-        assert_eq!(entry.pending, Some(11));
-        assert_eq!(entry.samples, 0);
+        assert_eq!(entry.samples, 0, "nor does one that came too late");
     }
 
     #[test]
     fn sample_count_qualifies_depth_independently_of_query_readiness() {
         let mut entry = Entry::default();
         assert!(!entry.allows_prepass());
-        entry.issue(1, true);
+        entry.issue(asked(1));
         entry.complete(1, 1999);
-        assert!(!entry.zero && !entry.allows_prepass());
-        entry.issue(2, true);
+        assert!(entry.zero.is_none() && !entry.allows_prepass());
+        entry.issue(asked(2));
         entry.complete(2, 2000);
-        entry.issue(3, true);
+        entry.issue(asked(3));
         assert!(entry.allows_prepass());
         entry.complete(3, 5_000_000);
-        assert!(entry.request(false, &mut 0));
+        assert!(entry.asks(Motion::Still, &mut 0));
         assert_eq!(entry.countdown, 30);
-        for _ in 0..31 { assert!(entry.tick()); }
+        for _ in 0..31 {
+            assert!(entry.tick());
+        }
         assert!(!entry.tick());
         let mut new = Entry::default();
-        for _ in 0..4 { assert!(new.tick()); }
+        for _ in 0..4 {
+            assert!(new.tick());
+        }
         assert!(!new.tick());
     }
 
     #[test]
-    fn camera_motion_cannot_reuse_a_clipped_miss() {
-        let mut entry = Entry { zero: true, age: 1, ..Default::default() };
+    fn a_moving_camera_reuses_no_answer() {
         let old = View::default();
         let turn = View { forward: [1.0, 0.0, 0.0], ..old };
-        assert!(!entry.hidden(Some(old), &turn));
-        entry.inside = true;
-        assert!(entry.hidden(Some(old), &turn));
-        assert!(!entry.hidden(Some(old), &View { position: [1.0, 0.0, 0.0], ..old }));
+        let step = View { position: [1.0, 0.0, 0.0], ..old };
+        assert_eq!([&old, &turn, &step].map(|now| Motion::between(Some(&old), now)), [Motion::Still, Motion::Turned, Motion::Moved]);
+        assert_eq!(Motion::between(None, &old), Motion::Moved);
+        let at_the_edge = Entry { zero: Some(Asked { frame: 4, inside: false }), ..Entry::default() };
+        assert!(at_the_edge.hidden(5, Motion::Still) && !at_the_edge.hidden(5, Motion::Turned));
+        let inside = Entry { zero: Some(asked(4)), ..Entry::default() };
+        assert!(inside.hidden(5, Motion::Turned) && !inside.hidden(5, Motion::Moved));
     }
 
     #[test]
     fn query_box_expands_local_bounds_before_placement_and_skips_close() {
         let sphere = InstanceSphere { center: [0.0; 3], radius: 1.0 };
-        let mut m = blam_tags::math::RealMatrix4x3 { scale: 1.0, ..Default::default() };
-        m.forward.i = 1.0;
-        m.left.j = 1.0;
-        m.up.k = 1.0;
-        let bounds = blam_tags::geometry::CompressionBounds::identity();
-        let proxy = Proxy::new(&bounds, &m, sphere).unwrap();
+        let bounds = CompressionBounds { position: [[0.0, 1.0]; 3], texcoord: [[0.0, 1.0]; 2] };
+        let proxy = Proxy::new(&bounds, &IDENTITY_TRANSFORM, sphere).unwrap();
         assert_eq!(proxy.corners[0], [-0.1; 3]);
         assert_eq!(proxy.corners[7], [1.1; 3]);
         let view = View::default();
