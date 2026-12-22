@@ -2,6 +2,7 @@
 
 use super::{LoadSteps, ParentOrder, form, no_effect, open, tag};
 use crate::effects::effects::postprocess::effect_postprocess;
+use crate::interface::chud::chud_definitions::datasource_positions_postprocess;
 
 pub(super) const STEPS: LoadSteps = LoadSteps {
     rows: &[
@@ -126,13 +127,13 @@ pub(super) const STEPS: LoadSteps = LoadSteps {
         form(b"Lbsp", "", 0x1406479c0, "LightmapBsp: light of the vertices"),
         form(b"sLdT", "", 0x140647e50, "LightmapBsp: light numbers in the order of the level"),
         no_effect(b"scnr", "structure bsps/lightmap setting", 0x140442ec0, "nothing at run time; for the editor"),
-        open(b"scnr", "terminals/object data", 0x14048bc70, "clears node orientations unless store orientations is set; also zeros the short at +80"),
+        form(b"scnr", "terminals/object data", 0x14048bc70, "ScenarioModel: keep node orientations only with store orientations; runtime short is unused"),
         form(b"scnr", "atmosphere dumplings/dumpling", 0x14044ae70, "ReachAtmosphere: dumpling_postprocess"),
         no_effect(b"scnr", "zone sets", 0x1404434a0, "the masks of a zone set"),
         no_effect(b"scnr", "object names", 0x1404434e0, "which object a name stands for at run time"),
         no_effect(b"scnr", "trigger volumes", 0x140443610, "bounds of the volumes"),
-        open(b"scnr", "acoustic sectors", 0x140440480, "SectorVolume::new recomputes offsets but does not flip downward normals as Sapien does"),
-        open(b"scnr", "acoustic transitions", 0x140440630, "sets a zero up vector to world up (0, 0, 1); read_transition retains it as stored"),
+        form(b"scnr", "acoustic sectors", 0x140440480, "SectorVolume::new orients the normals upward and recomputes plane offsets"),
+        form(b"scnr", "acoustic transitions", 0x140440630, "read_transition replaces a zero up vector with world up"),
         form(b"scnr", "decals", 0x140445360, "decals_place: a height scale of 0 takes the width scale"),
         form(b"scnr", "decorators", 0x140491c00, "decorators_bake: axes near 0 are reset"),
         no_effect(b"scnr", "soft surfaces", 0x1407855b0, "limits of the physics"),
@@ -149,14 +150,14 @@ pub(super) const STEPS: LoadSteps = LoadSteps {
         form(b"fogg", "", 0x140b3b060, "ReachAtmosphere: atmosphere_fog_postprocess"),
         form(b"wind", "", 0x14064d820, "Wind: gust size from 0.001 to 1000"),
         // HUD.
-        open(b"chdt", "widget collections/base/state data/state data", 0x140bf0cd0, "empties the state row's block at +44; its field mapping is unverified"),
-        open(b"chdt", "widget collections/base/placement data/placement data", 0x140bf08b0, "sets zero scales to 1 and remaps the coordinates at +4 and +8 with (value + 1) / 2"),
-        open(b"chdt", "widget collections/datasource/datasource/positions", 0x140bf0f80, "defaults near-zero position-row scales at +8 and +12 to 1"),
-        open(b"chdt", "widget collections/bitmap widgets", 0x140bef140, "updates a bit at +124 according to the widget's four short fields at +148"),
-        open(b"chdt", "", 0x140bef4f0, "builds the runtime widget-update and state caches"),
-        open(b"chad", "", 0x140bf0920, "extends animation tracks to a common last frame and stores a duration of at least 10"),
-        open(b"chgd", "skins/curvature infos", 0x140bf53a0, "derives runtime curvature coefficients from the authored control points"),
-        open(b"chgd", "skins", 0x140bf5890, "initializes empty entries in nine skin parameter records; their consumer is unverified"),
+        no_effect(b"chdt", "widget collections/base/state data/state data", 0x140bf0cd0, "discards State Editor Data, not the active, flash or hidden state trees"),
+        form(b"chdt", "widget collections/base/placement data/placement data", 0x140bf08b0, "HudDefinition: read_placements defaults zero scales; widget_transform remaps the origin to a share"),
+        tag(b"chdt", "widget collections/datasource/datasource/positions", 0x140bf0f80, datasource_positions_postprocess),
+        form(b"chdt", "widget collections/bitmap widgets", 0x140bef140, "HudDefinition: bitmap_widget selects manual coordinates when any authored bound is nonzero"),
+        form(b"chdt", "", 0x140bef4f0, "HudDefinition: read_placements fills screen slots and reach_base supplies default render data; the preview does not read the widget update caches"),
+        form(b"chad", "", 0x140bf0920, "HudAnimation: animation_postprocess repairs key timing, fills empty tracks and computes the common period"),
+        form(b"chgd", "skins/curvature infos", 0x140bf53a0, "HudGlobals: reach_curvature_postprocess defaults invalid corners; curvature_basis derives the polynomial"),
+        no_effect(b"chgd", "skins", 0x140bf5890, "initializes nine empty motion-sensor blip mapping functions, which the HUD preview does not sample"),
         no_effect(b"chgd", "", 0x140bf5310, "warns if the shader block count differs from 21"),
         // Sound.
         form(b"snd!", "extra info/language permutation info/raw info block/raw data", 0x14054ccc0, "SoundDefinition: sound_postprocess"),
@@ -167,7 +168,7 @@ pub(super) const STEPS: LoadSteps = LoadSteps {
         form(b"lsnd", "detail sounds", 0x14054dc70, "LoopingSoundDefinition: looping_sound_postprocess"),
         form(b"lsnd", "", 0x14054d170, "LoopingSoundDefinition: looping_sound_postprocess"),
         no_effect(b"scmb", "", 0x140645f20, "numbers of the sounds by name; this game plays none"),
-        open(b"ssce", "", 0x14064f580, "sets object radius to 1, aggregates attached-loop bounds with the stored maximum, and takes cone angles from eligible first-track loop sounds"),
+        form(b"ssce", "", 0x14064f580, "sound_scenery::resolve_scenery_distances: stored maximum, attached-loop bounds and first-track cones; ObjectDefinition sets the bounding radius to one"),
         form(b"sncl", "", 0x1405b0700, "SoundTables: the internal flags of a class"),
         form(b"snde", "", 0x14064dde0, "RoomDefinition: read_room and read_environment_specifics"),
         form(b"snmx", "default transmission settings", 0x14054dd50, "SoundTables: mix_filters"),

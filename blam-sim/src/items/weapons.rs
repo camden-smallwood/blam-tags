@@ -9,6 +9,9 @@ use crate::game::game_rules::{HALO1_TICK_RATE, MCC_TICK_RATE};
 use crate::math::random_math_halo1::CeRandom;
 use crate::objects::object_functions::names::FunctionName;
 
+const MINIMUM_WEAPON_TIME: f32 = 0.0001;
+const DEFAULT_BARREL_RATE: f32 = 30.0;
+
 static AMMUNITION: LazyLock<[FunctionName; 4]> = LazyLock::new(|| [
     "primary_ammunition", "secondary_ammunition", "primary_ammunition_ones", "primary_ammunition_tens",
 ].map(FunctionName::of));
@@ -37,6 +40,7 @@ pub struct WeaponDefinition {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeaponTrigger {
     pub rounds_per_second: [f32; 2],
+    /// Rates per second; recovery falls below are already per tick.
     pub acceleration: f32,
     pub deceleration: f32,
     pub illumination_fall: Option<f32>,
@@ -49,15 +53,13 @@ pub struct WeaponTrigger {
 impl WeaponDefinition {
     pub fn read(object: &TagStruct<'_>, game: GameId) -> Self {
         let ce = game == GameId::HaloCe;
+        let halo4 = matches!(game, GameId::Halo4 | GameId::Halo2Amp);
         let tick_rate = if ce { HALO1_TICK_RATE } else { MCC_TICK_RATE };
         let holder = object.holder_of("magazines").unwrap_or(*object);
         let magazines = holder.elements("magazines");
-        let as_rounds = |value: i64| value.clamp(0, i64::from(u16::MAX)) as u16;
-        let magazine_capacity = std::array::from_fn(|index| magazines.get(index).map_or(0, |entry| as_rounds(entry.int("rounds loaded maximum"))));
-        let magazine = std::array::from_fn(|index| {
-            let Some(entry) = magazines.get(index) else { return 0 };
-            as_rounds(entry.int("rounds total initial")).min(magazine_capacity[index])
-        });
+        let [primary, secondary] = std::array::from_fn(|index| magazines.get(index).map_or([0; 2], |entry| read_magazine(entry, halo4)));
+        let magazine = [primary[0], secondary[0]];
+        let magazine_capacity = [primary[1], secondary[1]];
         let (label, class) = weapon_labels(&holder, game);
         let hud_field = match game {
             GameId::HaloCe => "hud interface",
@@ -66,13 +68,13 @@ impl WeaponDefinition {
             GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => "hud screen reference",
         };
         let triggers = if ce {
-            holder.elements("triggers").into_iter().map(|row| WeaponTrigger::read(row, tick_rate)).collect()
+            holder.elements("triggers").into_iter().map(|row| WeaponTrigger::read(row, tick_rate, halo4)).collect()
         } else {
             let barrels = holder.elements("barrels");
             holder.elements("triggers").iter().filter_map(|trigger| {
                 let primary = usize::try_from(trigger.read_block_index("primary barrel")).ok().and_then(|index| barrels.get(index));
                 let secondary = usize::try_from(trigger.read_block_index("secondary barrel")).ok().and_then(|index| barrels.get(index));
-                Some(WeaponTrigger::read(*primary.or(secondary)?, tick_rate))
+                Some(WeaponTrigger::read(*primary.or(secondary)?, tick_rate, halo4))
             }).collect()
         };
         Self {
@@ -109,6 +111,20 @@ impl WeaponDefinition {
     }
 }
 
+fn read_magazine(row: &TagStruct<'_>, halo4: bool) -> [u16; 2] {
+    let rounds = |field| row.int(field).clamp(0, i64::from(u16::MAX)) as u16;
+    let capacity = rounds("rounds loaded maximum");
+    let initial = if halo4 {
+        // H4 0x1412EE500, H2A 0x1412ED020: capacity is signed, but the
+        // comparisons for total maximum and initial use unsigned words.
+        let total_maximum = (row.int("rounds total maximum") as u16).max(capacity);
+        (row.int("rounds total initial") as u16).min(total_maximum)
+    } else {
+        rounds("rounds total initial")
+    };
+    [initial.min(capacity), capacity]
+}
+
 pub(crate) fn weapon_labels(holder: &TagStruct<'_>, game: GameId) -> (String, String) {
     if game == GameId::HaloCe {
         (holder.read_string("label").unwrap_or_default(), String::new())
@@ -123,20 +139,36 @@ fn reference(holder: &TagStruct<'_>, field: &str) -> Option<TagReference> {
 }
 
 impl WeaponTrigger {
-    fn read(row: TagStruct<'_>, tick_rate: f32) -> Self {
+    fn read(row: TagStruct<'_>, tick_rate: f32, halo4: bool) -> Self {
+        // H4/H2A barrels store the authored firing rates under `firing`.
+        // In H2A the barrel itself also has unrelated recoil times.
+        let firing = if halo4 { row.holder_of("rounds per second") } else { Some(row) };
+        let bounds = firing.map_or_else(Default::default, |firing| firing.read_real_bounds("rounds per second"));
+        let rounds_per_second = [bounds.lower, bounds.upper].map(|bound| {
+            // H4 0x1412EEB70, H2A 0x1412ED6F0: each bound defaults independently.
+            if halo4 && bound <= MINIMUM_WEAPON_TIME { DEFAULT_BARREL_RATE } else { bound }
+        });
+        let bake = |seconds| rate_per_second(seconds, if halo4 { DEFAULT_BARREL_RATE } else { tick_rate });
+        let firing_rate = |name| bake(firing.map_or(0.0, |fields| fields.real(name)));
         let recovery = |name| {
             let seconds = row.real(name);
-            (seconds > 0.0).then(|| fall_per_tick(seconds, tick_rate))
+            // H4 0x1412EE500, H2A 0x1412ED020 bake even a zero duration.
+            if halo4 {
+                Some(bake(seconds) / tick_rate)
+            } else {
+                (seconds > 0.0).then(|| {
+                    if seconds <= MINIMUM_WEAPON_TIME { 1.0 } else { tick_rate.recip() / seconds }
+                })
+            }
         };
-        let bounds = row.read_real_bounds("rounds per second");
         let effects = row.elements("firing effects").iter().map(|entry| {
             let bounds = [entry.int("shot count lower bound") as i16, entry.int("shot count upper bound") as i16];
             (bounds, reference(entry, "firing effect"))
         }).collect();
         Self {
-            rounds_per_second: [bounds.lower, bounds.upper],
-            acceleration: row.real("acceleration time"),
-            deceleration: row.real("deceleration time"),
+            rounds_per_second,
+            acceleration: firing_rate("acceleration time"),
+            deceleration: firing_rate("deceleration time"),
             illumination_fall: recovery("illumination recovery time"),
             ejection_fall: recovery("ejection port recovery time").filter(|_| !row.has_flag("flags", "ejects during chamber")),
             heat_per_round: row.real("heat generated per round"),
@@ -146,9 +178,10 @@ impl WeaponTrigger {
     }
 }
 
-/// CE tool bakes a full tick's fall below this duration (0x4A5930).
-fn fall_per_tick(seconds: f32, tick_rate: f32) -> f32 {
-    if seconds <= 0.0001 { 1.0 } else { tick_rate.recip() / seconds }
+/// CE tool bakes a full tick's fall below this duration (0x4A5930);
+/// Halo 4 and H2A instead bake the fixed fallback rate.
+fn rate_per_second(seconds: f32, fallback: f32) -> f32 {
+    if seconds <= MINIMUM_WEAPON_TIME { fallback } else { seconds.recip() }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -235,7 +268,7 @@ impl WeaponShots {
         let rate = |trigger| {
             let Some((ticks, rate)) = since(trigger) else { return 0.0 };
             weapon.triggers.get(trigger).map_or(0.0, |trigger| {
-                (rate - ticks * fall_per_tick(trigger.deceleration, weapon.tick_rate)).max(0.0)
+                (rate - ticks * (trigger.deceleration / weapon.tick_rate)).max(0.0)
             })
         };
         let fired = || (0..self.triggers.len()).filter_map(since).any(|(ticks, _)| ticks <= 1.0);
@@ -264,6 +297,49 @@ impl WeaponDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags::{TagFieldData, TagFile, math::RealBounds};
+
+    #[test]
+    fn halo4_and_h2a_normalize_magazines_and_bake_nested_firing_rates() {
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let mut tag = TagFile::new(blam_tags::test_kits::definitions_root().join(game.as_str()).join("weapon.json"))
+                .expect("weapon definition");
+            for block in ["magazines", "magazines", "triggers", "barrels"] {
+                tag.root_mut().field_path_mut(block).expect(block).as_block_mut().expect(block).add_element();
+            }
+            for (field, value) in [
+                ("magazines[0]/rounds total initial", TagFieldData::ShortInteger(-1)),
+                ("magazines[0]/rounds total maximum", TagFieldData::ShortInteger(20)),
+                ("magazines[0]/rounds loaded maximum", TagFieldData::ShortInteger(30)),
+                ("magazines[1]/rounds total initial", TagFieldData::ShortInteger(15)),
+                ("magazines[1]/rounds loaded maximum", TagFieldData::ShortInteger(-1)),
+                ("triggers[0]/primary barrel", TagFieldData::ShortBlockIndex(0)),
+                ("barrels[0]/firing/rounds per second", TagFieldData::RealBounds(RealBounds {
+                    lower: MINIMUM_WEAPON_TIME,
+                    upper: 40.0,
+                })),
+                ("barrels[0]/firing/acceleration time", TagFieldData::Real(0.25)),
+                ("barrels[0]/firing/deceleration time", TagFieldData::Real(0.0)),
+                ("barrels[0]/ejection port recovery time", TagFieldData::Real(0.5)),
+                ("barrels[0]/illumination recovery time", TagFieldData::Real(0.0)),
+            ] {
+                tag.root_mut().field_path_mut(field).expect(field).set(value).expect(field);
+            }
+            let weapon = WeaponDefinition::read(&tag.root(), game);
+            assert_eq!(weapon.magazine, [30, 0], "{game:?}");
+            assert_eq!(weapon.magazine_capacity, [30, 0], "{game:?}");
+            let [trigger] = weapon.triggers.as_slice() else { panic!("{game:?}: one trigger with a barrel") };
+            assert_eq!(trigger.rounds_per_second, [30.0, 40.0], "{game:?}");
+            assert_eq!((trigger.acceleration, trigger.deceleration), (4.0, 30.0), "{game:?}");
+            assert_eq!(trigger.illumination_fall, Some(30.0 / MCC_TICK_RATE), "{game:?}");
+            assert_eq!(trigger.ejection_fall, Some(2.0 / MCC_TICK_RATE), "{game:?}");
+
+            let mut shots = WeaponShots::default();
+            shots.fire(&weapon, 0, 1.0, 0.0, &mut CeRandom::default());
+            let one_tick = 1.0 / f64::from(MCC_TICK_RATE);
+            assert_eq!(shots.input(&weapon, FunctionName::of("primary rate of fire"), one_tick), Some(0.5), "{game:?}");
+        }
+    }
 
     #[test]
     fn sequential_effects_advance_before_the_first_pick_and_keep_their_shot_count() {
@@ -271,7 +347,7 @@ mod tests {
         let weapon = WeaponDefinition {
             label: String::new(), class: String::new(), extension_of_parent: false, hud: None, magazine: [60, 0],
             triggers: vec![WeaponTrigger {
-                rounds_per_second: [1.0; 2], acceleration: 0.0, deceleration: 0.5,
+                rounds_per_second: [1.0; 2], acceleration: 0.0, deceleration: 2.0,
                 illumination_fall: Some(1.0 / 3.0), ejection_fall: None, heat_per_round: 0.3,
                 random: false, effects: vec![([1, 1], effect(0)), ([2, 2], effect(1)), ([1, 1], effect(2))],
             }],

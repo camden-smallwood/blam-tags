@@ -58,9 +58,9 @@ pub(super) const STEPS: LoadSteps = LoadSteps {
         form(b"fog ", "", 0x5a6df0, "FogDefinition: fog_postprocess_halo1"),
         // HUD.
         no_effect(b"wphi", "static elements/multitex overlay/effectors", 0x5a8070, "zeros invalid bounds on overlay effectors, which the HUD preview does not read"),
-        form(b"wphi", "", 0x5a7970, "HudDefinition: scales of 0 become 1, elements without a picture are off"),
-        form(b"grhi", "", 0x5a7d30, "HudDefinition: scales of 0 become 1, elements without a picture are off"),
-        form(b"unhi", "", 0x5a7e60, "HudDefinition: scales of 0 become 1, elements without a picture are off"),
+        form(b"wphi", "", 0x5a7970, "HudDefinition: nonpositive scales become 1, elements without a picture are off"),
+        form(b"grhi", "", 0x5a7d30, "HudDefinition: nonpositive scales become 1, elements without a picture are off"),
+        form(b"unhi", "", 0x5a7e60, "HudDefinition: nonpositive scales become 1, elements without a picture are off"),
         no_effect(b"hudg", "waypoint arrows", 0x5a8130, "only checks whether the address of the row is non-null"),
         // Sound.
         form(b"snd!", "pitch ranges/permutations", 0x535460, "SoundDefinition: sound_postprocess"),
