@@ -1,171 +1,76 @@
-//! Halo CE's animations (Ares `animations/animation_data.cpp` is the
-//! nearest): an object's `model_animations` listed and decoded as tool's JMA
-//! export would, with the rest pose from its gbxmodel, overlays and
-//! replacements applied over the idle as `unit_preprocess_node_orientations`
-//! applies them, then the resting aim screens.
+//! Halo CE's animation slots and forward orientation convention.
 
-use crate::animations::animation_playback::PreviewAnimationEntry;
-use crate::animations::animation_pose::DecodedAnimationPose;
-use blam_tags::animation::classic::{CeAnimation, CeAnimations};
-use blam_tags::{JmaKind, NodeTransform, Skeleton, TagFile};
-use std::collections::HashMap;
+use blam_tags::animation::{AnimationClip, ModelAnimationGraph, Skeleton, SkeletonNode};
 
-/// The clips of a Halo CE `model_animations`, as a host lists them.
-pub fn ce_animation_entries(antr: &TagFile) -> Vec<PreviewAnimationEntry> {
-    CeAnimations::new(antr)
-        .iter()
-        .map(|animation| PreviewAnimationEntry {
-            name: animation
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("animation {}", animation.index)),
-            frame_count: animation.frame_count,
-            kind: ce_jma_kind(animation).extension(),
-            playable: animation.frame_count > 0,
-        })
-        .collect()
-}
+use super::model_animations::{AnimationGraphChain, ClipRef};
+use crate::objects::object_placement::ObjectType;
 
-pub fn ce_jma_kind(animation: &CeAnimation<'_>) -> JmaKind {
-    JmaKind::from_kinds(animation.kind(), animation.frame_info_kind(), animation.world_relative)
-}
-
-/// Halo CE's rest pose for an animation skeleton: the gbxmodel's node
-/// defaults matched by name, in the tag's own rotation convention (the one the
-/// animation decodes in). A `model_animations` carries no rest pose of its
-/// own, so a node the gbxmodel lacks rests at identity.
-pub fn ce_rest_pose(skeleton: &Skeleton, gbxmodel: Option<&TagFile>) -> Vec<NodeTransform> {
-    let mut by_name: HashMap<String, NodeTransform> = HashMap::new();
-    if let Some(nodes) = gbxmodel
-        .and_then(|tag| tag.root().field("nodes"))
-        .and_then(|field| field.as_block())
-    {
-        for node in nodes.iter() {
-            let Some(name) = node.read_string("name") else {
-                continue;
-            };
-            by_name.insert(
-                name,
-                NodeTransform {
-                    translation: node.read_point3d("default translation"),
-                    rotation: node.read_quat("default rotation"),
-                    scale: 1.0,
-                },
-            );
+pub(super) fn idle(chain: &AnimationGraphChain, kind: ObjectType) -> Option<ClipRef> {
+    let graph = chain.graphs.first()?;
+    match kind {
+        // Scenery starts from the variation chain at animation zero (0x65E350).
+        ObjectType::Scenery => {
+            graph.clips.first().filter(|clip| clip.frame_count != 0)?;
+            Some(ClipRef { graph: 0, clip: 0 })
         }
+        // Unit creation enters the first animation of stand (0x547DDB).
+        ObjectType::Biped | ObjectType::Vehicle => {
+            let stand = graph.modes.iter().find(|mode| mode.label == "stand")?;
+            stand.weapon_classes.iter().flat_map(|class| &class.weapon_types)
+                .flat_map(|kind| &kind.sets).flat_map(|set| &set.actions)
+                .find_map(|action| (action.label == "idle").then(|| chain.resolve(0, action.animation)).flatten())
+        }
+        ObjectType::Weapon | ObjectType::Equipment | ObjectType::Machine | ObjectType::Control
+        | ObjectType::Terminal | ObjectType::SoundScenery | ObjectType::Crate | ObjectType::Creature
+        | ObjectType::Giant | ObjectType::EffectScenery | ObjectType::LightFixture | ObjectType::ArgDevice
+        | ObjectType::Dispenser | ObjectType::Spawner | ObjectType::Garbage | ObjectType::Projectile
+        | ObjectType::Placeholder => None,
     }
-    skeleton
-        .nodes
-        .iter()
-        .map(|node| {
-            by_name
-                .get(&node.name)
-                .copied()
-                .unwrap_or(NodeTransform::IDENTITY)
-        })
-        .collect()
 }
 
-/// A clip with its rotations turned to run forward; see [`decode_ce_animation`].
-pub fn ce_inverted_clip(animation: &CeAnimation<'_>) -> blam_tags::AnimationClip {
-    let mut clip = animation.decode();
+/// The stored turn is used in the opposite direction to forward chaining.
+/// Conjugate both the static and animated tracks before applying any overlay.
+pub(super) fn invert_clip(clip: &mut AnimationClip) {
     for tracks in std::iter::once(&mut clip.static_tracks).chain(clip.animated_tracks.as_mut()) {
         for rotation in tracks.rotations.iter_mut().flatten() {
             *rotation = rotation.conjugate();
         }
     }
-    clip
 }
 
-/// The idle of a clip's seat and weapon class, which an action plays over.
-/// A clip with permutations is named for its first, `idle%0`.
-pub fn ce_idle_beneath<'a, 'tag>(
-    animations: &'a CeAnimations<'tag>,
-    animation: &CeAnimation<'_>,
-) -> Option<&'a CeAnimation<'tag>> {
-    let name = animation.name.as_deref()?;
-    let mut words = name.split(' ');
+pub(super) fn skeleton(chain: &AnimationGraphChain, graph: &ModelAnimationGraph, clip: ClipRef) -> Result<Skeleton, String> {
+    let entry = chain.get(clip).ok_or("The animation is no longer in the graph.")?;
+    let count = usize::from(entry.node_count);
+    if !chain.model_nodes.is_empty() {
+        if count != chain.model_nodes.len() && graph.nodes.is_empty() {
+            return Err(format!("{}: the animation and model have different node counts", entry.name));
+        }
+        if let Some(checksum) = chain.ce_model_checksum
+            && checksum != entry.node_list_checksum
+        {
+            return Err(format!("{}: the animation and model node checksums differ", entry.name));
+        }
+    }
+    if !graph.nodes.is_empty() {
+        return Ok(graph.nodes.clone());
+    }
+    let nodes = if chain.ce_model_checksum == Some(entry.node_list_checksum) {
+        chain.model_nodes.iter().map(|node| SkeletonNode {
+            name: node.name.clone(), parent: node.parent, first_child: -1, next_sibling: -1,
+        }).collect()
+    } else if chain.model_nodes.is_empty() {
+        // A direct sky graph's overlay contains deltas; its caller supplies the
+        // model's base and checks the count before applying them.
+        vec![SkeletonNode { name: String::new(), parent: -1, first_child: -1, next_sibling: -1 }; count]
+    } else {
+        return Err(format!("{}: model node checksum unavailable", entry.name));
+    };
+    Ok(Skeleton { nodes })
+}
+
+pub(super) fn idle_beneath(chain: &AnimationGraphChain, name: &str) -> Option<ClipRef> {
+    let mut words = name.split_whitespace();
     let idle = format!("{} {} idle", words.next()?, words.next()?);
-    let idle = [idle.clone(), format!("{idle}%0")];
-    animations.iter().find(|clip| {
-        clip.frame_count > 0 && clip.name.as_ref().is_some_and(|name| idle.contains(name))
-    })
+    chain.find(&idle).or_else(|| chain.find(&format!("{idle}%0")))
 }
 
-/// One of a Halo CE `model_animations`' clips, decoded: the extractor's
-/// skeleton and the `gbxmodel`'s rest pose, with overlays applied as the game
-/// applies them.
-pub fn decode_ce_animation(
-    antr: &TagFile,
-    gbxmodel: Option<&TagFile>,
-    animation_index: usize,
-) -> Result<DecodedAnimationPose, String> {
-    let animations = CeAnimations::new(antr);
-    let animation = animations
-        .get(animation_index)
-        .ok_or("The graph no longer lists this animation.")?;
-    // The extractor's skeleton: a graph that lists no nodes of its own
-    // animates its gbxmodel's, when their node list checksums agree.
-    let skeleton = blam_tags::extract::animation::ce_skeleton(&animations, antr, gbxmodel);
-    // CE rotations, rest pose and animation alike, are stored inverted
-    // relative to the forward chaining the preview runs: the engine feeds
-    // both into the same orientations (`model_get_node_orientations`, CE
-    // Anniversary X360), and `RenderModel` conjugates the gbxmodel's. Over
-    // the standing animations of six characters, frame 0 sits a median 20-36°
-    // from the bind pose conjugated and 49-102° as stored; Halo 2 is the
-    // mirror image, closer as stored. Both are inverted before composing: the
-    // game applies an overlay as `delta × base` on the stored values
-    // (`overlay_animation_apply`), which is `base × delta` once inverted.
-    let mut rest = ce_rest_pose(&skeleton, gbxmodel);
-    for transform in &mut rest {
-        transform.rotation = transform.rotation.conjugate();
-    }
-    let clip = ce_inverted_clip(animation);
-    // `unit_preprocess_node_orientations` applies an action or overlay to the
-    // pose the unit's state already holds: `replacement_animation_apply` and
-    // `overlay_animation_apply` write only the nodes the clip animates.
-    // Posed only for an overlay or replacement, the clips that read it.
-    let beneath = || {
-        ce_idle_beneath(&animations, animation)
-            .map(|idle| ce_inverted_clip(idle).pose(&skeleton, Some(&rest)))
-    };
-    // Each frame composes over that frame of the idle, so only the one row
-    // is composed: building the whole clip per frame to keep a row cost the
-    // clip's length squared.
-    let over = |compose: &dyn Fn(&[NodeTransform], usize) -> Vec<NodeTransform>| {
-        let beneath = beneath();
-        let frames = (0..clip.frame_count.max(1) as usize).map(|frame| match &beneath {
-            Some(idle) if !idle.frames.is_empty() => {
-                compose(&idle.frames[frame % idle.frames.len()], frame)
-            }
-            _ => compose(&rest, frame),
-        });
-        blam_tags::Pose {
-            frames: frames.collect(),
-        }
-    };
-    let mut pose = match ce_jma_kind(animation) {
-        JmaKind::Jmo => over(&|base, frame| clip.runtime_overlay_frame(&skeleton, base, frame)),
-        JmaKind::Jmr => over(&|base, frame| clip.replacement_frame(&skeleton, base, frame)),
-        _ => clip.pose(&skeleton, Some(&rest)),
-    };
-    // Then the unit aims and looks straight ahead.
-    let name = animation.name.as_deref().unwrap_or_default();
-    for (index, frame) in crate::units::units_halo1::resting_aim(antr, name) {
-        let Some(aim) = animations
-            .get(index)
-            .filter(|aim| frame < aim.frame_count as usize)
-        else {
-            continue;
-        };
-        let aim = ce_inverted_clip(aim);
-        for row in &mut pose.frames {
-            *row = aim.runtime_overlay_frame(&skeleton, row, frame);
-        }
-    }
-    Ok(DecodedAnimationPose::new(
-        &skeleton,
-        &pose,
-        animation.loop_frame_index as usize,
-    ))
-}

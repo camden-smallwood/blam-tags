@@ -1,614 +1,746 @@
-//! A model's animations read through the kit: its graph and each parent
-//! graph above it, listed in the inherited order, and one decoded into
-//! poses (a held weapon's layers over it, overlays laid at rest, an
-//! overlay's frame laid over other rows); Halo CE's from the object's
-//! `model_animations` ([`crate::animations::animation_data_halo1`]).
-//!
-//! Every read goes through the caller's [`ReadTag`] (a reference's path, its
-//! extension and group), so the host's documents answer for their files.
-//! The functions take the tag the object names its graph from: a `.model`
-//! (a later object's, which the caller finds), or a Halo CE object.
+//! Shared graph metadata and game-specific inheritance and lookup.
 
-use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet};
+use std::mem::{size_of, size_of_val};
+use std::sync::Arc;
 
-use blam_tags::paths::tag_ref_path;
-use blam_tags::{Animation, AnimationGraph, JmaKind, Skeleton, TagFile};
+use blam_tags::animation::{AnimationId, GraphAction, GraphClip, GraphMode, GraphObjectOverlay, GraphSet,
+    GraphSuspension, GraphWeaponClass, GraphWeaponType, ModelAnimationGraph, Skeleton};
+use blam_tags::game::GameId;
+use blam_tags::{JmaKind, TagLoadError};
 
-use crate::animations::animation_playback::PreviewAnimationEntry;
-use crate::animations::animation_pose::DecodedAnimationPose;
-use crate::tag_files::tag_fields::object_reference;
+use super::animation_data_halo1;
+pub use super::animation_playback::PreviewAnimationEntry;
+use super::animation_pose::NodeMap;
+use crate::math::random_math::Random;
+use crate::models::render_model_markers::RenderModelPreviewNode;
+use crate::objects::object_placement::ObjectType;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
-/// A tag read by reference: its path without the extension, the extension
-/// and the group.
-pub type ReadTag<'a> = &'a dyn Fn(&str, &str, [u8; 4]) -> anyhow::Result<TagFile>;
+const ANY: &str = "any";
+// The inheritance block has eight entries in addition to the root (H3 0x1405CF000).
+const MAX_PARENTS: usize = 8;
 
-/// The animations `model` (a `.model`) lists through its graph chain.
-pub fn list_model_animations(read: ReadTag<'_>, model: &TagFile) -> Result<Vec<PreviewAnimationEntry>, String> {
-    let jmad_ref = tag_ref_path(&model.root(), "animation")
-        .ok_or("This model references no animation graph.")?;
-    let chain = load_graph_chain(read, &jmad_ref)?;
-    let animations = chain
-        .iter()
-        .map(|jmad| Animation::new(jmad).map_err(|error| error.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(inherited_animation_order(&animations)
-        .into_iter()
-        .filter_map(|(graph, index)| animations[graph].get(index))
-        .map(|group| PreviewAnimationEntry {
-            name: group
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("animation {}", group.index)),
-            frame_count: group.frame_count.max(0) as u16,
-            kind: blam_tags::extract::animation::jma_extension_for(group),
-            playable: !group.blob.is_empty(),
-        })
-        .collect())
+#[derive(Debug, Clone)]
+pub struct GraphInheritance {
+    pub remap: Option<Arc<[Option<u16>]>>,
+    pub z_scale: f32,
+    pub root_only: bool,
 }
 
-/// A model's graph, then each `parent animation graph` above it. A parent
-/// that will not load ends the chain rather than losing the graph's own list.
-pub fn load_graph_chain(read: ReadTag<'_>, first: &str) -> Result<Vec<TagFile>, String> {
-    read_graph_chain(first, |path| read(path, "model_animation_graph", *b"jmad").map_err(|error| error.to_string()))
+#[derive(Debug, Clone)]
+pub struct AnimationGraphChain {
+    pub graphs: Vec<Arc<ModelAnimationGraph>>,
+    game: GameId,
+    inheritance: Arc<[GraphInheritance]>,
+    // Uncompressed parent positions for ids read from the original graph.
+    depths: Arc<[usize]>,
+    names: Arc<HashMap<String, ClipRef>>,
+    listed: Arc<[ClipRef]>,
+    merged: Option<Arc<MergedSlots>>,
+    groups: Arc<HashMap<ClipRef, (u8, u16)>>,
+    translation_scales: Arc<[f32]>,
+    bound_maps: Arc<[Arc<NodeMap>]>,
+    pub(super) model_nodes: Arc<[RenderModelPreviewNode]>,
+    pub(super) ce_model_checksum: Option<i32>,
 }
 
-/// Walk the same chain when the caller holds shared tags.
-pub(crate) fn read_graph_chain<T: Borrow<TagFile>>(
-    first: &str,
-    load: impl Fn(&str) -> Result<T, String>,
-) -> Result<Vec<T>, String> {
-    let mut seen = vec![first.to_owned()];
-    let mut chain = vec![load(first)?];
-    loop {
-        let parent = chain.last().and_then(|jmad| {
-            let parent = Animation::new(jmad.borrow()).ok()?.parent()?.to_owned();
-            (!seen.contains(&parent)).then_some(parent)
-        });
-        let Some(jmad) = parent.and_then(|parent| {
-            let jmad = load(&parent).ok()?;
-            seen.push(parent);
-            Some(jmad)
-        }) else {
-            return Ok(chain);
-        };
-        chain.push(jmad);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClipRef {
+    pub graph: u8,
+    pub clip: u16,
+}
+
+impl RuntimeTag for ModelAnimationGraph {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, (): &()) -> Result<Self, TagLoadError> {
+        let game = game(cx)?;
+        let skim = cx.own_skim()?;
+        let mut graph = Self::read(skim.root(), game).map_err(|error| unusable(cx, error.to_string()))?;
+        for (part, at) in graph.unread_shared_static().to_vec() {
+            let bytes = cx.read_data(&at)?;
+            graph.fill_shared_static(part, &bytes);
+        }
+        Ok(graph)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.clips.capacity() * size_of::<GraphClip>()
+            + self.clips.iter().map(|clip| clip.name.capacity()).sum::<usize>()
+            + self.nodes.nodes.capacity() * size_of::<blam_tags::animation::SkeletonNode>()
+            + mode_bytes(&self.modes)
     }
 }
 
-/// Every animation of a graph chain as (graph, index): a graph's own, then
-/// what it inherits. A name a nearer graph holds replaces the one above it.
-pub fn inherited_animation_order(animations: &[Animation<'_>]) -> Vec<(usize, usize)> {
-    let mut names = std::collections::HashSet::new();
-    let mut order = Vec::new();
-    for (graph, animation) in animations.iter().enumerate() {
-        let start = order.len();
-        for group in animation.iter() {
-            if group
-                .name
-                .as_ref()
-                .is_none_or(|name| !names.contains(name.as_str()))
-            {
-                order.push((graph, group.index));
+impl RuntimeTag for AnimationGraphChain {
+    type Params = ();
+    const LAYER: u8 = layer::CHAIN;
+
+    fn build(cx: &BuildContext<'_>, (): &()) -> Result<Self, TagLoadError> {
+        let game = game(cx)?;
+        let first = cx.runtime::<ModelAnimationGraph>(cx.key(), &())?;
+        let mut parent = first.parent.clone();
+        let mut seen = HashSet::from([cx.key().clone()]);
+        let mut graphs = vec![first];
+        let mut depths = vec![0];
+        let mut maps = vec![GraphInheritance { remap: None, z_scale: 1.0, root_only: false }];
+        let mut root_only = false;
+        for depth in 1..=MAX_PARENTS {
+            let Some(path) = parent.take() else { break };
+            let key = cx.key((cx.key().group, path.as_str()))?;
+            if !seen.insert(key.clone()) {
+                cx.note(format!("{path}: circular parent animation graph"));
+                break;
+            }
+            let graph = match cx.runtime::<ModelAnimationGraph>(&key, &()) {
+                Ok(graph) => graph,
+                Err(error @ (TagLoadError::Changed { .. } | TagLoadError::Cancelled)) => return Err(error),
+                Err(error) => { cx.note(error.to_string()); break; }
+            };
+            parent.clone_from(&graph.parent);
+            root_only |= graphs.last().is_some_and(|graph| graph.inheritance.root_only());
+            let remap = if merges(game) {
+                let Some(remap) = compatible(&graph.nodes, &graphs[0].nodes) else {
+                    cx.note(format!("{path}: parent animation graph has an incompatible skeleton"));
+                    root_only |= graph.inheritance.root_only();
+                    continue;
+                };
+                remap
+            } else {
+                None
+            };
+            let scales_root = matches!(game, GameId::Halo3 | GameId::Halo3Odst);
+            let z_scale = if scales_root && graph.root_height != 0.0 {
+                graphs[0].root_height / graph.root_height
+            } else {
+                1.0
+            };
+            maps.push(GraphInheritance { remap, z_scale: if z_scale.is_finite() { z_scale } else { 1.0 }, root_only: scales_root && root_only });
+            graphs.push(graph);
+            depths.push(depth);
+        }
+        if depths.last() == Some(&MAX_PARENTS) && parent.is_some() {
+            cx.note("animation graph has more than eight parents");
+        }
+        Ok(Self::of(game, graphs, depths, maps))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.graphs.capacity() * size_of::<Arc<ModelAnimationGraph>>()
+            + self.names.iter().map(|(name, _)| size_of::<(String, ClipRef)>() + name.capacity()).sum::<usize>()
+            + self.listed.len() * size_of::<ClipRef>()
+            + self.groups.capacity() * size_of::<(ClipRef, (u8, u16))>()
+            + self.merged.as_ref().map_or(0, |merged| mode_bytes(&merged.modes))
+    }
+}
+
+fn game(cx: &BuildContext<'_>) -> Result<GameId, TagLoadError> {
+    cx.game().ok_or_else(|| unusable(cx, "the game's animation format is unknown"))
+}
+
+fn unusable(cx: &BuildContext<'_>, why: impl Into<Arc<str>>) -> TagLoadError {
+    TagLoadError::NotUsable { file: cx.key().name.as_str().to_owned(), why: why.into() }
+}
+
+fn merges(game: GameId) -> bool {
+    match game {
+        GameId::HaloCe | GameId::Halo2 => false,
+        GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach
+        | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => true,
+    }
+}
+
+impl AnimationGraphChain {
+    fn of(game: GameId, graphs: Vec<Arc<ModelAnimationGraph>>, depths: Vec<usize>, maps: Vec<GraphInheritance>) -> Self {
+        let mut names = HashMap::new();
+        let mut listed = Vec::new();
+        for (graph, own) in graphs.iter().enumerate() {
+            for (clip, entry) in own.clips.iter().enumerate() {
+                let Ok(clip) = u16::try_from(clip) else { break };
+                let id = ClipRef { graph: graph as u8, clip };
+                if entry.name.is_empty() || names.get(&entry.name).is_none_or(|first: &ClipRef| first.graph == id.graph) {
+                    listed.push(id);
+                    if !entry.name.is_empty() { names.entry(entry.name.clone()).or_insert(id); }
+                }
             }
         }
-        names.extend(
-            order[start..]
-                .iter()
-                .filter_map(|&(graph, index)| animations[graph].get(index)?.name.as_deref()),
-        );
-    }
-    order
-}
-
-/// Where `clip` is found in the graph chain, nearest first: the graph that
-/// holds it and its group. The layer was chosen from the whole inherited list,
-/// so it is looked up the way that list resolves a name, a child's override
-/// before its parent's clip.
-fn find_in_chain<'a, 'b>(
-    animations: &'b [Animation<'a>],
-    clip: &str,
-) -> Option<(usize, &'b blam_tags::AnimationGroup<'a>)> {
-    animations
-        .iter()
-        .enumerate()
-        .find_map(|(graph, animation)| animation.find(clip).map(|group| (graph, group)))
-}
-
-/// For each node of `layer`, the node of `base` of the same name, if any:
-/// how a layer from another graph of the chain reaches the base clip's
-/// skeleton.
-pub fn nodes_by_name(layer: &Skeleton, base: &Skeleton) -> Vec<Option<usize>> {
-    layer
-        .nodes
-        .iter()
-        .map(|node| base.nodes.iter().position(|other| other.name == node.name))
-        .collect()
-}
-
-/// Lay `layer` over every frame of `pose`, leaving the arm it does not reach.
-/// `pose` is in `skeleton`, the skeleton of graph `base_graph` of `chain`; the
-/// layer's clip may come from another graph of the chain, and then decodes
-/// against that graph's skeleton and reaches `pose` by node name.
-fn lay_over(
-    pose: &mut blam_tags::Pose,
-    chain: &[&TagFile],
-    animations: &[Animation<'_>],
-    base_graph: usize,
-    skeleton: &Skeleton,
-    left_arm: &[bool],
-    layer: &crate::units::unit_animation::PoseLayer,
-) {
-    use crate::units::unit_animation::Arm;
-    let Some((graph, group)) = find_in_chain(animations, &layer.clip) else {
-        return;
-    };
-    let Ok(clip) = group.decode() else {
-        return;
-    };
-    let own_skeleton;
-    let (layer_skeleton, to_base) = if graph == base_graph {
-        (skeleton, None)
-    } else {
-        let Some(&tag) = chain.get(graph) else {
-            return;
-        };
-        own_skeleton = Skeleton::from_tag(tag);
-        let to_base = nodes_by_name(&own_skeleton, skeleton);
-        (&own_skeleton, Some(to_base))
-    };
-    let kind = blam_tags::extract::animation::jma_kind_for(group);
-    for row in &mut pose.frames {
-        // The base row as the layer's skeleton lists its nodes; one the base
-        // does not have rests where nothing moves it.
-        let layer_row: std::borrow::Cow<'_, [blam_tags::NodeTransform]> = match &to_base {
-            None => std::borrow::Cow::Borrowed(row.as_slice()),
-            Some(to_base) => to_base
-                .iter()
-                .map(|at| at.and_then(|at| row.get(at).copied()).unwrap_or(blam_tags::NodeTransform::IDENTITY))
-                .collect(),
-        };
-        let composed = match kind {
-            JmaKind::Jmo => clip.runtime_overlay_pose(layer_skeleton, &layer_row),
-            JmaKind::Jmr => {
-                clip.retargeted_replacement_pose(layer_skeleton, &layer_row, &group.object_space_parents)
-            }
-            _ => clip.replacement_pose(layer_skeleton, &layer_row),
-        };
-        let Some(composed) = composed.frames.into_iter().next() else {
-            continue;
-        };
-        for (layer_node, new) in composed.into_iter().enumerate() {
-            let node = match &to_base {
-                None => Some(layer_node),
-                Some(to_base) => to_base.get(layer_node).copied().flatten(),
-            };
-            let Some(node) = node else {
-                continue;
-            };
-            let on_left = left_arm.get(node).copied().unwrap_or(false);
-            let reached = match layer.arm {
-                None => true,
-                Some(Arm::Left) => on_left,
-                Some(Arm::NotLeft) => !on_left,
-            };
-            if let (true, Some(old)) = (reached, row.get_mut(node)) {
-                *old = new;
+        for &id in &listed {
+            if graphs[usize::from(id.graph)].clips[usize::from(id.clip)].name.is_empty() {
+                names.entry(format!("animation {}", id.clip)).or_insert(id);
             }
         }
-    }
-}
-
-/// Worker half of the decode request: the extractor's exact composition
-/// recipe (`write_group_jma`), minus the file write, with what a held weapon
-/// lays over the clip.
-///
-/// `model` is the `.model` the graph is named from.
-pub fn decode_held_animation(
-    read: ReadTag<'_>,
-    model: &TagFile,
-    animation_index: usize,
-    layers: &[crate::units::unit_animation::PoseLayer],
-) -> Result<DecodedAnimationPose, String> {
-    let root = model.root();
-    let jmad_ref =
-        tag_ref_path(&root, "animation").ok_or("This model references no animation graph.")?;
-    let chain = load_graph_chain(read, &jmad_ref)?;
-    let animations = chain
-        .iter()
-        .map(|jmad| Animation::new(jmad).map_err(|error| error.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let (graph, animation_index) = inherited_animation_order(&animations)
-        .get(animation_index)
-        .copied()
-        .ok_or("The graph no longer lists this animation.")?;
-    let render_tag = tag_ref_path(&root, "render model").and_then(|reference| {
-        read(&reference, "render_model", *b"mode").ok()
-    });
-    let chain: Vec<_> = chain.iter().collect();
-    decode_graph_animation(&chain, &animations, (graph, animation_index), render_tag.as_ref(), layers)
-}
-
-/// Decode a graph-local row selected from this chain, against its owner's
-/// skeleton, with defaults from the model's render tag.
-pub(crate) fn decode_graph_animation(
-    chain: &[&TagFile],
-    animations: &[Animation<'_>],
-    (graph, animation_index): (usize, usize),
-    render_tag: Option<&TagFile>,
-    layers: &[crate::units::unit_animation::PoseLayer],
-) -> Result<DecodedAnimationPose, String> {
-    let (jmad, animation) = (chain[graph], &animations[graph]);
-    let skeleton = Skeleton::from_tag(jmad);
-    let object_space =
-        blam_tags::extract::animation::additional_node_data_is_object_space(animation);
-    let defaults = blam_tags::extract::animation::build_defaults(
-        &skeleton,
-        jmad,
-        render_tag,
-        object_space,
-    );
-    let group = animation
-        .get(animation_index)
-        .ok_or("The graph no longer lists this animation.")?;
-    if group.blob.is_empty() {
-        return Err(
-            "This animation has no payload — a composite/runtime blend, or data the build \
-             never kept."
-                .to_owned(),
-        );
-    }
-    let clip = group.decode().map_err(|error| error.to_string())?;
-
-    let kind = blam_tags::extract::animation::jma_kind_for(group);
-    let base = match kind {
-        JmaKind::Jmo | JmaKind::Jmr => {
-            let graph = AnimationGraph::from_tag(jmad);
-            animation
-                .overlay_base_pose(&graph, group, &skeleton, &defaults)
-                .unwrap_or_else(|| defaults.clone())
-        }
-        _ => defaults.clone(),
-    };
-    // Halo 2, Halo 3 and ODST compose as their solver does. Graphs with
-    // Reach's data-driven blocks (Reach, Halo 4, H2A, Campaign Evolved) keep
-    // the export composition until their solver's rules are checked.
-    let solver_rules = jmad
-        .root()
-        .field_path("definitions/NEW blend screens")
-        .is_none();
-    let mut pose = match kind {
-        JmaKind::Jmo if solver_rules => clip.runtime_overlay_pose(&skeleton, &base),
-        JmaKind::Jmr if solver_rules => {
-            clip.retargeted_replacement_pose(&skeleton, &base, &group.object_space_parents)
-        }
-        JmaKind::Jmo => {
-            let (mut reference, mut body) = clip.overlay_pose(&skeleton, &base);
-            body.apply_object_space_corrections(
-                &mut reference,
-                &skeleton,
-                &base,
-                &group.object_space_parents,
-            );
-            body
-        }
-        JmaKind::Jmr => {
-            let mut body = clip.replacement_pose(&skeleton, &base);
-            let mut reference = base.clone();
-            body.apply_object_space_corrections(
-                &mut reference,
-                &skeleton,
-                &base,
-                &group.object_space_parents,
-            );
-            body
-        }
-        _ => clip.pose(&skeleton, Some(&defaults)),
-    };
-    // Reach's data-driven board lays the state's blend screens over an
-    // action: at rest, aiming and looking ahead.
-    if !matches!(kind, JmaKind::Jmo | JmaKind::Jmr) {
-        crate::animations::blend_screens_reach::lay_blend_screens(
-            jmad,
-            animation,
-            &skeleton,
-            animation_index,
-            &mut pose,
-        );
-    }
-    if !layers.is_empty() {
-        let left_arm = crate::units::unit_animation::left_arm_nodes(jmad);
-        for layer in layers {
-            lay_over(&mut pose, chain, animations, graph, &skeleton, &left_arm, layer);
-        }
-    }
-
-    let loop_frame = usize::try_from(group.loop_frame_index).unwrap_or(0);
-    // The clip's root movement, for the root's speed (scene sound's
-    // footstep gait); never folded into the drawn pose, which plays in
-    // place. Only the base kinds carry movement (the JMA writer folds it
-    // for JMA / JMT / JMZ alone, `compose_frame_bone`); an overlay or a
-    // replacement has none to give.
-    let movement = if matches!(kind, JmaKind::Jmo | JmaKind::Jmr) {
-        crate::animations::animation_pose::RootMovement::default()
-    } else {
-        crate::animations::animation_pose::RootMovement::from_movement(&clip.movement)
-    };
-    Ok(DecodedAnimationPose {
-        solvers: crate::animations::animation_ik::solve::read_pose_solvers(&chain[graph..], group),
-        movement,
-        ..DecodedAnimationPose::new(&skeleton, &pose, loop_frame)
-    })
-}
-
-/// One overlay [`decode_overlays_at_rest`] lays: an animation (its index in
-/// the inherited list, `list_model_animations`' order) at a ratio of its
-/// length.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RestOverlay {
-    pub animation_index: usize,
-    pub ratio: f32,
-}
-
-/// The frame an overlay at `ratio` plays, as Halo 2 places it
-/// (`animation_frame_from_ratio` MCC Sapien S `0x68A9A0`): `ratio` of
-/// `frame count − 1` (plus 0.0001), kept in `[0, frame count − 1 + 0.0001]`;
-/// its whole frame and the fraction toward the next
-/// (`animation_compute_orientations` S `0x7CABC0` truncates the frame and
-/// keeps the remainder as the blend).
-fn overlay_frame_at(frame_count: usize, ratio: f32) -> (usize, f32) {
-    let last = frame_count.max(1) as f32 - 1.0 + 0.0001;
-    let at = last * ratio;
-    let at = if at >= 0.0 { at.min(last) } else { 0.0 };
-    let whole = at.trunc();
-    (whole as usize, at - whole)
-}
-
-/// `a` toward `b` by `blend`: rotation nlerp on the shorter arc,
-/// translation and scale linear (the overlay's own deltas blend so; the
-/// base is shared, so blending the composed rows is the same).
-fn blend_rows(a: &[blam_tags::NodeTransform], b: &[blam_tags::NodeTransform], blend: f32) -> Vec<blam_tags::NodeTransform> {
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| blam_tags::NodeTransform {
-            rotation: a.rotation.nlerp(b.rotation, blend),
-            translation: blam_tags::math::RealPoint3d {
-                x: a.translation.x + (b.translation.x - a.translation.x) * blend,
-                y: a.translation.y + (b.translation.y - a.translation.y) * blend,
-                z: a.translation.z + (b.translation.z - a.translation.z) * blend,
-            },
-            scale: a.scale + (b.scale - a.scale) * blend,
-        })
-        .collect()
-}
-
-/// The `.model` `model` with no base animation (its default pose,
-/// `build_defaults` over the model's own graph's skeleton) and `overlays`
-/// laid over it in order, each at full weight and its ratio, as Halo 2's
-/// animation manager plays overlays over an empty base channel
-/// (`runtime_overlay_frame`, the game's `k_overlay_blend`; G-H2f: a
-/// vehicle at rest, `vehicles.cpp` S `0xA3AB30`). An overlay from a parent
-/// graph decodes against that graph's skeleton and reaches the model's by
-/// node name. One frame. `Err` for an overlay that is not one (not a JMO),
-/// has no payload, or is not listed.
-pub fn decode_overlays_at_rest(
-    read: ReadTag<'_>,
-    model: &TagFile,
-    overlays: &[RestOverlay],
-) -> Result<DecodedAnimationPose, String> {
-    let root = model.root();
-    let jmad_ref =
-        tag_ref_path(&root, "animation").ok_or("This model references no animation graph.")?;
-    let chain = load_graph_chain(read, &jmad_ref)?;
-    let animations = chain
-        .iter()
-        .map(|jmad| Animation::new(jmad).map_err(|error| error.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let order = inherited_animation_order(&animations);
-    let render_tag = tag_ref_path(&root, "render model").and_then(|reference| {
-        read(&reference, "render_model", *b"mode").ok()
-    });
-    let selected = overlays.iter().map(|overlay| {
-        order.get(overlay.animation_index).copied()
-            .map(|selection| (selection, overlay.ratio))
-            .ok_or("The graph no longer lists this animation.")
-    });
-    let chain: Vec<_> = chain.iter().collect();
-    decode_graph_overlays_at_rest(&chain, &animations, render_tag.as_ref(), selected)
-}
-
-/// Compose already-selected overlays on the model graph's default pose.
-pub(crate) fn decode_graph_overlays_at_rest(
-    chain: &[&TagFile],
-    animations: &[Animation<'_>],
-    render_tag: Option<&TagFile>,
-    overlays: impl IntoIterator<Item = Result<((usize, usize), f32), &'static str>>,
-) -> Result<DecodedAnimationPose, String> {
-    let jmad = chain[0];
-    let skeleton = Skeleton::from_tag(jmad);
-    let object_space =
-        blam_tags::extract::animation::additional_node_data_is_object_space(&animations[0]);
-    let mut row = blam_tags::extract::animation::build_defaults(
-        &skeleton,
-        jmad,
-        render_tag,
-        object_space,
-    );
-    for overlay in overlays {
-        let ((graph, index), ratio) = overlay?;
-        let group = animations[graph]
-            .get(index)
-            .ok_or("The graph no longer lists this animation.")?;
-        let name = group.name.clone().unwrap_or_else(|| format!("animation {index}"));
-        if group.blob.is_empty() {
-            return Err(format!("{name}: no payload"));
-        }
-        if blam_tags::extract::animation::jma_kind_for(group) != JmaKind::Jmo {
-            return Err(format!("{name}: not an overlay"));
-        }
-        let clip = group.decode().map_err(|error| format!("{name}: {error}"))?;
-        let own_skeleton;
-        let (layer_skeleton, to_base) = if graph == 0 {
-            (&skeleton, None)
-        } else {
-            own_skeleton = Skeleton::from_tag(chain[graph]);
-            let to_base = nodes_by_name(&own_skeleton, &skeleton);
-            (&own_skeleton, Some(to_base))
+        let translation_scales = graphs.iter().enumerate().map(|(owner, graph)| {
+            if owner == 0 || !matches!(game, GameId::Halo4 | GameId::Halo2Amp) { return 1.0; }
+            // Halo 4 0x1404C0740 and 0x14069EC40: the pelvis-to-pedestal
+            // distance of the receiver divided by that of the source.
+            let scale = pelvis_height(&graphs[0]).zip(pelvis_height(graph)).map(|(child, parent)| child / parent);
+            scale.filter(|scale| scale.is_finite() && (*scale - 1.0).abs() >= 0.0001).unwrap_or(1.0)
+        }).collect();
+        let mut chain = Self {
+            graphs, game, inheritance: maps.into(), depths: depths.into(),
+            names: Arc::new(names), listed: listed.into(), merged: None, groups: Arc::default(),
+            translation_scales, bound_maps: Arc::default(),
+            model_nodes: Arc::default(), ce_model_checksum: None,
         };
-        // The base row as the layer's skeleton lists its nodes; one the
-        // base does not have rests where nothing moves it.
-        let layer_row: Vec<blam_tags::NodeTransform> = match &to_base {
-            None => row.clone(),
-            Some(to_base) => to_base
-                .iter()
-                .map(|at| at.and_then(|at| row.get(at).copied()).unwrap_or(blam_tags::NodeTransform::IDENTITY))
-                .collect(),
-        };
-        let (frame, blend) = overlay_frame_at(usize::from(clip.frame_count), ratio);
-        let last = usize::from(clip.frame_count.max(1)) - 1;
-        let at = clip.runtime_overlay_frame(layer_skeleton, &layer_row, frame.min(last));
-        let composed = if blend > 0.0 && frame < last {
-            let next = clip.runtime_overlay_frame(layer_skeleton, &layer_row, frame + 1);
-            blend_rows(&at, &next, blend)
-        } else {
-            at
-        };
-        for (layer_node, new) in composed.into_iter().enumerate() {
-            let node = match &to_base {
-                None => Some(layer_node),
-                Some(to_base) => to_base.get(layer_node).copied().flatten(),
-            };
-            if let Some(old) = node.and_then(|node| row.get_mut(node)) {
-                *old = new;
-            }
+        if merges(game) {
+            chain.merged = Some(Arc::new(MergedSlots::of(&chain)));
+            chain.groups = Arc::new(chain.read_groups());
         }
+        chain
     }
-    let pose = blam_tags::Pose { frames: vec![row] };
-    Ok(DecodedAnimationPose::new(&skeleton, &pose, 0))
-}
 
-/// Frame `frame` of the overlay `animation_index` of the `.model` `model` (its index in
-/// the inherited list, `list_model_animations`' order) laid over each of
-/// `frames` (rows in `skeleton_names`' order, reached by node name), as Halo
-/// 3's runtime plays an overlay channel over the channels before it
-/// (`runtime_overlay_frame`: on its animated tracks rotation `base × delta`,
-/// translation `base + delta`, scale `base × delta`). A node the rows do not
-/// name is left alone. `Err` for an animation that is not an overlay (not a
-/// JMO), has no payload, or is not listed.
-pub fn lay_overlay_frame(
-    read: ReadTag<'_>,
-    model: &TagFile,
-    animation_index: usize,
-    frame: usize,
-    skeleton_names: &[String],
-    frames: &mut [Vec<crate::animations::animation_pose::PreviewNodeTransform>],
-) -> Result<(), String> {
-    let jmad_ref =
-        tag_ref_path(&model.root(), "animation").ok_or("This model references no animation graph.")?;
-    let chain = load_graph_chain(read, &jmad_ref)?;
-    let animations = chain
-        .iter()
-        .map(|jmad| Animation::new(jmad).map_err(|error| error.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let (graph, index) = inherited_animation_order(&animations)
-        .get(animation_index)
-        .copied()
-        .ok_or("The graph no longer lists this animation.")?;
-    lay_graph_overlay_frame(&chain[graph], &animations[graph], index, frame, skeleton_names, frames)
-}
+    pub fn clip(&self, clip: ClipRef) -> &GraphClip {
+        static MISSING: std::sync::LazyLock<GraphClip> = std::sync::LazyLock::new(GraphClip::default);
+        self.get(clip).unwrap_or(&MISSING)
+    }
 
-/// Lay an overlay already selected in its owning graph over the given rows.
-pub(crate) fn lay_graph_overlay_frame(
-    tag: &TagFile,
-    animation: &Animation<'_>,
-    index: usize,
-    frame: usize,
-    skeleton_names: &[String],
-    frames: &mut [Vec<crate::animations::animation_pose::PreviewNodeTransform>],
-) -> Result<(), String> {
-    use crate::animations::animation_pose::PreviewNodeTransform;
-    use blam_tags::math::{RealPoint3d, RealQuaternion};
-    let group = animation.get(index).ok_or("The graph no longer lists this animation.")?;
-    let name = group.name.clone().unwrap_or_else(|| format!("animation {index}"));
-    if group.blob.is_empty() {
-        return Err(format!("{name}: no payload"));
+    pub(super) fn get(&self, clip: ClipRef) -> Option<&GraphClip> {
+        self.graphs.get(usize::from(clip.graph))?.clips.get(usize::from(clip.clip))
     }
-    if blam_tags::extract::animation::jma_kind_for(group) != JmaKind::Jmo {
-        return Err(format!("{name}: not an overlay"));
+
+    pub(super) fn game(&self) -> GameId {
+        self.game
     }
-    let clip = group.decode().map_err(|error| format!("{name}: {error}"))?;
-    let skeleton = Skeleton::from_tag(tag);
-    let to_rows: Vec<Option<usize>> =
-        skeleton.nodes.iter().map(|node| skeleton_names.iter().position(|other| *other == node.name)).collect();
-    let frame = frame.min(usize::from(clip.frame_count.max(1)) - 1);
-    for row in frames.iter_mut() {
-        let base: Vec<blam_tags::NodeTransform> = to_rows
-            .iter()
-            .map(|at| match at.and_then(|at| row.get(at)) {
-                Some(t) => blam_tags::NodeTransform {
-                    rotation: RealQuaternion { i: t.rotation[0], j: t.rotation[1], k: t.rotation[2], w: t.rotation[3] },
-                    translation: RealPoint3d { x: t.translation[0], y: t.translation[1], z: t.translation[2] },
-                    scale: t.scale,
-                },
-                None => blam_tags::NodeTransform::IDENTITY,
+
+    pub(super) fn translation_scale(&self, clip: ClipRef) -> f32 {
+        self.translation_scales.get(usize::from(clip.graph)).copied().unwrap_or(1.0)
+    }
+
+    pub fn find(&self, name: &str) -> Option<ClipRef> {
+        self.names.get(name).copied()
+    }
+
+    /// Resolve an id in the graph that owns the field, before merging.
+    pub(crate) fn resolve(&self, owner: usize, id: AnimationId) -> Option<ClipRef> {
+        let depth = *self.depths.get(owner)?;
+        let target = usize::try_from(i32::from(id.graph) + 1).ok()?;
+        let graph = self.depths.iter().position(|&at| at == depth + target)?;
+        let clip = ClipRef { graph: u8::try_from(graph).ok()?, clip: u16::try_from(id.index).ok()? };
+        self.get(clip)?;
+        Some(clip)
+    }
+
+    pub(crate) fn merged_id(&self, id: AnimationId) -> Option<ClipRef> {
+        let clip = ClipRef { graph: u8::try_from(i32::from(id.graph) + 1).ok()?, clip: u16::try_from(id.index).ok()? };
+        self.get(clip)?;
+        Some(clip)
+    }
+
+    pub fn find_action(&self, mode: &str, class: &str, kind: &str, action: &str) -> Option<ClipRef> {
+        self.find_slot([mode, class, kind], ANY, action, false)
+    }
+
+    pub(crate) fn find_overlay(&self, names: [&str; 3], action: &str) -> Option<ClipRef> {
+        self.find_slot(names, ANY, action, true)
+    }
+
+    fn find_slot(&self, names: [&str; 3], set: &str, action: &str, overlay: bool) -> Option<ClipRef> {
+        let find = |modes: &[GraphMode], resolve: &dyn Fn(AnimationId) -> Option<ClipRef>| {
+            fallback(names).find_map(|names| {
+                let (_, _, kind) = levels(modes, names)?;
+                let in_set = |set: &GraphSet| {
+                    let actions = if overlay { &set.overlays } else { &set.actions };
+                    actions.iter().filter(|row| row.label == action).find_map(|row| resolve(row.animation))
+                };
+                for label in [set, ANY] {
+                    if let Some(clip) = kind.sets.iter().filter(|row| row.label == label).find_map(in_set) {
+                        return Some(clip);
+                    }
+                }
+                kind.sets.iter().find_map(in_set)
             })
-            .collect();
-        let composed = clip.runtime_overlay_frame(&skeleton, &base, frame);
-        for (new, at) in composed.iter().zip(&to_rows) {
-            if let Some(old) = at.and_then(|at| row.get_mut(at)) {
-                *old = PreviewNodeTransform::from_node_transform(new);
-            }
+        };
+        if let Some(merged) = &self.merged {
+            find(&merged.modes, &|id| self.merged_id(id))
+        } else {
+            self.graphs.iter().enumerate().find_map(|(owner, graph)| find(&graph.modes, &|id| self.resolve(owner, id)))
         }
     }
-    Ok(())
+
+    pub fn idle(&self, kind: ObjectType, roll: &mut Random) -> Option<ClipRef> {
+        let head = if self.game == GameId::HaloCe {
+            animation_data_halo1::idle(self, kind)
+        } else {
+            let named = || self.find("idle").or_else(|| self.find_action(ANY, ANY, ANY, "idle"));
+            match kind {
+                ObjectType::Biped | ObjectType::Vehicle | ObjectType::Giant | ObjectType::Creature => {
+                    self.find_action("combat", "unarmed", ANY, "idle").or_else(named)
+                }
+                ObjectType::Scenery | ObjectType::Equipment | ObjectType::Weapon | ObjectType::Crate
+                | ObjectType::Machine | ObjectType::Control | ObjectType::Terminal | ObjectType::LightFixture
+                | ObjectType::ArgDevice | ObjectType::Dispenser | ObjectType::SoundScenery | ObjectType::EffectScenery
+                | ObjectType::Spawner | ObjectType::Garbage | ObjectType::Projectile | ObjectType::Placeholder => named(),
+            }
+        }?;
+        Some(self.pick_variation(head, roll))
+    }
+
+    /// The variation heads are supplied by the state tree, not by clip number order.
+    pub(crate) fn pick_variation(&self, mut clip: ClipRef, roll: &mut Random) -> ClipRef {
+        let draw = roll.unit();
+        // At most one visit per clip even when an edited graph contains a loop.
+        let limit = self.graphs.iter().map(|graph| graph.clips.len()).sum::<usize>();
+        for _ in 0..limit {
+            let Some(entry) = self.get(clip) else { break };
+            if draw <= entry.weight { break; }
+            let Some(next) = entry.next.and_then(|id| self.resolve(usize::from(clip.graph), id)) else { break };
+            clip = next;
+        }
+        clip
+    }
+
+    pub fn overlay_group(&self, clip: ClipRef) -> Option<(u8, u16)> {
+        self.groups.get(&clip).copied()
+    }
+
+    pub fn entries(&self) -> Vec<PreviewAnimationEntry> {
+        self.listed.iter().filter_map(|&clip| {
+            let entry = self.get(clip)?;
+            Some(PreviewAnimationEntry {
+                name: if entry.name.is_empty() { format!("animation {}", clip.clip) } else { entry.name.clone() },
+                frame_count: entry.frame_count,
+                kind: JmaKind::from_kinds(entry.kind, entry.movement, entry.world_relative).extension(),
+                playable: entry.frame_count > 0 && (self.game == GameId::HaloCe || entry.data.at.is_some()),
+            })
+        }).collect()
+    }
+
+    pub fn node_map(&self, graph: u8, nodes: &[RenderModelPreviewNode]) -> Arc<NodeMap> {
+        if std::ptr::eq(nodes, self.model_nodes.as_ref())
+            && let Some(bound) = self.bound_maps.get(usize::from(graph))
+        {
+            return Arc::clone(bound);
+        }
+        let graph = usize::from(graph);
+        let Some(own) = self.graphs.get(graph) else { return Arc::new(NodeMap::SAME) };
+        let inherit = &self.inheritance[graph];
+        let remap = if own.nodes.is_empty() {
+            None
+        } else if graph != 0 && self.merged.is_some() {
+            // Compose the checked ancestor-to-child table with the child's model binding.
+            compact(own.nodes.nodes.iter().enumerate().map(|(at, _)| {
+                let child = inherit.remap.as_ref().map_or(Some(at), |remap| remap[at].map(usize::from))?;
+                model_index(nodes, &self.graphs[0].nodes.nodes.get(child)?.name)
+            }))
+        } else {
+            compact(own.nodes.nodes.iter().map(|node| model_index(nodes, &node.name)))
+        };
+        Arc::new(NodeMap { to: remap.map(Vec::into_boxed_slice), z_scale: inherit.z_scale, root_only: inherit.root_only })
+    }
+
+    pub(super) fn bind_model(&mut self, nodes: Arc<[RenderModelPreviewNode]>) {
+        self.model_nodes = nodes;
+        self.bound_maps = (0..self.graphs.len()).map(|index| self.node_map(index as u8, &self.model_nodes)).collect();
+    }
+
+    pub(super) fn same_binding(&self, old: &Self) -> bool {
+        self.game == old.game
+            && self.depths == old.depths
+            && self.ce_model_checksum == old.ce_model_checksum
+            && Arc::ptr_eq(&self.model_nodes, &old.model_nodes)
+            && self.graphs.len() == old.graphs.len()
+            && self.graphs.iter().zip(&old.graphs).all(|(current, old)| Arc::ptr_eq(current, old))
+    }
+
+    pub(crate) fn modes(&self) -> &[GraphMode] {
+        self.merged.as_ref().map_or_else(|| self.graphs.first().map_or(&[][..], |graph| graph.modes.as_slice()), |merged| &merged.modes)
+    }
+
+    pub(crate) fn merged_object_overlays(&self) -> Option<&[GraphObjectOverlay]> {
+        self.merged.as_ref().map(|merged| merged.overlays.as_slice())
+    }
+
+    pub(crate) fn merged_suspensions(&self) -> Option<&[GraphSuspension]> {
+        self.merged.as_ref().map(|merged| merged.suspensions.as_slice())
+    }
+
+    pub(super) fn base_for(&self, clip: ClipRef) -> Option<ClipRef> {
+        use blam_tags::animation::{AnimationName, AnimationStateType, AnimationType};
+        let entry = self.get(clip)?;
+        if self.game == GameId::HaloCe { return animation_data_halo1::idle_beneath(self, &entry.name); }
+        let name = AnimationName::parse(&entry.name);
+        let is_base = |id| id != clip && self.get(id).is_some_and(|base| {
+            base.kind == AnimationType::Base && base.frame_count > 0
+        });
+        let stored = entry.overlay_base.and_then(|id| self.resolve(usize::from(clip.graph), id)).filter(|&id| is_base(id));
+        if !name.valid || name.custom || name.state_type != AnimationStateType::Action || name.state == "aim_spine" {
+            return stored;
+        }
+        let find = |state| self.find_slot([&name.mode, &name.weapon_class, &name.weapon_type], &name.set, state, false).filter(|&id| is_base(id));
+        if matches!(name.state.as_str(), "aim_airborne" | "look_airborne") {
+            return find("airborne").or(stored);
+        }
+        for prefix in ["aim_", "look_", "acc_", "steer_"] {
+            if let Some(state) = name.state.strip_prefix(prefix) {
+                if let Some(base) = find(state) {
+                    return Some(base);
+                }
+                for suffix in ["_up", "_down", "_left", "_right", "_fast", "_slow"] {
+                    if let Some(state) = state.strip_suffix(suffix)
+                        && let Some(base) = find(state)
+                    {
+                        return Some(base);
+                    }
+                }
+            }
+        }
+        stored.or_else(|| find("idle"))
+    }
+
+    fn read_groups(&self) -> HashMap<ClipRef, (u8, u16)> {
+        let mut groups = HashMap::new();
+        let mut heads = Vec::new();
+        let mut seen = HashSet::new();
+        for mode in self.modes() {
+            for class in &mode.weapon_classes {
+                for kind in &class.weapon_types {
+                    for set in &kind.sets {
+                        for action in &set.actions {
+                            let Some(clip) = self.merged_id(action.animation) else { continue };
+                            if !seen.insert(clip) { continue; }
+                            let names = [&mode.label[..], &class.label, &kind.label];
+                            let group = fallback(names).find_map(|names| {
+                                self.graphs.iter().enumerate().find_map(|(owner, graph)| {
+                                    let [mode, class, kind] = names;
+                                    let mode = graph.modes.iter().find(|row| row.label == mode)?;
+                                    let class = mode.weapon_classes.iter().find(|row| row.label == class);
+                                    let kind = class.and_then(|class| class.weapon_types.iter().find(|row| row.label == kind));
+                                    let set = kind.and_then(|kind| kind.sets.iter().find(|row| row.label == set.label));
+                                    let from = |rows: &[GraphAction]| rows.iter().find(|row| row.label == action.label).and_then(|row| row.overlay_group);
+                                    [
+                                        set.and_then(|set| from(&set.actions)),
+                                        set.and_then(|set| from(&set.overlays)),
+                                        set.and_then(|set| set.overlay_group),
+                                        kind.and_then(|kind| kind.overlay_group),
+                                        class.and_then(|class| class.overlay_group),
+                                        mode.overlay_group,
+                                    ].into_iter().flatten()
+                                        .find(|group| graph.overlay_groups.get(usize::from(*group)).is_some())
+                                        .map(|group| (owner as u8, group))
+                                })
+                            });
+                            if let Some(group) = group {
+                                groups.insert(clip, group);
+                                heads.push((clip, group));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (mut clip, group) in heads {
+            while let Some(next) = self.get(clip).and_then(|entry| entry.next).and_then(|id| self.resolve(usize::from(clip.graph), id)) {
+                if groups.contains_key(&next) || seen.contains(&next) { break; }
+                groups.insert(next, group);
+                clip = next;
+            }
+        }
+        groups
+    }
 }
 
-/// A Halo CE object's `model_animations`.
-pub fn load_object_animations(read: ReadTag<'_>, object: &TagFile) -> Result<TagFile, String> {
-    let reference = object_reference(object, "animation graph").ok_or("This object references no model_animations.")?;
-    read(&reference, "model_animations", *b"antr").map_err(|error| error.to_string())
+fn pelvis_height(graph: &ModelAnimationGraph) -> Option<f32> {
+    let height = |bone: &str| graph.rest.iter().find(|(name, _)| name == bone).map(|(_, rest)| rest.translation.z);
+    Some((height("pelvis")? - height("pedestal")?).abs())
 }
 
-/// A Halo CE object's animations as the preview lists them, from the
-/// `model_animations` it names.
-pub fn list_ce_animations(read: ReadTag<'_>, object: &TagFile) -> Result<Vec<PreviewAnimationEntry>, String> {
-    let antr = load_object_animations(read, object)?;
-    Ok(crate::animations::animation_data_halo1::ce_animation_entries(&antr))
+fn fallback(names: [&str; 3]) -> impl Iterator<Item = [&str; 3]> {
+    (0..8).map(move |bits| std::array::from_fn(|level| if bits & (4 >> level) == 0 { names[level] } else { ANY }))
 }
 
-/// One of a Halo CE object's animations: its graph and gbxmodel, decoded by
-/// [`crate::animations::animation_data_halo1::decode_ce_animation`].
-pub fn decode_ce_animation(read: ReadTag<'_>, object: &TagFile, animation_index: usize) -> Result<DecodedAnimationPose, String> {
-    let antr = load_object_animations(read, object)?;
-    let gbxmodel = object_reference(object, "model").and_then(|reference| read(&reference, "gbxmodel", *b"mod2").ok());
-    crate::animations::animation_data_halo1::decode_ce_animation(&antr, gbxmodel.as_ref(), animation_index)
+fn levels<'a>(modes: &'a [GraphMode], [mode, class, kind]: [&str; 3]) -> Option<(&'a GraphMode, &'a GraphWeaponClass, &'a GraphWeaponType)> {
+    let mode = modes.iter().find(|row| row.label == mode)?;
+    let class = mode.weapon_classes.iter().find(|row| row.label == class)?;
+    let kind = class.weapon_types.iter().find(|row| row.label == kind)?;
+    Some((mode, class, kind))
+}
+
+fn model_index(nodes: &[RenderModelPreviewNode], name: &str) -> Option<u16> {
+    u16::try_from(nodes.iter().position(|node| node.name == name)?).ok()
+}
+
+fn compact(map: impl Iterator<Item = Option<u16>>) -> Option<Vec<Option<u16>>> {
+    let map: Vec<_> = map.collect();
+    (!map.iter().enumerate().all(|(at, target)| target.map(usize::from) == Some(at))).then_some(map)
+}
+
+/// A common node under a different parent invalidates the ancestor (H3 0x1405CF310).
+fn compatible(parent: &Skeleton, child: &Skeleton) -> Option<Option<Arc<[Option<u16>]>>> {
+    fn parent_name(skeleton: &Skeleton, node: usize) -> Option<&str> {
+        skeleton.parent_of(node).map(|at| skeleton.nodes[at].name.as_str())
+    }
+    let mut map = Vec::with_capacity(parent.len());
+    for (at, node) in parent.nodes.iter().enumerate() {
+        let target = child.nodes.iter().position(|target| target.name == node.name);
+        if let Some(target) = target
+            && parent_name(parent, at) != parent_name(child, target)
+        {
+            return None;
+        }
+        map.push(target.and_then(|target| u16::try_from(target).ok()));
+    }
+    map.iter().any(Option::is_some).then(|| compact(map.into_iter()).map(Arc::from))
+}
+
+#[derive(Debug, Default)]
+struct MergedSlots {
+    modes: Vec<GraphMode>,
+    overlays: Vec<GraphObjectOverlay>,
+    suspensions: Vec<GraphSuspension>,
+}
+
+impl MergedSlots {
+    fn of(chain: &AnimationGraphChain) -> Self {
+        let mut merged = Self::default();
+        for (owner, graph) in chain.graphs.iter().enumerate().rev() {
+            // An immediate parent's already merged entries supply the gaps
+            // (H3 0x1405D4120, Reach 0x140590070).
+            let id = |id: AnimationId| {
+                if id.graph != -1 { return None; }
+                let clip = chain.resolve(owner, id)?;
+                Some(AnimationId { graph: i16::from(clip.graph) - 1, index: id.index })
+            };
+            let action = |row: &mut GraphAction| {
+                row.animation = id(row.animation)?;
+                if owner > 0 { row.overlay_group = None; row.ik_set = None; }
+                Some(())
+            };
+            let mut modes = graph.modes.clone();
+            for mode in &mut modes {
+                if owner > 0 { mode.overlay_group = None; mode.ik_set = None; }
+                for class in &mut mode.weapon_classes {
+                    if owner > 0 { class.overlay_group = None; class.ik_set = None; }
+                    for kind in &mut class.weapon_types {
+                        if owner > 0 { kind.overlay_group = None; kind.ik_set = None; }
+                        for set in &mut kind.sets {
+                            if owner > 0 { set.overlay_group = None; set.ik_set = None; }
+                            set.actions.retain_mut(|row| action(row).is_some());
+                            set.overlays.retain_mut(|row| action(row).is_some());
+                            set.damage.retain_mut(|row| {
+                                for clip in row.directions.iter_mut().flatten() { *clip = id(*clip).unwrap_or_default(); }
+                                row.directions.iter().flatten().any(|clip| clip.index >= 0)
+                            });
+                            set.transitions.retain_mut(|row| {
+                                row.destinations.retain_mut(|destination| {
+                                    let Some(clip) = id(destination.animation) else { return false };
+                                    destination.animation = clip;
+                                    true
+                                });
+                                !row.destinations.is_empty()
+                            });
+                        }
+                    }
+                }
+            }
+            merge(&mut modes, merged.modes, |row| &row.label, |mode, from| {
+                merge(&mut mode.weapon_classes, from.weapon_classes, |row| &row.label, |class, from| {
+                    merge(&mut class.weapon_types, from.weapon_types, |row| &row.label, |kind, from| {
+                        merge(&mut kind.sets, from.sets, |row| &row.label, merge_set);
+                    });
+                });
+            });
+            let mut overlays = graph.object_overlays.iter().filter_map(|row| {
+                Some(GraphObjectOverlay { animation: id(row.animation)?, ..row.clone() })
+            }).collect();
+            let mut suspensions = graph.suspensions.iter().filter_map(|row| {
+                Some(GraphSuspension { animation: id(row.animation)?, ..row.clone() })
+            }).collect();
+            merge(&mut overlays, merged.overlays, |row| &row.label, |_, _| {});
+            merge(&mut suspensions, merged.suspensions, |row| &row.label, |_, _| {});
+            if graph.inheritance.for_use_on_player() {
+                let usable = |id| chain.merged_id(id).is_some_and(|clip| usize::from(clip.graph) == owner || chain.clip(clip).inheritable);
+                for set in sets_mut(&mut modes) {
+                    set.actions.retain(|row| usable(row.animation));
+                    set.overlays.retain(|row| usable(row.animation));
+                    set.damage.retain_mut(|row| {
+                        for clip in row.directions.iter_mut().flatten() {
+                            if !usable(*clip) { *clip = AnimationId::default(); }
+                        }
+                        row.directions.iter().flatten().any(|clip| clip.index >= 0)
+                    });
+                    set.transitions.retain_mut(|row| {
+                        row.destinations.retain(|destination| usable(destination.animation));
+                        !row.destinations.is_empty()
+                    });
+                }
+                overlays.retain(|row| usable(row.animation));
+                suspensions.retain(|row| usable(row.animation));
+            }
+            merged = Self { modes, overlays, suspensions };
+        }
+        sort(&mut merged.modes, |row| &row.label);
+        for mode in &mut merged.modes {
+            sort(&mut mode.weapon_classes, |row| &row.label);
+            for class in &mut mode.weapon_classes {
+                sort(&mut class.weapon_types, |row| &row.label);
+                for kind in &mut class.weapon_types { sort(&mut kind.sets, |row| &row.label); }
+            }
+        }
+        for set in sets_mut(&mut merged.modes) {
+            sort(&mut set.actions, |row| &row.label);
+            sort(&mut set.overlays, |row| &row.label);
+            sort(&mut set.damage, |row| &row.label);
+            sort(&mut set.transitions, |row| &row.source_state);
+        }
+        sort(&mut merged.overlays, |row| &row.label);
+        sort(&mut merged.suspensions, |row| &row.label);
+        merged
+    }
+}
+
+fn sets_mut(modes: &mut [GraphMode]) -> impl Iterator<Item = &mut GraphSet> {
+    modes.iter_mut().flat_map(|mode| &mut mode.weapon_classes)
+        .flat_map(|class| &mut class.weapon_types).flat_map(|kind| &mut kind.sets)
+}
+
+fn merge<T>(own: &mut Vec<T>, source: impl IntoIterator<Item = T>, label: impl Fn(&T) -> &str, nested: impl Fn(&mut T, T)) {
+    for entry in source {
+        let name = label(&entry);
+        if let Some(existing) = own.iter_mut().find(|row| label(row) == name) {
+            nested(existing, entry);
+        } else {
+            own.push(entry);
+        }
+    }
+}
+
+fn sort<T>(rows: &mut [T], label: impl Fn(&T) -> &str) {
+    rows.sort_by(|a, b| (label(a) != ANY, label(a)).cmp(&(label(b) != ANY, label(b))));
+}
+
+fn merge_set(own: &mut GraphSet, source: GraphSet) {
+    merge(&mut own.actions, source.actions, |row| &row.label, |_, _| {});
+    merge(&mut own.overlays, source.overlays, |row| &row.label, |_, _| {});
+    merge(&mut own.damage, source.damage, |row| &row.label, |_, _| {});
+    merge(&mut own.transitions, source.transitions, |row| &row.source_state, |_, _| {});
+}
+
+fn mode_bytes(modes: &[GraphMode]) -> usize {
+    size_of_val(modes) + modes.iter().map(|mode| {
+        size_of_val(mode.weapon_classes.as_slice()) + mode.weapon_classes.iter().map(|class| {
+            size_of_val(class.weapon_types.as_slice()) + class.weapon_types.iter().map(|kind| {
+                size_of_val(kind.sets.as_slice()) + kind.sets.iter().map(|set| {
+                    size_of_val(set.actions.as_slice()) + size_of_val(set.overlays.as_slice())
+                }).sum::<usize>()
+            }).sum::<usize>()
+        }).sum::<usize>()
+    }).sum::<usize>()
 }
 
 #[cfg(test)]
-mod rest_overlay_tests {
-    use super::overlay_frame_at;
+mod tests {
+    use super::*;
+    use blam_tags::animation::{AnimationType, GraphOverlayGroup, InheritanceFlags, SkeletonNode};
 
-    /// Halo 2's ratio-to-frame rule (S `0x68A9A0`): ratio 0 is the first
-    /// frame, 1 the last, 0.5 of 21 frames frame 10 (the 0.0001 past it
-    /// rounds nothing up), 0.5 of 2 frames halfway between them; out of
-    /// range clamps. The control (must disagree): 0.5 of 21 frames is not
-    /// frame 0.
+    fn mode(class: &str, actions: &[(&str, AnimationId)]) -> GraphMode {
+        let actions = actions.iter().map(|&(label, animation)| GraphAction {
+            label: label.into(), animation, ..GraphAction::default()
+        }).collect();
+        GraphMode {
+            label: "combat".into(),
+            weapon_classes: vec![GraphWeaponClass {
+                label: class.into(),
+                weapon_types: vec![GraphWeaponType {
+                    label: ANY.into(),
+                    sets: vec![GraphSet { label: ANY.into(), actions, ..GraphSet::default() }],
+                    ..GraphWeaponType::default()
+                }],
+                ..GraphWeaponClass::default()
+            }],
+            ..GraphMode::default()
+        }
+    }
+
+    const fn local(index: i16) -> AnimationId {
+        AnimationId { graph: -1, index }
+    }
+
+    fn clip(name: &str) -> GraphClip {
+        GraphClip { name: name.into(), frame_count: 10, ..GraphClip::default() }
+    }
+
+    fn chain(game: GameId, graphs: impl IntoIterator<Item = ModelAnimationGraph>) -> AnimationGraphChain {
+        let graphs: Vec<_> = graphs.into_iter().map(Arc::new).collect();
+        let maps = vec![GraphInheritance { remap: None, z_scale: 1.0, root_only: false }; graphs.len()];
+        let depths = (0..graphs.len()).collect();
+        AnimationGraphChain::of(game, graphs, depths, maps)
+    }
+
     #[test]
-    fn overlay_ratios_place_frames_as_the_game() {
-        assert_eq!(overlay_frame_at(21, 0.0), (0, 0.0));
-        let (frame, blend) = overlay_frame_at(21, 1.0);
-        assert_eq!(frame, 20);
-        assert!(blend < 0.001);
-        let (frame, blend) = overlay_frame_at(21, 0.5);
-        assert_eq!(frame, 10);
-        assert!(blend < 0.001);
-        let (frame, blend) = overlay_frame_at(2, 0.5);
-        assert_eq!(frame, 0);
-        assert!((blend - 0.50005).abs() < 1e-4);
-        assert_eq!(overlay_frame_at(21, -1.0), (0, 0.0));
-        assert_eq!(overlay_frame_at(21, 3.0).0, 20);
-        let (frame, blend) = overlay_frame_at(1, 0.5);
-        assert_eq!(frame, 0, "one frame: always it");
-        assert!(blend < 0.001);
-        assert_ne!(overlay_frame_at(21, 0.5).0, 0);
+    fn exact_inherited_action_beats_child_wildcard() {
+        let child = ModelAnimationGraph {
+            modes: vec![mode(ANY, &[("idle", local(0))])],
+            clips: vec![clip("child idle")],
+            ..ModelAnimationGraph::default()
+        };
+        let parent = ModelAnimationGraph {
+            modes: vec![mode("rifle", &[("idle", local(0))])],
+            clips: vec![clip("parent idle")],
+            ..ModelAnimationGraph::default()
+        };
+        let later = chain(GameId::Halo3, [child.clone(), parent.clone()]);
+        assert_eq!(later.find_action("combat", "rifle", ANY, "idle"), later.find("parent idle"));
+        let h2 = chain(GameId::Halo2, [child, parent]);
+        assert_eq!(h2.find_action("combat", "rifle", ANY, "idle"), h2.find("child idle"));
+    }
+
+    #[test]
+    fn filtered_parent_slot_does_not_resurrect_a_shadowed_grandparent_slot() {
+        let child = ModelAnimationGraph {
+            inheritance: InheritanceFlags(2),
+            ..ModelAnimationGraph::default()
+        };
+        let parent = ModelAnimationGraph {
+            modes: vec![mode("rifle", &[("idle", local(0))])],
+            clips: vec![GraphClip { inheritable: false, ..clip("parent idle") }],
+            ..ModelAnimationGraph::default()
+        };
+        let grandparent = ModelAnimationGraph {
+            modes: vec![mode("rifle", &[("idle", local(0)), ("fire", local(1))])],
+            clips: vec![clip("grandparent idle"), clip("grandparent fire")],
+            ..ModelAnimationGraph::default()
+        };
+        let chain = chain(GameId::HaloReach, [child, parent, grandparent]);
+        assert_eq!(chain.find_action("combat", "rifle", ANY, "idle"), None);
+        assert_eq!(chain.find_action("combat", "rifle", ANY, "fire"), chain.find("grandparent fire"));
+    }
+
+    #[test]
+    fn overlay_uses_inherited_base_and_idle_variants_keep_the_group() {
+        let child = ModelAnimationGraph {
+            modes: vec![mode("rifle", &[("aim_still", local(0))])],
+            clips: vec![GraphClip { kind: AnimationType::Overlay, ..clip("combat:rifle:aim_still") }],
+            ..ModelAnimationGraph::default()
+        };
+        let parent = ModelAnimationGraph {
+            modes: vec![GraphMode { overlay_group: Some(0), ..mode("rifle", &[("idle", local(0))]) }],
+            clips: vec![
+                GraphClip { next: Some(local(1)), weight: 0.0, ..clip("parent idle") },
+                clip("parent idle:var1"),
+            ],
+            overlay_groups: vec![GraphOverlayGroup::default()],
+            ..ModelAnimationGraph::default()
+        };
+        let chain = chain(GameId::Halo4, [child, parent]);
+        let overlay = ClipRef { graph: 0, clip: 0 };
+        let idle = ClipRef { graph: 1, clip: 0 };
+        let variant = ClipRef { graph: 1, clip: 1 };
+        assert_eq!(chain.base_for(overlay), Some(idle));
+        assert_eq!(chain.overlay_group(overlay), Some((1, 0)));
+        assert_eq!(chain.pick_variation(idle, &mut Random(0)), variant);
+        assert_eq!(chain.overlay_group(variant), Some((1, 0)));
+    }
+
+    #[test]
+    fn ancestor_maps_by_name_but_rejects_incompatible_parent_links() {
+        let node = |name: &str, parent| SkeletonNode { name: name.into(), parent, first_child: -1, next_sibling: -1 };
+        let source = Skeleton { nodes: vec![node("root", -1), node("hand", 0)] };
+        let model = Skeleton { nodes: vec![node("root", -1), node("extra", 0), node("hand", 0)] };
+        let mapped = compatible(&source, &model).flatten();
+        assert_eq!(mapped.as_deref(), Some([Some(0), Some(2)].as_slice()));
+        let broken = Skeleton { nodes: vec![node("root", -1), node("extra", 0), node("hand", 1)] };
+        assert!(compatible(&source, &broken).is_none());
     }
 }

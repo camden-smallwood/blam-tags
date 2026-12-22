@@ -1,14 +1,12 @@
-//! Reach's level view (Ares `render/views/render_player_view`, Reach): its stage table and the level scene's assembly
-//! (structure, objects, sky, effects). Its bloom chain is Reach's and Halo 4's (`screen_postprocess_reach`).
+//! Halo: Reach's frame, for a level and for an object of its own: what a view
+//! sees and which features draw it ([`ReachFrame`]), and the frame's own
+//! surfaces and stages (`frame`). `render_player_view_reach_load` builds the
+//! parts.
 
 mod compose;
-pub use compose::*;
-#[cfg(test)]
-mod falls_tests;
 mod frame;
 #[cfg(test)]
-mod m10_lighting_tests;
-#[cfg(test)]
-mod m10_sky_tests;
-mod preload;
-pub use frame::*;
+mod kit_tests;
+
+pub use compose::ReachFrame;
+pub(super) use compose::ReachLayers;
