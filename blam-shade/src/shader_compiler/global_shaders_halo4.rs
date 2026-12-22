@@ -1,42 +1,64 @@
 //! Halo 4's explicit shaders as passes (Ares
-//! `rasterizer/rasterizer_global_shaders.cpp`): explicit shaders 187's and
-//! 204's light techniques over a full-screen triangle, and explicit shader
-//! 46's lens flare pass. Which explicit shader a pass reads is the load's
-//! (`rasterizer_globals`).
+//! `rasterizer/rasterizer_global_shaders.cpp`): each is a material shader, and
+//! a row of the engine's table names a technique in it.
 
-use crate::hlsl::emit::Stage;
-use crate::hlsl::parse::Program;
-use crate::shader_compiler::material_shader_halo4::{SCREEN_VERTEX, translate_technique};
-use crate::shader_compiler::shader_compiler_gen3::{Gen3Pass, pass_of};
+use super::material_shader_halo4::{effect_stage, vertex_pass};
+use super::shader_compile_gen3::{PACKED_PLACEMENT, own_triangle};
+use super::shader_include_gen3::include_tag;
+use super::{PassRecipe, StageEntry, TARGET_VERTEX};
+use crate::shader_library::engine_shaders::{EngineShaderId, EngineVertex, TECHNIQUE};
+use crate::shader_library::{Gen3Dialect, VertexType};
 
-/// A technique's `tiny_position` pixel shader over a full-screen triangle.
-pub fn h4_light_pass(
-    program: &Program,
-    technique: usize,
-) -> Result<Gen3Pass, String> {
-    let pixel = translate_technique(
-        program,
-        technique,
-        "tiny_position",
-        Stage::Pixel,
-    )?;
-    Ok(Gen3Pass {
-        fullscreen: true,
-        vertex: SCREEN_VERTEX.to_owned(),
-        pixel: pixel.source,
-        uniforms: pixel.uniforms,
-        textures: pixel.textures,
-    })
+/// `case` of a Halo 4 row.
+pub(crate) fn engine_recipe(shader: EngineShaderId, case: u16) -> PassRecipe {
+    let row = shader.row();
+    let path = include_tag(Gen3Dialect::Halo4, row.file);
+    let extra = row.cases.get(usize::from(case)).copied().unwrap_or_default();
+    let technique = extra.iter().find(|(name, _)| *name == TECHNIQUE).map_or(row.pixel_entry, |(_, technique)| technique).to_owned();
+    let defines: Vec<(String, String)> =
+        extra.iter().filter(|(name, _)| *name != TECHNIQUE).map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
+    let (vertex, pass) = match row.vertex {
+        EngineVertex::Screen => (own_triangle(TARGET_VERTEX), None),
+        EngineVertex::Own { vertex, .. } => {
+            let pass = vertex_pass(vertex);
+            let mut own = effect_stage(&path, StageEntry::Vertex { technique: technique.clone(), pass, from: None }, &defines);
+            if vertex == VertexType::Decorator {
+                own.integer_inputs = PACKED_PLACEMENT;
+            }
+            (own, Some(pass))
+        }
+    };
+    PassRecipe {
+        dialect: Gen3Dialect::Halo4,
+        vertex,
+        pixel: effect_stage(&path, StageEntry::Pixel { technique, pass, from: None }, &defines),
+        lod_bias: shader.lod_bias(case),
+        screen: shader.screen(case),
+        turned_dfdy: shader.is_upside_down(case),
+        loaded: row.loaded,
+    }
 }
 
-/// `rasterizer_globals`' explicit shader 46, `lens_flare`, whose one
-/// technique's `screen` pass draws every reflection.
-pub const LENS_FLARE: usize = 46;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader_compiler::StageText;
+    use crate::shader_library::engine_shaders as shaders;
 
-/// The lens flare pass: technique 0's `screen` pass of explicit shader 46's
-/// vertex and pixel programs (usually the one effect), skinned up to `bones`.
-pub fn h4_flare_pass(vertex_program: &Program, pixel_program: &Program, bones: usize) -> Result<Gen3Pass, String> {
-    let vertex = translate_technique(vertex_program, 0, "screen", Stage::Vertex)?;
-    let pixel = translate_technique(pixel_program, 0, "screen", Stage::Pixel)?;
-    Ok(pass_of(vertex, pixel, bones))
+    #[test]
+    fn a_case_is_a_technique() {
+        let light = engine_recipe(shaders::HALO4_SCREEN_LIGHT, 11);
+        assert_eq!(light.vertex.text, StageText::Own(TARGET_VERTEX));
+        assert_eq!(light.pixel.text, StageText::Effect("shaders\\material_shaders\\explicit_shaders\\lighting\\gobo_specular".to_owned()));
+        assert_eq!(light.pixel.entry, StageEntry::Pixel { technique: "11".to_owned(), pass: None, from: None });
+        assert!(!light.pixel.defines.iter().any(|(name, _)| name == TECHNIQUE));
+    }
+
+    #[test]
+    fn a_row_with_vertices_of_its_own_takes_the_pass_for_them() {
+        let decorator = engine_recipe(shaders::HALO4_DECORATOR_MESH, 0);
+        assert_eq!(decorator.vertex.entry, StageEntry::Vertex { technique: "_default".to_owned(), pass: "decorator", from: None });
+        assert_eq!(decorator.vertex.integer_inputs, PACKED_PLACEMENT);
+        assert_eq!(engine_recipe(shaders::HALO4_LENS_FLARE, 0).vertex.integer_inputs, &[] as &[&str]);
+    }
 }

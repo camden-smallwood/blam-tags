@@ -1,26 +1,30 @@
-//! What the wgpu back end of the emitters shares: the std140 layout of a
-//! pass's uniform block, the semantic → location tables both stages read, and
-//! the assignment of textures to shared sampler slots
-//! (docs/scenario-preview-build.md section 3; the binding convention itself is
-//! [`crate::interface`]).
+//! What the emitters share: the std140 layout of a pass's uniform blocks, the
+//! declarations of a stage's bindings, and the semantic → location tables both
+//! stages read. The binding convention itself is [`crate::interface`].
+//!
+//! A stage has one block a [`BlockLifetime`] it reads from. `View` and
+//! `Object` are kept rows of one layout for all shaders of a family
+//! ([`ConstantTable`](crate::engine_constants::ConstantTable)): a stage
+//! declares the members it reads, each at the table's offset, with
+//! `baboon_gap_N` members in between. `Material` and `Draw` are laid out for
+//! each pass, the vertex stage's members first.
 //!
 //! naga 30's Metal writer lays a std140 array of scalars or 2-vectors out at
 //! the element's own size (std140's stride is 16) and every member after it
-//! at the wrong offset, silently (3-wgpu-proof.md section 8, finding 1). So no
-//! such array reaches a uniform block: [`Layout::Widened`] puts each element
-//! in a 16-byte slot of a 4-vector array, which every writer agrees on.
+//! at the wrong offset, silently. So no such array reaches a uniform block:
+//! [`Layout::Widened`] puts each element in a 16-byte slot of a 4-vector
+//! array, which every writer agrees on.
 
-use std::collections::HashMap;
-
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::interface::{
-    self as shader_interface, MAX_SAMPLERS, SamplerBinding, StorageBinding, TextureBinding, TextureKind, UniformBlock, UniformMember,
-    ValueType, WgpuInterface,
+    self as shader_interface, BlockLifetime, SamplerBinding, StorageBinding, TextureBinding, TextureKind, UniformBlock, UniformMember, ValueType,
+    WgpuInterface,
 };
 
-/// A uniform's shape in the block, after the wgpu back end's rewrites: no
-/// `bool` (a `uint` stands for it) and no array of scalars or 2-vectors.
+/// A uniform's shape in its block, after the emitter's rewrites: no `bool` (a
+/// `uint` stands for it) and no array of scalars or 2-vectors.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Layout {
     Value(ValueType),
@@ -133,6 +137,10 @@ pub fn uniform_block(members: &[(String, Layout)]) -> UniformBlock {
 pub const BINDINGS_BEGIN: &str = "// wgpu bindings\n";
 pub const BINDINGS_END: &str = "// end of wgpu bindings\n";
 
+/// What a filler member of a kept row is named, with a number after it. No
+/// shader reads one, and no interface lists it.
+pub(super) const GAP: &str = "baboon_gap_";
+
 /// One member of a stage's uniform block, enough to declare it again in
 /// the other stage of a pass.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -142,17 +150,52 @@ pub struct BlockMember {
     /// Its declaration inside the block (`    vec4 hlsl_u_x[5];\n`).
     pub line: String,
     pub layout: Layout,
+    /// Its place in a kept row, a multiple of 16; `None` in a block that is
+    /// laid out for the pass.
+    pub offset: Option<u32>,
 }
 
-/// What a wgpu stage binds, as declarations. The linker uses the union as
-/// the full pass layout; the vertex stage's own declarations are its prefix
-/// ([`link_with_vertex_bindings`](super::emit::link_with_vertex_bindings)).
+impl BlockMember {
+    /// `members` as they stand in their block: a kept row's at their own
+    /// places, the others packed in the order they come. Each with where it
+    /// starts and where it ends.
+    fn placed(members: &[Self]) -> Result<Vec<(&Self, u32, u32)>, String> {
+        let mut order: Vec<&Self> = members.iter().collect();
+        order.sort_by_key(|member| member.offset);
+        let mut end = 0;
+        let mut placed: Vec<(&Self, u32, u32)> = Vec::with_capacity(order.len());
+        for member in order {
+            let (align, size) = member.layout.shape();
+            let at = member.offset.unwrap_or_else(|| round_up(end, align));
+            if member.offset.is_some() && at < end {
+                return Err(format!("the uniform {} lies on another one", member.name));
+            }
+            end = at + size;
+            placed.push((member, at, end));
+        }
+        Ok(placed)
+    }
+}
+
+/// A block's GLSL name.
+fn block_name(lifetime: BlockLifetime) -> &'static str {
+    match lifetime {
+        BlockLifetime::View => "hlsl_View",
+        BlockLifetime::Material => "hlsl_Material",
+        BlockLifetime::Object => "hlsl_Object",
+        BlockLifetime::Draw => "hlsl_Draw",
+    }
+}
+
+/// What a stage binds, as declarations. The linker uses the union as the full
+/// pass layout; the vertex stage's own declarations are its prefix.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WgpuBindings {
-    /// The struct definitions the block's members need (`T_` and `U_`), by
+    /// The struct definitions the blocks' members need (`T_` and `U_`), by
     /// name, dependencies first.
     pub structs: Vec<(String, String)>,
-    pub block: Vec<BlockMember>,
+    /// By [`BlockLifetime`].
+    pub blocks: [Vec<BlockMember>; 4],
     /// Textures in binding order: name, kind, the GLSL texture type.
     #[serde(with = "crate::hlsl::serde_binding_textures")]
     pub textures: Vec<(String, TextureKind, &'static str)>,
@@ -163,8 +206,6 @@ pub struct WgpuBindings {
 impl WgpuBindings {
     /// Both stages' bindings, `self`'s first: a member, texture or buffer
     /// both declare must be declared alike.
-    // Read by `emit::link`: the scenario preview's pass assembly and the wgpu sweeps.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn union(&self, other: &Self) -> Result<Self, String> {
         let mut union = self.clone();
         for (name, text) in &other.structs {
@@ -174,13 +215,15 @@ impl WgpuBindings {
                 None => union.structs.push((name.clone(), text.clone())),
             }
         }
-        for member in &other.block {
-            match union.block.iter().find(|known| known.name == member.name) {
-                Some(known) if known != member => {
-                    return Err(format!("the uniform {} differs between the stages", member.name));
+        for (block, members) in union.blocks.iter_mut().zip(&other.blocks) {
+            for member in members {
+                match block.iter().find(|known| known.name == member.name) {
+                    Some(known) if known != member => {
+                        return Err(format!("the uniform {} differs between the stages", member.name));
+                    }
+                    Some(_) => {}
+                    None => block.push(member.clone()),
                 }
-                Some(_) => {}
-                None => union.block.push(member.clone()),
             }
         }
         for texture in &other.textures {
@@ -198,66 +241,149 @@ impl WgpuBindings {
         Ok(union)
     }
 
-    /// The declarations, between [`BINDINGS_BEGIN`] and [`BINDINGS_END`],
-    /// by the binding convention, and the interface they make (without
-    /// attributes and varyings). `states` share sampler slots
-    /// ([`SamplerSlots`]); each texture's sampler is the macro
-    /// `hlsl_s_<texture>`, which the stage's sampling calls name. Structs
-    /// `source` already defines are not written again.
-    pub fn declare(&self, states: &[(&str, u32)], source: &str) -> Result<(String, WgpuInterface), String> {
-        let mut text = String::from(BINDINGS_BEGIN);
+    /// What the pixel stage of a pass declares, of the pass's bindings
+    /// (`self`) and its own: in a block laid out for the pass everything that
+    /// comes before its own members, of a kept row its own members alone.
+    pub fn for_pixel(&self, own: &Self) -> Self {
+        let mut bindings = self.clone();
+        for lifetime in [BlockLifetime::View, BlockLifetime::Object] {
+            bindings.blocks[lifetime as usize].clone_from(&own.blocks[lifetime as usize]);
+        }
+        bindings
+    }
+
+    /// The interface these bindings make (without attributes and varyings).
+    /// `shared_samplers` is a sampler slot by texture; without it texture `i`
+    /// has slot `i`. More slots than a stage may bind
+    /// ([`MAX_SAMPLERS`](crate::interface::MAX_SAMPLERS)) are told as they
+    /// are: whoever asked knows the sampler states and shares slots.
+    pub fn interface(&self, shared_samplers: Option<&[u8]>) -> Result<WgpuInterface, String> {
         let mut interface = WgpuInterface::default();
+        for (block, members) in interface.blocks.iter_mut().zip(&self.blocks) {
+            if members.is_empty() {
+                continue;
+            }
+            // Two names of one row (`g_exposure` in the pixel stage,
+            // `v_exposure` in the vertex stage) may stand at one place here,
+            // so each member of a kept row is placed on its own.
+            let mut flat = Vec::new();
+            let mut end = 0;
+            let mut order: Vec<&BlockMember> = members.iter().collect();
+            order.sort_by_key(|member| member.offset);
+            for member in order {
+                let (align, size) = member.layout.shape();
+                let at = member.offset.unwrap_or_else(|| round_up(end, align));
+                member.layout.flatten(&member.name, at, &mut flat);
+                end = end.max(at + size);
+            }
+            *block = Some(UniformBlock { size: round_up(end, 16), members: flat });
+        }
+        let mut slots = BTreeSet::new();
+        for (index, (name, kind, _)) in self.textures.iter().enumerate() {
+            let slot = sampler_slot(index, name, shared_samplers)?;
+            slots.insert(slot);
+            interface.textures.push(TextureBinding {
+                name: name.clone(),
+                kind: *kind,
+                binding: shader_interface::texture_binding(index as u32),
+                sampler_slot: slot,
+            });
+        }
+        interface.samplers = slots.into_iter().map(|slot| SamplerBinding { slot, binding: shader_interface::sampler_binding(slot) }).collect();
+        interface.buffers =
+            self.buffers.iter().enumerate().map(|(binding, name)| StorageBinding { name: name.clone(), binding: binding as u32 }).collect();
+        Ok(interface)
+    }
+
+    /// The declarations, between [`BINDINGS_BEGIN`] and [`BINDINGS_END`], by
+    /// the binding convention. `shared_samplers` as for [`Self::interface`];
+    /// each texture's sampler is the macro `hlsl_s_<texture>`, which the
+    /// stage's sampling calls name. Structs `source` already defines are not
+    /// written again.
+    pub fn declare(&self, shared_samplers: Option<&[u8]>, source: &str) -> Result<String, String> {
+        let mut text = String::from(BINDINGS_BEGIN);
         for (name, definition) in &self.structs {
             if !source.contains(&format!("struct {name} {{")) {
                 text.push_str(definition);
             }
         }
-        if !self.block.is_empty() {
-            let _ = writeln!(text, "layout(std140, set = {}, binding = 0) uniform hlsl_Params {{", shader_interface::UNIFORM_GROUP);
-            let mut members = Vec::with_capacity(self.block.len());
-            for member in &self.block {
+        // The blocks have no instance names, so every member is a name of the
+        // whole stage: the gaps are counted through all blocks.
+        let mut gaps = 0;
+        for (lifetime, members) in BlockLifetime::ALL.into_iter().zip(&self.blocks) {
+            if members.is_empty() {
+                continue;
+            }
+            let _ = writeln!(
+                text,
+                "layout(std140, set = {}, binding = {}) uniform {} {{",
+                shader_interface::UNIFORM_GROUP,
+                lifetime.binding(),
+                block_name(lifetime)
+            );
+            let mut end = 0;
+            for (member, at, after) in BlockMember::placed(members)? {
+                if member.offset.is_some() {
+                    declare_gap(end, at, &mut gaps, &mut text);
+                }
                 text.push_str(&member.line);
-                members.push((member.name.clone(), member.layout.clone()));
+                end = after;
             }
             text.push_str("};\n");
-            interface.block = Some(uniform_block(&members));
         }
         let group = shader_interface::TEXTURE_GROUP;
-        let mut slots = SamplerSlots::new(states);
-        for (index, (name, kind, glsl)) in self.textures.iter().enumerate() {
+        let mut slots = BTreeSet::new();
+        for (index, (name, _, glsl)) in self.textures.iter().enumerate() {
             let binding = shader_interface::texture_binding(index as u32);
-            let slot = slots.slot(name);
+            let slot = sampler_slot(index, name, shared_samplers)?;
+            slots.insert(slot);
             let _ = writeln!(text, "layout(set = {group}, binding = {binding}) uniform {glsl} {name};");
             let _ = writeln!(text, "#define hlsl_s_{name} hlsl_sampler{slot}");
-            interface.textures.push(TextureBinding { name: name.clone(), kind: *kind, binding, sampler_slot: slot });
         }
-        slots.check(self.textures.len())?;
-        for slot in 0..slots.count() {
+        for slot in slots {
             let binding = shader_interface::sampler_binding(slot);
             let _ = writeln!(text, "layout(set = {group}, binding = {binding}) uniform sampler hlsl_sampler{slot};");
-            interface.samplers.push(SamplerBinding { slot, binding });
         }
         for (binding, name) in self.buffers.iter().enumerate() {
-            let binding = binding as u32;
             let _ = writeln!(
                 text,
                 "layout(std430, set = {}, binding = {binding}) readonly buffer hlsl_buffer_{name} {{ uint {name}[]; }};",
                 shader_interface::STORAGE_GROUP
             );
-            interface.buffers.push(StorageBinding { name: name.clone(), binding });
         }
         text.push_str(BINDINGS_END);
-        Ok((text, interface))
+        Ok(text)
+    }
+}
+
+/// Members that fill a kept row from `end` to `at`: single floats up to a
+/// multiple of 16, then whole rows. With them std140 alone gives every member
+/// its place, whoever reads the text.
+fn declare_gap(mut end: u32, at: u32, gaps: &mut u32, text: &mut String) {
+    while end < at && !end.is_multiple_of(16) {
+        let _ = writeln!(text, "    float {GAP}{gaps};");
+        *gaps += 1;
+        end += 4;
+    }
+    if end < at {
+        let _ = writeln!(text, "    vec4 {GAP}{gaps}[{}];", (at - end) / 16);
+        *gaps += 1;
+    }
+}
+
+/// Texture `index`'s sampler slot.
+fn sampler_slot(index: usize, name: &str, shared_samplers: Option<&[u8]>) -> Result<u32, String> {
+    match shared_samplers {
+        None => Ok(index as u32),
+        Some(slots) => slots.get(index).map(|slot| u32::from(*slot)).ok_or_else(|| format!("no sampler slot for the texture {name}")),
     }
 }
 
 /// `source` with its bindings (between [`BINDINGS_BEGIN`] and
 /// [`BINDINGS_END`]) replaced by `bindings`.
-// Read by `emit::link`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn replace_bindings(source: &str, bindings: &str) -> Result<String, String> {
-    let begin = source.find(BINDINGS_BEGIN).ok_or("a wgpu stage without its bindings")?;
-    let end = source[begin..].find(BINDINGS_END).ok_or("a wgpu stage whose bindings do not close")? + begin + BINDINGS_END.len();
+    let begin = source.find(BINDINGS_BEGIN).ok_or("a stage without its bindings")?;
+    let end = source[begin..].find(BINDINGS_END).ok_or("a stage whose bindings do not close")? + begin + BINDINGS_END.len();
     Ok(format!("{}{bindings}{}", &source[..begin], &source[end..]))
 }
 
@@ -317,102 +443,7 @@ pub fn varying_location(semantic: &str) -> Option<u32> {
     VARYINGS.iter().position(|known| *known == semantic).map(|at| at as u32)
 }
 
-/// Sampler slots handed out texture by texture, in the textures' order:
-/// textures the states give one id share a slot, any other has its own.
-#[derive(Debug, Default)]
-pub struct SamplerSlots<'a> {
-    states: &'a [(&'a str, u32)],
-    /// Each slot's key: a state id, or the texture that owns it.
-    keys: Vec<SlotKey>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum SlotKey {
-    State(u32),
-    Own(String),
-}
-
-impl<'a> SamplerSlots<'a> {
-    pub fn new(states: &'a [(&'a str, u32)]) -> Self {
-        Self { states, keys: Vec::new() }
-    }
-
-    /// `texture`'s slot.
-    pub fn slot(&mut self, texture: &str) -> u32 {
-        let key = match self.states.iter().find(|(name, _)| *name == texture) {
-            Some((_, state)) => SlotKey::State(*state),
-            None => SlotKey::Own(texture.to_owned()),
-        };
-        match self.keys.iter().position(|known| *known == key) {
-            Some(at) => at as u32,
-            None => {
-                self.keys.push(key);
-                self.keys.len() as u32 - 1
-            }
-        }
-    }
-
-    pub fn count(&self) -> u32 {
-        self.keys.len() as u32
-    }
-
-    /// An error when more slots were handed out than a stage may bind.
-    pub fn check(&self, textures: usize) -> Result<(), String> {
-        if self.count() > MAX_SAMPLERS {
-            return Err(format!(
-                "{} sampler states among {textures} textures; a stage binds at most {MAX_SAMPLERS} samplers",
-                self.count()
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Each texture's sampler slot ([`SamplerSlots`]). More than
-/// [`MAX_SAMPLERS`](crate::interface::MAX_SAMPLERS) slots is an
-/// error: Metal binds at most 16 samplers a stage.
-// For the renderer's material binding (B-2, Phase 2).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn assign_sampler_slots(textures: &[String], states: &[(&str, u32)]) -> Result<Vec<u32>, String> {
-    let mut slots = SamplerSlots::new(states);
-    let assigned = textures.iter().map(|texture| slots.slot(texture)).collect();
-    slots.check(textures.len())?;
-    Ok(assigned)
-}
-
-/// State ids for [`assign_sampler_slots`] from each texture's sampler
-/// state: equal states share an id. If that leaves more than
-/// [`MAX_SAMPLERS`](crate::interface::MAX_SAMPLERS) ids, states
-/// are grouped by `coarser` instead (say, ignoring anisotropy), which is
-/// what Phase 0 found Halo 3 and ODST need for 10 and 27 materials
-/// (7-phase0-measurements.md, "Samplers on Metal"); the caller binds each
-/// group with one of its members' states.
-// For the renderer's material binding (B-2, Phase 2).
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn group_sampler_states<K: Eq + std::hash::Hash + Clone>(
-    textures: &[(&str, K)],
-    coarser: impl Fn(&K) -> K,
-) -> Vec<(String, u32)> {
-    let group = |key_of: &dyn Fn(&K) -> K| {
-        let mut ids: HashMap<K, u32> = HashMap::new();
-        let grouped: Vec<(String, u32)> = textures
-            .iter()
-            .map(|(name, state)| {
-                let next = ids.len() as u32;
-                ((*name).to_owned(), *ids.entry(key_of(state)).or_insert(next))
-            })
-            .collect();
-        (grouped, ids.len() as u32)
-    };
-    let (exact, count) = group(&|state: &K| state.clone());
-    if count <= MAX_SAMPLERS {
-        return exact;
-    }
-    group(&coarser).0
-}
-
-
-/// The separate GLSL texture type a wgpu stage declares for a binding of
+/// The separate GLSL texture type a stage declares for a binding of
 /// `kind`: the emitter's `texture_type` for the source kind each binding
 /// kind comes from (a 1D texture and a buffer have no binding kind).
 pub fn glsl_texture_type(kind: TextureKind) -> &'static str {
@@ -466,26 +497,81 @@ mod tests {
         assert_eq!(block.size, 320);
     }
 
-    /// Shared states share a slot, others get their own, and a 17th slot is
-    /// refused; grouping by a coarser key brings 17 states under 16.
+    fn member(name: &str, glsl: &str, layout: Layout, offset: Option<u32>) -> BlockMember {
+        BlockMember { name: name.to_owned(), line: format!("    {glsl};\n"), layout, offset }
+    }
+
+    fn textures(count: usize) -> WgpuBindings {
+        let textures = (0..count).map(|at| (format!("t{at}"), TextureKind::D2, glsl_texture_type(TextureKind::D2))).collect();
+        WgpuBindings { textures, ..WgpuBindings::default() }
+    }
+
+    /// Up to 16 textures and beyond, a texture has the slot of its number; a
+    /// list of slots is taken as it is, and one too short is refused.
     #[test]
-    fn wgpu_sampler_slots_are_shared_by_state_and_capped_at_16() {
-        let textures: Vec<String> = (0..18).map(|at| format!("t{at}")).collect();
-        let names: Vec<&str> = textures.iter().map(String::as_str).collect();
-        let slots = assign_sampler_slots(&textures, &[("t0", 7), ("t3", 7), ("t5", 9)]).unwrap_err();
-        assert!(slots.contains("17 sampler states"), "{slots}");
-        let states: Vec<(&str, u32)> = names.iter().map(|name| (*name, 1)).collect();
-        assert_eq!(assign_sampler_slots(&textures, &states).unwrap(), vec![0; 18]);
-        let few = assign_sampler_slots(&textures[..4], &[("t1", 3), ("t3", 3)]).unwrap();
-        assert_eq!(few, [0, 1, 2, 1]);
-        // 17 distinct states (an anisotropy each on one filter pair) group into 2.
-        let states: Vec<(&str, (u8, u8))> = names[..17].iter().enumerate().map(|(at, name)| (*name, ((at % 2) as u8, at as u8))).collect();
-        let grouped = group_sampler_states(&states, |&(filter, _)| (filter, 0));
-        let textures: Vec<String> = grouped.iter().map(|(name, _)| name.clone()).collect();
-        let ids: Vec<(&str, u32)> = grouped.iter().map(|(name, id)| (name.as_str(), *id)).collect();
-        assert_eq!(assign_sampler_slots(&textures, &ids).unwrap().iter().max(), Some(&1));
-        let exact = group_sampler_states(&states[..16], |&(filter, _)| (filter, 0));
-        assert_eq!(exact.iter().map(|(_, id)| *id).max(), Some(15));
+    fn a_texture_has_its_own_sampler_unless_told_otherwise() {
+        let slots = |interface: &WgpuInterface| interface.textures.iter().map(|texture| texture.sampler_slot).collect::<Vec<_>>();
+        let own = textures(18).interface(None).unwrap();
+        assert_eq!(slots(&own), (0..18).collect::<Vec<u32>>());
+        assert_eq!(own.samplers.len(), 18, "too many to bind, and told so");
+        assert_eq!((own.textures[3].binding, own.samplers[3].binding), (6, 7));
+        let shared = textures(4).interface(Some(&[0, 1, 2, 1])).unwrap();
+        assert_eq!(slots(&shared), [0, 1, 2, 1]);
+        assert_eq!(shared.samplers.iter().map(|sampler| sampler.slot).collect::<Vec<_>>(), [0, 1, 2]);
+        let text = textures(4).declare(Some(&[0, 1, 2, 1]), "").unwrap();
+        assert!(text.contains("#define hlsl_s_t3 hlsl_sampler1\n"), "{text}");
+        assert_eq!(text.matches("uniform sampler hlsl_sampler").count(), 3, "{text}");
+        assert!(textures(4).declare(Some(&[0, 1]), "").is_err());
+    }
+
+    /// A kept row's members stand at the table's places whatever else the
+    /// stage reads, with fillers in between; a pass's own block is packed.
+    #[test]
+    fn a_kept_row_is_declared_with_gaps() {
+        let mut bindings = WgpuBindings::default();
+        bindings.blocks[BlockLifetime::View as usize] = vec![
+            member("far", "vec4 far", Layout::Value(ValueType::Vec4), Some(128)),
+            member("eye", "vec3 eye", Layout::Value(ValueType::Vec3), Some(16)),
+            member("near", "float near", Layout::Value(ValueType::Float), Some(32)),
+        ];
+        bindings.blocks[BlockLifetime::Draw as usize] = vec![
+            member("a", "vec4 a", Layout::Value(ValueType::Vec4), None),
+            member("b", "float b", Layout::Value(ValueType::Float), None),
+        ];
+        let text = bindings.declare(None, "").unwrap();
+        assert!(
+            text.contains(
+                "layout(std140, set = 3, binding = 0) uniform hlsl_View {\n    vec4 baboon_gap_0[1];\n    vec3 eye;\n    float baboon_gap_1;\n    \
+                 float near;\n    float baboon_gap_2;\n    float baboon_gap_3;\n    float baboon_gap_4;\n    vec4 baboon_gap_5[5];\n    vec4 far;\n};\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("layout(std140, set = 3, binding = 3) uniform hlsl_Draw {\n    vec4 a;\n    float b;\n};\n"), "{text}");
+        let interface = bindings.interface(None).unwrap();
+        let view = interface.block(BlockLifetime::View).unwrap();
+        assert_eq!(view.size, 144);
+        assert_eq!(view.members.iter().map(|member| (member.name.as_str(), member.offset)).collect::<Vec<_>>(), [("eye", 16), ("near", 32), ("far", 128)]);
+        assert!(interface.block(BlockLifetime::Material).is_none() && interface.block(BlockLifetime::Object).is_none());
+        assert_eq!(interface.block(BlockLifetime::Draw).unwrap().size, 32);
+    }
+
+    /// Two stages' names for one row of a kept block stand at one place in the
+    /// pass; in one stage they would lie on each other.
+    #[test]
+    fn two_names_of_one_row_meet_in_the_pass_alone() {
+        let named = |name: &str| {
+            let mut bindings = WgpuBindings::default();
+            bindings.blocks[BlockLifetime::View as usize] = vec![member(name, &format!("vec4 {name}"), Layout::Value(ValueType::Vec4), Some(96))];
+            bindings
+        };
+        let (vertex, pixel) = (named("v_exposure"), named("g_exposure"));
+        let pass = vertex.union(&pixel).unwrap();
+        let interface = pass.interface(None).unwrap();
+        let view = interface.block(BlockLifetime::View).unwrap();
+        assert_eq!((view.size, view.members.len(), view.members[0].offset, view.members[1].offset), (112, 2, 96, 96));
+        assert!(pass.declare(None, "").is_err());
+        let declared = pass.for_pixel(&pixel).declare(None, "").unwrap();
+        assert!(declared.contains("g_exposure") && !declared.contains("v_exposure"), "{declared}");
     }
 
     #[test]

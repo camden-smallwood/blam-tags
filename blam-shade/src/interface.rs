@@ -1,24 +1,56 @@
 //! The binding convention between translated shaders and the wgpu renderer,
-//! and the interface a translation reports (docs/scenario-preview-build.md
-//! section 3). The types are frozen; the HLSL emitter's wgpu back end fills
-//! them (B-3) and the renderer reads them (B-2).
+//! and the interface a translation reports: the translators fill it, the
+//! renderer binds by it.
 //!
-//! - Group 0: the pass's uniform block, at binding 0, with a dynamic offset.
-//! - Group 1: textures at binding `2i`, their samplers at `2i + 1`. Samplers
-//!   are shared by state; at most [`MAX_SAMPLERS`].
+//! - Group 0: the renderer's instance rows.
+//! - Group 1: textures at binding `2i`, sampler slot `i` at `2i + 1`. Up to
+//!   [`MAX_SAMPLERS`] textures each has the slot of its own number; a pass of
+//!   more shares slots by sampler state.
 //! - Group 2: storage buffers.
-//! - Group 3: the per-draw instance buffer.
+//! - Group 3: uniform blocks, each at the binding of its [`BlockLifetime`],
+//!   with a dynamic offset.
+//!
+//! The groups are in the order of how often a draw changes them. Setting a
+//! group makes the backends put every later one back in place, so the uniform
+//! blocks, whose offsets move with each draw, are last.
 
-/// The pass's uniform block.
-pub const UNIFORM_GROUP: u32 = 0;
+/// The renderer's instance rows. No translated stage declares it.
+pub const INSTANCE_GROUP: u32 = 0;
 /// Textures and samplers.
 pub const TEXTURE_GROUP: u32 = 1;
 /// Storage buffers.
 pub const STORAGE_GROUP: u32 = 2;
-/// The per-draw instance buffer. Only the wgpu renderer binds it.
-pub const INSTANCE_GROUP: u32 = 3;
+/// The uniform blocks: the one of lifetime `L` at binding `L`.
+pub const UNIFORM_GROUP: u32 = 3;
 /// The most samplers a pass binds.
 pub const MAX_SAMPLERS: u32 = 16;
+
+/// How long a uniform value stays the same, which decides the block it is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum BlockLifetime {
+    /// Camera, time, exposure, fog, chosen lights. One row per stage view and
+    /// `ViewVariant`.
+    View = 0,
+    /// The material's own values, animated ones included. One per material and
+    /// entry.
+    Material = 1,
+    /// Placement, pose, change colors, the light at the object. One row per
+    /// instance.
+    Object = 2,
+    /// Everything else: shadow box, light of a light pass, fade, sort pass.
+    Draw = 3,
+}
+
+impl BlockLifetime {
+    pub const ALL: [Self; 4] = [Self::View, Self::Material, Self::Object, Self::Draw];
+
+    /// The block's binding in [`UNIFORM_GROUP`], and its place in
+    /// [`WgpuInterface::blocks`].
+    pub const fn binding(self) -> u32 {
+        self as u32
+    }
+}
 
 /// Texture `i`'s binding in [`TEXTURE_GROUP`].
 pub const fn texture_binding(i: u32) -> u32 {
@@ -81,23 +113,6 @@ pub enum TextureOrigin {
     Bare,
 }
 
-/// F17 attribution (tests only): `BABOON_F17_OFF=<list>` turns off one of
-/// round 17's translation changes so a gate can be run without it: `ddy`
-/// (the DX11 `ddy` sign in `patch_stage`), `params` (parameter textures the
-/// GL preview's material lacked), `arrays` (2D-array parameters bound by
-/// path), `dead` (dead-local removal in the wgpu emitter).
-pub fn f17_off(change: &str) -> bool {
-    #[cfg(test)]
-    {
-        std::env::var("BABOON_F17_OFF").is_ok_and(|list| list.split(',').any(|c| c.trim() == change))
-    }
-    #[cfg(not(test))]
-    {
-        let _ = change;
-        false
-    }
-}
-
 /// A texture binding's origin and its name without the prefix: every
 /// resolver matching a binding by the name the sources give it goes
 /// through this, so a name is never compared with its prefix on.
@@ -119,7 +134,7 @@ pub enum Interpolation {
     NoPerspective,
 }
 
-/// One member of the uniform block, std140.
+/// One member of a uniform block, std140.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UniformMember {
     pub name: String,
@@ -132,7 +147,7 @@ pub struct UniformMember {
     pub count: u32,
 }
 
-/// The pass's uniform block ([`UNIFORM_GROUP`], binding 0).
+/// One of a pass's uniform blocks ([`UNIFORM_GROUP`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UniformBlock {
     /// Bytes, std140.
@@ -184,15 +199,51 @@ pub struct Varying {
     pub interpolation: Interpolation,
 }
 
-/// What a wgpu translation binds and passes.
+/// What a translated pass binds and passes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WgpuInterface {
-    pub block: Option<UniformBlock>,
+    /// By lifetime. `View` and `Object` blocks: `size` is the family's row (or
+    /// the prefix the stage declares), members at the table's offsets
+    /// ([`ConstantTable`](crate::engine_constants::ConstantTable)). `Material`
+    /// and `Draw`: laid out for this pass.
+    pub blocks: [Option<UniformBlock>; 4],
     pub textures: Vec<TextureBinding>,
     pub samplers: Vec<SamplerBinding>,
     pub buffers: Vec<StorageBinding>,
     pub attributes: Vec<Attribute>,
     pub varyings: Vec<Varying>,
+}
+
+impl WgpuInterface {
+    pub fn block(&self, lifetime: BlockLifetime) -> Option<&UniformBlock> {
+        self.blocks[lifetime as usize].as_ref()
+    }
+
+    /// Every uniform member with its block, `View` first.
+    pub fn members(&self) -> impl Iterator<Item = (BlockLifetime, &UniformMember)> {
+        BlockLifetime::ALL
+            .into_iter()
+            .zip(&self.blocks)
+            .flat_map(|(lifetime, block)| block.iter().flat_map(move |block| block.members.iter().map(move |member| (lifetime, member))))
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+
+    #[test]
+    fn a_block_is_found_by_its_lifetime() {
+        let member = |name: &str| UniformMember { name: name.to_owned(), ty: ValueType::Vec4, offset: 0, stride: 0, count: 1 };
+        let block = |name: &str| Some(UniformBlock { size: 16, members: vec![member(name)] });
+        let interface = WgpuInterface { blocks: [block("a"), None, block("b"), block("c")], ..WgpuInterface::default() };
+        assert!(interface.block(BlockLifetime::Material).is_none());
+        for (binding, lifetime) in BlockLifetime::ALL.into_iter().enumerate() {
+            assert_eq!(lifetime.binding() as usize, binding);
+        }
+        let members: Vec<_> = interface.members().map(|(lifetime, member)| (lifetime, member.name.as_str())).collect();
+        assert_eq!(members, [(BlockLifetime::View, "a"), (BlockLifetime::Object, "b"), (BlockLifetime::Draw, "c")]);
+    }
 }
 
 #[cfg(test)]
@@ -212,16 +263,17 @@ mod texture_name_tests {
     }
 }
 
-/// Where the DXBC translator first puts a pixel shader's textures and
-/// samplers, out of the way of `cb0` (binding 0), before [`remap`] moves
-/// them (Halo 2's full-screen passes).
+/// Where the DXBC translator first puts a pixel shader's constants, textures
+/// and samplers, each at a place of its own, before [`remap`] moves them
+/// (Halo 2's full-screen passes).
 pub const TRANSLATED_BINDINGS: crate::dxbc::Bindings = crate::dxbc::Bindings { group: 0, constant_buffer_base: 0, texture_base: 64, sampler_base: 96 };
 
 /// A translated pixel shader moved to the standard layout: each `t<n>` to
 /// the next texture place in declaration order, each `s<n>` beside the
-/// texture of its slot (else to a free place), `cb0` kept at group 0
-/// binding 0; another constant buffer, or more samplers than textures, is
-/// refused. Returns the text and the texture slot each place `k` holds.
+/// texture of its slot (else to a free place), `cb0` to the `Draw` block (a
+/// full-screen pass sets it anew each time); another constant buffer, or more
+/// samplers than textures, is refused. Returns the text and the texture slot
+/// each place `k` holds.
 pub fn remap(translation: &crate::dxbc::wgsl::Translation) -> Result<(String, Vec<u32>), String> {
     let group = TRANSLATED_BINDINGS.group;
     if let Some(cb) = translation.constant_buffers.iter().find(|cb| cb.slot != 0) {
@@ -238,11 +290,17 @@ pub fn remap(translation: &crate::dxbc::wgsl::Translation) -> Result<(String, Ve
         text = text.replace(&from, &to);
         Ok(())
     };
+    for cb in &translation.constant_buffers {
+        swap(
+            format!("@group({group}) @binding({}) var<uniform> cb{}:", cb.binding, cb.slot),
+            format!("@group({UNIFORM_GROUP}) @binding({}) var<uniform> cb{}:", BlockLifetime::Draw.binding(), cb.slot),
+        )?;
+    }
     let slots: Vec<u32> = translation.textures.iter().map(|texture| texture.slot).collect();
     for (k, texture) in translation.textures.iter().enumerate() {
         swap(
             format!("@group({group}) @binding({}) var t{}: texture_2d<f32>;", texture.binding, texture.slot),
-            format!("@group(1) @binding({}) var t{}: texture_2d<f32>;", texture_binding(k as u32), texture.slot),
+            format!("@group({TEXTURE_GROUP}) @binding({}) var t{}: texture_2d<f32>;", texture_binding(k as u32), texture.slot),
         )?;
     }
     let mut taken = vec![false; slots.len()];
@@ -264,7 +322,7 @@ pub fn remap(translation: &crate::dxbc::wgsl::Translation) -> Result<(String, Ve
         };
         swap(
             format!("@group({group}) @binding({}) var s{}: sampler;", sampler.binding, sampler.slot),
-            format!("@group(1) @binding({}) var s{}: sampler;", sampler_binding(k as u32), sampler.slot),
+            format!("@group({TEXTURE_GROUP}) @binding({}) var s{}: sampler;", sampler_binding(k as u32), sampler.slot),
         )?;
     }
     Ok((text, slots))
@@ -301,12 +359,13 @@ mod remap_tests {
     }
 
     /// The atmospheric pass's `t0`/`t2` with `s0`/`s2` land on places 0 and
-    /// 1, each sampler beside its own texture; `cb0` stays put.
+    /// 1, each sampler beside its own texture; `cb0` is the draw's block.
     #[test]
     fn remap_moves_textures_to_places_and_samplers_beside_them() {
         let (text, slots) = remap(&translation(&[0, 2], &[2, 0], &[0])).unwrap();
         assert_eq!(slots, [0, 2]);
-        assert!(text.contains("@group(0) @binding(0) var<uniform> cb0"));
+        assert!(text.contains("@group(3) @binding(3) var<uniform> cb0"), "{text}");
+        assert!(!text.contains("@group(0)"), "{text}");
         assert!(text.contains("@group(1) @binding(0) var t0:") && text.contains("@group(1) @binding(2) var t2:"), "{text}");
         assert!(text.contains("@group(1) @binding(1) var s0:") && text.contains("@group(1) @binding(3) var s2:"), "{text}");
         assert!(!text.contains("@binding(6") && !text.contains("@binding(9"), "nothing left at the translator's places");

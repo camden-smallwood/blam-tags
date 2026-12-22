@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::pre::{Token, TokenKind};
+use super::pre::{DefinesRead, Include, Preprocessor, Token, TokenKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Scalar {
@@ -54,6 +54,37 @@ pub struct Variable {
     /// How a stage interface value written with an interpolation modifier
     /// varies across a triangle; `None` is the default, perspective-correct.
     pub interpolation: Option<Interpolation>,
+    /// Where the declaration binds it. From Halo 3 on, values are bound by
+    /// name; Halo CE's and Halo 2's materials set registers by number.
+    pub register: Option<Register>,
+}
+
+/// `register(s3)`, `register(C5)`, `packoffset(c2.y)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Register {
+    /// `c`, `s`, `t`, `b` and so on, in lower case.
+    pub class: char,
+    pub index: u32,
+    /// The first component it takes, of a constant register.
+    pub component: u8,
+}
+
+impl Register {
+    /// `s3` or `C5`; `None` for anything else, a profile (`vs_5_0`) among it.
+    fn named(name: &str) -> Option<Self> {
+        let class = name.chars().next().filter(char::is_ascii_alphabetic)?;
+        let index = name.get(1..).filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))?;
+        Some(Self { class: class.to_ascii_lowercase(), index: index.parse().ok()?, component: 0 })
+    }
+}
+
+/// A `cbuffer`: its members are globals like any other.
+#[derive(Debug, Clone)]
+pub struct ConstantBuffer {
+    pub name: Arc<str>,
+    pub register: Option<Register>,
+    /// In [`Program::globals`], in the order of the source.
+    pub members: std::ops::Range<usize>,
 }
 
 /// An interpolation modifier on a stage interface value.
@@ -129,7 +160,8 @@ pub enum Statement {
     Continue,
 }
 
-/// One `SetVertexShader(CompileShader(vs_5_0, f(..)))` of an effect pass.
+/// One `SetVertexShader(CompileShader(vs_5_0, f(..)));` or
+/// `VertexShader = compile vs_1_1 f(..);` of an effect pass.
 #[derive(Debug, Clone)]
 pub struct PassShader {
     /// `vs`, `ps`, `cs` and so on: the profile's stage.
@@ -139,7 +171,8 @@ pub struct PassShader {
     pub arguments: Vec<Expression>,
 }
 
-/// A D3DX effect's `technique11 name { pass name { .. } }`.
+/// A D3DX effect's `technique11 name { pass name { .. } }`; either name may be
+/// empty.
 #[derive(Debug, Clone)]
 pub struct Technique {
     pub name: Arc<str>,
@@ -152,6 +185,7 @@ pub struct Program {
     pub typedefs: Vec<(Arc<str>, Type)>,
     /// In source order: a static's initializer may read an earlier one.
     pub globals: Vec<Variable>,
+    pub buffers: Vec<ConstantBuffer>,
     pub functions: Vec<Function>,
     /// An effect file's techniques, in source order.
     pub techniques: Vec<Technique>,
@@ -177,6 +211,14 @@ struct Parser<'a> {
     tokens: &'a [Token],
     at: usize,
     program: Program,
+}
+
+/// `source` preprocessed under `defines` and parsed, with what it asked of the
+/// defines: the one way in for the text of every game. The program is good for
+/// all defines that agree with that, and so is an error.
+pub fn read<'a>(source: &str, defines: &[(&str, &str)], include: &'a mut Include<'a>) -> (Result<Program, String>, DefinesRead) {
+    let (tokens, read) = Preprocessor::new(defines, include).run_noting(source);
+    (tokens.and_then(|tokens| parse(&tokens)), read)
 }
 
 pub fn parse(tokens: &[Token]) -> Result<Program, String> {
@@ -358,9 +400,10 @@ impl Parser<'_> {
         }
         if self.at_mark("cbuffer") || self.at_mark("tbuffer") {
             self.at += 1;
-            self.identifier()?;
-            self.skip_register()?;
+            let name = self.identifier()?;
+            let register = self.register()?;
             self.expect("{")?;
+            let first = self.program.globals.len();
             while !self.eat("}") {
                 if self.eat(";") {
                     continue;
@@ -368,6 +411,8 @@ impl Parser<'_> {
                 let mut declared = self.declaration()?;
                 self.program.globals.append(&mut declared);
             }
+            let members = first..self.program.globals.len();
+            self.program.buffers.push(ConstantBuffer { name, register, members });
             return Ok(());
         }
         let is_static = self.modifiers_include("static");
@@ -500,8 +545,9 @@ impl Parser<'_> {
         }
     }
 
-    /// `: register(..)` and `: packoffset(..)`, which GLSL binds by name.
-    fn skip_register(&mut self) -> Result<(), String> {
+    /// `: register(..)` and `: packoffset(..)`: the first register among them.
+    fn register(&mut self) -> Result<Option<Register>, String> {
+        let mut register: Option<Register> = None;
         while self.at_mark(":")
             && self.peek_at(1).is_some_and(|token| token.is("register") || token.is("packoffset"))
         {
@@ -511,20 +557,29 @@ impl Parser<'_> {
             while depth > 0 {
                 let token = self.peek().ok_or("register never closes")?;
                 depth += i32::from(token.is("(")) - i32::from(token.is(")"));
+                let found = Register::named(&token.text).filter(|_| token.kind == TokenKind::Identifier && register.is_none());
                 self.at += 1;
+                let Some(mut found) = found else { continue };
+                if self.at_mark(".")
+                    && let Some(at) = self.peek_at(1).and_then(|token| ["x", "y", "z", "w"].iter().position(|name| token.is(name)))
+                {
+                    found.component = at as u8;
+                }
+                register = Some(found);
             }
         }
-        Ok(())
+        Ok(register)
     }
 
-    fn semantic(&mut self) -> Result<Option<Arc<str>>, String> {
-        self.skip_register()?;
+    /// The semantic and the register after a name, in either order.
+    fn semantic(&mut self) -> Result<(Option<Arc<str>>, Option<Register>), String> {
+        let before = self.register()?;
         let mut semantic = None;
         if self.eat(":") {
             semantic = Some(self.identifier()?);
         }
-        self.skip_register()?;
-        Ok(semantic)
+        let after = self.register()?;
+        Ok((semantic, before.or(after)))
     }
 
     fn declaration(&mut self) -> Result<Vec<Variable>, String> {
@@ -553,24 +608,26 @@ impl Parser<'_> {
     fn declarator(&mut self, ty: Type) -> Result<Variable, String> {
         let name = self.identifier()?;
         let dimensions = self.dimensions()?;
-        let semantic = self.semantic()?;
+        let (semantic, register) = self.semantic()?;
         self.skip_annotations()?;
-        // `= sampler_state { .. }` sets D3DX sampler state, which the
-        // engine overrides at draw time.
-        if self.at_mark("=") && self.peek_at(1).is_some_and(|token| token.is("sampler_state")) {
+        let init = if self.at_mark("=") && self.peek_at(1).is_some_and(|token| token.is("sampler_state")) {
+            // `= sampler_state { .. }` sets D3DX sampler state, which the
+            // engine overrides at draw time.
             self.at += 2;
             self.skip_braces()?;
-            return Ok(Variable { ty, name, semantic, init: None, dimensions, is_static: false, interpolation: None });
-        }
-        // D3D11 effects spell the same state as a block straight after the
-        // name (`SamplerState s { Filter = ..; AddressU = Wrap; };`,
-        // H2AMP's `water_io`): a state object, not an initializer.
-        if ty == Type::Sampler && self.at_mark("{") {
+            None
+        } else if ty == Type::Sampler && self.at_mark("{") {
+            // D3D11 effects spell the same state as a block straight after
+            // the name (`SamplerState s { Filter = ..; AddressU = Wrap; };`,
+            // H2AMP's `water_io`): a state object, not an initializer.
             self.skip_braces()?;
-            return Ok(Variable { ty, name, semantic, init: None, dimensions, is_static: false, interpolation: None });
-        }
-        let init = if self.eat("=") { Some(self.initializer()?) } else { None };
-        Ok(Variable { ty, name, semantic, init, dimensions, is_static: false, interpolation: None })
+            None
+        } else if self.eat("=") {
+            Some(self.initializer()?)
+        } else {
+            None
+        };
+        Ok(Variable { ty, name, semantic, init, dimensions, is_static: false, interpolation: None, register })
     }
 
     /// The interpolation modifier among the storage words starting here, if
@@ -650,9 +707,26 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// The function a pass compiles, `f(args)`, for `stage`.
+    fn compiled(&mut self, stage: &str) -> Result<PassShader, String> {
+        let function = self.identifier()?;
+        self.expect("(")?;
+        let mut arguments = Vec::new();
+        if !self.eat(")") {
+            loop {
+                arguments.push(self.assignment()?);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        Ok(PassShader { stage: Arc::from(stage), function, arguments })
+    }
+
     /// `technique11 name <..> { pass name <..> { state; .. } .. }`. Each
-    /// pass keeps its `SetXShader(CompileShader(profile, f(args)))`; other
-    /// state is the engine's to set.
+    /// pass keeps its `SetXShader(CompileShader(profile, f(args)))` and its
+    /// `XShader = compile profile f(args)`; other state is the engine's to set.
     fn technique(&mut self) -> Result<(), String> {
         self.at += 1;
         // A technique may go unnamed (water's).
@@ -662,15 +736,23 @@ impl Parser<'_> {
         let mut passes = Vec::new();
         while !self.eat("}") {
             self.expect("pass")?;
-            let pass = self.identifier()?;
+            let pass = if self.at_mark("{") || self.at_mark("<") { Arc::from("") } else { self.identifier()? };
             self.skip_annotations()?;
             self.expect("{")?;
             let mut shaders = Vec::new();
             while !self.eat("}") {
                 let setter = self.peek().map(|token| token.text.clone()).ok_or("pass never closes")?;
+                let assigned = ["VertexShader", "PixelShader"].iter().position(|name| setter.eq_ignore_ascii_case(name));
                 let stage = setter.strip_prefix("Set").and_then(|rest| rest.strip_suffix("Shader"));
-                if let Some(stage) = stage.filter(|_| self.peek_at(1).is_some_and(|token| token.is("("))) {
-                    let stage: Arc<str> = Arc::from(match stage {
+                if let Some(stage) = assigned.filter(|_| {
+                    self.peek_at(1).is_some_and(|token| token.is("=")) && self.peek_at(2).is_some_and(|token| token.is("compile"))
+                }) {
+                    self.at += 3;
+                    self.identifier()?;
+                    shaders.push(self.compiled(["vs", "ps"][stage])?);
+                    self.expect(";")?;
+                } else if let Some(stage) = stage.filter(|_| self.peek_at(1).is_some_and(|token| token.is("("))) {
+                    let stage = match stage {
                         "Vertex" => "vs",
                         "Pixel" => "ps",
                         "Compute" => "cs",
@@ -678,28 +760,17 @@ impl Parser<'_> {
                         "Hull" => "hs",
                         "Domain" => "ds",
                         other => other,
-                    });
+                    };
                     self.at += 2;
                     if self.eat("CompileShader") {
                         self.expect("(")?;
                         self.identifier()?;
                         self.expect(",")?;
-                        let function = self.identifier()?;
-                        self.expect("(")?;
-                        let mut arguments = Vec::new();
-                        if !self.eat(")") {
-                            loop {
-                                arguments.push(self.assignment()?);
-                                if !self.eat(",") {
-                                    break;
-                                }
-                            }
-                            self.expect(")")?;
-                        }
+                        let shader = self.compiled(stage)?;
                         // Closing `CompileShader(` and `SetXShader(`.
                         self.expect(")")?;
                         self.expect(")")?;
-                        shaders.push(PassShader { stage, function, arguments });
+                        shaders.push(shader);
                     } else {
                         // `SetGeometryShader(NULL)` and the like.
                         let mut depth = 1;
@@ -764,7 +835,7 @@ impl Parser<'_> {
             }
             self.expect(")")?;
         }
-        let semantic = self.semantic()?;
+        let (semantic, _) = self.semantic()?;
         if self.eat(";") {
             return Ok(());
         }
@@ -1236,10 +1307,59 @@ mod tests {
     }
 
     #[test]
-    fn registers_buffers_and_attributes_fall_away() {
-        let program = parsed("cbuffer c : register(b1) { float4 a : register(c3); float b[2]; };\n[maxvertexcount(3)] float f() { [loop] for (int i = 0; i < 2; i++) { } return 0; }\n");
-        assert_eq!(program.globals.len(), 2);
+    fn attributes_fall_away() {
+        let program = parsed("[maxvertexcount(3)] float f() { [loop] for (int i = 0; i < 2; i++) { } return 0; }\n");
         assert_eq!(program.functions.len(), 1);
+    }
+
+    /// Halo CE's constant buffers and Halo 2's `register(C5)` are bound by
+    /// number, so the numbers stay with the names.
+    #[test]
+    fn registers_and_buffers_are_kept() {
+        let program = parsed(concat!(
+            "float4 before;\ncbuffer c : register(b1) { float4 a : packoffset(c3); float b : packoffset(c4.y); };\n",
+            "SamplerState s1 : register(s1); Texture2D t : register(t12); float4 tint : register(vs_3_0, C5); float4 free : COLOR0;\n",
+        ));
+        let at = |class, index, component| Some(Register { class, index, component });
+        let registers: Vec<_> = program.globals.iter().map(|global| (&*global.name, global.register)).collect();
+        assert_eq!(
+            registers,
+            [
+                ("before", None),
+                ("a", at('c', 3, 0)),
+                ("b", at('c', 4, 1)),
+                ("s1", at('s', 1, 0)),
+                ("t", at('t', 12, 0)),
+                ("tint", at('c', 5, 0)),
+                ("free", None),
+            ]
+        );
+        let [buffer] = program.buffers.as_slice() else { panic!("{:?}", program.buffers) };
+        assert_eq!((&*buffer.name, buffer.register, buffer.members.clone()), ("c", at('b', 1, 0), 1..3));
+        assert_eq!(program.globals[6].semantic.as_deref(), Some("COLOR0"));
+    }
+
+    /// The D3D9 way to name a pass's shaders, as Halo CE's effects do.
+    #[test]
+    fn a_pass_can_compile_by_assignment() {
+        let program = parsed(concat!(
+            "float4 main_ps(uniform bool lit) : COLOR { return lit; }\n",
+            "technique T0 { pass P0 { AlphaBlendEnable = TRUE; PixelShader = compile ps_2_0 main_ps(true); } pass { VertexShader = NULL; } }\n",
+        ));
+        let shader = program.pass_function("T0", "P0", "ps").unwrap();
+        assert_eq!((&*shader.function, shader.arguments.len()), ("main_ps", 1));
+        assert!(program.pass_function("T0", "P0", "vs").is_none());
+        assert!(program.techniques[0].passes[1].1.is_empty());
+    }
+
+    #[test]
+    fn reading_says_which_defines_it_asked() {
+        let source = "#ifdef two\nfloat2 f() { return 0; }\n#else\nfloat f() { return 0; }\n#endif\n";
+        let mut include = |_: &str, _: &str| None;
+        let (program, asked) = read(source, &[("two", "1"), ("entry_point", "albedo")], &mut include);
+        assert_eq!(program.unwrap().functions[0].returns, Type::Vector(Scalar::Float, 2));
+        assert!(asked.agrees(&[("two", "1"), ("entry_point", "static_sh")]));
+        assert!(!asked.agrees(&[]));
     }
 
     #[test]
@@ -1253,7 +1373,7 @@ mod tests {
 
     #[test]
     fn typedefs_and_templated_textures_are_types() {
-        let program = parsed("typedef float3 colour;\nTexture2D<float4> t;\ncolour f() { colour c = 0; return c; }\n");
+        let program = parsed("typedef float3 color;\nTexture2D<float4> t;\ncolor f() { color c = 0; return c; }\n");
         assert_eq!(program.functions[0].returns, Type::Vector(Scalar::Float, 3));
         assert_eq!(program.globals[0].ty, Type::Texture(TextureKind::Flat));
     }

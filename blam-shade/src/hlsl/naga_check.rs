@@ -1,14 +1,13 @@
-//! The emitters' wgpu back end checked in naga 30, as wgpu 30 reads GLSL:
-//! the front end, the validator, and the Metal, SPIR-V and HLSL writers
-//! (3-wgpu-proof.md section 1.1's steps, without the GPU). The kit sweeps
-//! that use [`naga_check`] live beside the passes they reach
-//! (`model_preview/harness/wgpu_sweeps.rs`, and the Halo CE and Halo 2
-//! translators' own tests).
+//! A translated stage in naga 30, as wgpu 30 reads GLSL: the front end, the
+//! validator, and the Metal, SPIR-V and HLSL writers, without a GPU. Tests of
+//! this crate and of the ones that build passes from its translations use it;
+//! the sweeps over whole kits stand beside the passes they reach.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::emit::Stage;
-use crate::interface::WgpuInterface;
+use super::wgpu_layout::GAP;
+use crate::interface::{BlockLifetime, UNIFORM_GROUP, WgpuInterface};
 
 fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
     panic
@@ -60,35 +59,55 @@ pub fn interface_mismatch(vertex: &WgpuInterface, pixel: &WgpuInterface) -> Opti
     None
 }
 
-/// The block's members as naga laid them out: name and byte offset.
-pub fn naga_block_offsets(module: &naga::Module) -> Vec<(String, u32)> {
-    for (_, global) in module.global_variables.iter() {
-        if global.space != naga::AddressSpace::Uniform {
-            continue;
-        }
-        if let naga::TypeInner::Struct { members, .. } = &module.types[global.ty].inner {
-            return members.iter().map(|member| (member.name.clone().unwrap_or_default(), member.offset)).collect();
-        }
-    }
-    Vec::new()
+/// The uniform blocks a stage declares: where each is bound, its members as
+/// naga laid them out, and its size.
+fn uniform_blocks(module: &naga::Module) -> impl Iterator<Item = (Option<(u32, u32)>, &[naga::StructMember], u32)> {
+    module.global_variables.iter().filter(|(_, global)| global.space == naga::AddressSpace::Uniform).filter_map(move |(_, global)| {
+        let naga::TypeInner::Struct { members, span } = &module.types[global.ty].inner else { return None };
+        Some((global.binding.as_ref().map(|at| (at.group, at.binding)), members.as_slice(), *span))
+    })
 }
 
-/// Each top-level member of a translation's block at the offset naga gives
-/// it: the interface reports a converted member by its uniform's name, which
-/// the block declares as `hlsl_u_<name>`.
+/// A block's members by name and byte offset, without the fillers of a kept
+/// row.
+fn named_members(members: &[naga::StructMember]) -> impl Iterator<Item = (&str, u32)> {
+    members.iter().map(|member| (member.name.as_deref().unwrap_or_default(), member.offset)).filter(|(name, _)| !name.starts_with(GAP))
+}
+
+/// Every uniform member of a stage as naga laid it out: name and byte offset
+/// in its block, block after block.
+pub fn naga_block_offsets(module: &naga::Module) -> Vec<(String, u32)> {
+    uniform_blocks(module).flat_map(|(_, members, _)| named_members(members)).map(|(name, offset)| (name.to_owned(), offset)).collect()
+}
+
+/// What is not where the interface says it is: each uniform block a stage
+/// declares has to be bound as that of its lifetime and be no longer than the
+/// pass's, and each of its members to stand at the offset naga gives it. The
+/// interface reports a converted member by its uniform's name, which the block
+/// declares as `hlsl_u_<name>`.
 pub fn block_disagreement(module: &naga::Module, interface: &WgpuInterface) -> Option<String> {
-    let block = interface.block.as_ref()?;
-    for (name, offset) in naga_block_offsets(module) {
-        let uniform = name.strip_prefix("hlsl_u_").unwrap_or(&name);
-        // A struct or an array of structs reports its first leaf.
-        let first = block.members.iter().find(|member| {
-            member.name == uniform
-                || member.name.strip_prefix(uniform).is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
-        });
-        match first {
-            Some(member) if member.offset == offset => {}
-            Some(member) => return Some(format!("{name}: naga puts it at {offset}, the interface at {}", member.offset)),
-            None => return Some(format!("{name} is not in the interface")),
+    for (place, members, span) in uniform_blocks(module) {
+        let Some(lifetime) = BlockLifetime::ALL.into_iter().find(|lifetime| place == Some((UNIFORM_GROUP, lifetime.binding()))) else {
+            return Some(format!("a uniform block is bound at {place:?}, which is no lifetime's place"));
+        };
+        let Some(block) = interface.block(lifetime) else {
+            return Some(format!("the stage has a {lifetime:?} block, the interface has none"));
+        };
+        if span > block.size {
+            return Some(format!("the {lifetime:?} block is {span} bytes, in the interface {}", block.size));
+        }
+        for (name, offset) in named_members(members) {
+            let uniform = name.strip_prefix("hlsl_u_").unwrap_or(name);
+            // A struct or an array of structs reports its first leaf.
+            let first = block.members.iter().find(|member| {
+                member.name == uniform
+                    || member.name.strip_prefix(uniform).is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+            });
+            match first {
+                Some(member) if member.offset == offset => {}
+                Some(member) => return Some(format!("{name}: naga puts it at {offset}, the interface at {}", member.offset)),
+                None => return Some(format!("{name} is not in the interface's {lifetime:?} block")),
+            }
         }
     }
     None
@@ -96,11 +115,14 @@ pub fn block_disagreement(module: &naga::Module, interface: &WgpuInterface) -> O
 
 #[cfg(test)]
 mod tests {
+use std::fmt::Write as _;
+
 use super::*;
-use crate::hlsl::emit::{Backend, LinkedVertexBindings, TranslateOptions, Translated, link, link_with_vertex_bindings, translate};
+use crate::engine_constants::{ConstantFamily, ConstantTable};
+use crate::hlsl::emit::{ScreenCoordinates, TranslateOptions, Translated, link, translate};
 use crate::hlsl::parse::parse;
 use crate::hlsl::pre::Preprocessor;
-use crate::interface::{Interpolation, ValueType};
+use crate::interface::{Interpolation, MAX_SAMPLERS, STORAGE_GROUP, TEXTURE_GROUP, UniformMember, ValueType};
 
 fn translated(source: &str, entry: &str, stage: Stage, options: &TranslateOptions<'_>) -> Result<Translated, String> {
     let mut include = |_: &str, _: &str| None;
@@ -108,22 +130,125 @@ fn translated(source: &str, entry: &str, stage: Stage, options: &TranslateOption
     translate(&parse(&tokens)?, entry, stage, options)
 }
 
-fn wgpu(source: &str, entry: &str, stage: Stage) -> Translated {
-    translated(source, entry, stage, &TranslateOptions { backend: Backend::Wgpu450, ..TranslateOptions::default() })
-        .unwrap()
+fn plain(source: &str, entry: &str, stage: Stage) -> Translated {
+    translated(source, entry, stage, &TranslateOptions::default()).unwrap()
 }
 
-/// `source` translated for wgpu, through naga, its block where naga puts it.
+/// `text` through naga, its blocks where `interface` has them.
+fn validated(text: &str, stage: Stage, interface: &WgpuInterface) -> naga::Module {
+    let module = naga_check(text, stage).unwrap_or_else(|error| panic!("{error}\n{text}"));
+    assert_eq!(block_disagreement(&module, interface), None, "{text}");
+    module
+}
+
+/// `source` translated and validated.
 fn checked(source: &str, entry: &str, stage: Stage) -> Translated {
-    let done = wgpu(source, entry, stage);
-    let module = naga_check(&done.source, stage).unwrap_or_else(|error| panic!("{error}\n{}", done.source));
-    let interface = done.interface.as_ref().expect("a wgpu translation reports its interface");
-    assert_eq!(block_disagreement(&module, interface), None, "{}", done.source);
+    let done = plain(source, entry, stage);
+    validated(&done.source, stage, &done.interface);
     done
 }
 
+/// The uniform `name` of a stage whose names no family's table knows.
+fn uniform(interface: &WgpuInterface, name: &str) -> UniformMember {
+    let block = interface.block(BlockLifetime::Draw).unwrap();
+    block.members.iter().find(|member| member.name == name).cloned().unwrap_or_else(|| panic!("{name}: {:?}", block.members))
+}
+
+/// A row's place is the table's, whatever a stage reads beside it: declared one
+/// after another, and with gaps where rows are left out.
 #[test]
-fn wgpu_omits_unreferenced_helper_families() {
+fn kept_rows_stand_where_naga_puts_them() {
+    for family in [ConstantFamily::Plain, ConstantFamily::Halo3, ConstantFamily::Reach, ConstantFamily::Halo4, ConstantFamily::Dx9] {
+        let table = ConstantTable::of(family);
+        for step in 1..4 {
+            let kept = |lifetime| matches!(lifetime, BlockLifetime::View | BlockLifetime::Object);
+            let rows: Vec<_> = table.rows.iter().filter(|row| kept(row.lifetime)).step_by(step).collect();
+            let (mut declarations, mut reads) = (String::new(), String::new());
+            for row in &rows {
+                let (ty, lane) = match row.ty {
+                    ValueType::Float => ("float", ""),
+                    ValueType::Vec2 => ("float2", ".x"),
+                    ValueType::Vec3 => ("float3", ".x"),
+                    ValueType::Vec4 => ("float4", ".x"),
+                    ValueType::Int => ("int", ""),
+                    ValueType::IVec2 => ("int2", ".x"),
+                    ValueType::IVec3 => ("int3", ".x"),
+                    ValueType::IVec4 => ("int4", ".x"),
+                    ValueType::UInt => ("uint", ""),
+                    ValueType::UVec2 => ("uint2", ".x"),
+                    ValueType::UVec3 => ("uint3", ".x"),
+                    ValueType::UVec4 => ("uint4", ".x"),
+                    ValueType::Mat3 => ("float3x3", "[0].x"),
+                    ValueType::Mat4 => ("float4x4", "[0].x"),
+                    ValueType::Mat4x3 => ("float4x3", "[0].x"),
+                };
+                let (length, first) = if row.count > 1 { (format!("[{}]", row.count), "[0]") } else { (String::new(), "") };
+                writeln!(declarations, "{ty} {}{length};", row.names[0]).unwrap();
+                writeln!(reads, "total += {}{first}{lane};", row.names[0]).unwrap();
+            }
+            let source = format!("{declarations}float4 main_vs(float4 p : POSITION) : SV_Position {{ float total = 0;\n{reads}return p * total; }}\n");
+            let done = translated(&source, "main_vs", Stage::Vertex, &TranslateOptions { constants: family, ..TranslateOptions::default() }).unwrap();
+            validated(&done.source, Stage::Vertex, &done.interface);
+            let found: Vec<_> = done.interface.members().map(|(lifetime, member)| (lifetime, member.name.as_str(), member.offset)).collect();
+            let mut wanted: Vec<_> = rows.iter().map(|row| (row.lifetime, row.names[0], row.offset)).collect();
+            wanted.sort_unstable_by_key(|(lifetime, _, offset)| (*lifetime, *offset));
+            assert_eq!(found, wanted, "{family:?}");
+            if step == 1 {
+                assert_eq!(done.interface.block(BlockLifetime::View).unwrap().size, table.view_size, "{family:?}");
+            }
+        }
+    }
+}
+
+/// The check can disagree: an offset, a length, a place and a missing block or
+/// member are each found.
+#[test]
+fn a_misplaced_uniform_is_found() {
+    let source = "float4 before; float4 tint; float4 main_ps() : SV_Target { return before + tint; }\n";
+    let done = checked(source, "main_ps", Stage::Pixel);
+    let module = naga_check(&done.source, Stage::Pixel).unwrap();
+    let draw = BlockLifetime::Draw as usize;
+    let disagrees = |change: &dyn Fn(&mut WgpuInterface)| {
+        let mut interface = done.interface.clone();
+        change(&mut interface);
+        block_disagreement(&module, &interface).unwrap()
+    };
+    assert!(disagrees(&|interface| interface.blocks[draw].as_mut().unwrap().members[1].offset = 32).contains("tint: naga puts it at 16"));
+    assert!(disagrees(&|interface| interface.blocks[draw].as_mut().unwrap().size = 16).contains("32 bytes"));
+    assert!(disagrees(&|interface| interface.blocks[draw].as_mut().unwrap().members.truncate(1)).contains("tint is not in"));
+    assert!(disagrees(&|interface| interface.blocks[draw] = None).contains("has none"));
+    let moved = done.source.replace("set = 3, binding = 3", "set = 0, binding = 3");
+    assert_ne!(moved, done.source);
+    let module = naga_check(&moved, Stage::Pixel).unwrap();
+    assert!(block_disagreement(&module, &done.interface).unwrap().contains("no lifetime's place"));
+}
+
+/// What a stage is told about its target and its depth views is still a text
+/// naga takes.
+#[test]
+fn stages_that_know_their_target_validate() {
+    let vertex = "float4x4 View_Projection; void main_vs(float3 p : POSITION, out float4 o : SV_Position, out float2 t : TEXCOORD0) { o = mul(float4(p, 1), View_Projection); t = p.xy; }\n";
+    let pixel = "Texture2D color; Texture2D depth; Texture2D plane; SamplerState s;\n\
+        float4 main_ps(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n\
+            return color.Load(int3(p.xy * 2, 0), int2(1, 0)) + depth.Gather(s, uv) + plane.Sample(s, uv) + ddy(uv).xyxy + atan2(uv.x, uv.y);\n\
+        }\n";
+    for screen in [
+        ScreenCoordinates::Native,
+        ScreenCoordinates::SourceRows,
+        ScreenCoordinates::FlippedHalfResolution { source: "color", depth: "depth" },
+        ScreenCoordinates::FlippedAtan2Y,
+    ] {
+        let options = TranslateOptions { constants: ConstantFamily::Halo3, screen, turned_dfdy: true, loaded: &["plane"], ..TranslateOptions::default() };
+        let vertex = translated(vertex, "main_vs", Stage::Vertex, &options).unwrap();
+        let pixel = translated(pixel, "main_ps", Stage::Pixel, &options).unwrap();
+        let linked = link(&vertex, Some(&pixel), None).unwrap();
+        validated(&linked.vertex, Stage::Vertex, &linked.interface);
+        validated(&linked.pixel.unwrap(), Stage::Pixel, &linked.interface);
+    }
+}
+
+#[test]
+fn unreferenced_helper_families_are_left_out() {
     let source = "
         float4 unused(uint4 bits) { return f16tof32(bits); }
         float4 hlsl_fmod(float4 x) { return x; }
@@ -135,15 +260,10 @@ fn wgpu_omits_unreferenced_helper_families() {
     for call in ["hlsl_f16tof32(", "hlsl_layer(", "hlsl_clip("] {
         assert!(!done.source.contains(call), "{}", done.source);
     }
-    let gl = translated(source, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap();
-    for declaration in ["float hlsl_fmod(", "float hlsl_f16tof32(", "void hlsl_clip("] {
-        assert!(gl.source.contains(declaration), "{}", gl.source);
-    }
-    assert!(!gl.source.contains("hlsl_layer("), "{}", gl.source);
 }
 
 #[test]
-fn wgpu_keeps_helpers_for_global_initializers_and_vector_overloads() {
+fn helpers_are_kept_for_global_initializers_and_vector_overloads() {
     let source = "
         float amount;
         static float remainder = amount % 2.0;
@@ -166,10 +286,10 @@ fn wgpu_keeps_helpers_for_global_initializers_and_vector_overloads() {
 }
 
 /// A loop test that converts to `bool` (an integer counter) still reaches
-/// naga: the test is parenthesised, so its opening type is not read as a
-/// declaration. The control: the unparenthesised header naga refuses.
+/// naga: the test is parenthesized, so its opening type is not read as a
+/// declaration. The control: the unparenthesized header naga refuses.
 #[test]
-fn wgpu_a_loop_test_that_opens_with_a_type_validates() {
+fn a_loop_test_that_opens_with_a_type_validates() {
     let source = "int count;\n\
         float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { float4 r = 0; int n = count; for (; n; --n) { r += uv.xyxy; } return r; }\n";
     let done = checked(source, "main_ps", Stage::Pixel);
@@ -180,22 +300,20 @@ fn wgpu_a_loop_test_that_opens_with_a_type_validates() {
 }
 
 /// A pixel stage reading `float4 COLOR1` behind a vertex stage writing
-/// `float3 COLOR1` (ODST's `cortana_fx` `static_sh`) links with the output
-/// widened, its `w` 0, and both stages validate. The control: the stages'
-/// own interfaces disagree.
+/// `float3 COLOR1` (ODST's `cortana_fx` `static_sh`) takes the three and reads
+/// its `w` as 0. The control: the stages' own interfaces disagree.
 #[test]
-fn wgpu_a_wider_read_widens_the_vertex_output() {
+fn a_wider_read_takes_what_is_written() {
     let vs = "void main_vs(float4 p : POSITION, out float4 o : SV_Position, out float3 c : COLOR1) { o = p; c = p.xyz; }\n";
     let ps = "float4 main_ps(float4 c : COLOR1) : SV_Target { return float4(c.xyz, 1); }\n";
-    let vertex = wgpu(vs, "main_vs", Stage::Vertex);
-    let pixel = wgpu(ps, "main_ps", Stage::Pixel);
-    let (written, read) = (vertex.interface.as_ref().unwrap(), pixel.interface.as_ref().unwrap());
-    assert!(interface_mismatch(written, read).is_some(), "control: the stages disagree as translated");
-    let linked = link(&vertex, &pixel, &[]).unwrap();
-    assert!(linked.vertex.contains("out vec4 v_COLOR1;") && linked.vertex.contains("v_COLOR1 = vec4("), "{}", linked.vertex);
-    naga_check(&linked.vertex, Stage::Vertex).unwrap_or_else(|error| panic!("{error}\n{}", linked.vertex));
-    let widened = WgpuInterface { varyings: crate::hlsl::emit::widened_varyings(written, read), ..written.clone() };
-    assert_eq!(interface_mismatch(&widened, read), None);
+    let (vertex, pixel) = (plain(vs, "main_vs", Stage::Vertex), plain(ps, "main_ps", Stage::Pixel));
+    assert!(interface_mismatch(&vertex.interface, &pixel.interface).is_some(), "control: the stages disagree as translated");
+    let linked = link(&vertex, Some(&pixel), None).unwrap();
+    let text = linked.pixel.unwrap();
+    assert!(text.contains("in vec3 hlsl_v_COLOR1;") && linked.vertex.contains("out vec3 v_COLOR1;"), "{text}\n{}", linked.vertex);
+    validated(&linked.vertex, Stage::Vertex, &linked.interface);
+    validated(&text, Stage::Pixel, &linked.interface);
+    assert_eq!(interface_mismatch(&vertex.interface, &linked.interface), None);
 }
 
 /// A pixel stage reading `COLOR0` behind a vertex stage that never writes
@@ -204,42 +322,25 @@ fn wgpu_a_wider_read_widens_the_vertex_output() {
 /// interface, and both stages validate. The control: the stages' own
 /// interfaces disagree, and an input the vertex stage writes stays an input.
 #[test]
-fn wgpu_an_unwritten_input_reads_zero() {
+fn an_unwritten_input_reads_zero() {
     let vs = "void main_vs(float4 p : POSITION, out float4 o : SV_Position, out float2 t : TEXCOORD0) { o = p; t = p.xy; }\n";
     let ps = "float4 main_ps(float2 t : TEXCOORD0, float4 c : COLOR0) : SV_Target { return float4(t, 0, 1) + c; }\n";
-    let vertex = wgpu(vs, "main_vs", Stage::Vertex);
-    let pixel = wgpu(ps, "main_ps", Stage::Pixel);
-    let (written, read) = (vertex.interface.as_ref().unwrap(), pixel.interface.as_ref().unwrap());
-    assert_eq!(interface_mismatch(written, read).as_deref(), Some("COLOR0 is read and never written"), "control");
-    let linked = link(&vertex, &pixel, &[]).unwrap();
-    assert!(linked.pixel.contains("vec4 v_COLOR0 = vec4(0);"), "{}", linked.pixel);
-    assert!(linked.pixel.contains(" in vec2 v_TEXCOORD0;"), "control: the written input stays: {}", linked.pixel);
+    let (vertex, pixel) = (plain(vs, "main_vs", Stage::Vertex), plain(ps, "main_ps", Stage::Pixel));
+    assert_eq!(interface_mismatch(&vertex.interface, &pixel.interface).as_deref(), Some("COLOR0 is read and never written"), "control");
+    let linked = link(&vertex, Some(&pixel), None).unwrap();
+    let text = linked.pixel.unwrap();
+    assert!(text.contains("vec4 v_COLOR0 = vec4(0);"), "{text}");
+    assert!(text.contains(" in vec2 v_TEXCOORD0;"), "control: the written input stays: {text}");
     assert_eq!(linked.interface.varyings.iter().map(|v| v.semantic.as_str()).collect::<Vec<_>>(), ["TEXCOORD0"]);
-    naga_check(&linked.pixel, Stage::Pixel).unwrap_or_else(|error| panic!("{error}\n{}", linked.pixel));
-    assert_eq!(crate::hlsl::emit::unwritten_inputs(written, read), ["COLOR0"]);
-}
-
-/// The OpenGL text of every case here is refused by naga, so these checks
-/// can disagree: what passes passes because of the wgpu back end.
-#[test]
-fn wgpu_the_opengl_text_is_what_naga_refuses() {
-    let source = "float4 tint; Texture2D t; SamplerState s;\n\
-        float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { return t.Sample(s, uv) * tint; }\n";
-    let gl = translated(source, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap();
-    assert!(gl.interface.is_none());
-    assert!(naga_check(&gl.source, Stage::Pixel).is_err(), "{}", gl.source);
-    let done = checked(source, "main_ps", Stage::Pixel);
-    let interface = done.interface.unwrap();
-    assert_eq!(interface.textures.len(), 1);
-    assert_eq!((interface.textures[0].binding, interface.samplers[0].binding), (0, 1));
-    assert_eq!(interface.varyings[0].location, 0);
+    validated(&text, Stage::Pixel, &linked.interface);
+    assert_eq!(interface_mismatch(&vertex.interface, &linked.interface), None);
 }
 
 /// Scalar, 2-vector and `bool` arrays, `bool`s and a struct holding a float
 /// array go into the block widened, at the offsets std140 and naga agree on,
 /// and read back as their own types.
 #[test]
-fn wgpu_uniforms_are_one_std140_block_with_no_narrow_arrays() {
+fn uniforms_are_std140_with_no_narrow_arrays() {
     let source = "struct strip { float row[8]; float4 color; };\n\
         float filmic[5]; float4 after; bool enabled; bool2 pair; int pattern[4]; float2 offsets[3]; strip s;\n\
         float4x3 m; float3x4 n; float3 v; float w;\n\
@@ -253,19 +354,17 @@ fn wgpu_uniforms_are_one_std140_block_with_no_narrow_arrays() {
     assert!(text.contains("vec4 hlsl_u_filmic[5];"), "{text}");
     assert!(text.contains("uint hlsl_u_enabled;"), "{text}");
     assert!(text.contains("struct U_strip {\n    vec4 row[8];"), "{text}");
-    let block = done.interface.unwrap().block.unwrap();
-    let member = |name: &str| block.members.iter().find(|member| member.name == name).cloned().unwrap();
+    let member = |name: &str| uniform(&done.interface, name);
     assert_eq!((member("filmic").ty, member("filmic").stride, member("filmic").count), (ValueType::Float, 16, 5));
     assert_eq!(member("after").offset, 80);
     assert_eq!(member("s.color").offset - member("s.row").offset, 128);
     assert_eq!(member("n").count, 3, "a 3x4 matrix is its three rows");
 }
 
-/// A texture passed to a function travels with its sampler; a 2D array's
-/// layer rounds; textures beyond the states share slots; a 17th slot is an
-/// error.
+/// A texture stands beside its sampler and travels with it into a function; a
+/// 2D array's layer rounds.
 #[test]
-fn wgpu_textures_and_samplers_are_bound_apart_and_shared_by_state() {
+fn textures_and_samplers_are_bound_apart() {
     let source = "Texture2D a; Texture2D b; Texture2DArray c; TextureCube d; SamplerState s;\n\
         float4 look(Texture2D t, float2 uv) { return t.Sample(s, uv); }\n\
         float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {\n\
@@ -275,25 +374,28 @@ fn wgpu_textures_and_samplers_are_bound_apart_and_shared_by_state() {
     let done = checked(source, "main_ps", Stage::Pixel);
     assert!(done.source.contains("in texture2D l_t, in sampler l_t_s"), "{}", done.source);
     assert!(done.source.contains("hlsl_layer(vec3("), "{}", done.source);
-    let states = [("a", 3), ("d", 3)];
-    let options = TranslateOptions { backend: Backend::Wgpu450, sampler_states: &states, ..TranslateOptions::default() };
-    let shared = translated(source, "main_ps", Stage::Pixel, &options).unwrap();
-    naga_check(&shared.source, Stage::Pixel).unwrap();
-    let interface = shared.interface.unwrap();
-    let slots: Vec<u32> = interface.textures.iter().map(|texture| texture.sampler_slot).collect();
-    assert_eq!(slots, [0, 1, 2, 0]);
-    assert_eq!(interface.samplers.len(), 3);
+    let textures: Vec<_> = done.interface.textures.iter().map(|texture| (texture.binding, texture.sampler_slot)).collect();
+    assert_eq!(textures, [(0, 0), (2, 1), (4, 2), (6, 3)]);
+    assert_eq!(done.interface.samplers.iter().map(|sampler| sampler.binding).collect::<Vec<_>>(), [1, 3, 5, 7]);
+    assert_eq!(done.interface.varyings[0].location, 0);
+}
+
+/// A pass of more textures than a stage may bind samplers says so in its
+/// interface, and fits once its textures share them.
+#[test]
+fn more_than_sixteen_textures_share_their_samplers() {
+    let vertex = plain("float4 main_vs(float4 p : POSITION, out float2 uv : TEXCOORD0) : SV_Position { uv = p.xy; return p; }\n", "main_vs", Stage::Vertex);
     let many: String = (0..17).map(|at| format!("Texture2D t{at}; ")).collect();
     let reads: Vec<String> = (0..17).map(|at| format!("t{at}.Sample(s, uv)")).collect();
     let source = format!("{many}SamplerState s;\nfloat4 main_ps(float2 uv : TEXCOORD0) : SV_Target {{ return {}; }}\n", reads.join(" + "));
-    let error = translated(&source, "main_ps", Stage::Pixel, &TranslateOptions { backend: Backend::Wgpu450, ..TranslateOptions::default() })
-        .unwrap_err();
-    assert!(error.contains("17 sampler states"), "{error}");
-    let one: Vec<(String, u32)> = (0..17).map(|at| (format!("t{at}"), 0)).collect();
-    let one: Vec<(&str, u32)> = one.iter().map(|(name, id)| (name.as_str(), *id)).collect();
-    let options = TranslateOptions { backend: Backend::Wgpu450, sampler_states: &one, ..TranslateOptions::default() };
-    let fitted = translated(&source, "main_ps", Stage::Pixel, &options).unwrap();
-    naga_check(&fitted.source, Stage::Pixel).unwrap();
+    let pixel = plain(&source, "main_ps", Stage::Pixel);
+    let apart = link(&vertex, Some(&pixel), None).unwrap();
+    assert!(apart.interface.samplers.len() > MAX_SAMPLERS as usize);
+    let slots: Vec<u8> = (0..17).map(|at| at % 3).collect();
+    let shared = link(&vertex, Some(&pixel), Some(&slots)).unwrap();
+    assert_eq!(shared.interface.samplers.len(), 3);
+    assert_eq!(shared.interface.textures[16].sampler_slot, 1);
+    validated(&shared.pixel.unwrap(), Stage::Pixel, &shared.interface);
 }
 
 /// `StructuredBuffer` and `ByteAddressBuffer` are read-only storage
@@ -301,7 +403,7 @@ fn wgpu_textures_and_samplers_are_bound_apart_and_shared_by_state() {
 /// varyings fixed locations, `gl_VertexIndex`; a `_centroid` semantic meets
 /// its plain-named output.
 #[test]
-fn wgpu_vertex_stages_bind_buffers_and_fixed_locations() {
+fn vertex_stages_bind_buffers_and_fixed_locations() {
     let source = "struct profile { float3 offset; uint flags; };\n\
         StructuredBuffer<profile> profiles; ByteAddressBuffer words; float4x4 view;\n\
         struct v2p { float4 p : SV_Position; float4 t : TEXCOORD4_centroid; float4 c : COLOR0; };\n\
@@ -317,22 +419,19 @@ fn wgpu_vertex_stages_bind_buffers_and_fixed_locations() {
     assert!(text.contains("readonly buffer hlsl_buffer_profiles { uint profiles[]; };"), "{text}");
     assert!(text.contains("int(gl_VertexIndex)"), "{text}");
     let pixel = checked(source, "main_ps", Stage::Pixel);
-    let (vertex, pixel) = (vertex.interface.unwrap(), pixel.interface.unwrap());
+    let (vertex, pixel) = (vertex.interface, pixel.interface);
     assert_eq!(vertex.buffers.len(), 2);
     assert_eq!(vertex.attributes.iter().map(|attribute| attribute.location).collect::<Vec<_>>(), [0, 2]);
     assert_eq!(interface_mismatch(&vertex, &pixel), None);
     let centroid = pixel.varyings.iter().find(|varying| varying.semantic == "TEXCOORD4").unwrap();
     assert_eq!((centroid.location, centroid.interpolation), (4, Interpolation::Centroid));
-    // The OpenGL text keeps the suffix in the name, as its dump requires.
-    let gl = translated(source, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap();
-    assert!(gl.source.contains("v_TEXCOORD4_CENTROID0"), "{}", gl.source);
 }
 
 /// A function that can fall off its end returns zero; an `out` argument
 /// that is not a plain variable goes through one; an entry input nothing
 /// assigns starts at zero.
 #[test]
-fn wgpu_naga_gets_a_return_on_every_path_and_plain_out_arguments() {
+fn naga_gets_a_return_on_every_path_and_plain_out_arguments() {
     let source = "struct pair { float4 a; float4 b; };\n\
         float4 pick(float x, float4 a, float4 b) { if (x > 0) { return a; } if (x < 0) { return b; } }\n\
         void fill(out float4 v, inout float w) { v = 1; w += 1; }\n\
@@ -343,48 +442,15 @@ fn wgpu_naga_gets_a_return_on_every_path_and_plain_out_arguments() {
     let done = checked(source, "main_ps", Stage::Pixel);
     assert!(done.source.contains("return vec4(0);"), "{}", done.source);
     assert!(done.source.contains("T_pair hlsl_p1 = T_pair(vec4(0), vec4(0));"), "{}", done.source);
-    let gl = translated(source, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap();
-    assert!(!gl.source.contains("return vec4(0);"), "the OpenGL text is unchanged");
 }
 
-/// A pass's stages read different uniforms and textures; linked, each
-/// declares both stages' bindings, so a uniform both read sits at one
-/// offset and a texture at one binding. Unlinked, the shared uniform sits at
-/// different offsets: what the link is for. A uniform the two stages type
-/// differently cannot link.
+/// A pass's stages read different uniforms, textures and buffers; linked, what
+/// both read has one place, and what only the pixel stage reads comes after it.
+/// The vertex stage declares none of that, so its text is one for all pixel
+/// stages it is linked to. A uniform the two stages type differently cannot
+/// link.
 #[test]
-fn wgpu_a_linked_pass_agrees_on_every_binding() {
-    let source = "float4x4 view; float4 tint; float fade[3]; Texture2D a; Texture2D b; SamplerState s;\n\
-        struct v2p { float4 p : SV_Position; float2 uv : TEXCOORD0; };\n\
-        v2p main_vs(float3 p : POSITION, float2 uv : TEXCOORD0) { v2p o; o.p = mul(float4(p, 1), view) * fade[1]; o.uv = uv + a.SampleLevel(s, uv, 0).xy; return o; }\n\
-        float4 main_ps(v2p i) : SV_Target { return b.Sample(s, i.uv) * tint * fade[2]; }\n";
-    let vertex = wgpu(source, "main_vs", Stage::Vertex);
-    let pixel = wgpu(source, "main_ps", Stage::Pixel);
-    let offset_of = |translated: &Translated, name: &str| {
-        translated.interface.as_ref().unwrap().block.as_ref().unwrap().members.iter().find(|member| member.name == name).map(|member| member.offset)
-    };
-    assert_ne!(offset_of(&vertex, "fade"), offset_of(&pixel, "fade"), "each stage alone lays out only its own");
-    let linked = link(&vertex, &pixel, &[]).unwrap();
-    for (text, stage) in [(&linked.vertex, Stage::Vertex), (&linked.pixel, Stage::Pixel)] {
-        let module = naga_check(text, stage).unwrap_or_else(|error| panic!("{error}\n{text}"));
-        assert_eq!(block_disagreement(&module, &linked.interface), None, "{text}");
-        assert!(text.contains("uniform texture2D a;") && text.contains("uniform texture2D b;"), "{text}");
-    }
-    let names: Vec<&str> = linked.interface.textures.iter().map(|texture| texture.name.as_str()).collect();
-    assert_eq!(names, ["a", "b"]);
-    assert_eq!(linked.interface.attributes.len(), 2);
-    assert_eq!(linked.interface.varyings.len(), 1);
-    let shared = link(&vertex, &pixel, &[("a", 0), ("b", 0)]).unwrap();
-    assert_eq!(shared.interface.samplers.len(), 1);
-    naga_check(&shared.pixel, Stage::Pixel).unwrap();
-    let clash = wgpu("float4 tint; float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { return tint; }\n", "main_ps", Stage::Pixel);
-    let other = wgpu("float tint; float4 main_vs(float3 p : POSITION) : SV_Position { return float4(p, tint); }\n", "main_vs", Stage::Vertex);
-    let error = link(&other, &clash, &[]).unwrap_err();
-    assert!(error.contains("tint"), "{error}");
-}
-
-#[test]
-fn wgpu_vertex_only_bindings_share_one_vertex_source_across_pixel_variants() {
+fn a_linked_pass_agrees_on_every_binding() {
     let source = "
         float4x4 view; float fade[3]; float4 tint_b;
         struct pixel_params { float4 tint; }; pixel_params params_a;
@@ -406,50 +472,39 @@ fn wgpu_vertex_only_bindings_share_one_vertex_source_across_pixel_variants() {
                 + missing + asfloat(shared_words.Load(0));
         }
     ";
-    let vertex = wgpu(source, "main_vs", Stage::Vertex);
-    let pixel_a = wgpu(source, "pixel_a", Stage::Pixel);
-    let pixel_b = wgpu(source, "pixel_b", Stage::Pixel);
-    let states = [("vertex_map", 7), ("shared_map", 7), ("map_a", 3), ("map_b", 7)];
-    let full_a = link(&vertex, &pixel_a, &states).unwrap();
-    let full_b = link(&vertex, &pixel_b, &states).unwrap();
-    let compact = |pixel| link_with_vertex_bindings(&vertex, pixel, &states, LinkedVertexBindings::VertexOnly).unwrap();
-    let compact_a = compact(&pixel_a);
-    let compact_b = compact(&pixel_b);
-    assert_ne!(full_a.vertex, full_b.vertex, "control: the pixel declarations create vertex variants");
-    assert_eq!(compact_a.vertex, compact_b.vertex);
-    for (full, compact) in [(&full_a, &compact_a), (&full_b, &compact_b)] {
-        assert_eq!(compact.pixel, full.pixel);
-        assert_eq!(compact.interface, full.interface);
-        let module = naga_check(&compact.pixel, Stage::Pixel).unwrap();
-        assert_eq!(block_disagreement(&module, &compact.interface), None);
+    let vertex = checked(source, "main_vs", Stage::Vertex);
+    let (pixel_a, pixel_b) = (checked(source, "pixel_a", Stage::Pixel), checked(source, "pixel_b", Stage::Pixel));
+    assert_ne!(uniform(&vertex.interface, "fade").offset, uniform(&pixel_a.interface, "fade").offset, "control: each stage alone lays out only its own");
+    // The vertex stage's two textures first, then the pixel stage's own.
+    let pass_a = link(&vertex, Some(&pixel_a), Some(&[0, 0, 1])).unwrap();
+    let pass_b = link(&vertex, Some(&pixel_b), Some(&[0, 0, 0])).unwrap();
+    assert_eq!(pass_a.vertex, pass_b.vertex);
+    for (pass, only) in [(&pass_a, "params_a.tint"), (&pass_b, "tint_b")] {
+        validated(&pass.vertex, Stage::Vertex, &pass.interface);
+        validated(pass.pixel.as_ref().unwrap(), Stage::Pixel, &pass.interface);
+        let places: Vec<_> = pass.interface.members().map(|(lifetime, member)| (lifetime, member.name.as_str(), member.offset)).collect();
+        assert_eq!(places, [(BlockLifetime::Draw, "view", 0), (BlockLifetime::Draw, "fade", 64), (BlockLifetime::Draw, only, 112)]);
     }
 
-    let text = &compact_a.vertex;
+    let text = &pass_a.vertex;
     assert!(text.starts_with("#version 450 core\ninvariant gl_Position;\n"));
-    assert!(text.contains("out vec3 v_TEXCOORD0;"), "the link still widens the vertex output");
-    assert!(compact_a.pixel.contains("vec4 v_COLOR0 = vec4(0);"), "the link still zero-fills unwritten inputs");
     for pixel_only in ["map_a", "map_b", "params_a", "pixel_params", "tint_b", "pixel_words", "hlsl_sampler1"] {
         assert!(!text.contains(pixel_only), "{pixel_only} leaked into the vertex source");
     }
+    let interface = &pass_a.interface;
+    let names: Vec<&str> = interface.textures.iter().map(|texture| texture.name.as_str()).collect();
+    assert_eq!(names, ["vertex_map", "shared_map", "map_a"]);
+    assert_eq!((interface.samplers.len(), pass_b.interface.samplers.len()), (2, 1));
+    assert_eq!((interface.buffers.len(), pass_b.interface.buffers.len()), (2, 1));
+    assert_eq!((interface.attributes.len(), interface.varyings.len()), (2, 1));
 
-    let interface = &compact_a.interface;
-    assert_eq!(interface.textures.len(), 3);
-    assert_eq!(interface.samplers.len(), 2);
-    assert_eq!(interface.buffers.len(), 2);
     let module = naga_check(text, Stage::Vertex).unwrap();
-    assert_eq!(block_disagreement(&module, interface), None);
-    let full_module = naga_check(&full_a.vertex, Stage::Vertex).unwrap();
-    let full_offsets = naga_block_offsets(&full_module);
-    assert_eq!(full_offsets.len(), 3);
-    assert_eq!(naga_block_offsets(&module).as_slice(), &full_offsets[..2]);
-
     let has_binding = |group, binding| {
         module.global_variables.iter().any(|(_, global)| {
             global.binding.as_ref().is_some_and(|slot| slot.group == group && slot.binding == binding)
         })
     };
-    use crate::interface::{STORAGE_GROUP, TEXTURE_GROUP, UNIFORM_GROUP};
-    assert!(has_binding(UNIFORM_GROUP, 0));
+    assert!(has_binding(UNIFORM_GROUP, BlockLifetime::Draw.binding()));
     for texture in &interface.textures[..2] {
         assert!(has_binding(TEXTURE_GROUP, texture.binding));
         assert_eq!(texture.sampler_slot, 0);
@@ -457,53 +512,49 @@ fn wgpu_vertex_only_bindings_share_one_vertex_source_across_pixel_variants() {
     }
     assert!(has_binding(TEXTURE_GROUP, interface.samplers[0].binding));
     assert!(!has_binding(TEXTURE_GROUP, interface.textures[2].binding));
-    assert!(!has_binding(TEXTURE_GROUP, interface.samplers[1].binding));
-    assert!(has_binding(STORAGE_GROUP, interface.buffers[0].binding));
-    assert!(!has_binding(STORAGE_GROUP, interface.buffers[1].binding));
+    assert!(has_binding(STORAGE_GROUP, interface.buffers[0].binding) && !has_binding(STORAGE_GROUP, interface.buffers[1].binding));
+
+    let clash = plain("float4 tint; float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { return tint; }\n", "main_ps", Stage::Pixel);
+    let other = plain("float tint; float4 main_vs(float3 p : POSITION) : SV_Position { return float4(p, tint); }\n", "main_vs", Stage::Vertex);
+    let error = link(&other, Some(&clash), None).unwrap_err();
+    assert!(error.contains("tint"), "{error}");
 }
 
+/// A vertex stage that reads no uniform declares no block, whatever its pixel
+/// stage reads; the pass has the block all the same.
 #[test]
-fn wgpu_vertex_only_bindings_keep_a_pixel_only_uniform_block_for_rewrites() {
-    let vertex = wgpu("float4 main_vs(float4 p : POSITION) : SV_Position { return p; }", "main_vs", Stage::Vertex);
-    let pixel = wgpu("float4 tint; float4 main_ps() : SV_Target { return tint; }", "main_ps", Stage::Pixel);
-    assert!(vertex.interface.as_ref().unwrap().block.is_none());
-    let full = link(&vertex, &pixel, &[]).unwrap();
-    let compact = link_with_vertex_bindings(&vertex, &pixel, &[], LinkedVertexBindings::VertexOnly).unwrap();
-    assert_eq!(compact.vertex, full.vertex);
-    assert!(compact.vertex.contains("layout(std140, set = 0, binding = 0) uniform hlsl_Params {"));
-    assert_eq!(compact.pixel, full.pixel);
-    assert_eq!(compact.interface, full.interface);
+fn a_vertex_stage_without_uniforms_declares_none() {
+    let vertex = checked("float4 main_vs(float4 p : POSITION) : SV_Position { return p; }", "main_vs", Stage::Vertex);
+    let pixel = checked("float4 tint; float4 main_ps() : SV_Target { return tint; }", "main_ps", Stage::Pixel);
+    let linked = link(&vertex, Some(&pixel), None).unwrap();
+    assert!(naga_block_offsets(&validated(&linked.vertex, Stage::Vertex, &linked.interface)).is_empty());
+    assert_eq!(naga_block_offsets(&validated(&linked.pixel.unwrap(), Stage::Pixel, &linked.interface)), [("tint".to_owned(), 0)]);
 }
 
 /// A texture passed to a function that never reads it (terrain's
-/// `detail_bump` with four materials active) is neither bound nor passed on
-/// wgpu, as fxc strips it; one the callee reads still is. OpenGL keeps
-/// declaring both, as before.
+/// `detail_bump` with four materials active) is neither bound nor passed, as
+/// fxc strips it; one the callee reads still is.
 #[test]
-fn wgpu_a_texture_nothing_samples_is_not_bound() {
+fn a_texture_nothing_samples_is_not_bound() {
     let source = "Texture2D used; Texture2D unused; SamplerState s;\n\
         float4 look(Texture2D a, Texture2D b, float2 uv) { return a.Sample(s, uv); }\n\
         float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { return look(used, unused, uv); }\n";
     let done = checked(source, "main_ps", Stage::Pixel);
-    let interface = done.interface.unwrap();
-    let names: Vec<&str> = interface.textures.iter().map(|texture| texture.name.as_str()).collect();
+    let names: Vec<&str> = done.interface.textures.iter().map(|texture| texture.name.as_str()).collect();
     assert_eq!(names, ["used"]);
     assert!(!done.source.contains("unused"), "{}", done.source);
     assert!(done.source.contains("in texture2D l_a, in sampler l_a_s, in vec2 l_uv)"), "{}", done.source);
-    let gl = translated(source, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap();
-    assert!(gl.source.contains("uniform sampler2D unused;"), "{}", gl.source);
 }
 
-/// Code after a `return` is not written on wgpu: naga's front end culls it
+/// Code after a `return` is not written: naga's front end culls it
 /// but keeps the expressions it built for it, and its validator refuses a
 /// call's result no statement visits ("Expression not visited by the
 /// appropriate statement"). Halo 4's `srf_ward` defines
 /// `DISABLE_SHARPEN_FALLOFF`, so `sh.fxh`'s `LinearSHClampedCosineConvolution`
 /// returns before an `if` whose branch calls `sample2D`; this is its shape.
-/// Controls: the OpenGL text keeps the dead `if`, and the wgpu text with a
-/// dead call put back is refused by naga.
+/// The control: naga refuses the text with a dead call put back.
 #[test]
-fn wgpu_code_after_a_return_is_not_written() {
+fn code_after_a_return_is_not_written() {
     let source = "float4 tint; Texture2D t; SamplerState s;\n\
         float half_of(float x) { return x * 0.5; }\n\
         float conv(float4 sh, float3 n, bool notProbe) {\n\
@@ -516,9 +567,7 @@ fn wgpu_code_after_a_return_is_not_written() {
         float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { return conv(tint, float3(uv, 1), uv.x > 0.5); }\n";
     let done = checked(source, "main_ps", Stage::Pixel);
     assert!(!done.source.contains("!l_notProbe"), "{}", done.source);
-    assert!(done.interface.as_ref().unwrap().textures.is_empty(), "the dead branch's texture is not bound: {}", done.source);
-    let gl = translated(source, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap();
-    assert!(gl.source.contains("!l_notProbe"), "the OpenGL text is unchanged: {}", gl.source);
+    assert!(done.interface.textures.is_empty(), "the dead branch's texture is not bound: {}", done.source);
     // The helper as the translation names it, and a dead call to it.
     let call = done.source.find("half_of(").unwrap_or_else(|| panic!("no helper: {}", done.source));
     let start = done.source[..call].rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |i| i + 1);
@@ -536,41 +585,34 @@ fn wgpu_code_after_a_return_is_not_written() {
 /// no `alpha_blend_source`: no branch reads the sample, and the game's
 /// templates bind no such texture). Chains go too (`b` reads only `a`, and
 /// nothing reads `b`). The controls: the same sample read keeps its
-/// texture; a local passed to an `out` parameter is kept; the OpenGL back
-/// end is left as it was.
+/// texture; a local passed to an `out` parameter is kept.
 #[test]
-fn wgpu_a_texture_only_a_dead_local_samples_is_no_binding() {
+fn a_texture_only_a_dead_local_samples_is_no_binding() {
     let dead = "Texture2D o; Texture2D a; SamplerState s;\n\
         float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { float4 opacity = o.Sample(s, uv); float4 x = a.Sample(s, uv); float4 y = x * 2; return 1; }\n";
     let done = checked(dead, "main_ps", Stage::Pixel);
-    let interface = done.interface.unwrap();
-    assert!(interface.textures.is_empty(), "{:?}\n{}", interface.textures, done.source);
+    assert!(done.interface.textures.is_empty(), "{:?}\n{}", done.interface.textures, done.source);
     assert!(!done.source.contains("l_opacity"), "{}", done.source);
 
     let read = "Texture2D o; SamplerState s;\n\
         float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { float4 opacity = o.Sample(s, uv); return opacity; }\n";
-    assert_eq!(checked(read, "main_ps", Stage::Pixel).interface.unwrap().textures.len(), 1);
+    assert_eq!(checked(read, "main_ps", Stage::Pixel).interface.textures.len(), 1);
 
     let out = "void set(out float v) { v = 2; }\n\
         float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { float v; set(v); float w = v; return 1; }\n";
     let kept = checked(out, "main_ps", Stage::Pixel).source;
     assert!(kept.contains("l_v"), "{kept}");
-
-    let gl = translated(dead, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap();
-    assert!(gl.source.contains("l_opacity"), "{}", gl.source);
 }
 
 /// A struct value with a semantic of its own and none on its members
 /// (Halo 4's `out s_vmf_sample_data vmf_sample_vertex : TEXCOORD6`, `float4
 /// coefficients[4]`, read by `static_per_vertex_default_ps`) numbers them
 /// from it as HLSL does: `TEXCOORD6`..`TEXCOORD9` on both stages, each
-/// element wired. Before (F18) the members wired to nothing, the pixel
-/// stage read its zero start and every per-vertex lit surface drew black.
-/// An array with a semantic numbers its elements alike. The controls: a
-/// member with its own semantic keeps it, and the OpenGL text is unchanged
-/// (it wires none of them, as before).
+/// element wired: per-vertex lit surfaces are black without it. An array with a
+/// semantic numbers its elements alike. The control: a member with its own
+/// semantic keeps it.
 #[test]
-fn wgpu_a_struct_semantic_numbers_its_members() {
+fn a_struct_semantic_numbers_its_members() {
     let source = "struct vmf { float4 coefficients[4]; };\n\
         struct ao { float4 c; };\n\
         struct v2p { float4 t : TEXCOORD0; };\n\
@@ -588,45 +630,12 @@ fn wgpu_a_struct_semantic_numbers_its_members() {
     }
     assert!(vertex.source.contains("v_TEXCOORD3 = hlsl_p4[1];"), "{}", vertex.source);
     assert!(pixel.source.contains("hlsl_p2[0] = v_TEXCOORD2;"), "{}", pixel.source);
-    let (vertex, pixel) = (vertex.interface.unwrap(), pixel.interface.unwrap());
+    let (vertex, pixel) = (vertex.interface, pixel.interface);
     let semantics: Vec<&str> = pixel.varyings.iter().map(|varying| varying.semantic.as_str()).collect();
     assert_eq!(semantics, ["TEXCOORD0", "TEXCOORD6", "TEXCOORD7", "TEXCOORD8", "TEXCOORD9", "TEXCOORD2", "TEXCOORD3"]);
     assert_eq!(interface_mismatch(&vertex, &pixel), None);
     // Control: `v2p`'s member keeps its own TEXCOORD0 (and is not renumbered).
     assert_eq!(pixel.varyings.iter().find(|varying| varying.semantic == "TEXCOORD0").map(|varying| varying.location), Some(0));
-    // Control: the OpenGL back end is as it was, wiring no member.
-    let gl = translated(source, "main_ps", Stage::Pixel, &TranslateOptions::default());
-    assert!(gl.as_ref().map_or(true, |gl| !gl.source.contains("v_TEXCOORD6")), "{:?}", gl.map(|gl| gl.source));
-}
-
-/// GL removal P4: `reflect` reports what `translate` does (the same
-/// uniforms, textures and inputs, in order) without writing the stage, so a
-/// stage past the sampler limit still reflects. Control: `translate`
-/// refuses that stage.
-#[test]
-fn wgpu_reflect_reports_what_translate_does_past_the_sampler_limit() {
-    use crate::hlsl::emit::reflect;
-    let reflected = |source: &str, options: &TranslateOptions<'_>| {
-        let mut include = |_: &str, _: &str| None;
-        let tokens = Preprocessor::new(&[], &mut include).run(source).unwrap();
-        reflect(&parse(&tokens).unwrap(), "main_ps", Stage::Pixel, options).unwrap()
-    };
-    let wgpu = TranslateOptions { backend: Backend::Wgpu450, ..TranslateOptions::default() };
-    let source = "float4 tint; float unused; Texture2D a; TextureCube d; Texture2D b; SamplerState s;\n\
-        float4 main_ps(float2 uv : TEXCOORD0) : SV_Target { return a.Sample(s, uv) * tint + d.Sample(s, uv.xyx); }\n";
-    let full = translated(source, "main_ps", Stage::Pixel, &wgpu).unwrap();
-    let only = reflected(source, &wgpu);
-    assert!(only.source.is_empty() && only.interface.is_none());
-    assert_eq!((&only.uniforms, &only.textures, &only.attributes), (&full.uniforms, &full.textures, &full.attributes));
-    assert_eq!(only.textures.len(), 2, "what the entry reads: {:?}", only.textures);
-    let many: String = (0..17).map(|at| format!("Texture2D t{at}; ")).collect();
-    let reads: Vec<String> = (0..17).map(|at| format!("t{at}.Sample(s, uv)")).collect();
-    let source = format!("{many}SamplerState s;\nfloat4 main_ps(float2 uv : TEXCOORD0) : SV_Target {{ return {}; }}\n", reads.join(" + "));
-    assert!(translated(&source, "main_ps", Stage::Pixel, &wgpu).is_err(), "control: translate refuses 17 samplers");
-    let only = reflected(&source, &wgpu);
-    let gl = translated(&source, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap();
-    assert_eq!(only.textures.len(), 17);
-    assert_eq!((&only.uniforms, &only.textures), (&gl.uniforms, &gl.textures));
 }
 
 /// An array of a matrix std140 cannot hold as is (`float3x2`, Halo 4's
@@ -635,7 +644,7 @@ fn wgpu_reflect_reports_what_translate_does_past_the_sampler_limit() {
 /// start: naga takes it and the block agrees. Control: an array of a matrix
 /// the block holds as is (`float4x4`) keeps its own layout.
 #[test]
-fn wgpu_an_array_of_three_by_two_matrices_is_stored_row_by_row() {
+fn an_array_of_three_by_two_matrices_is_stored_row_by_row() {
     let source = "float3x2 xf[2]; float4x4 whole[2];\n\
         float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {\n\
             return float4(mul(float3(uv, 1.0f), xf[1]), 0, 1) + mul(float4(uv, 0, 1), whole[1]);\n\
@@ -645,35 +654,31 @@ fn wgpu_an_array_of_three_by_two_matrices_is_stored_row_by_row() {
     assert!(text.contains("vec4 hlsl_u_xf[6];"), "{text}");
     assert!(text.contains("xf[1][2] = hlsl_u_xf[5].xy;"), "{text}");
     assert!(text.contains("xf[0][0] = hlsl_u_xf[0].xy;"), "{text}");
-    let block = done.interface.unwrap().block.unwrap();
-    let member = |name: &str| block.members.iter().find(|member| member.name == name).cloned().unwrap_or_else(|| panic!("{name}: {:?}", block.members));
-    let xf = member("xf");
+    let xf = uniform(&done.interface, "xf");
     assert_eq!((xf.ty, xf.stride, xf.count), (ValueType::Vec4, 16, 6));
     assert!(!text.contains("hlsl_u_whole"), "control: a float4x4 array is declared as is\n{text}");
-    let gl = translated(source, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap();
-    assert_eq!(gl.uniforms, done.uniforms, "the reflection is OpenGL's");
 }
 
-/// ZAN-FOAM: `TranslateOptions::lod_bias` in a pixel stage. Each texture
-/// gets a `<name>_lod_bias` block member; a texture passed to a function
+/// `TranslateOptions::lod_bias` in a pixel stage. Each texture gets a
+/// `<name>_lod_bias` in the `Material` block; a texture passed to a function
 /// carries its bias in; `Sample` and `tex2D` sample with it, `SampleBias`
 /// adds it to its own, `SampleGrad` scales its gradients by `exp2`, and
 /// `SampleLevel` takes none. naga
-/// accepts the stage. The controls: the option off, and a vertex stage
-/// with it on, translate as before (no member, no bias).
+/// accepts the stage. The controls: with the option off, and in a vertex stage
+/// with it on, there is no member and no bias.
 #[test]
-fn wgpu_lod_bias_travels_with_each_texture_into_its_samples() {
+fn lod_bias_travels_with_each_texture_into_its_samples() {
     let source = "Texture2D a; Texture2D b; TextureCube cube; SamplerState s; sampler2D legacy;\n\
         float4 look(Texture2D t, float2 uv) { return t.Sample(s, uv); }\n\
         float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {\n\
             return look(a, uv) + b.SampleBias(s, uv, 0.5) + b.SampleGrad(s, uv, ddx(uv), ddy(uv)) + b.SampleLevel(s, uv, 2)\n\
                  + cube.Sample(s, uv.xyx) + tex2D(legacy, uv);\n\
         }\n";
-    let on = TranslateOptions { backend: Backend::Wgpu450, lod_bias: true, ..TranslateOptions::default() };
+    let on = TranslateOptions { lod_bias: true, ..TranslateOptions::default() };
     let done = translated(source, "main_ps", Stage::Pixel, &on).unwrap();
     let text = &done.source;
-    naga_check(text, Stage::Pixel).unwrap();
-    let members: Vec<&str> = done.interface.as_ref().and_then(|i| i.block.as_ref()).map(|block| block.members.iter().map(|m| m.name.as_str()).collect()).unwrap_or_default();
+    validated(text, Stage::Pixel, &done.interface);
+    let members: Vec<&str> = done.interface.block(BlockLifetime::Material).unwrap().members.iter().map(|member| member.name.as_str()).collect();
     for texture in ["a", "b", "cube", "legacy"] {
         assert!(members.contains(&format!("{texture}_lod_bias").as_str()), "{texture}'s bias member: {members:?}");
     }
@@ -688,7 +693,7 @@ fn wgpu_lod_bias_travels_with_each_texture_into_its_samples() {
     let at = text.find(call).expect("the SampleLevel call") + call.len();
     let level = &text[at..at + text[at..].find(')').unwrap_or(0)];
     assert!(!level.contains("lod_bias"), "SampleLevel takes none: {level}");
-    let off = translated(source, "main_ps", Stage::Pixel, &TranslateOptions { backend: Backend::Wgpu450, ..TranslateOptions::default() }).unwrap();
+    let off = plain(source, "main_ps", Stage::Pixel);
     assert!(!off.source.contains("lod_bias") && !off.source.contains("_lb"), "control: the option off: {}", off.source);
     let vertex_source = "Texture2D a; SamplerState s;\nfloat4 main_vs(float2 uv : TEXCOORD0) : SV_Position { return a.SampleLevel(s, uv, 0); }\n";
     let vertex = translated(vertex_source, "main_vs", Stage::Vertex, &on).unwrap();

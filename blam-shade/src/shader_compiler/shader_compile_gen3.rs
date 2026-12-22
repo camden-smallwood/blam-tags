@@ -1,19 +1,26 @@
-//! A Halo 3 or Reach render method's stages compiled from its definition
-//! (Ares `shader_compiler/shader_compiler.cpp`, `c_shader_compilation_interface::
-//! compile_shader`; Reach tool's `generate-shared-shaders`, 0x140345BD0):
-//! the options each stage reads, the defines it compiles with, and the
-//! kit's definitions read once. Which passes a renderer keeps is its own.
+//! What a pass of Halo 3, ODST or Reach is compiled from (Ares
+//! `shader_compiler/shader_compiler.cpp`, `c_shader_compilation_interface::
+//! compile_shader`; Reach tool's `generate-shared-shaders`, 0x140345BD0): the
+//! options each stage reads, its defines, its file and its function; for a
+//! render method and for the engine's own shaders.
 
 use super::shader_compiler_gen3::entry_functions;
-use super::shader_define_gen3::{base_defines, option_defines};
-use super::shader_include_gen3::ShaderIncludes;
-use super::shader_sources::ShaderSources;
-use crate::hlsl::emit::{Backend, Stage, TranslateOptions, Translated};
-use crate::hlsl::program_memo::PrewarmTranslations;
-use blam_tags::render_method::RenderMethodDefinition;
-use blam_tags::render_method::dialect::RenderMethodDialect;
-use std::collections::HashMap;
-use std::sync::Arc;
+use super::shader_define_gen3::{CompiledDefinition, base_defines, option_defines};
+use super::{PassRecipe, SCREEN_VERTEX, SCREEN_VERTEX_ENTRY, StageEntry, StageRecipe, StageText, TARGET_VERTEX};
+use crate::hlsl::emit::{ScreenCoordinates, Stage};
+use crate::shader_library::engine_shaders::{self, EngineShaderId, EngineVertex};
+use crate::shader_library::{Gen3Dialect, ShaderFaultKind, VertexType};
+
+/// Reach and Halo 4 pack a decorator's place in its block into one `uint`.
+/// Past 24 bits that is no float.
+pub(crate) const PACKED_PLACEMENT: &[&str] = &["POSITION1"];
+
+/// Reach's shield reads the maps that bend its shape by the names of those that
+/// color it: the engine binds others to the vertex samplers. With names of
+/// their own the linked pass binds each apart. `PIXEL_TEXTURE_AND_SAMPLER` hands
+/// its name on unpasted, so the define reaches the declaration and the sample.
+const SHIELD_OSCILLATION: [(&str, &str); 2] =
+    [("shield_impact_noise_texture1", "shield_oscillation_texture1"), ("shield_impact_noise_texture2", "shield_oscillation_texture2")];
 
 /// The options one stage of `entry` compiles with: the material's own in
 /// Halo 3. In Reach a vertex shader is shared by every material of the
@@ -21,7 +28,7 @@ use std::sync::Arc;
 /// automatic macros) except the one category it depends on; a shared
 /// pixel shader the same.
 pub fn stage_options(
-    definition: &RenderMethodDefinition,
+    definition: &CompiledDefinition,
     options: &[usize],
     entry: &str,
     stage: Stage,
@@ -52,184 +59,136 @@ pub fn stage_options(
     chosen
 }
 
-/// A kit's sources and render method definitions, each read once, and the
-/// stages compiled from them.
-pub struct Gen3Compiler<S> {
-    /// Its includes, read through its own sources: the definitions below
-    /// are read through them too.
-    includes: ShaderIncludes<S>,
-    definitions: HashMap<String, Option<Arc<RenderMethodDefinition>>>,
+/// What a [`PassRequest::Method`](crate::shader_library::PassRequest) asks,
+/// beside its definition.
+pub(crate) struct Method<'a> {
+    pub(crate) dialect: Gen3Dialect,
+    /// The definition's own name: `water`.
+    pub(crate) family: &'a str,
+    pub(crate) options: &'a [(Box<str>, Box<str>)],
+    pub(crate) entry: &'a str,
+    pub(crate) vertex: VertexType,
+    pub(crate) own_albedo: bool,
+    pub(crate) lod_bias: bool,
 }
 
-impl<S: ShaderSources> Gen3Compiler<S> {
-    pub fn new(sources: S, dialect: RenderMethodDialect) -> Self {
-        Self { includes: ShaderIncludes::new(sources, dialect), definitions: HashMap::new() }
+/// `method`'s pass: `sub_140C587A0`'s defines, then the family's file for each
+/// stage.
+pub(crate) fn method_recipe(definition: &CompiledDefinition, method: &Method<'_>) -> Result<PassRecipe, ShaderFaultKind> {
+    let Method { dialect, family, entry, .. } = *method;
+    if !definition.entry_points.iter().any(|known| known == entry) {
+        return Err(ShaderFaultKind::NoSuchEntry);
     }
-
-    pub(super) fn use_prewarm(&mut self, batch: Arc<PrewarmTranslations>) {
-        self.includes.use_prewarm(batch);
-    }
-
-    pub fn dialect(&self) -> RenderMethodDialect {
-        self.includes.dialect()
-    }
-
-    /// What the includes and definitions are read through.
-    pub fn sources(&self) -> &S {
-        self.includes.sources()
-    }
-
-    /// The definition at `path`, read once.
-    pub fn definition(&mut self, path: &str) -> Option<Arc<RenderMethodDefinition>> {
-        let sources = self.includes.sources();
-        self.definitions
-            .entry(path.to_owned())
-            .or_insert_with(|| sources.render_method_definition(path).map(Arc::new))
-            .clone()
-    }
-
-    /// `sub_140C587A0`'s defines, then the family's file for one stage.
-    // A stage is all of these: definition, options, entry, vertex type, stage, albedo, target and kind.
-    #[allow(clippy::too_many_arguments)]
-    fn stage(
-        &mut self,
-        reflecting: bool,
-        definition: &RenderMethodDefinition,
-        options: &[usize],
-        entry: &str,
-        vertex_type: usize,
-        stage: Stage,
-        own_albedo: bool,
-        target: TranslateOptions<'_>,
-    ) -> Result<Translated, String> {
-        let dialect = self.dialect();
-        let mut defines = base_defines(dialect, vertex_type, stage);
+    let options = definition.options_named(method.options).map_err(ShaderFaultKind::Translate)?;
+    let (vertex_function, pixel_function) = entry_functions(dialect, entry);
+    let stage = |vertex: VertexType, stage: Stage, function: String| {
+        let mut defines = base_defines(dialect, vertex, stage);
         defines.push(("entry_point".to_owned(), entry.to_owned()));
         // `sub_140C587A0`: a blended shader has no albedo pass to read back.
         // Reach's sources never read it; its blended shaders go by `blend_type`.
-        if own_albedo && dialect == RenderMethodDialect::Halo3 {
+        if method.own_albedo && dialect == Gen3Dialect::Halo3 {
             defines.push(("maybe_calc_albedo".to_owned(), "1".to_owned()));
         }
-        defines.extend(option_defines(
-            definition,
-            &stage_options(definition, options, entry, stage),
-        ));
-        let main = format!("#include \"{}\"\n", definition.source_file);
-        let (vertex, pixel) = entry_functions(dialect, entry);
-        self.compile_with(
-            reflecting,
-            target,
-            &defines,
-            &main,
-            if stage == Stage::Vertex {
-                &vertex
-            } else {
-                &pixel
-            },
-            stage,
-        )
-    }
+        defines.extend(option_defines(definition, &stage_options(definition, &options, entry, stage)));
+        StageRecipe { text: StageText::Include(definition.source_file.clone()), defines, entry: StageEntry::Function(function), integer_inputs: &[] }
+    };
+    let vertex = match method.vertex {
+        VertexType::Screen => own_triangle(SCREEN_VERTEX),
+        // The renderer tessellates water itself; every patch comes as world.
+        _ if family == "water" => stage(VertexType::Water, Stage::Vertex, vertex_function),
+        vertex => stage(vertex, Stage::Vertex, vertex_function),
+    };
+    let pixel_type = match definition.pixel_vertex_type {
+        1 => VertexType::Rigid,
+        2 => VertexType::Skinned,
+        _ => VertexType::World,
+    };
+    Ok(PassRecipe {
+        dialect,
+        vertex,
+        pixel: stage(pixel_type, Stage::Pixel, pixel_function),
+        lod_bias: method.lod_bias,
+        screen: method_rows(dialect, family),
+        turned_dfdy: true,
+        loaded: &[],
+    })
+}
 
-    /// `main` under `defines` and its includes at `entry` as `stage`, with
-    /// `target`'s backend and sampler states; with `reflecting`, reflected
-    /// (no text) rather than translated.
-    pub fn compile_with(
-        &mut self,
-        reflecting: bool,
-        target: TranslateOptions<'_>,
-        defines: &[(String, String)],
-        main: &str,
-        entry: &str,
-        stage: Stage,
-    ) -> Result<Translated, String> {
-        self.includes.compile_for(reflecting, target, defines, main, entry, stage)
+/// Water (`position_ss`) and Reach's light volumes (`m_screencoord`) hand their
+/// clip position on, and look the scene up by it.
+fn method_rows(dialect: Gen3Dialect, family: &str) -> ScreenCoordinates<'static> {
+    match (dialect, family) {
+        (Gen3Dialect::Halo3 | Gen3Dialect::Reach, "water") | (Gen3Dialect::Reach, "light_volume") => ScreenCoordinates::SourceRows,
+        _ => ScreenCoordinates::Native,
     }
+}
 
-    /// An entry point's two stages for `backend`, with `sampler_states`
-    /// ([`TranslateOptions::sampler_states`]), as translated.
-    // What picks a pass (definition, options, entry, vertex type, albedo) beside the target (backend, sampler states).
-    #[allow(clippy::too_many_arguments)]
-    pub fn translate_entry_for(
-        &mut self,
-        backend: Backend,
-        sampler_states: &[(&str, u32)],
-        definition: &RenderMethodDefinition,
-        options: &[usize],
-        entry: &str,
-        vertex_type: usize,
-        own_albedo: bool,
-    ) -> Result<(Translated, Translated), String> {
-        // Reach's material samplers carry a `MipLODBias` (mode 10 by default,
-        // Reach tool 0x1411623C0); Halo 3 and ODST never set one.
-        let lod_bias = self.dialect() == RenderMethodDialect::Reach;
-        let target = TranslateOptions { backend, sampler_states, lod_bias, ..TranslateOptions::default() };
-        self.stages(false, definition, options, entry, vertex_type, own_albedo, target)
-    }
+/// One of our own triangles over the target.
+pub(crate) fn own_triangle(text: &'static str) -> StageRecipe {
+    StageRecipe { text: StageText::Own(text), defines: Vec::new(), entry: StageEntry::Function(SCREEN_VERTEX_ENTRY.to_owned()), integer_inputs: &[] }
+}
 
-    /// An entry point's two stages, the vertex one for `vertex_type` and the
-    /// pixel one for the definition's first vertex type; with `reflecting`,
-    /// reflected (no text) rather than translated.
-    // An entry's stages: the kind, the pass (definition, options, entry, vertex type, albedo) and the target.
-    #[allow(clippy::too_many_arguments)]
-    pub fn stages(
-        &mut self,
-        reflecting: bool,
-        definition: &RenderMethodDefinition,
-        options: &[usize],
-        entry: &str,
-        vertex_type: usize,
-        own_albedo: bool,
-        target: TranslateOptions<'_>,
-    ) -> Result<(Translated, Translated), String> {
-        let vertex = self.stage(
-            reflecting,
-            definition,
-            options,
-            entry,
-            vertex_type,
-            Stage::Vertex,
-            own_albedo,
-            target,
-        )?;
-        let pixel_type = definition.pixel_vertex_type;
-        let pixel = self.stage(
-            reflecting,
-            definition,
-            options,
-            entry,
-            pixel_type,
-            Stage::Pixel,
-            own_albedo,
-            target,
-        )?;
-        Ok((vertex, pixel))
+/// A shader of the engine: its own file with the base defines, no options.
+pub(crate) fn engine_recipe(shader: EngineShaderId, case: u16) -> PassRecipe {
+    let row = shader.row();
+    let main = StageText::Include(format!("{}.hlsl", row.file));
+    // `_ps` off the pixel function: the entry point Reach's files name
+    // their functions and settings by.
+    let entry_point = row.pixel_entry.strip_suffix("_ps").unwrap_or(row.pixel_entry);
+    let extra = row.cases.get(usize::from(case)).copied().unwrap_or_default();
+    let stage = |vertex: VertexType, stage: Stage, function: &str| {
+        let mut defines = base_defines(row.dialect, vertex, stage);
+        if row.dialect == Gen3Dialect::Reach {
+            defines.push(("entry_point".to_owned(), entry_point.to_owned()));
+        }
+        defines.extend(extra.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())));
+        StageRecipe { text: main.clone(), defines, entry: StageEntry::Function(function.to_owned()), integer_inputs: &[] }
+    };
+    let (vertex, vertex_type) = match row.vertex {
+        EngineVertex::Screen => (own_triangle(TARGET_VERTEX), VertexType::Screen),
+        EngineVertex::Own { entry, vertex } => {
+            let mut own = stage(vertex, Stage::Vertex, entry);
+            if row.dialect == Gen3Dialect::Reach && row.file.starts_with("decorators\\") {
+                own.integer_inputs = PACKED_PLACEMENT;
+            }
+            if matches!(shader, engine_shaders::REACH_SHIELD_IMPACT | engine_shaders::REACH_SHIELD_IMPACT_PROCEDURAL_UV) {
+                own.defines.extend(SHIELD_OSCILLATION.map(|(name, value)| (name.to_owned(), value.to_owned())));
+            }
+            (own, vertex)
+        }
+    };
+    PassRecipe {
+        dialect: row.dialect,
+        vertex,
+        pixel: stage(vertex_type, Stage::Pixel, row.pixel_entry),
+        lod_bias: shader.lod_bias(case),
+        screen: shader.screen(case),
+        turned_dfdy: shader.is_upside_down(case),
+        loaded: row.loaded,
     }
 }
 
 #[cfg(test)]
 mod stage_option_tests {
     use super::*;
-    use blam_tags::render_method::{RenderMethodDefinitionCategory, RenderMethodDefinitionCategoryOption, RenderMethodSharedStages};
+    use crate::shader_compiler::shader_define_gen3::{CompiledCategory, CompiledOption, CompiledShared};
 
-    fn category(name: &str, options: &[&str]) -> RenderMethodDefinitionCategory {
-        let option = |name: &&str| RenderMethodDefinitionCategoryOption {
-            option_name: (*name).to_owned(),
+    fn category(name: &str, options: &[&str]) -> CompiledCategory {
+        let option = |name: &&str| CompiledOption {
+            name: (*name).to_owned(),
             pixel_function: format!("calc_{name}"),
             ..Default::default()
         };
-        RenderMethodDefinitionCategory {
-            category_name: name.to_owned(),
+        CompiledCategory {
+            name: name.to_owned(),
             pixel_function: format!("calc_{name}_ps"),
             options: options.iter().map(option).collect(),
             ..Default::default()
         }
     }
 
-    fn definition(automatic_macros: bool, shared: &[(&str, RenderMethodSharedStages)]) -> RenderMethodDefinition {
-        RenderMethodDefinition {
-            name: "shader".to_owned(),
-            path: "shaders\\shader".to_owned(),
-            dialect: RenderMethodDialect::Reach,
+    fn definition(automatic_macros: bool, shared: &[(&str, CompiledShared)]) -> CompiledDefinition {
+        CompiledDefinition {
             source_file: "templated\\shader.fx".to_owned(),
             automatic_macros,
             categories: vec![
@@ -266,7 +225,7 @@ mod stage_option_tests {
 
     #[test]
     fn a_reach_vertex_shader_keeps_only_its_category_and_only_two_of_its_options() {
-        let rules = RenderMethodSharedStages {
+        let rules = CompiledShared {
             vertex_two_options: true,
             vertex_category: Some(1),
             ..Default::default()
@@ -290,7 +249,7 @@ mod stage_option_tests {
             false,
             &[(
                 "static_sh",
-                RenderMethodSharedStages {
+                CompiledShared {
                     vertex_two_options: false,
                     ..rules
                 },
@@ -304,7 +263,7 @@ mod stage_option_tests {
 
     #[test]
     fn a_shared_pixel_shader_reads_only_its_category_and_automatic_macros_default_to_none() {
-        let rules = RenderMethodSharedStages {
+        let rules = CompiledShared {
             shared_pixel: true,
             pixel_category: Some(0),
             ..Default::default()
@@ -339,5 +298,60 @@ mod stage_option_tests {
             "category_blend_mode".to_owned(),
             "category_blend_mode_option_alpha_blend".to_owned()
         )));
+    }
+
+    fn request(definition: &CompiledDefinition, dialect: Gen3Dialect, options: &[(&str, &str)], entry: &str, vertex: VertexType) -> Result<PassRecipe, ShaderFaultKind> {
+        let options: Vec<(Box<str>, Box<str>)> = options.iter().map(|(category, option)| (Box::from(*category), Box::from(*option))).collect();
+        let method = Method { dialect, family: "shader", options: &options, entry, vertex, own_albedo: true, lod_bias: false };
+        method_recipe(definition, &method)
+    }
+
+    fn defined<'a>(stage: &'a StageRecipe, name: &str) -> Option<&'a str> {
+        stage.defines.iter().find(|(known, _)| known == name).map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn a_method_compiles_its_own_file_and_its_pixel_stage_for_the_first_vertex_type() {
+        let halo3 = CompiledDefinition { entry_points: vec!["static_sh".to_owned()], ..definition(false, &[]) };
+        let pass = request(&halo3, Gen3Dialect::Halo3, &[("albedo", "detail")], "static_sh", VertexType::Skinned).unwrap();
+        assert_eq!(pass.vertex.text, StageText::Include("templated\\shader.fx".to_owned()));
+        assert_eq!(pass.vertex.entry, StageEntry::Function("static_sh_vs".to_owned()));
+        assert_eq!(defined(&pass.vertex, "vertex_type"), Some("s_skinned_vertex"));
+        assert_eq!(defined(&pass.pixel, "vertex_type"), Some("s_world_vertex"));
+        assert_eq!(defined(&pass.pixel, "calc_albedo_ps"), Some("calc_detail"));
+        assert_eq!(defined(&pass.pixel, "maybe_calc_albedo"), Some("1"));
+        let reach = request(&halo3, Gen3Dialect::Reach, &[], "static_sh", VertexType::Skinned).unwrap();
+        assert_eq!(defined(&reach.pixel, "maybe_calc_albedo"), None, "Reach's sources never read it");
+    }
+
+    #[test]
+    fn a_screen_shader_is_drawn_by_our_triangle() {
+        let halo3 = CompiledDefinition { entry_points: vec!["default".to_owned()], ..definition(false, &[]) };
+        let pass = request(&halo3, Gen3Dialect::Halo3, &[], "default", VertexType::Screen).unwrap();
+        assert_eq!(pass.vertex.text, StageText::Own(SCREEN_VERTEX));
+        assert_eq!(pass.pixel.entry, StageEntry::Function("default_ps".to_owned()));
+    }
+
+    #[test]
+    fn an_entry_the_family_does_not_have_is_no_pass() {
+        let reach = definition(false, &[]);
+        assert_eq!(request(&reach, Gen3Dialect::Reach, &[], "static_sh", VertexType::World).err(), Some(ShaderFaultKind::NoSuchEntry));
+    }
+
+    #[test]
+    fn a_decorators_packed_position_stays_a_whole_number() {
+        let reach = engine_recipe(engine_shaders::REACH_DECORATOR_MESH, 0);
+        assert_eq!((reach.vertex.integer_inputs, reach.pixel.integer_inputs), (PACKED_PLACEMENT, &[] as &[&str]));
+        assert_eq!(reach.vertex.text, StageText::Include("decorators\\decorator_mesh.hlsl".to_owned()));
+        assert_eq!(engine_recipe(engine_shaders::HALO3_DECORATOR_STATIC, 0).vertex.integer_inputs, &[] as &[&str]);
+    }
+
+    #[test]
+    fn reachs_shield_moves_by_other_maps_than_it_is_drawn_with() {
+        let shield = engine_recipe(engine_shaders::REACH_SHIELD_IMPACT, 0);
+        assert_eq!(defined(&shield.vertex, "shield_impact_noise_texture1"), Some("shield_oscillation_texture1"));
+        assert_eq!(defined(&shield.pixel, "shield_impact_noise_texture1"), None);
+        assert_eq!(defined(&shield.pixel, "entry_point"), Some("default"));
+        assert_eq!(defined(&engine_recipe(engine_shaders::HALO3_SHIELD_IMPACT, 0).pixel, "entry_point"), None);
     }
 }

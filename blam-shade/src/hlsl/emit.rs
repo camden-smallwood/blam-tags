@@ -4,8 +4,28 @@
 //! narrower or wider shape on assignment, mixed shapes truncate in arithmetic,
 //! an `in` scalar splats. Matrices keep each HLSL row as a GLSL column, so
 //! `m[i]` and every constructor read the same, and `mul(m, v)` becomes `v * m`.
+//!
+//! The text is `#version 450` for naga and wgpu, bound by the convention of
+//! [`crate::interface`]:
+//! - a uniform goes to the block of its lifetime, which the family's
+//!   [`ConstantTable`] knows by name; no block holds an array of scalars or
+//!   2-vectors, or a `bool`;
+//! - textures and samplers are apart, one sampler a texture unless a pass has
+//!   more than 16; `StructuredBuffer` and `ByteAddressBuffer` are storage
+//!   buffers;
+//! - every attribute and varying has a fixed location, by semantic;
+//! - what naga needs beyond GLSL: `invariant gl_Position`, a `return` on every
+//!   path, an `out` argument through a plain variable, a 2D array's layer
+//!   rounded, `_centroid` read as the qualifier it is, every entry input
+//!   initialized.
+//!
+//! **Which way is up.** Targets keep the bottom row of the picture first, so a
+//! vertex stage ends by turning clip y; the matrices it is given are not
+//! turned. [`ScreenCoordinates::SourceRows`] is for the few stages where that
+//! is not enough, [`TranslateOptions::turned_dfdy`] the pixel stage's side.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use super::parse::{
@@ -13,28 +33,8 @@ use super::parse::{
 };
 use super::pre::number_value;
 use super::wgpu_layout::{BlockMember, Layout, WgpuBindings, attribute_location, replace_bindings, varying_location};
-use crate::interface::{self as shader_interface, Attribute, ValueType, Varying, WgpuInterface};
-use std::fmt::Write as _;
-
-/// Which GLSL a translation writes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Backend {
-    /// `#version 410 core` for the OpenGL preview: loose uniforms, combined
-    /// samplers, buffer textures, attributes bound by name.
-    #[default]
-    Gl410,
-    /// `#version 450` for naga and wgpu (docs/scenario-preview-build.md
-    /// section 3): the uniforms in one std140 block with no array of
-    /// scalars or 2-vectors and no `bool`; textures and samplers apart, the
-    /// samplers shared by state; storage buffers for `StructuredBuffer` and
-    /// `ByteAddressBuffer`; every attribute and varying at a fixed location;
-    /// `invariant gl_Position`; and the fixes 3-wgpu-proof.md section 1.3
-    /// found naga needs (a `return` on every path, an `out` argument through
-    /// a plain variable, a 2D-array layer rounded, `_centroid` read as the
-    /// qualifier it is, every entry input initialised). The binding
-    /// convention is [`crate::interface`].
-    Wgpu450,
-}
+use crate::engine_constants::{ConstantFamily, ConstantRow, ConstantTable, EngineConstant, PassScope};
+use crate::interface::{self as shader_interface, Attribute, BlockLifetime, ValueType, Varying, WgpuInterface};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -59,20 +59,17 @@ pub struct Translated {
     pub uniforms: Vec<(String, Type)>,
     /// Textures the entry point reads, named as [`Translated::uniforms`] are.
     pub textures: Vec<(String, TextureKind)>,
-    /// The vertex inputs the entry reads. The preview binds its attributes
-    /// by the GLSL names the source declares, so only tests and the shader
-    /// sweeps read this list.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The vertex inputs the entry reads.
     pub attributes: Vec<Interface>,
-    /// What the stage binds and passes, under [`Backend::Wgpu450`]; `None`
-    /// under [`Backend::Gl410`].
-    // Read by the scenario preview's renderer (B-2) once it consumes translations.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub interface: Option<WgpuInterface>,
-    /// Under [`Backend::Wgpu450`], the bindings the source declares, which
-    /// [`link`] declares again in both stages of a pass.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub bindings: Option<WgpuBindings>,
+    /// What the stage binds and passes on its own; [`link`] makes the pass's.
+    pub interface: WgpuInterface,
+    /// The bindings the source declares, which [`link`] declares again.
+    pub bindings: WgpuBindings,
+    /// Uniforms in the `Draw` block that no table and no material option
+    /// explains: nobody but a pass that knows them by name will set them.
+    /// Names starting with `baboon_` are our own and never listed, and of a
+    /// [`PassScope::Screen`] stage none is: its pass sets all of its values.
+    pub unknown: Vec<String>,
 }
 
 /// Keep each family's overloads together: some call other overloads.
@@ -95,12 +92,11 @@ vec3 hlsl_f16tof32(uvec3 h) { return vec3(hlsl_f16tof32(h.x), hlsl_f16tof32(h.y)
 vec4 hlsl_f16tof32(uvec4 h) { return vec4(hlsl_f16tof32(h.xy), hlsl_f16tof32(h.zw)); }
 ";
 
-/// What only the wgpu back end needs. naga's GLSL front end truncates a 2D
-/// array's layer where OpenGL and Direct3D round it to the nearest
-/// (3-wgpu-proof.md section 1.3, b4).
+/// naga's GLSL front end truncates a 2D array's layer where Direct3D rounds
+/// it to the nearest.
 const LAYER_HELPER: &str = "vec3 hlsl_layer(vec3 c) { return vec3(c.xy, max(floor(c.z + 0.5), 0.0)); }\n";
 
-/// The define under which a wgpu pixel stage writes its rasterized depth
+/// The define under which a pixel stage writes its rasterized depth
 /// back unchanged (`gl_FragDepth = gl_FragCoord.z`): the same depth, tested
 /// after the stage runs rather than before. A pipeline sets it where the
 /// early test must not decide how fragments are shaded (blam-render's
@@ -128,6 +124,28 @@ vec4 hlsl_flipped_screen_fetch(in texture2D image_texture, ivec2 texel, int leve
 const DX11_SCREEN_ATAN2_HELPER: &str = r#"
 float hlsl_dx11_screen_atan2(float x, float storage_y) {
     return atan(x, -storage_y);
+}
+"#;
+
+/// A bilinear sample of level 0 with four loads
+/// ([`TranslateOptions::loaded`]). D3D11 filters a depth view; WebGPU binds the
+/// depth aspect as an unfilterable float texture.
+const LOADED_HELPER: &str = r#"
+vec4 hlsl_loaded(in texture2D image_texture, vec2 uv) {
+    ivec2 size = textureSize(image_texture, 0);
+    vec2 texel = clamp(uv * vec2(size) - 0.5, vec2(0.0), vec2(size - 1));
+    vec2 center = round(texel);
+    // A quad as large as the texture samples the stored texel's center. Undo
+    // interpolation roundoff within half of D3D11's smallest subtexel step.
+    if (all(lessThanEqual(abs(texel - center), vec2(1.0 / 512.0)))) {
+        return texelFetch(image_texture, ivec2(center), 0);
+    }
+    ivec2 lo = ivec2(floor(texel));
+    ivec2 hi = min(lo + 1, size - 1);
+    vec2 weight = texel - vec2(lo);
+    vec4 top = mix(texelFetch(image_texture, lo, 0), texelFetch(image_texture, ivec2(hi.x, lo.y), 0), weight.x);
+    vec4 bottom = mix(texelFetch(image_texture, ivec2(lo.x, hi.y), 0), texelFetch(image_texture, hi, 0), weight.x);
+    return mix(top, bottom, weight.y);
 }
 "#;
 
@@ -162,12 +180,57 @@ impl Code {
 
 /// Whether nothing after `statement` in its block can run: a jump, or a
 /// block holding one at its own level. An `if` or a loop does not count,
-/// as naga's GLSL front end's culling does not count them.
+/// as naga's GLSL front end's culling does not count them, but for an `if`
+/// that is written as the one side it always takes.
 fn terminates(statement: &Statement) -> bool {
     match statement {
         Statement::Return(_) | Statement::Discard | Statement::Break | Statement::Continue => true,
         Statement::Block(statements) => statements.iter().any(terminates),
+        Statement::If(condition, then, otherwise) => match known_truth(condition) {
+            Some(true) => terminates(then),
+            Some(false) => otherwise.as_deref().is_some_and(terminates),
+            None => false,
+        },
         _ => false,
+    }
+}
+
+/// What `condition` always is, from its literals alone: the kits' macros leave
+/// `if (false)`, `if (true && x)` and `if (4 > 2)` behind.
+fn known_truth(condition: &Expression) -> Option<bool> {
+    match condition {
+        Expression::Number(text) => number_value(text).map(|value| value != 0),
+        Expression::Name(name) => match &**name {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        Expression::Unary(mark, value) if &**mark == "!" => known_truth(value).map(|value| !value),
+        Expression::Binary(mark, left, right) => {
+            let numbers = || match (&**left, &**right) {
+                (Expression::Number(left), Expression::Number(right)) => number_value(left).zip(number_value(right)),
+                _ => None,
+            };
+            match &**mark {
+                // `false && x`: what stands on the left has no effect.
+                "&&" => match known_truth(left)? {
+                    true => known_truth(right),
+                    false => Some(false),
+                },
+                "||" => match known_truth(left)? {
+                    true => Some(true),
+                    false => known_truth(right),
+                },
+                "==" => numbers().map(|(left, right)| left == right),
+                "!=" => numbers().map(|(left, right)| left != right),
+                "<" => numbers().map(|(left, right)| left < right),
+                "<=" => numbers().map(|(left, right)| left <= right),
+                ">" => numbers().map(|(left, right)| left > right),
+                ">=" => numbers().map(|(left, right)| left >= right),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -219,6 +282,8 @@ fn pair_kind(name: &str) -> Option<TextureKind> {
     })
 }
 
+/// What a sampling call makes of a texture and its sampler. A buffer has no
+/// sampler, so its name here is never written.
 fn sampler_type(kind: TextureKind) -> &'static str {
     match kind {
         TextureKind::Line => "sampler1D",
@@ -278,8 +343,8 @@ fn array_suffix(ty: &Type) -> String {
 
 /// The item of a flat-stored nested array starting at `offset` in `base`.
 /// An item that is itself an array reads as a constructor over all the leaves
-/// it holds (GLSL 4.10 has no arrays of arrays, so every level is the same
-/// flat run), remembering where it starts so it can be indexed further.
+/// it holds (std140 pads arrays of arrays, so every level is the same flat
+/// run), remembering where it starts so it can be indexed further.
 fn flat_item(base: &str, offset: String, item: &Type) -> Code {
     let Some(length) = flat_length(item) else {
         return Code::new(format!("{base}[{offset}]"), item.clone());
@@ -355,23 +420,49 @@ struct Emitter<'a> {
     after: Vec<String>,
     temporaries: usize,
     returns: Type,
-    /// The function being written's dead locals ([`dead_locals`]), which
-    /// a wgpu stage leaves out.
+    /// The function being written's dead locals ([`dead_locals`]), which are
+    /// left out.
     dead: HashSet<Arc<str>>,
-    backend: Backend,
-    /// [`TranslateOptions::lod_bias`], for a wgpu pixel stage.
+    /// [`TranslateOptions::lod_bias`], for a pixel stage.
     lod_bias: bool,
-    screen_coordinates: ScreenCoordinates<'a>,
-    wgpu: WgpuState<'a>,
+    screen: ScreenCoordinates<'a>,
+    turned_dfdy: bool,
+    loaded: &'a [&'a str],
+    constants: &'static ConstantTable,
+    scope: PassScope,
+    /// [`Translated::unknown`].
+    unknown: Vec<String>,
+    /// [`assigned_names`] of the program, once somebody asked.
+    assigned: Option<HashSet<Arc<str>>>,
+    wgpu: WgpuState,
 }
 
-/// What a wgpu translation gathers on its way: the uniform block's members,
-/// each texture's sampler, the storage buffers, the stage interface.
+/// A uniform's block, and its offset in a kept row.
+#[derive(Clone, Copy)]
+struct Place {
+    lifetime: BlockLifetime,
+    offset: Option<u32>,
+    /// The stage reads it through a copy with clip y turned
+    /// ([`ScreenCoordinates::SourceRows`]).
+    turned: bool,
+}
+
+/// A uniform placed in a block.
+struct Placed {
+    /// Its position in the source, which orders a block laid out for the pass.
+    index: usize,
+    lifetime: BlockLifetime,
+    member: BlockMember,
+    /// What the block calls it, and the uniform's own type.
+    glsl: String,
+    ty: Type,
+}
+
+/// What a translation gathers on its way: the uniform blocks' members, each
+/// texture's sampler, the storage buffers, the stage interface.
 #[derive(Default)]
-struct WgpuState<'a> {
-    /// Block member declarations by source position, with the name the
-    /// interface reports, the member's std140 shape and the uniform's type.
-    block: Vec<(usize, BlockMember, Type)>,
+struct WgpuState {
+    uniforms: Vec<Placed>,
     /// The `U_` structs written for uniform structs that need conversion.
     layout_structs: HashSet<Arc<str>>,
     /// Each texture value's sampler, by the texture's GLSL text: a global
@@ -390,16 +481,15 @@ struct WgpuState<'a> {
     /// Per function (by index), whether each parameter is passed: a
     /// texture parameter its body never reads is dropped.
     kept: HashMap<usize, Vec<bool>>,
-    /// [`TranslateOptions::sampler_states`].
-    states: &'a [(&'a str, u32)],
     buffers: Vec<String>,
     attributes: Vec<Attribute>,
     varyings: Vec<Varying>,
 }
 
 /// What a translation takes beyond the program, entry and stage. The
-/// default is a plain entry point: no arguments, every input a float.
-#[derive(Debug, Clone, Copy, Default)]
+/// default is a plain entry point: no arguments, every input a float, every
+/// uniform in the `Draw` block.
+#[derive(Debug, Clone, Copy)]
 pub struct TranslateOptions<'a> {
     /// An effect pass's arguments to `entry`: its `uniform` parameters take
     /// them in order, as fxc binds them. With none they are left unset.
@@ -409,86 +499,100 @@ pub struct TranslateOptions<'a> {
     /// its bits intact, where every other arrives as a float. A packed
     /// `uint` past 24 bits is not a float.
     pub integer_inputs: &'a [&'a str],
-    /// The GLSL to write.
-    pub backend: Backend,
-    /// Under [`Backend::Wgpu450`], a sampler state id for textures (by the
-    /// name [`Translated::textures`] reports): textures of one id share a
-    /// sampler slot, one left out has its own. More than
-    /// [`shader_interface::MAX_SAMPLERS`] slots is an error.
-    pub sampler_states: &'a [(&'a str, u32)],
-    /// Under [`Backend::Wgpu450`], in a pixel stage: the samplers' LOD bias
-    /// (Direct3D 11's `MipLODBias`, which wgpu samplers lack). Each texture
-    /// gets a float block member `<name>_lod_bias`, carried with it into
-    /// functions, and every implicit-LOD sample takes it: `Sample` and
-    /// `tex2D` as a bias, `SampleBias` added to its own, `SampleGrad` as
-    /// gradients scaled by `exp2(bias)` (the same level shift). A 1D
-    /// texture, which WGSL cannot bias, takes none.
+    /// In a pixel stage: the samplers' LOD bias (Direct3D 11's `MipLODBias`,
+    /// which wgpu samplers lack). Each texture gets a float `<name>_lod_bias`
+    /// in the `Material` block, carried with it into functions, and every
+    /// implicit-LOD sample takes it: `Sample` and `tex2D` as a bias,
+    /// `SampleBias` added to its own, `SampleGrad` as gradients scaled by
+    /// `exp2(bias)` (the same level shift). A 1D texture, which WGSL cannot
+    /// bias, takes none.
     pub lod_bias: bool,
+    /// Whose names the uniforms have, and with them which block each is in.
+    pub constants: ConstantFamily,
+    pub scope: PassScope,
+    pub screen: ScreenCoordinates<'a>,
+    /// In a pixel stage: the sign of `ddy` is turned. For every stage whose
+    /// target keeps the bottom row of the picture first, where the row below
+    /// on the screen is the one before; a stage drawn the way the source
+    /// expects (a HUD, a table) leaves it off.
+    pub turned_dfdy: bool,
+    /// In a pixel stage: textures that are read with four loads and mixed by
+    /// hand, because their view cannot be filtered (depth). Names are HLSL
+    /// globals (textures or texture/sampler pairs).
+    pub loaded: &'a [&'a str],
 }
 
-/// Optional DX11 screen coordinates for a particular wgpu pixel entry on
-/// render targets stored upside down. Names are HLSL globals (textures or
+impl Default for TranslateOptions<'_> {
+    fn default() -> Self {
+        Self {
+            arguments: &[],
+            integer_inputs: &[],
+            lod_bias: false,
+            constants: ConstantFamily::Plain,
+            scope: PassScope::Surface,
+            screen: ScreenCoordinates::Native,
+            turned_dfdy: false,
+            loaded: &[],
+        }
+    }
+}
+
+/// How a stage meets a target whose first row is the bottom one, where turning
+/// clip y at the end of the vertex stage does not settle it. Each variant
+/// speaks of one stage and leaves the other as [`Self::Native`] does, so both
+/// stages of a pass take the same one. Names are HLSL globals (textures or
 /// texture/sampler pairs), not names from the generated GLSL.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ScreenCoordinates<'a> {
+    /// The vertex stage turns clip y at its end, whatever it computed before.
     #[default]
     Native,
-    /// Present the half-size `SV_Position` and `TEXCOORD0` in DX11 window
-    /// coordinates. Reflect only the source's `Load` and the depth's
-    /// `Gather` taps back to storage, after applying their DX11 offsets.
+    /// A vertex stage whose rows are the source's: the position leaves as the
+    /// source computes it, and what the stage reads as its view projection
+    /// is a copy with clip y turned. For
+    /// - stages that hand clip coordinates on as varyings, by which the pixel
+    ///   stage finds its place in a target (`position_ss` of the games' water,
+    ///   ripples, underwater fog). The inverse of the view projection such a
+    ///   pixel stage reads has to be that of the turned matrix;
+    /// - passes whose target is not upside down, and which read no view
+    ///   projection: lookup tables, HUD widgets.
+    SourceRows,
+    /// Pixel stage. Present the half-size `SV_Position` and `TEXCOORD0` in
+    /// DX11 window coordinates. Reflect only the source's `Load` and the
+    /// depth's `Gather` taps back to storage, after applying their DX11
+    /// offsets.
     FlippedHalfResolution { source: &'a str, depth: &'a str },
-    /// The entry walks in storage UVs, but its `atan2(x, y)` computes an
-    /// angle for a bitmap in DX11 screen space. Negate its second operand.
+    /// Pixel stage. The entry walks in storage UVs, but its `atan2(x, y)`
+    /// computes an angle for a bitmap in DX11 screen space. Negate its second
+    /// operand.
     FlippedAtan2Y,
 }
 
-/// `entry` of `program` as GLSL for `stage`, with `options`' arguments and
-/// integer inputs.
+/// `entry` of `program` as GLSL for `stage`.
 pub fn translate(
     program: &Program,
     entry: &str,
     stage: Stage,
     options: &TranslateOptions<'_>,
 ) -> Result<Translated, String> {
-    translate_with_screen_coordinates(program, entry, stage, options, ScreenCoordinates::Native)
-}
-
-/// [`translate`] with an explicit coordinate convention for this entry.
-pub fn translate_with_screen_coordinates(
-    program: &Program,
-    entry: &str,
-    stage: Stage,
-    options: &TranslateOptions<'_>,
-    screen_coordinates: ScreenCoordinates<'_>,
-) -> Result<Translated, String> {
-    let TranslateOptions { arguments, backend, .. } = *options;
     let (mut emitter, index) = emitter_for(program, entry, stage, options)?;
-    if screen_coordinates != ScreenCoordinates::Native && (backend != Backend::Wgpu450 || stage != Stage::Pixel) {
-        return Err("screen coordinates require a wgpu pixel stage".to_owned());
-    }
-    emitter.screen_coordinates = screen_coordinates;
     let name = emitter.function(index).map_err(|error| format!("{entry}: {error}"))?;
-    let (attributes, main) = emitter.main_function(&program.functions[index], &name, arguments)?;
+    let (attributes, main) = emitter.main_function(&program.functions[index], &name, options.arguments)?;
     emitter.global_lines.sort_by_key(|(at, _)| *at);
     emitter.global_inits.sort_by_key(|(at, _)| *at);
-    let wgpu = backend == Backend::Wgpu450;
-    let mut source = String::from(if wgpu { "#version 450 core\n" } else { "#version 410 core\n" });
-    if wgpu && stage == Stage::Vertex {
+    let mut source = String::from("#version 450 core\n");
+    if stage == Stage::Vertex {
         // Passes that test depth equal against another's need the same
-        // positions bit for bit; one stage without it is worse than none
-        // (3-wgpu-proof.md section 3i).
+        // positions bit for bit; one stage without it is worse than none.
         source.push_str("invariant gl_Position;\n");
     }
     let helpers_at = source.len();
+    let bindings = emitter.bindings(&main)?;
     for text in &emitter.struct_text {
         source.push_str(text);
     }
-    let (interface, bindings) = if wgpu {
-        let (interface, bindings) = emitter.wgpu_declarations(&mut source)?;
-        (Some(interface), Some(bindings))
-    } else {
-        (None, None)
-    };
+    let declared = bindings.declare(None, &source)?;
+    source.push_str(&declared);
     for (_, line) in &emitter.global_lines {
         source.push_str(line);
     }
@@ -507,30 +611,23 @@ pub fn translate_with_screen_coordinates(
     for (enabled, call, definitions) in [
         (true, "hlsl_fmod(", FMOD_HELPERS),
         (true, "hlsl_f16tof32(", F16TOF32_HELPERS),
-        (wgpu, "hlsl_layer(", LAYER_HELPER),
+        (true, "hlsl_layer(", LAYER_HELPER),
         (stage == Stage::Pixel, "hlsl_clip(", CLIP_HELPERS),
-        (matches!(screen_coordinates, ScreenCoordinates::FlippedHalfResolution { .. }), "hlsl_flipped_screen_fetch(", FLIPPED_SCREEN_FETCH_HELPER),
-        (screen_coordinates == ScreenCoordinates::FlippedAtan2Y, "hlsl_dx11_screen_atan2(", DX11_SCREEN_ATAN2_HELPER),
+        (stage == Stage::Pixel, "hlsl_loaded(", LOADED_HELPER),
+        (stage == Stage::Pixel, "hlsl_flipped_screen_fetch(", FLIPPED_SCREEN_FETCH_HELPER),
+        (stage == Stage::Pixel, "hlsl_dx11_screen_atan2(", DX11_SCREEN_ATAN2_HELPER),
     ] {
-        if enabled && (!wgpu || calls_helper(&source[helpers_at..], call)) {
+        if enabled && calls_helper(&source[helpers_at..], call) {
             helpers.push_str(definitions);
         }
     }
     source.insert_str(helpers_at, &helpers);
-    let interface = interface.map(|mut interface| {
-        interface.attributes = std::mem::take(&mut emitter.wgpu.attributes);
-        interface.varyings = std::mem::take(&mut emitter.wgpu.varyings);
-        interface
-    });
-    Ok(Translated { source, uniforms: emitter.uniforms, textures: emitter.textures, attributes, interface, bindings })
+    emitter.finished(source, attributes, bindings)
 }
 
-/// What [`translate`] reflects of `entry` (its uniforms, textures and
-/// vertex inputs, the same lists in the same order) without writing the
-/// stage: no source, no interface and no bindings. The declarations are not
-/// made, so a stage past the wgpu back end's sampler limit, or with a
-/// texture it cannot bind, still reflects (GL removal P4: what a material
-/// learns its values and textures from).
+/// What [`translate`] reflects of `entry` (its uniforms, textures, vertex
+/// inputs and interface, the same lists in the same order) without writing the
+/// stage: `source` is empty, so it cannot be linked.
 pub fn reflect(
     program: &Program,
     entry: &str,
@@ -539,8 +636,9 @@ pub fn reflect(
 ) -> Result<Translated, String> {
     let (mut emitter, index) = emitter_for(program, entry, stage, options)?;
     let name = emitter.function(index).map_err(|error| format!("{entry}: {error}"))?;
-    let (attributes, _) = emitter.main_function(&program.functions[index], &name, options.arguments)?;
-    Ok(Translated { source: String::new(), uniforms: emitter.uniforms, textures: emitter.textures, attributes, interface: None, bindings: None })
+    let (attributes, main) = emitter.main_function(&program.functions[index], &name, options.arguments)?;
+    let bindings = emitter.bindings(&main)?;
+    emitter.finished(String::new(), attributes, bindings)
 }
 
 /// The emitter [`translate`] and [`reflect`] run, and `entry`'s index.
@@ -550,12 +648,17 @@ fn emitter_for<'a>(
     stage: Stage,
     options: &TranslateOptions<'a>,
 ) -> Result<(Emitter<'a>, usize), String> {
-    let TranslateOptions { integer_inputs, backend, sampler_states, lod_bias, .. } = *options;
+    let TranslateOptions { arguments: _, integer_inputs, lod_bias, constants, scope, screen, turned_dfdy, loaded } = *options;
     let index = program
         .functions
         .iter()
         .position(|function| &*function.name == entry)
         .ok_or_else(|| format!("no entry point {entry}"))?;
+    let of_this_stage = match screen {
+        ScreenCoordinates::Native => true,
+        ScreenCoordinates::SourceRows => stage == Stage::Vertex,
+        ScreenCoordinates::FlippedHalfResolution { .. } | ScreenCoordinates::FlippedAtan2Y => stage == Stage::Pixel,
+    };
     let emitter = Emitter {
         program,
         stage,
@@ -577,86 +680,84 @@ fn emitter_for<'a>(
         temporaries: 0,
         returns: Type::Void,
         dead: HashSet::new(),
-        backend,
-        lod_bias: lod_bias && backend == Backend::Wgpu450 && stage == Stage::Pixel,
-        screen_coordinates: ScreenCoordinates::Native,
-        wgpu: WgpuState { states: sampler_states, ..WgpuState::default() },
+        lod_bias: lod_bias && stage == Stage::Pixel,
+        screen: if of_this_stage { screen } else { ScreenCoordinates::Native },
+        turned_dfdy: turned_dfdy && stage == Stage::Pixel,
+        loaded: if stage == Stage::Pixel { loaded } else { &[] },
+        constants: ConstantTable::of(constants),
+        scope,
+        unknown: Vec::new(),
+        assigned: None,
+        wgpu: WgpuState::default(),
     };
     Ok((emitter, index))
 }
 
-/// A pass's two wgpu stages with a shared binding layout.
-// The scenario preview's pass assembly (`next::games`) and the wgpu sweeps link pairs.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// A pass's two stages with a shared binding layout.
+#[derive(Debug, Clone)]
 pub struct LinkedPass {
-    pub vertex: String,
-    pub pixel: String,
-    /// The pass's interface: the union's bindings, the vertex stage's
+    pub vertex: Arc<str>,
+    pub pixel: Option<Arc<str>>,
+    /// The pass's interface: both stages' bindings, the vertex stage's
     /// attributes and the pixel stage's varyings.
     pub interface: WgpuInterface,
 }
 
-/// Link two [`Backend::Wgpu450`] stages, declaring both stages' bindings
-/// in each. See [`link_with_vertex_bindings`] for the explicit-layout option.
-// The scenario preview's pass assembly (`next::games`) and the wgpu sweeps link pairs.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn link(vertex: &Translated, pixel: &Translated, states: &[(&str, u32)]) -> Result<LinkedPass, String> {
-    link_with_vertex_bindings(vertex, pixel, states, LinkedVertexBindings::Pass)
+/// Declares the common interface for both; `shared_samplers` is a sampler slot
+/// by texture of the pass (the vertex stage's textures first), for a pass of
+/// more than [`MAX_SAMPLERS`](shader_interface::MAX_SAMPLERS); without it each
+/// texture has its own. A pass with more samplers than that is no error here:
+/// its interface says so. `pixel: None`: a vertex-only pass.
+///
+/// The vertex stage declares what it reads and nothing else, so its text is the
+/// same whatever pixel stage it is linked to (but for `shared_samplers`). The
+/// pixel stage takes over the vertex stage's bindings first, and settles where
+/// the two disagree about a varying. The stages may declare different sizes of
+/// one block, so the pipeline layout is an explicit one.
+pub fn link(vertex: &Translated, pixel: Option<&Translated>, shared_samplers: Option<&[u8]>) -> Result<LinkedPass, String> {
+    let bare = replace_bindings(&vertex.source, "")?;
+    let vertex_source = replace_bindings(&vertex.source, &vertex.bindings.declare(shared_samplers, &bare)?)?;
+    let Some(pixel) = pixel else {
+        let mut interface = vertex.bindings.interface(shared_samplers)?;
+        interface.attributes.clone_from(&vertex.interface.attributes);
+        return Ok(LinkedPass { vertex: vertex_source.into(), pixel: None, interface });
+    };
+    let pass = vertex.bindings.union(&pixel.bindings)?;
+    let (fed, varyings) = fed_inputs(vertex, pixel);
+    // Structs defined outside the old bindings stay; `declare` supplies the rest.
+    let bare = replace_bindings(&fed, "")?;
+    let pixel_source = replace_bindings(&fed, &pass.for_pixel(&pixel.bindings).declare(shared_samplers, &bare)?)?;
+    let mut interface = pass.interface(shared_samplers)?;
+    interface.attributes.clone_from(&vertex.interface.attributes);
+    interface.varyings = varyings;
+    Ok(LinkedPass { vertex: vertex_source.into(), pixel: Some(pixel_source.into()), interface })
 }
 
-/// Which bindings a linked vertex shader declares in its source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkedVertexBindings {
-    /// Declare the full pass layout, like the pixel shader.
-    Pass,
-    /// Declare only the vertex stage's bindings. Use an explicit pipeline
-    /// layout: the two stages may declare different uniform block sizes.
-    /// If only the pixel stage has a uniform block, keep the full vertex
-    /// declarations for callers that rewrite the block in both stages.
-    VertexOnly,
-}
-
-/// Link two [`Backend::Wgpu450`] stages. The pixel source and pass interface
-/// always use the full layout, vertex bindings first; `states` assign the
-/// sampler slots ([`TranslateOptions::sampler_states`]). Attributes and
-/// varyings come from the vertex and pixel stages, respectively.
-pub fn link_with_vertex_bindings(
+/// Link the same binding and varying layout as [`link`] without stage text.
+pub(crate) fn link_interface(
     vertex: &Translated,
-    pixel: &Translated,
-    states: &[(&str, u32)],
-    vertex_declarations: LinkedVertexBindings,
-) -> Result<LinkedPass, String> {
-    let (Some(vertex_bindings), Some(pixel_bindings)) = (&vertex.bindings, &pixel.bindings) else {
-        return Err("only wgpu stages link".to_owned());
+    pixel: Option<&Translated>,
+    shared_samplers: Option<&[u8]>,
+) -> Result<WgpuInterface, String> {
+    let mut interface = if let Some(pixel) = pixel {
+        let mut interface = vertex.bindings.union(&pixel.bindings)?.interface(shared_samplers)?;
+        interface.varyings = pixel.interface.varyings.iter().filter_map(|input| {
+            let output = varying_output(vertex, input)?;
+            Some(Varying { ty: if float_width(output.ty).zip(float_width(input.ty)).is_some() { output.ty } else { input.ty }, ..input.clone() })
+        }).collect();
+        interface
+    } else {
+        vertex.bindings.interface(shared_samplers)?
     };
-    let union = vertex_bindings.union(pixel_bindings)?;
-    // Union appends pixel-only resources and members. The vertex prefix
-    // gives the same std140 offsets and explicit bindings, including sampler
-    // slots: the same states are visited in the same texture order.
-    let vertex_bindings = match vertex_declarations {
-        LinkedVertexBindings::VertexOnly if !vertex_bindings.block.is_empty() || pixel_bindings.block.is_empty() => vertex_bindings,
-        _ => &union,
-    };
-    let widened_vertex = widen_vertex_outputs(vertex, pixel);
-    let (fed_pixel, unwritten) = zero_unwritten_inputs(vertex, pixel);
-    // Structs defined outside the old bindings stay; declare supplies the rest.
-    let bare_vertex = replace_bindings(&widened_vertex, "")?;
-    let (vertex_text, _) = vertex_bindings.declare(states, &bare_vertex)?;
-    let vertex_source = replace_bindings(&widened_vertex, &vertex_text)?;
-    let bare_pixel = replace_bindings(&fed_pixel, "")?;
-    let (pixel_text, mut interface) = union.declare(states, &bare_pixel)?;
-    let pixel_source = replace_bindings(&fed_pixel, &pixel_text)?;
-    interface.attributes = vertex.interface.as_ref().map(|interface| interface.attributes.clone()).unwrap_or_default();
-    interface.varyings = pixel
-        .interface
-        .as_ref()
-        .map(|interface| interface.varyings.iter().filter(|input| !unwritten.contains(&input.semantic)).cloned().collect())
-        .unwrap_or_default();
-    Ok(LinkedPass { vertex: vertex_source, pixel: pixel_source, interface })
+    interface.attributes.clone_from(&vertex.interface.attributes);
+    Ok(interface)
 }
 
-/// A float vector's width, for [`widen_vertex_outputs`].
+fn varying_output<'a>(vertex: &'a Translated, input: &Varying) -> Option<&'a Varying> {
+    vertex.interface.varyings.iter().find(|output| output.location == input.location && output.semantic == input.semantic)
+}
+
+/// A float vector's width, for [`fed_inputs`].
 fn float_width(ty: ValueType) -> Option<usize> {
     match ty {
         ValueType::Float => Some(1),
@@ -672,105 +773,66 @@ fn float_glsl(width: usize) -> &'static str {
     ["float", "vec2", "vec3", "vec4"][width.clamp(1, 4) - 1]
 }
 
-/// The vertex stage's outputs a pixel stage reads wider (a float vector at
-/// the same location and semantic): what the pass links them as.
-pub fn widened_varyings(vertex: &WgpuInterface, pixel: &WgpuInterface) -> Vec<Varying> {
-    vertex
-        .varyings
-        .iter()
-        .map(|output| {
-            let wider = pixel.varyings.iter().find(|input| input.location == output.location && input.semantic == output.semantic).filter(|input| {
-                matches!((float_width(output.ty), float_width(input.ty)), (Some(written), Some(read)) if read > written)
-            });
-            match wider {
-                Some(input) => Varying { ty: input.ty, ..output.clone() },
-                None => output.clone(),
-            }
-        })
-        .collect()
-}
-
-/// `vertex`'s source with each output its pixel stage reads wider declared
-/// that wide, the components it never wrote 0. D3D links by register: a
-/// pixel shader reading `float4 COLOR1` behind a vertex shader writing
-/// `float3 COLOR1` gets the written components and undefined others (ODST's
-/// `cortana_fx` `static_sh` does this, and reads only `.xyz`); wgpu refuses
-/// the mismatch outright.
-fn widen_vertex_outputs(vertex: &Translated, pixel: &Translated) -> String {
-    let (Some(written), Some(read)) = (&vertex.interface, &pixel.interface) else { return vertex.source.clone() };
-    let mut source = vertex.source.clone();
-    for (output, widened) in written.varyings.iter().zip(widened_varyings(written, read)) {
-        let (Some(from), Some(to)) = (float_width(output.ty), float_width(widened.ty)) else { continue };
-        if to <= from {
+/// `pixel`'s source with its inputs as `vertex` writes them, and the varyings
+/// the pass has then. Direct3D links by register and lets two disagreements
+/// through that wgpu refuses:
+///
+/// - An input the vertex stage never writes is undefined; drivers return 0 for
+///   an unwritten register, so it becomes a zero. Reach MCC does it:
+///   `render_method_get_shared_vertex_shader` (reach_tag_test 0x1408170D0)
+///   gives `custom`'s `single_pass_per_pixel` the shared vertex shader 17 (no
+///   COLOR0) whatever the blend mode, while
+///   `render_method_submit_shaders_for_entry` (0x140819E50) binds the
+///   template's pixel shader, which reads COLOR0 (register 7) in the additive
+///   templates (`select_mesh_entry_point_for_pass` 0x14084C910 picks that entry
+///   in the single-pass lighting pass).
+/// - A float input takes the written components it uses; undefined components
+///   are set to 0. ODST's `cortana_fx` `static_sh` reads
+///   `float4 COLOR1` behind a vertex shader writing `float3 COLOR1` (and uses
+///   only `.xyz`).
+fn fed_inputs(vertex: &Translated, pixel: &Translated) -> (String, Vec<Varying>) {
+    let mut source = pixel.source.clone();
+    let mut varyings = Vec::with_capacity(pixel.interface.varyings.len());
+    for input in &pixel.interface.varyings {
+        let output = varying_output(vertex, input);
+        let widths = output.and_then(|output| float_width(output.ty)).zip(float_width(input.ty)).filter(|(written, read)| written != read);
+        let name = varying_name(&input.semantic);
+        if output.is_some() && widths.is_none() {
+            varyings.push(input.clone());
             continue;
         }
-        let name = varying_name(&output.semantic);
-        let declared = format!("out {} {name};", float_glsl(from));
-        source = source.replacen(&declared, &format!("out {} {name};", float_glsl(to)), 1);
-        let write = format!("    {name} = ");
-        if let Some(at) = source.find(&write) {
-            let start = at + write.len();
-            if let Some(end) = source[start..].find(";\n") {
-                let value = source[start..start + end].to_owned();
-                let padding = vec!["0.0"; to - from].join(", ");
-                source.replace_range(start..start + end, &format!("{}({value}, {padding})", float_glsl(to)));
-            }
-        }
-    }
-    source
-}
-
-/// The pixel stage's inputs its vertex stage never writes (no output at
-/// that location and semantic).
-pub fn unwritten_inputs(vertex: &WgpuInterface, pixel: &WgpuInterface) -> Vec<String> {
-    pixel
-        .varyings
-        .iter()
-        .filter(|input| !vertex.varyings.iter().any(|output| output.location == input.location && output.semantic == input.semantic))
-        .map(|input| input.semantic.clone())
-        .collect()
-}
-
-/// `pixel`'s source with each input its vertex stage never writes made a
-/// zero-valued global, and those inputs' semantics. D3D11 binds such a
-/// pair and the read is undefined; drivers return 0 for an unwritten
-/// register, and wgpu refuses the pair outright. Reach MCC does it:
-/// `render_method_get_shared_vertex_shader` (reach_tag_test 0x1408170D0)
-/// gives `custom`'s `single_pass_per_pixel` the shared vertex shader 17
-/// (no COLOR0) whatever the blend mode, while
-/// `render_method_submit_shaders_for_entry` (0x140819E50) binds the
-/// template's pixel shader, which reads COLOR0 (register 7) in the additive
-/// templates (`select_mesh_entry_point_for_pass` 0x14084C910 picks that
-/// entry in the single-pass lighting pass).
-fn zero_unwritten_inputs(vertex: &Translated, pixel: &Translated) -> (String, Vec<String>) {
-    let (Some(written), Some(read)) = (&vertex.interface, &pixel.interface) else { return (pixel.source.clone(), Vec::new()) };
-    let unwritten = unwritten_inputs(written, read);
-    let mut source = pixel.source.clone();
-    for semantic in &unwritten {
-        let name = varying_name(semantic);
+        // `layout(location = 7) in vec4 v_COLOR0;`
         let tail = format!(" {name};\n");
         let Some(end) = source.find(&tail) else { continue };
         let start = source[..end].rfind('\n').map_or(0, |at| at + 1);
         let line = &source[start..end];
-        if !line.starts_with("layout(location") || !line.contains(" in ") {
-            continue;
-        }
-        let ty = line.rsplit(' ').next().unwrap_or("vec4").to_owned();
-        source.replace_range(start..end + tail.len(), &format!("{ty} {name} = {ty}(0);\n"));
+        let Some((head, ty)) = line.rsplit_once(' ').filter(|_| line.starts_with("layout(location")) else { continue };
+        let fed = match (output, widths) {
+            (Some(output), Some((written, read))) => {
+                varyings.push(Varying { ty: output.ty, ..input.clone() });
+                let value = if written > read {
+                    format!("hlsl_{name}.{}", &"xyzw"[..read])
+                } else {
+                    let padding = vec!["0.0"; read - written].join(", ");
+                    format!("{ty}(hlsl_{name}, {padding})")
+                };
+                format!("{head} {} hlsl_{name};\n#define {name} {value}\n", float_glsl(written))
+            }
+            _ => format!("{ty} {name} = {ty}(0);\n"),
+        };
+        source.replace_range(start..end + tail.len(), &fed);
     }
-    (source, unwritten)
+    (source, varyings)
 }
 
-/// How many times `identifier` appears in `text` as a whole word.
-fn identifier_count(text: &str, identifier: &str) -> usize {
+/// Where `identifier` stands in `text` as a whole word.
+fn identifiers<'t>(text: &'t str, identifier: &'t str) -> impl Iterator<Item = usize> + 't {
     let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    text.match_indices(identifier)
-        .filter(|(at, _)| {
-            let before = text.as_bytes().get(at.wrapping_sub(1)).copied();
-            let after = text.as_bytes().get(at + identifier.len()).copied();
-            !before.is_some_and(word) && !after.is_some_and(word)
-        })
-        .count()
+    text.match_indices(identifier).map(|(at, _)| at).filter(move |at| {
+        let before = text.as_bytes().get(at.wrapping_sub(1)).copied();
+        let after = text.as_bytes().get(at + identifier.len()).copied();
+        !before.is_some_and(word) && !after.is_some_and(word)
+    })
 }
 
 /// An upper-cased semantic in the one spelling the stages share. D3D reads
@@ -870,6 +932,13 @@ fn target_index(semantic: &str) -> Option<usize> {
 }
 
 impl<'a> Emitter<'a> {
+    fn finished(mut self, source: String, attributes: Vec<Interface>, bindings: WgpuBindings) -> Result<Translated, String> {
+        let mut interface = bindings.interface(None)?;
+        interface.attributes = std::mem::take(&mut self.wgpu.attributes);
+        interface.varyings = std::mem::take(&mut self.wgpu.varyings);
+        Ok(Translated { source, uniforms: self.uniforms, textures: self.textures, attributes, interface, bindings, unknown: self.unknown })
+    }
+
     fn resolved(&mut self, variable: &Variable) -> Result<Type, String> {
         let mut ty = variable.ty.clone();
         for dimension in variable.dimensions.iter().rev() {
@@ -1012,6 +1081,38 @@ impl<'a> Emitter<'a> {
         Ok(value.text)
     }
 
+    /// Whether `texture`, as the source calls it, is the global `name` or the
+    /// texture of the pair `name`.
+    fn is_texture(&self, name: &str, texture: &str) -> bool {
+        glsl_safe_name(name) == texture
+            || self.program.globals.iter().rev().find(|global| &*global.name == name).is_some_and(|global| match &global.init {
+                Some(Expression::List(items)) => matches!(items.get(1), Some(Expression::Name(item)) if glsl_safe_name(item) == texture),
+                _ => false,
+            })
+    }
+
+    /// Whether the program may write the global `name`.
+    fn is_assigned(&mut self, name: &str) -> bool {
+        let program = self.program;
+        self.assigned.get_or_insert_with(|| assigned_names(program)).contains(name)
+    }
+
+    /// Whether `text` is a uniform nobody writes, or a part of one: what a
+    /// `static` that only renames it can be read as.
+    fn is_uniform_place(&mut self, text: &str) -> bool {
+        let of_a_flag = text.strip_prefix("(hlsl_u_").and_then(|text| text.strip_suffix(" != 0u)"));
+        if of_a_flag.is_some_and(is_plain_variable) {
+            return true;
+        }
+        let end = text.find(['.', '[']).unwrap_or(text.len());
+        let (name, part) = text.split_at(end);
+        part.bytes().all(|byte| byte.is_ascii_digit() || b".[]xyzwrgba".contains(&byte))
+            && self.uniforms.iter().any(|(uniform, _)| uniform == name)
+            // Under its own name too, where GLSL reserves that.
+            && !self.is_assigned(name)
+            && !self.is_assigned(name.trim_end_matches('_'))
+    }
+
     fn global(&mut self, index: usize) -> Result<Code, String> {
         if let Some(code) = self.globals.get(&index) {
             return Ok(code.clone());
@@ -1043,7 +1144,7 @@ impl<'a> Emitter<'a> {
                 self.globals.insert(index, code.clone());
                 return Ok(code);
             }
-            Type::Structured(_) | Type::Texture(TextureKind::Bytes) if self.backend == Backend::Wgpu450 => {
+            Type::Structured(_) | Type::Texture(TextureKind::Bytes) => {
                 if let Type::Structured(element) = &ty {
                     self.use_type(element)?;
                 }
@@ -1053,13 +1154,13 @@ impl<'a> Emitter<'a> {
                 self.globals.insert(index, code.clone());
                 return Ok(code);
             }
-            Type::Texture(kind) if self.backend == Backend::Wgpu450 => {
-                // Declared with the block, by binding (`wgpu_declarations`).
+            Type::Texture(kind) => {
+                // Declared with the blocks, by binding (`Self::bindings`).
                 wgpu_texture_kind(*kind)?;
                 self.wgpu.samplers_of.insert(uniform.clone(), format!("hlsl_s_{uniform}"));
                 if self.lod_bias {
                     let bias = format!("{uniform}_lod_bias");
-                    self.block_member(index, &bias, &Type::Scalar(Scalar::Float))?;
+                    self.block_member(index, &bias, &Type::Scalar(Scalar::Float), false)?;
                     self.wgpu.biases_of.insert(uniform.clone(), bias);
                 }
                 self.wgpu.textures.push((uniform.clone(), *kind));
@@ -1068,28 +1169,11 @@ impl<'a> Emitter<'a> {
                 self.globals.insert(index, code.clone());
                 return Ok(code);
             }
-            Type::Texture(kind) => {
-                self.global_lines.push((index, format!("uniform {} {uniform};\n", sampler_type(*kind))));
-                self.textures.push((uniform.clone(), *kind));
-                let code = Code::new(uniform, ty);
-                self.globals.insert(index, code.clone());
-                return Ok(code);
-            }
-            // A buffer texture of 32-bit words, one to a texel, as a
-            // `ByteAddressBuffer` is.
-            Type::Structured(element) => {
-                self.use_type(element)?;
-                self.global_lines.push((index, format!("uniform usamplerBuffer {uniform};\n")));
-                self.textures.push((uniform.clone(), TextureKind::Bytes));
-                let code = Code::new(uniform, ty.clone());
-                self.globals.insert(index, code.clone());
-                return Ok(code);
-            }
             _ => {}
         }
         if variable.init.is_none() && variable.is_static {
             // A private global the shader writes: zeroed at `main`, as HLSL
-            // starts it. As a uniform, a write to it failed to compile.
+            // starts it.
             let glsl = format!("g_{name}");
             let code = Code::new(glsl.clone(), ty.clone());
             self.globals.insert(index, code.clone());
@@ -1099,20 +1183,19 @@ impl<'a> Emitter<'a> {
             return Ok(code);
         }
         let Some(init) = &variable.init else {
-            if self.backend == Backend::Wgpu450 {
-                self.block_member(index, &uniform, &ty)?;
-            } else {
-                self.global_lines.push((index, format!("uniform {};\n", declaration(&ty, &uniform))));
-            }
+            // A flag is stored as a `uint` and read as the test of it, with a
+            // copy of its own only where something writes it.
+            let flag = ty == Type::Scalar(Scalar::Bool) && !self.is_assigned(&name);
+            self.block_member(index, &uniform, &ty, flag)?;
             self.uniforms.push((uniform.clone(), ty.clone()));
-            let code = Code::new(uniform, ty);
+            let text = if flag { format!("(hlsl_u_{uniform} != 0u)") } else { uniform };
+            let code = Code::new(text, ty);
             self.globals.insert(index, code.clone());
             return Ok(code);
         };
         let glsl = format!("g_{name}");
         let code = Code::new(glsl.clone(), ty.clone());
         self.globals.insert(index, code.clone());
-        self.global_lines.push((index, format!("{};\n", declaration(&ty, &glsl))));
         // Initializers run in order at `main`, since a uniform can feed one.
         let saved = (std::mem::take(&mut self.before), std::mem::take(&mut self.after));
         let scopes = std::mem::take(&mut self.scopes);
@@ -1120,14 +1203,21 @@ impl<'a> Emitter<'a> {
         self.scopes = scopes;
         let value = value?;
         // A write-back of an `out` argument would have to follow the
-        // assignment, and there is nowhere to put it in an initializer list;
-        // it used to be dropped, leaving the variable unwritten.
+        // assignment, and there is nowhere to put it in an initializer list.
         if !self.after.is_empty() {
             (self.before, self.after) = saved;
             return Err(format!(
                 "the initializer of {name} passes an out argument of another shape, which is not supported"
             ));
         }
+        if self.before.is_empty() && value.flat.is_none() && value.ty == ty && self.is_uniform_place(&value.text) && !self.is_assigned(&name) {
+            // Another name of a uniform (the kits' `SHADER_CONST_ALIAS`): no
+            // copy for every pixel.
+            (self.before, self.after) = saved;
+            self.globals.insert(index, value.clone());
+            return Ok(value);
+        }
+        self.global_lines.push((index, format!("{};\n", declaration(&ty, &glsl))));
         let mut line = String::new();
         for hoisted in std::mem::take(&mut self.before) {
             line.push_str(&hoisted);
@@ -1138,29 +1228,91 @@ impl<'a> Emitter<'a> {
         Ok(code)
     }
 
-    /// A uniform as a member of the wgpu block. A shape the block cannot
-    /// hold as is (a `bool`, an array of scalars or 2-vectors, a 2-row
-    /// matrix, a struct holding one) is stored as `hlsl_u_<name>` in a shape
-    /// it can, and copied into a private global of its own name and type
-    /// when the globals start, so every read is the one OpenGL compiles.
-    fn block_member(&mut self, index: usize, uniform: &str, ty: &Type) -> Result<(), String> {
+    /// The block the uniform `name`, stored as `layout`, belongs to.
+    ///
+    /// The family's table knows the engine's constants, at a lifetime that the
+    /// kind of pass may change. A material's own values are `Material`: what
+    /// its options define, its registers, and the LOD bias of its samplers.
+    /// Anything else, and a name whose declaration is not what the table says,
+    /// is `Draw`, noted as unknown.
+    fn place(&mut self, name: &str, layout: &Layout) -> Place {
+        let packed = |lifetime| Place { lifetime, offset: None, turned: false };
+        let known = self.constants.named(name);
+        if let Some(row) = known.filter(|row| fits(row, layout)) {
+            let lifetime = self.scope.lifetime(row);
+            let turned = self.screen == ScreenCoordinates::SourceRows
+                && matches!(row.constant, EngineConstant::ViewProjection | EngineConstant::DrawViewProjection)
+                && *layout == Layout::Value(ValueType::Mat4);
+            return match lifetime {
+                BlockLifetime::View | BlockLifetime::Object => Place { lifetime, offset: Some(row.offset), turned },
+                BlockLifetime::Material | BlockLifetime::Draw => packed(lifetime),
+            };
+        }
+        let of_material = (known.is_none() && self.constants.is_material_parameter(name))
+            || name.strip_suffix("_lod_bias").is_some_and(|texture| self.wgpu.samplers_of.contains_key(texture));
+        match self.scope {
+            PassScope::Surface | PassScope::LightPass if of_material => packed(BlockLifetime::Material),
+            PassScope::Screen => packed(BlockLifetime::Draw),
+            PassScope::Surface | PassScope::LightPass => {
+                // A DX9 shader's registers are its pass's to explain.
+                if self.constants.family != ConstantFamily::Dx9 && !name.starts_with("baboon_") {
+                    self.unknown.push(name.to_owned());
+                }
+                packed(BlockLifetime::Draw)
+            }
+        }
+    }
+
+    /// A uniform as a member of its block. A shape the block cannot hold as is
+    /// (a `bool`, an array of scalars or 2-vectors, a 2-row matrix, a struct
+    /// holding one) is stored as `hlsl_u_<name>` in a shape it can, and copied
+    /// into a private global of its own name and type when the globals start,
+    /// unless its reader takes it `as_stored`.
+    fn block_member(&mut self, index: usize, uniform: &str, ty: &Type, as_stored: bool) -> Result<(), String> {
         let shape = self.std140(ty)?;
-        if !shape.converted {
-            let line = format!("    {};\n", declaration(ty, uniform));
-            self.wgpu.block.push((index, BlockMember { name: uniform.to_owned(), line, layout: shape.layout }, ty.clone()));
+        let place = self.place(uniform, &shape.layout);
+        let converted = shape.converted || place.turned;
+        let glsl = if converted { format!("hlsl_u_{uniform}") } else { uniform.to_owned() };
+        if let Some(place) = self.at_a_place_of_its_own(uniform, &glsl, &shape.layout, place, index) {
+            let line = format!("    {} {glsl}{};\n", shape.base, shape.suffix);
+            let member = BlockMember { name: uniform.to_owned(), line, layout: shape.layout, offset: place.offset };
+            self.wgpu.uniforms.push(Placed { index, lifetime: place.lifetime, member, glsl: glsl.clone(), ty: ty.clone() });
+        }
+        if !converted || as_stored {
             return Ok(());
         }
-        let member = format!("hlsl_u_{uniform}");
-        let line = format!("    {} {member}{};\n", shape.base, shape.suffix);
-        self.wgpu.block.push((index, BlockMember { name: uniform.to_owned(), line, layout: shape.layout }, ty.clone()));
         self.global_lines.push((index, format!("{};\n", declaration(ty, uniform))));
         let mut copy = String::new();
-        self.copy_from_std140(ty, uniform, &member, &mut copy)?;
+        self.copy_from_std140(ty, uniform, &glsl, &mut copy)?;
+        if place.turned {
+            // Each HLSL row is a column here, and clip y the second of each.
+            for row in 0..4 {
+                let _ = writeln!(copy, "    {uniform}[{row}].y = -{uniform}[{row}].y;");
+            }
+        }
         self.global_inits.push((index, copy));
         Ok(())
     }
 
-    /// How `ty` is stored in the wgpu block.
+    /// `place`, unless a stage gives one row of a kept block two names (a
+    /// vertex stage with both `simple_light_count` and `v_simple_light_count`).
+    /// The second name then stands for the first member (`None`) where both are
+    /// declared alike, and is left to the draw, as unknown, where they are not.
+    fn at_a_place_of_its_own(&mut self, uniform: &str, glsl: &str, layout: &Layout, place: Place, index: usize) -> Option<Place> {
+        if place.offset.is_none() {
+            return Some(place);
+        }
+        let taken = self.wgpu.uniforms.iter().find(|known| known.lifetime == place.lifetime && known.member.offset == place.offset);
+        let Some(known) = taken else { return Some(place) };
+        if known.member.layout == *layout {
+            self.global_lines.push((index, format!("#define {glsl} {}\n", known.glsl)));
+            return None;
+        }
+        self.unknown.push(uniform.to_owned());
+        Some(Place { lifetime: BlockLifetime::Draw, offset: None, turned: place.turned })
+    }
+
+    /// How `ty` is stored in a uniform block.
     fn std140(&mut self, ty: &Type) -> Result<Std140, String> {
         let plain = |layout, base: String| Ok(Std140 { layout, base, suffix: String::new(), converted: false });
         match ty {
@@ -1328,16 +1480,27 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// The wgpu block, textures, samplers and storage buffers, declared into
-    /// `source` by the binding convention, and the interface they make.
-    fn wgpu_declarations(&mut self, source: &mut String) -> Result<(WgpuInterface, WgpuBindings), String> {
-        self.wgpu.block.sort_by_key(|(at, ..)| *at);
+    /// What the stage binds: its uniform blocks, textures and storage
+    /// buffers. `main` is the last of its text.
+    fn bindings(&mut self, main: &str) -> Result<WgpuBindings, String> {
+        self.wgpu.uniforms.sort_by_key(|uniform| uniform.index);
         let mut bindings = WgpuBindings::default();
-        let block = std::mem::take(&mut self.wgpu.block);
+        let uniforms = std::mem::take(&mut self.wgpu.uniforms);
+        let nodes = self.constants.row(EngineConstant::Nodes);
         let mut names = Vec::new();
-        for (_, member, ty) in &block {
-            self.block_structs(ty, &mut names)?;
-            bindings.block.push(member.clone());
+        for Placed { lifetime, mut member, glsl, ty, .. } in uniforms {
+            self.block_structs(&ty, &mut names)?;
+            // A rigid stage reads its one node by number and declares that one
+            // alone, so its instances need no more of an Object row; a stage
+            // that works an index out declares every row.
+            if nodes.is_some_and(|nodes| lifetime == BlockLifetime::Object && member.offset == Some(nodes.offset))
+                && member.layout.shape().1 > RIGID_NODE_ROWS * 16
+                && self.rows_read(&glsl, main).is_some_and(|rows| rows <= RIGID_NODE_ROWS as usize)
+            {
+                member.line = format!("    vec4 {glsl}[{RIGID_NODE_ROWS}];\n");
+                member.layout = Layout::Array(Box::new(Layout::Value(ValueType::Vec4)), RIGID_NODE_ROWS);
+            }
+            bindings.blocks[lifetime as usize].push(member);
         }
         for name in names {
             for glsl in [format!("T_{name}"), format!("U_{name}")] {
@@ -1352,9 +1515,21 @@ impl<'a> Emitter<'a> {
             bindings.textures.push((name.clone(), wgpu_texture_kind(*kind)?, texture_type(*kind)));
         }
         bindings.buffers.clone_from(&self.wgpu.buffers);
-        let (text, interface) = bindings.declare(self.wgpu.states, source.as_str())?;
-        source.push_str(&text);
-        Ok((interface, bindings))
+        Ok(bindings)
+    }
+
+    /// How many rows of the array `name` the stage's text reaches, if it reads
+    /// each by a number that stands there.
+    fn rows_read(&self, name: &str, main: &str) -> Option<usize> {
+        let texts = self.global_inits.iter().map(|(_, text)| text.as_str()).chain(self.function_text.iter().map(String::as_str)).chain([main]);
+        let mut rows = 0;
+        for text in texts {
+            for at in identifiers(text, name) {
+                let index = text[at + name.len()..].strip_prefix('[')?;
+                rows = rows.max(whole_number(&index[..index.find(']')?])? + 1);
+            }
+        }
+        Some(rows)
     }
 
     /// The structs a block member of type `ty` needs, dependencies first.
@@ -1375,13 +1550,17 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The texture `text` as a sampling call takes it: itself for OpenGL,
-    /// paired with its sampler for wgpu.
+    /// The texture `text` as a sampling call takes it: paired with its sampler.
     fn sampled(&self, text: &str, kind: TextureKind) -> Result<String, String> {
-        if self.backend != Backend::Wgpu450 {
-            return Ok(text.to_owned());
+        if self.is_loaded(text) {
+            return Err(format!("{text} is read with four loads and has no other sample"));
         }
         Ok(format!("{}({text}, {})", sampler_type(kind), self.sampler_of(text)?))
+    }
+
+    /// Whether `texture` is one of [`TranslateOptions::loaded`].
+    fn is_loaded(&self, texture: &str) -> bool {
+        self.loaded.iter().any(|name| self.is_texture(name, texture))
     }
 
     fn sampler_of(&self, texture: &str) -> Result<&str, String> {
@@ -1783,8 +1962,7 @@ impl<'a> Emitter<'a> {
         let saved_before = std::mem::take(&mut self.before);
         let saved_after = std::mem::take(&mut self.after);
         let saved_returns = std::mem::replace(&mut self.returns, function.returns.clone());
-        let dead = if self.backend == Backend::Wgpu450 && !shader_interface::f17_off("dead") { dead_locals(program, function) } else { HashSet::new() };
-        let saved_dead = std::mem::replace(&mut self.dead, dead);
+        let saved_dead = std::mem::replace(&mut self.dead, dead_locals(program, function));
         let written = self.function_text_of(function, &name, index);
         self.dead = saved_dead;
         self.scopes = saved_scopes;
@@ -1798,16 +1976,16 @@ impl<'a> Emitter<'a> {
         Ok(name)
     }
 
-    /// `function` written as `name`. Under wgpu a texture parameter its
-    /// body never reads is left out, as fxc strips a resource nothing
-    /// samples (the shipped Halo 3 pixel shaders bind at most 14 samplers,
-    /// 3-wgpu-proof.md section 3f): Halo 3's terrain passes every material's
-    /// `detail_bump` to `calc_bumpmap`, which reads it only while fewer than
-    /// four materials are active (`terrain_new_fx`, `DETAIL_BUMP_ENABLED`).
+    /// `function` written as `name`. A texture parameter its body never reads
+    /// is left out, as fxc strips a resource nothing samples (the shipped
+    /// Halo 3 pixel shaders bind at most 14 samplers): Halo 3's terrain passes
+    /// every material's `detail_bump` to `calc_bumpmap`, which reads it only
+    /// while fewer than four materials are active (`terrain_new_fx`,
+    /// `DETAIL_BUMP_ENABLED`).
     fn function_text_of(&mut self, function: &Function, name: &str, index: usize) -> Result<String, String> {
         self.use_type(&function.returns)?;
         let mut scope = HashMap::new();
-        // Each parameter's declaration, and for a wgpu texture its name.
+        // Each parameter's declaration, and for a texture its name.
         let mut parameters: Vec<(String, Option<String>)> = Vec::new();
         let mut positions = Vec::new();
         for parameter in &function.parameters {
@@ -1819,29 +1997,24 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             let glsl = format!("l_{}", parameter.variable.name);
-            if self.backend == Backend::Wgpu450 {
-                // A wgpu texture travels as two values, and a storage buffer
-                // cannot be a parameter at all.
-                match &ty {
-                    Type::Structured(_) | Type::Texture(TextureKind::Bytes) => {
-                        return Err(format!("the buffer parameter {} has no wgpu form", parameter.variable.name));
-                    }
-                    _ => {}
+            // A texture travels as two values, and a storage buffer cannot be
+            // a parameter at all.
+            if let Type::Structured(_) | Type::Texture(TextureKind::Bytes) = &ty {
+                return Err(format!("the buffer parameter {} has no wgpu form", parameter.variable.name));
+            }
+            if let Ok(kind) = texture_kind(&ty) {
+                let sampler = format!("{glsl}_s");
+                positions.push(Some(parameters.len()));
+                let mut declared = format!("in {} {glsl}, in sampler {sampler}", texture_type(kind));
+                if self.lod_bias {
+                    let bias = format!("{glsl}_lb");
+                    let _ = write!(declared, ", in float {bias}");
+                    self.wgpu.biases_of.insert(glsl.clone(), bias);
                 }
-                if let Ok(kind) = texture_kind(&ty) {
-                    let sampler = format!("{glsl}_s");
-                    positions.push(Some(parameters.len()));
-                    let mut declared = format!("in {} {glsl}, in sampler {sampler}", texture_type(kind));
-                    if self.lod_bias {
-                        let bias = format!("{glsl}_lb");
-                        let _ = write!(declared, ", in float {bias}");
-                        self.wgpu.biases_of.insert(glsl.clone(), bias);
-                    }
-                    parameters.push((declared, Some(glsl.clone())));
-                    self.wgpu.samplers_of.insert(glsl.clone(), sampler);
-                    scope.insert(parameter.variable.name.clone(), Code::new(glsl, ty));
-                    continue;
-                }
+                parameters.push((declared, Some(glsl.clone())));
+                self.wgpu.samplers_of.insert(glsl.clone(), sampler);
+                scope.insert(parameter.variable.name.clone(), Code::new(glsl, ty));
+                continue;
             }
             let direction = match parameter.direction {
                 Direction::In => "in",
@@ -1855,12 +2028,8 @@ impl<'a> Emitter<'a> {
         self.scopes.push(scope);
         let mut body = String::new();
         self.statements(&function.body, &mut body)?;
-        // naga refuses a function that can reach its end without a value
-        // (3-wgpu-proof.md section 1.3: 23 gen3 stages).
-        if self.backend == Backend::Wgpu450
-            && function.returns != Type::Void
-            && !function.body.iter().any(terminates)
-        {
+        // naga refuses a function that can reach its end without a value.
+        if function.returns != Type::Void && !function.body.iter().any(terminates) {
             let returns = function.returns.clone();
             match self.zero(&returns) {
                 Ok(zero) => { let _ = writeln!(body, "return {zero};"); }
@@ -1886,11 +2055,10 @@ impl<'a> Emitter<'a> {
             // `break` or `continue` in a block (and a block ending one), but
             // the expressions it built for that code stay behind, unvisited,
             // and its validator refuses them. fxc drops unreachable code, so
-            // wgpu stops writing here too: Halo 4's `srf_ward` defines
+            // writing stops here too: Halo 4's `srf_ward` defines
             // `DISABLE_SHARPEN_FALLOFF`, which puts a `return` before
             // `LinearSHClampedCosineConvolution`'s `if` (`lighting/sh.fxh`).
-            // The OpenGL text is unchanged.
-            if self.backend == Backend::Wgpu450 && terminates(statement) {
+            if terminates(statement) {
                 break;
             }
         }
@@ -1967,6 +2135,14 @@ impl<'a> Emitter<'a> {
             }
             Statement::Block(_) => self.scoped_statement(statement, text)?,
             Statement::If(condition, then, otherwise) => {
+                // One side of an `if` on literals: fxc drops the other, and
+                // with it the textures and uniforms it alone reads.
+                if let Some(taken) = known_truth(condition) {
+                    return match if taken { Some(then) } else { otherwise.as_ref() } {
+                        Some(side) => self.scoped_statement(side, text),
+                        None => Ok(()),
+                    };
+                }
                 let condition = self.truth(condition)?;
                 let condition = self.settled(condition, text);
                 let _ = writeln!(text, "if ({condition})");
@@ -2118,8 +2294,8 @@ impl<'a> Emitter<'a> {
     /// `before` and `after` hoists, and the temporary's name is returned.
     ///
     /// A control line (`if (...)`, `switch (...)`) cannot carry hoists:
-    /// written after it, a write-back became the `if`'s body and the real one
-    /// ran every time, or landed before the first `case`.
+    /// written after it, a write-back would be the `if`'s body and the real one
+    /// run every time, or stand before the first `case`.
     fn settled(&mut self, value: Code, text: &mut String) -> String {
         if self.before.is_empty() && self.after.is_empty() {
             return value.text;
@@ -2471,13 +2647,9 @@ impl<'a> Emitter<'a> {
             Type::Matrix(scalar, _, columns) => {
                 Ok(Code::new(format!("{}[{}]", object.text, index.text), Type::Vector(*scalar, *columns)))
             }
-            Type::Structured(element) if self.backend == Backend::Wgpu450 => {
+            Type::Structured(element) => {
                 let loader = self.storage_loader(element, &object.text)?;
                 Ok(Code::new(format!("{loader}({})", index.text), (**element).clone()))
-            }
-            Type::Structured(element) => {
-                let loader = self.structured_loader(element)?;
-                Ok(Code::new(format!("{loader}({}, {})", object.text, index.text), (**element).clone()))
             }
             other => Err(format!("cannot index {other:?}")),
         }
@@ -2536,13 +2708,15 @@ impl<'a> Emitter<'a> {
             if ty == Type::Sampler {
                 continue;
             }
-            let wgpu = self.backend == Backend::Wgpu450;
-            if wgpu && parameter.direction == Direction::In && texture_kind(&ty).is_ok() {
+            if parameter.direction == Direction::In && texture_kind(&ty).is_ok() {
                 // A texture the callee never reads is not passed (`function_text_of`).
                 if !self.wgpu.kept.get(&index).and_then(|kept| kept.get(at)).copied().unwrap_or(true) {
                     continue;
                 }
                 let texture = self.convert(value, &ty)?.text;
+                if self.is_loaded(&texture) {
+                    return Err(format!("{texture} is read with four loads and cannot be passed to {name}"));
+                }
                 let sampler = self.sampler_of(&texture)?.to_owned();
                 self.wgpu.sampled.insert(texture.clone());
                 match self.lod_bias_of(&texture) {
@@ -2553,7 +2727,7 @@ impl<'a> Emitter<'a> {
                 passed.push(self.convert(value, &ty)?.text);
             } else if refuse_row_write(&value).is_err() {
                 return Err("a whole row of a nested array passed as an out argument".to_owned());
-            } else if value.ty == ty && (!wgpu || is_plain_variable(&value.text)) {
+            } else if value.ty == ty && is_plain_variable(&value.text) {
                 passed.push(value.text);
             } else {
                 // `out` through a different shape needs somewhere to land, and
@@ -2618,11 +2792,12 @@ impl<'a> Emitter<'a> {
         let renamed = match name {
             "frac" => Some("fract"),
             "ddx" | "ddx_fine" | "ddx_coarse" => Some("dFdx"),
+            "ddy" | "ddy_fine" | "ddy_coarse" if self.turned_dfdy => Some("-dFdy"),
             "ddy" | "ddy_fine" | "ddy_coarse" => Some("dFdy"),
             "abs" | "sign" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh"
             | "exp" | "exp2" | "log" | "log2" | "sqrt" | "floor" | "ceil" | "trunc" | "fwidth"
             | "radians" | "degrees" | "normalize" => Some(name),
-            // HLSL rounds a half to the even neighbour; GLSL's `round` leaves
+            // HLSL rounds a half to the even neighbor; GLSL's `round` leaves
             // that direction to the driver, `roundEven` does not.
             "round" => Some("roundEven"),
             _ => None,
@@ -2630,11 +2805,12 @@ impl<'a> Emitter<'a> {
         if let Some(glsl) = renamed {
             let keeps_kind = matches!(name, "abs" | "sign");
             let (texts, ty) = self.unified(values, if keeps_kind { None } else { float })?;
-            return Ok(Code::new(format!("{glsl}({})", texts[0]), ty));
+            let text = format!("{glsl}({})", texts[0]);
+            return Ok(Code::new(if glsl.starts_with('-') { format!("({text})") } else { text }, ty));
         }
         match name {
-            // The low half of each word, as a half float. GL 4.1 has no
-            // `unpackHalf2x16`.
+            // The low half of each word, as a half float: `unpackHalf2x16`
+            // takes one word at a time.
             "f16tof32" => {
                 let (texts, ty) = self.unified(values, Some(Scalar::Uint))?;
                 let ty = with_scalar(&ty, Scalar::Float);
@@ -2668,7 +2844,7 @@ impl<'a> Emitter<'a> {
                 let integers = matches!(name, "min" | "max" | "clamp");
                 let (texts, ty) = self.unified(values, if integers { None } else { float })?;
                 let glsl = match name {
-                    "atan2" if self.screen_coordinates == ScreenCoordinates::FlippedAtan2Y && self.open.len() == 1
+                    "atan2" if self.screen == ScreenCoordinates::FlippedAtan2Y && self.open.len() == 1
                         && ty == Type::Scalar(Scalar::Float) => "hlsl_dx11_screen_atan2",
                     "atan2" => "atan",
                     "fmod" => "hlsl_fmod",
@@ -2769,18 +2945,14 @@ impl<'a> Emitter<'a> {
             "modf" => {
                 let [value, out]: [Code; 2] = values.try_into().map_err(|_| "takes two")?;
                 let ty = value.ty.clone();
-                if self.backend == Backend::Wgpu450 {
-                    // naga's GLSL front end has no `modf`: HLSL's integer part
-                    // is `trunc`, its fraction the rest (same sign as the
-                    // value). The value lands in a temporary, evaluated once.
-                    let temporary = self.temporary();
-                    self.before.push(format!("{} = {};\n", declaration(&ty, &temporary), value.text));
-                    // An `out int` takes the whole part converted to its type.
-                    let whole = self.convert(Code::new(format!("trunc({temporary})"), ty.clone()), &out.ty)?;
-                    let text = format!("(({} = {}), ({temporary} - trunc({temporary})))", out.text, whole.text);
-                    return Ok(Code::new(text, ty));
-                }
-                let text = format!("{name}({}, {})", value.text, out.text);
+                // naga's GLSL front end has no `modf`: HLSL's integer part is
+                // `trunc`, its fraction the rest (same sign as the value). The
+                // value lands in a temporary, evaluated once.
+                let temporary = self.temporary();
+                self.before.push(format!("{} = {};\n", declaration(&ty, &temporary), value.text));
+                // An `out int` takes the whole part converted to its type.
+                let whole = self.convert(Code::new(format!("trunc({temporary})"), ty.clone()), &out.ty)?;
+                let text = format!("(({} = {}), ({temporary} - trunc({temporary})))", out.text, whole.text);
                 Ok(Code::new(text, ty))
             }
             "frexp" => {
@@ -2835,8 +3007,9 @@ impl<'a> Emitter<'a> {
                 let (texture, coordinate) = two(values)?;
                 let kind = texture_kind(&texture.ty)?;
                 let coordinate = self.coordinate(coordinate, kind)?;
-                if self.backend == Backend::Wgpu450 {
-                    self.wgpu.sampled.insert(texture.text.clone());
+                self.wgpu.sampled.insert(texture.text.clone());
+                if self.is_loaded(&texture.text) && kind == TextureKind::Flat {
+                    return Ok(Code::new(format!("hlsl_loaded({}, {})", texture.text, coordinate.text), vec4()));
                 }
                 let bias = self.sample_bias_of(&texture.text, kind);
                 let texture = self.sampled(&texture.text, kind)?;
@@ -2879,12 +3052,8 @@ impl<'a> Emitter<'a> {
     /// `element`: its fields' words in order, packed as D3D packs a structured
     /// buffer (4-byte aligned, no padding to 16).
     ///
-    /// The buffer is the loader's parameter and the loader is named for the
-    /// element type, not the buffer: a buffer reached through a function's
-    /// parameter is not in scope in a global function, and two parameters
-    /// sharing a name could hold different element types.
-    /// The wgpu form of [`Self::structured_loader`]: a storage buffer cannot
-    /// be a parameter, so the loader reads one buffer and is named for it.
+    /// A storage buffer cannot be a parameter, so the loader reads one buffer
+    /// and is named for it.
     fn storage_loader(&mut self, element: &Type, buffer: &str) -> Result<String, String> {
         let base = glsl_base(element);
         let name = format!("hlsl_load_{base}_{buffer}");
@@ -2900,26 +3069,8 @@ impl<'a> Emitter<'a> {
         Ok(name)
     }
 
-    fn structured_loader(&mut self, element: &Type) -> Result<String, String> {
-        let base = glsl_base(element);
-        let name = format!("hlsl_load_{base}");
-        if self.loaders.contains(&name) {
-            return Ok(name);
-        }
-        let mut body = String::new();
-        let mut word = 0usize;
-        self.load_fields("hlsl_buffer", element, "r", &mut word, &mut body)?;
-        let text = format!(
-            "{base} {name}(usamplerBuffer hlsl_buffer, int i) {{\n    {base} r;\n    int w = i * {word};\n{body}    return r;\n}}\n"
-        );
-        self.function_text.push(text);
-        self.loaders.insert(name.clone());
-        Ok(name)
-    }
-
     fn load_fields(&mut self, buffer: &str, ty: &Type, place: &str, word: &mut usize, body: &mut String) -> Result<(), String> {
-        let wgpu = self.backend == Backend::Wgpu450;
-        let fetch = |at: usize| if wgpu { format!("{buffer}[w + {at}]") } else { format!("texelFetch({buffer}, w + {at}).r") };
+        let fetch = |at: usize| format!("{buffer}[w + {at}]");
         match ty {
             Type::Named(name) => {
                 for field in self.struct_fields(name)? {
@@ -2947,7 +3098,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// A `ByteAddressBuffer`'s `Load` to `Load4`: that many words from a byte
-    /// address, which the buffer texture holds a word to a texel.
+    /// address.
     fn load_words(&mut self, buffer: &str, name: &str, values: Vec<Code>) -> Result<Code, String> {
         let count = match name {
             "Load" => 1,
@@ -2958,14 +3109,7 @@ impl<'a> Emitter<'a> {
         };
         let [address] = <[Code; 1]>::try_from(values).map_err(|_| format!("{name} takes one address"))?;
         let address = self.convert(address, &Type::Scalar(Scalar::Int))?;
-        let wgpu = self.backend == Backend::Wgpu450;
-        let word = |index: usize| {
-            if wgpu {
-                format!("{buffer}[({}) / 4 + {index}]", address.text)
-            } else {
-                format!("texelFetch({buffer}, ({}) / 4 + {index}).r", address.text)
-            }
-        };
+        let word = |index: usize| format!("{buffer}[({}) / 4 + {index}]", address.text);
         if count == 1 {
             return Ok(Code::new(word(0), Type::Scalar(Scalar::Uint)));
         }
@@ -2977,7 +3121,7 @@ impl<'a> Emitter<'a> {
         match kind {
             TextureKind::Line => self.convert(value, &Type::Scalar(Scalar::Float)),
             TextureKind::Flat => self.convert(value, &Type::Vector(Scalar::Float, 2)),
-            TextureKind::FlatArray if self.backend == Backend::Wgpu450 => {
+            TextureKind::FlatArray => {
                 let value = self.convert(value, &Type::Vector(Scalar::Float, 3))?;
                 Ok(Code::new(format!("hlsl_layer({})", value.text), value.ty))
             }
@@ -2999,9 +3143,7 @@ impl<'a> Emitter<'a> {
         if kind == TextureKind::Bytes {
             return self.load_words(&texture, name, values);
         }
-        if self.backend == Backend::Wgpu450 {
-            self.wgpu.sampled.insert(texture.clone());
-        }
+        self.wgpu.sampled.insert(texture.clone());
         let mut parts = values.into_iter();
         let mut next = |what: &str| parts.next().ok_or_else(|| format!("{name} needs {what}"));
         match name {
@@ -3021,6 +3163,11 @@ impl<'a> Emitter<'a> {
                         self.convert(offset, &wanted)
                     })
                     .transpose()?;
+                // A depth has one level, so neither a bias nor a gradient
+                // changes what is read.
+                if self.is_loaded(&texture) && kind == TextureKind::Flat && offset.is_none() {
+                    return Ok(Code::new(format!("hlsl_loaded({texture}, {})", coordinate.text), vec4()));
+                }
                 let mut inputs = vec![self.sampled(&texture, kind)?, coordinate.text];
                 for extra in rest {
                     // A gradient spans the texel space, not the coordinate: a
@@ -3084,7 +3231,7 @@ impl<'a> Emitter<'a> {
                     let offset = self.convert(offset, &offset_type)?;
                     text = format!("({text} + {})", offset.text);
                 }
-                let fetch = if let ScreenCoordinates::FlippedHalfResolution { source, .. } = self.screen_coordinates
+                let fetch = if let ScreenCoordinates::FlippedHalfResolution { source, .. } = self.screen
                     && kind == TextureKind::Flat && texture == self.screen_texture(source)?
                 {
                     "hlsl_flipped_screen_fetch"
@@ -3115,35 +3262,27 @@ impl<'a> Emitter<'a> {
                     _ => 0,
                 };
                 let offset = parts.next().map(|offset| self.convert(offset, &Type::Vector(Scalar::Int, 2))).transpose()?;
-                if self.backend == Backend::Wgpu450 {
-                    let size = self.temporary();
-                    let corner = self.temporary();
-                    self.before.push(format!("ivec2 {size} = textureSize({texture}, 0);\n"));
-                    let shift = offset.as_ref().map_or(String::new(), |offset| format!(" + {}", offset.text));
-                    self.before.push(format!("ivec2 {corner} = ivec2(floor({}.xy * vec2({size}) - 0.5)){shift};\n", coordinate.text));
-                    // Reflect the footprint and reverse its row offsets.
-                    // Gather clamps every tap, unlike Load's out-of-bounds
-                    // zero, so it needs only the one size query above.
-                    let flipped = if let ScreenCoordinates::FlippedHalfResolution { depth, .. } = self.screen_coordinates {
-                        kind == TextureKind::Flat && texture == self.screen_texture(depth)?
-                    } else {
-                        false
-                    };
-                    if flipped {
-                        self.before.push(format!("{corner}.y = {size}.y - 2 - {corner}.y;\n"));
-                    }
-                    let at = |dx: i32, dy: i32| {
-                        let dy = if flipped { 1 - dy } else { dy };
-                        format!("texelFetch({texture}, clamp({corner} + ivec2({dx}, {dy}), ivec2(0), {size} - 1), 0)[{component}]")
-                    };
-                    return Ok(Code::new(format!("vec4({}, {}, {}, {})", at(0, 1), at(1, 1), at(1, 0), at(0, 0)), vec4()));
-                }
-                let sampled = self.sampled(&texture, kind)?;
-                let text = match offset {
-                    Some(offset) => format!("textureGatherOffset({sampled}, {}, {}, {component})", coordinate.text, offset.text),
-                    None => format!("textureGather({sampled}, {}, {component})", coordinate.text),
+                let size = self.temporary();
+                let corner = self.temporary();
+                self.before.push(format!("ivec2 {size} = textureSize({texture}, 0);\n"));
+                let shift = offset.as_ref().map_or(String::new(), |offset| format!(" + {}", offset.text));
+                self.before.push(format!("ivec2 {corner} = ivec2(floor({}.xy * vec2({size}) - 0.5)){shift};\n", coordinate.text));
+                // Reflect the footprint and reverse its row offsets. Gather
+                // clamps every tap, unlike Load's out-of-bounds zero, so it
+                // needs only the one size query above.
+                let flipped = if let ScreenCoordinates::FlippedHalfResolution { depth, .. } = self.screen {
+                    kind == TextureKind::Flat && texture == self.screen_texture(depth)?
+                } else {
+                    false
                 };
-                Ok(Code::new(text, vec4()))
+                if flipped {
+                    self.before.push(format!("{corner}.y = {size}.y - 2 - {corner}.y;\n"));
+                }
+                let at = |dx: i32, dy: i32| {
+                    let dy = if flipped { 1 - dy } else { dy };
+                    format!("texelFetch({texture}, clamp({corner} + ivec2({dx}, {dy}), ivec2(0), {size} - 1), 0)[{component}]")
+                };
+                Ok(Code::new(format!("vec4({}, {}, {}, {})", at(0, 1), at(1, 1), at(1, 0), at(0, 0)), vec4()))
             }
             "GetDimensions" => {
                 let rest: Vec<Code> = parts.collect();
@@ -3173,10 +3312,10 @@ impl<'a> Emitter<'a> {
                     writes.push(format!("({} = {})", size.text, read.text));
                 }
                 if let Some(levels) = levels {
-                    // GLSL 4.10 has no `textureQueryLevels`. The count is the
-                    // full chain below the base size (a layered texture's
-                    // layers aside), which is what a texture whose mips were
-                    // generated holds; leaving it unwritten left garbage.
+                    // naga's GLSL front end has no `textureQueryLevels`. The
+                    // count is the full chain below the base size (a layered
+                    // texture's layers aside), which is what a texture whose
+                    // mips were generated holds.
                     let extent = match kind {
                         TextureKind::Line => format!("textureSize({texture}, 0)"),
                         TextureKind::Volume => {
@@ -3192,19 +3331,6 @@ impl<'a> Emitter<'a> {
             }
             other => Err(format!("unknown texture method {other}")),
         }
-    }
-
-    /// A declared semantic in its canonical spelling, and whether it
-    /// carried `_centroid`, which only the wgpu back end reads apart (the
-    /// OpenGL dump must stay as it is, so OpenGL keeps the suffix in the
-    /// name).
-    fn semantic_of(&self, semantic: &str) -> (String, bool) {
-        let upper = semantic.to_ascii_uppercase();
-        if self.backend != Backend::Wgpu450 {
-            return (canonical_semantic(&upper), false);
-        }
-        let (base, centroid) = split_centroid(&upper);
-        (canonical_semantic(base), centroid)
     }
 
     /// A varying's fixed location, recorded in the interface once.
@@ -3228,26 +3354,14 @@ impl<'a> Emitter<'a> {
     /// each taking as many indices as it has values (`float4
     /// coefficients[4]` is `TEXCOORD6`..`TEXCOORD9`). `offset` counts the
     /// indices taken so far. Without it the members wire to nothing and the
-    /// pixel stage reads zeros (F18: every per-vertex lit surface black).
-    /// The wgpu back end only; the OpenGL dump keeps its output.
+    /// pixel stage reads zeros.
     fn inherited_semantic(&mut self, slot: Slot<'_>, field: &Variable, ty: &Type, offset: &mut usize) -> Result<Option<String>, String> {
-        let Some(semantic) = slot.semantic.filter(|_| self.backend == Backend::Wgpu450 && field.semantic.is_none()) else {
+        let Some(semantic) = slot.semantic.filter(|_| field.semantic.is_none()) else {
             return Ok(None);
         };
         let numbered = semantic_at(semantic, *offset);
         *offset += self.semantic_slots(ty)?;
         Ok(Some(numbered))
-    }
-
-    /// An array with a semantic, wgpu only: each element takes the next
-    /// semantic index (`float4 t[2] : TEXCOORD0` is `TEXCOORD0`,
-    /// `TEXCOORD1`), as HLSL numbers it. Its element type and length.
-    fn numbered_array<'t>(&self, ty: &'t Type, semantic: &str) -> Option<(&'t Type, usize)> {
-        let upper = semantic.to_ascii_uppercase();
-        match ty {
-            Type::Array(element, Some(length)) if self.backend == Backend::Wgpu450 && !upper.starts_with("SV_") => Some((&**element, *length)),
-            _ => None,
-        }
     }
 
     /// How many semantic indices a value of `ty` takes: one a scalar or
@@ -3291,14 +3405,9 @@ impl<'a> Emitter<'a> {
         for (at, parameter) in function.parameters.iter().enumerate() {
             let ty = self.resolved(&parameter.variable)?;
             let local = format!("hlsl_p{at}");
-            // An input the entry never assigns reads as zero on wgpu, as
-            // naga starts locals; said here rather than left to naga
-            // (3-wgpu-proof.md section 1.3, b5: 138 Halo 4 stages).
-            let zero = if self.backend == Backend::Wgpu450 && !(binds && parameter.uniform) {
-                self.zero(&ty).ok()
-            } else {
-                None
-            };
+            // An input the entry never assigns reads as zero, as naga starts
+            // locals; said here rather than left to naga.
+            let zero = if binds && parameter.uniform { None } else { self.zero(&ty).ok() };
             match zero {
                 Some(zero) => { let _ = writeln!(body, "    {} = {zero};", declaration(&ty, &local)); }
                 None => { let _ = writeln!(body, "    {};", declaration(&ty, &local)); }
@@ -3318,7 +3427,7 @@ impl<'a> Emitter<'a> {
             // were written for, past the 16 a stage can have.
             let unread = self.stage == Stage::Vertex
                 && parameter.direction == Direction::In
-                && identifier_count(&entry_text, &format!("l_{}", parameter.variable.name)) <= 1;
+                && identifiers(&entry_text, &format!("l_{}", parameter.variable.name)).count() <= 1;
             if parameter.direction != Direction::Out && !unread {
                 self.wire_input(
                     &ty,
@@ -3342,7 +3451,7 @@ impl<'a> Emitter<'a> {
             self.wire_output(&function.returns, slot, "hlsl_result", &mut header, &mut after)?;
         }
         body.push_str(&after);
-        if self.stage == Stage::Pixel && self.backend == Backend::Wgpu450 && !body.contains("gl_FragDepth") {
+        if self.stage == Stage::Pixel && !body.contains("gl_FragDepth") {
             let _ = write!(body, "#ifdef {SHADED_DEPTH}\n    gl_FragDepth = gl_FragCoord.z;\n#endif\n");
         }
         Ok((attributes, format!("{header}void main() {{\n{body}}}\n")))
@@ -3372,7 +3481,7 @@ impl<'a> Emitter<'a> {
         let Some(semantic) = slot.semantic else {
             return Ok(());
         };
-        if let Some((element, length)) = self.numbered_array(ty, semantic) {
+        if let Some((element, length)) = numbered_array(ty, semantic) {
             let step = self.semantic_slots(element)?;
             for k in 0..length {
                 let numbered = semantic_at(semantic, k * step);
@@ -3381,15 +3490,14 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         refuse_array_interface(ty, semantic)?;
-        let wgpu = self.backend == Backend::Wgpu450;
-        let (upper, centroid) = self.semantic_of(semantic);
-        if wgpu && self.stage == Stage::Pixel && upper.starts_with("SV_CLIPDISTANCE") {
+        let (upper, centroid) = semantic_of(semantic);
+        if self.stage == Stage::Pixel && upper.starts_with("SV_CLIPDISTANCE") {
             return Ok(());
         }
         let source = match (self.stage, upper.as_str()) {
             // D3D's position carries clip-space w, where GL's carries 1/w;
             // D3D9's VPOS is the pixel's corner, GL's the pixel's center.
-            (Stage::Pixel, "SV_POSITION") => match self.screen_coordinates {
+            (Stage::Pixel, "SV_POSITION") => match self.screen {
                 ScreenCoordinates::FlippedHalfResolution { source, .. } => {
                     let texture = self.screen_texture(source)?;
                     format!("vec4(gl_FragCoord.x, floor(float(textureSize({texture}, 0).y) * 0.5 + 0.5) - gl_FragCoord.y, gl_FragCoord.z, 1.0 / gl_FragCoord.w)")
@@ -3400,12 +3508,9 @@ impl<'a> Emitter<'a> {
             (Stage::Pixel, "SV_ISFRONTFACE") => "gl_FrontFacing".to_owned(),
             // D3D9's VFACE is a sign: negative for a back face.
             (Stage::Pixel, "VFACE0") => "(gl_FrontFacing ? 1.0 : -1.0)".to_owned(),
-            (Stage::Pixel, "SV_CLIPDISTANCE") => return Ok(()),
             // Vulkan's spelling, which naga reads; both indices are `uint`.
-            (Stage::Vertex, "SV_VERTEXID") if wgpu => "int(gl_VertexIndex)".to_owned(),
-            (Stage::Vertex, "SV_INSTANCEID") if wgpu => "int(gl_InstanceIndex)".to_owned(),
-            (Stage::Vertex, "SV_VERTEXID") => "gl_VertexID".to_owned(),
-            (Stage::Vertex, "SV_INSTANCEID") => "gl_InstanceID".to_owned(),
+            (Stage::Vertex, "SV_VERTEXID") => "int(gl_VertexIndex)".to_owned(),
+            (Stage::Vertex, "SV_INSTANCEID") => "int(gl_InstanceIndex)".to_owned(),
             (Stage::Vertex, _) => {
                 // The preview's vertices are all floats, whatever HLSL calls
                 // them, but for the integers a caller says it feeds.
@@ -3416,19 +3521,14 @@ impl<'a> Emitter<'a> {
                         .iter()
                         .any(|name| canonical_semantic(&name.to_ascii_uppercase()) == upper);
                 let attribute = if integer { ty.clone() } else { with_scalar(ty, Scalar::Float) };
-                if wgpu {
-                    let location =
-                        attribute_location(&upper).ok_or_else(|| format!("no wgpu attribute location for {upper}"))?;
-                    // A location two semantics share (`SHARED_ATTRIBUTES`) is
-                    // never declared twice in one stage.
-                    if let Some(other) = self.wgpu.attributes.iter().find(|other| other.location == location && other.semantic != upper) {
-                        return Err(format!("{upper} and {} share wgpu attribute location {location}", other.semantic));
-                    }
-                    let _ = writeln!(header, "layout(location = {location}) in {} {glsl};", glsl_base(&attribute));
-                    self.wgpu.attributes.push(Attribute { semantic: upper.clone(), location, ty: interface_value(&attribute)? });
-                } else {
-                    let _ = writeln!(header, "in {} {glsl};", glsl_base(&attribute));
+                let location = attribute_location(&upper).ok_or_else(|| format!("no wgpu attribute location for {upper}"))?;
+                // A location two semantics share (`SHARED_ATTRIBUTES`) is
+                // never declared twice in one stage.
+                if let Some(other) = self.wgpu.attributes.iter().find(|other| other.location == location && other.semantic != upper) {
+                    return Err(format!("{upper} and {} share wgpu attribute location {location}", other.semantic));
                 }
+                let _ = writeln!(header, "layout(location = {location}) in {} {glsl};", glsl_base(&attribute));
+                self.wgpu.attributes.push(Attribute { semantic: upper.clone(), location, ty: interface_value(&attribute)? });
                 attributes.push(Interface { semantic: upper.clone(), glsl: glsl.clone(), ty: attribute });
                 if integer || attribute_is_float(ty) { glsl } else { format!("{}({glsl})", glsl_base(ty)) }
             }
@@ -3436,16 +3536,12 @@ impl<'a> Emitter<'a> {
                 let glsl = varying_name(&upper);
                 let interpolation = if centroid { Some(Interpolation::Centroid) } else { slot.interpolation };
                 let qualifier = interpolation_qualifier(ty, interpolation);
-                let line = if wgpu {
-                    let location = self.varying(&upper, ty, qualifier)?;
-                    format!("layout(location = {location}) {qualifier}in {} {glsl};\n", glsl_base(ty))
-                } else {
-                    format!("{qualifier}in {} {glsl};\n", glsl_base(ty))
-                };
+                let location = self.varying(&upper, ty, qualifier)?;
+                let line = format!("layout(location = {location}) {qualifier}in {} {glsl};\n", glsl_base(ty));
                 if !header.contains(&line) {
                     header.push_str(&line);
                 }
-                if upper == "TEXCOORD0" && matches!(self.screen_coordinates, ScreenCoordinates::FlippedHalfResolution { .. }) {
+                if upper == "TEXCOORD0" && matches!(self.screen, ScreenCoordinates::FlippedHalfResolution { .. }) {
                     if *ty != Type::Vector(Scalar::Float, 2) {
                         return Err("flipped screen TEXCOORD0 must be float2".to_owned());
                     }
@@ -3491,7 +3587,7 @@ impl<'a> Emitter<'a> {
         let Some(semantic) = slot.semantic else {
             return Ok(());
         };
-        if let Some((element, length)) = self.numbered_array(ty, semantic) {
+        if let Some((element, length)) = numbered_array(ty, semantic) {
             let step = self.semantic_slots(element)?;
             for k in 0..length {
                 let numbered = semantic_at(semantic, k * step);
@@ -3500,16 +3596,18 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         refuse_array_interface(ty, semantic)?;
-        let wgpu = self.backend == Backend::Wgpu450;
-        let (upper, centroid) = self.semantic_of(semantic);
-        if wgpu && upper.starts_with("SV_CLIPDISTANCE") {
+        let (upper, centroid) = semantic_of(semantic);
+        if upper.starts_with("SV_CLIPDISTANCE") {
             return Ok(());
         }
         match (self.stage, upper.as_str()) {
             (Stage::Vertex, "SV_POSITION" | "POSITION0") => {
                 let _ = writeln!(after, "    gl_Position = {source};");
+                // The target's first row is the picture's bottom one.
+                if self.screen != ScreenCoordinates::SourceRows {
+                    after.push_str("    gl_Position.y = -gl_Position.y;\n");
+                }
             }
-            (_, "SV_CLIPDISTANCE") => {}
             (Stage::Pixel, "SV_DEPTH" | "DEPTH0") => {
                 let _ = writeln!(after, "    gl_FragDepth = {source};");
             }
@@ -3517,12 +3615,8 @@ impl<'a> Emitter<'a> {
                 let glsl = varying_name(&upper);
                 let interpolation = if centroid { Some(Interpolation::Centroid) } else { slot.interpolation };
                 let qualifier = interpolation_qualifier(ty, interpolation);
-                if wgpu {
-                    let location = self.varying(&upper, ty, qualifier)?;
-                    let _ = writeln!(header, "layout(location = {location}) {qualifier}out {} {glsl};", glsl_base(ty));
-                } else {
-                    let _ = writeln!(header, "{qualifier}out {} {glsl};", glsl_base(ty));
-                }
+                let location = self.varying(&upper, ty, qualifier)?;
+                let _ = writeln!(header, "layout(location = {location}) {qualifier}out {} {glsl};", glsl_base(ty));
                 let _ = writeln!(after, "    {glsl} = {source};");
             }
             (Stage::Pixel, _) => {
@@ -3546,7 +3640,198 @@ impl<'a> Emitter<'a> {
     }
 }
 
-/// A uniform's storage in the wgpu block ([`Emitter::std140`]).
+/// The rows of one node (`float4[3]`), which is all a rigid stage reads.
+const RIGID_NODE_ROWS: u32 = 3;
+
+/// Whether what a shader declares, stored as `layout`, is the table's `row` or
+/// the front part of it: a narrower vector of the same kind of number (Halo
+/// 3's `simple_light_count` is a `float` in one include and a `float4` in
+/// another), fewer elements, or a struct of 4-vectors in place of an array of
+/// them (Reach's fog constants). `int` and `uint` are the same bits.
+fn fits(row: &ConstantRow, layout: &Layout) -> bool {
+    /// The kind of number and how many, for a scalar or a vector.
+    fn lanes(ty: ValueType) -> Option<(bool, u32)> {
+        Some(match ty {
+            ValueType::Float => (true, 1),
+            ValueType::Vec2 => (true, 2),
+            ValueType::Vec3 => (true, 3),
+            ValueType::Vec4 => (true, 4),
+            ValueType::Int | ValueType::UInt => (false, 1),
+            ValueType::IVec2 | ValueType::UVec2 => (false, 2),
+            ValueType::IVec3 | ValueType::UVec3 => (false, 3),
+            ValueType::IVec4 | ValueType::UVec4 => (false, 4),
+            ValueType::Mat3 | ValueType::Mat4 | ValueType::Mat4x3 => return None,
+        })
+    }
+    /// How many 4-vectors `layout` is, if it is nothing else.
+    fn vectors(layout: &Layout) -> Option<u32> {
+        match layout {
+            Layout::Value(ValueType::Vec4) => Some(1),
+            Layout::Value(_) => None,
+            Layout::Widened(ty, count) => (*ty == ValueType::Vec4).then_some(*count),
+            Layout::Array(element, count) => Some(vectors(element)? * count),
+            Layout::Struct(fields) => fields.iter().map(|(_, field)| vectors(field)).sum(),
+        }
+    }
+    let narrower = |ty: ValueType| match (lanes(row.ty), lanes(ty)) {
+        (Some((kind, most)), Some((declared, count))) => kind == declared && count <= most,
+        (None, None) => row.ty == ty,
+        _ => false,
+    };
+    match layout {
+        Layout::Value(ty) => narrower(*ty),
+        Layout::Widened(ty, count) if *count <= row.count && narrower(*ty) => true,
+        Layout::Array(element, count) if *count <= row.count && matches!(&**element, Layout::Value(ty) if narrower(*ty)) => true,
+        Layout::Widened(..) | Layout::Array(..) | Layout::Struct(_) => {
+            row.ty == ValueType::Vec4 && vectors(layout).is_some_and(|rows| rows <= row.count)
+        }
+    }
+}
+
+/// The value of an index written out in whole numbers, `+`, `*` and
+/// parentheses, as [`flat_item`] writes one; `None` for anything else.
+fn whole_number(text: &str) -> Option<usize> {
+    fn sum(text: &mut &[u8]) -> Option<usize> {
+        let mut value = product(text)?;
+        while eat(text, b'+') {
+            value = value.checked_add(product(text)?)?;
+        }
+        Some(value)
+    }
+    fn product(text: &mut &[u8]) -> Option<usize> {
+        let mut value = factor(text)?;
+        while eat(text, b'*') {
+            value = value.checked_mul(factor(text)?)?;
+        }
+        Some(value)
+    }
+    fn factor(text: &mut &[u8]) -> Option<usize> {
+        if eat(text, b'(') {
+            let value = sum(text)?;
+            return eat(text, b')').then_some(value);
+        }
+        let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let (number, rest) = text.split_at(digits);
+        *text = rest;
+        std::str::from_utf8(number).ok()?.parse().ok()
+    }
+    /// Skips spaces, then `mark` if it is next, and the spaces after it.
+    fn eat(text: &mut &[u8], mark: u8) -> bool {
+        *text = text.trim_ascii_start();
+        let Some(rest) = text.strip_prefix(&[mark]) else { return false };
+        *text = rest.trim_ascii_start();
+        true
+    }
+    let mut text = text.as_bytes();
+    let value = sum(&mut text)?;
+    text.is_empty().then_some(value)
+}
+
+/// Every global or local that `program` may write: the target of an
+/// assignment, of `++` or `--`, or an argument that comes back out. Names in an
+/// index count too: one more copy is harmless, one too few is not.
+fn assigned_names(program: &Program) -> HashSet<Arc<str>> {
+    let mut writers: HashMap<&str, Vec<&Function>> = HashMap::new();
+    let mut functions: HashSet<&str> = HashSet::new();
+    for function in &program.functions {
+        functions.insert(&*function.name);
+        if function.parameters.iter().any(|parameter| parameter.direction != Direction::In) {
+            writers.entry(&*function.name).or_default().push(function);
+        }
+    }
+    let mut assigned: HashSet<Arc<str>> = HashSet::new();
+    let mut names = |target: &Expression| {
+        visit_expression(target, &mut |inner| {
+            if let Expression::Name(name) = inner {
+                assigned.insert(name.clone());
+            }
+        });
+    };
+    let mut note = |expression: &Expression| match expression {
+        Expression::Assign(_, target, _) => names(target),
+        Expression::Unary(mark, target) | Expression::Postfix(mark, target) if matches!(&**mark, "++" | "--") => names(target),
+        Expression::Call(name, arguments) => {
+            let own = writers.get(&**name);
+            // `sincos`, `modf`, `frexp` and the `Interlocked` family.
+            let intrinsic = !functions.contains(&**name) && (matches!(&**name, "sincos" | "modf" | "frexp") || name.starts_with("Interlocked"));
+            for (at, argument) in arguments.iter().enumerate() {
+                let comes_back = |function: &&Function| function.parameters.get(at).is_some_and(|parameter| parameter.direction != Direction::In);
+                if intrinsic || own.is_some_and(|functions| functions.iter().any(comes_back)) {
+                    names(argument);
+                }
+            }
+        }
+        Expression::Method(_, name, arguments) if &**name == "GetDimensions" || name.starts_with("Interlocked") => {
+            for argument in arguments {
+                names(argument);
+            }
+        }
+        _ => {}
+    };
+    for function in &program.functions {
+        visit_statements(&function.body, &mut |_: &Variable| true, &mut note);
+    }
+    for init in program.globals.iter().filter_map(|global| global.init.as_ref()) {
+        visit_expression(init, &mut note);
+    }
+    assigned
+}
+
+/// Textures `source` may read out of bounds through `Load`, each once, in
+/// source order. The generated screen-flip helper does not clamp the read.
+///
+/// Direct3D 11 answers 0 for a texel outside the texture. naga keeps that on
+/// Direct3D 12 and, where the driver has robust images, on Vulkan; on Metal it
+/// clamps the position to the edge. So a picture can be right on one and wrong
+/// on another where such a texture is smaller than the target it is read for.
+pub fn texels_read_by_position(source: &str) -> Vec<&str> {
+    let mut textures = Vec::new();
+    for (at, _) in source.match_indices('(') {
+        let call = &source[..at];
+        if !call.ends_with("texelFetch") && !call.ends_with("hlsl_flipped_screen_fetch") {
+            continue;
+        }
+        let Some((texture, position)) = source[at + 1..].split_once(", ") else { continue };
+        // A `Gather` clamps its taps; the helpers' own fetches name a parameter.
+        if position.starts_with("clamp(") || texture == "image_texture" || !is_plain_variable(texture) || textures.contains(&texture) {
+            continue;
+        }
+        textures.push(texture);
+    }
+    textures
+}
+
+/// For a debug check of a pass before it is drawn: the textures of
+/// [`texels_read_by_position`] that are smaller than `target`, which every
+/// pixel of a full-target draw would read outside of. `size` is a bound
+/// texture's size by its name in the interface; one it does not know is passed
+/// over.
+pub fn texels_read_outside(source: &str, target: [u32; 2], size: impl Fn(&str) -> Option<[u32; 2]>) -> Vec<&str> {
+    let mut textures = texels_read_by_position(source);
+    textures.retain(|texture| size(texture).is_some_and(|[width, height]| width < target[0] || height < target[1]));
+    textures
+}
+
+/// An array with a semantic: each element takes the next semantic index
+/// (`float4 t[2] : TEXCOORD0` is `TEXCOORD0`, `TEXCOORD1`), as HLSL numbers it.
+/// Its element type and length.
+fn numbered_array<'t>(ty: &'t Type, semantic: &str) -> Option<(&'t Type, usize)> {
+    let upper = semantic.to_ascii_uppercase();
+    match ty {
+        Type::Array(element, Some(length)) if !upper.starts_with("SV_") => Some((&**element, *length)),
+        _ => None,
+    }
+}
+
+/// A declared semantic in its canonical spelling, and whether it carried
+/// `_centroid`.
+fn semantic_of(semantic: &str) -> (String, bool) {
+    let upper = semantic.to_ascii_uppercase();
+    let (base, centroid) = split_centroid(&upper);
+    (canonical_semantic(base), centroid)
+}
+
+/// A uniform's storage in its block ([`Emitter::std140`]).
 struct Std140 {
     layout: Layout,
     /// The GLSL type the block declares, and its array suffix.
@@ -3597,7 +3882,7 @@ fn wgpu_texture_kind(kind: TextureKind) -> Result<shader_interface::TextureKind,
     })
 }
 
-/// The separate texture type a wgpu stage declares for `kind`.
+/// The separate texture type a stage declares for `kind`.
 fn texture_type(kind: TextureKind) -> &'static str {
     match kind {
         TextureKind::Line => "texture1D",
@@ -3610,9 +3895,8 @@ fn texture_type(kind: TextureKind) -> &'static str {
 }
 
 /// An upper-cased semantic and whether it carried Direct3D's `_centroid`
-/// suffix, which is the interpolation qualifier and not part of the name
-/// (3-wgpu-proof.md section 1.3, b1): `TEXCOORD4_CENTROID` is `TEXCOORD4`,
-/// centroid.
+/// suffix, which is the interpolation qualifier and not part of the name:
+/// `TEXCOORD4_CENTROID` is `TEXCOORD4`, centroid.
 fn split_centroid(upper: &str) -> (&str, bool) {
     match upper.strip_suffix("_CENTROID") {
         Some(base) => (base, true),
@@ -3942,10 +4226,14 @@ mod tests {
     use super::super::pre::Preprocessor;
     use super::*;
 
-    fn glsl(source: &str, entry: &str, stage: Stage) -> Translated {
+    fn with(source: &str, entry: &str, stage: Stage, options: &TranslateOptions<'_>) -> Result<Translated, String> {
         let mut include = |_: &str, _: &str| None;
-        let tokens = Preprocessor::new(&[], &mut include).run(source).unwrap();
-        translate(&parse(&tokens).unwrap(), entry, stage, &TranslateOptions::default()).unwrap()
+        let tokens = Preprocessor::new(&[], &mut include).run(source)?;
+        translate(&parse(&tokens)?, entry, stage, options)
+    }
+
+    fn glsl(source: &str, entry: &str, stage: Stage) -> Translated {
+        with(source, entry, stage, &TranslateOptions::default()).unwrap()
     }
 
     fn pixel(body: &str) -> String {
@@ -3953,10 +4241,6 @@ mod tests {
         glsl(&source, "main_ps", Stage::Pixel).source
     }
 
-    /// An assigned value with a side effect is refused where it would be
-    /// written twice: a compound assignment, and an `inout` argument of
-    /// another shape (read into a temporary and written back). Plain
-    /// assignment and side-effect-free indices still translate.
     /// A semantic's index moves by the offset (none reads as 0), keeping a
     /// `_centroid` suffix; offset 0 is the semantic as written, an index of
     /// two digits carries.
@@ -3969,6 +4253,10 @@ mod tests {
         assert_eq!(semantic_at("COLOR1", 0), "COLOR1");
     }
 
+    /// An assigned value with a side effect is refused where it would be
+    /// written twice: a compound assignment, and an `inout` argument of
+    /// another shape (read into a temporary and written back). Plain
+    /// assignment and side-effect-free indices still translate.
     #[test]
     fn a_side_effect_in_a_twice_written_value_is_refused() {
         let attempt = |body: &str| {
@@ -3992,22 +4280,20 @@ mod tests {
             .expect("a compound assignment through a plain index, and a plain assignment, translate");
     }
 
-    /// An array interpolant would be declared as one vector and assigned an
-    /// array, which GLSL rejects; it is refused instead, on either stage.
+    /// An array interpolant takes the next semantic for each element, on both
+    /// stages; a system value that is an array is refused.
     #[test]
-    fn an_array_interface_value_is_refused() {
-        let attempt = |source: &str, entry: &str, stage: Stage| {
-            let mut include = |_: &str, _: &str| None;
-            let tokens = Preprocessor::new(&[], &mut include).run(source).unwrap();
-            translate(&parse(&tokens).unwrap(), entry, stage, &TranslateOptions::default())
-        };
+    fn an_array_interpolant_is_numbered() {
         let vertex = "struct O { float4 p : SV_Position; float4 t[2] : TEXCOORD0; };\n\
             O main_vs(float4 p : POSITION) { O o; o.p = p; o.t[0] = p; o.t[1] = p; return o; }\n";
-        let error = attempt(vertex, "main_vs", Stage::Vertex).map(|done| done.source).unwrap_err();
-        assert!(error.contains("array interface"), "{error}");
+        let text = glsl(vertex, "main_vs", Stage::Vertex).source;
+        assert!(text.contains("v_TEXCOORD0 = hlsl_result.t[0];") && text.contains("v_TEXCOORD1 = hlsl_result.t[1];"), "{text}");
         let pixel = "struct I { float4 t[2] : TEXCOORD0; };\n\
             float4 main_ps(I i) : SV_Target { return i.t[0] + i.t[1]; }\n";
-        let error = attempt(pixel, "main_ps", Stage::Pixel).map(|done| done.source).unwrap_err();
+        let text = glsl(pixel, "main_ps", Stage::Pixel).source;
+        assert!(text.contains("hlsl_p0.t[0] = v_TEXCOORD0;") && text.contains("hlsl_p0.t[1] = v_TEXCOORD1;"), "{text}");
+        let refused = "float4 main_ps(float4 p[2] : SV_Position) : SV_Target { return p[0]; }\n";
+        let error = with(refused, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap_err();
         assert!(error.contains("array interface"), "{error}");
     }
 
@@ -4019,24 +4305,20 @@ mod tests {
             Stage::Pixel,
         );
         let source = &translated.source;
-        assert!(source.contains("uniform sampler2D texture_;"), "{source}");
-        assert!(source.contains("uniform vec4 sample_;"), "{source}");
+        assert!(source.contains("uniform texture2D texture_;"), "{source}");
+        assert!(source.contains("    vec4 sample_;"), "{source}");
         assert!(!source.contains(" texture;") && !source.contains("(texture,"), "{source}");
         assert_eq!(translated.textures[0].0, "texture_");
         assert_eq!(translated.uniforms[0].0, "sample_");
     }
 
+    /// The interface has no 1D texture, so a stage that reads one is refused
+    /// rather than bound wrongly.
     #[test]
-    fn a_line_texture_samples_and_loads_by_one_coordinate() {
-        let translated = glsl(
-            "Texture1D t; SamplerState s; float4 main(float u : TEXCOORD0) : SV_Target { return t.Sample(s, u) + t.Load(int2(3, 0)); }\n",
-            "main",
-            Stage::Pixel,
-        );
-        assert!(translated.source.contains("uniform sampler1D t;"), "{}", translated.source);
-        assert!(translated.source.contains("texture(t, "), "{}", translated.source);
-        assert!(translated.source.contains("texelFetch(t, "), "{}", translated.source);
-        assert!(!translated.source.contains("vec2(u"), "a line reads one coordinate: {}", translated.source);
+    fn a_line_texture_is_refused() {
+        let source = "Texture1D t; SamplerState s; float4 main(float u : TEXCOORD0) : SV_Target { return t.Sample(s, u); }\n";
+        let error = with(source, "main", Stage::Pixel, &TranslateOptions::default()).unwrap_err();
+        assert!(error.contains("1D texture"), "{error}");
     }
 
     #[test]
@@ -4054,12 +4336,10 @@ float4 main_ps(float4 p : SV_Position, float2 uv : TEXCOORD0, float2 other_uv : 
 }
 "#).unwrap();
         let program = parse(&tokens).unwrap();
-        let options = TranslateOptions { backend: Backend::Wgpu450, ..TranslateOptions::default() };
+        let options = TranslateOptions::default();
         let native = translate(&program, "main_ps", Stage::Pixel, &options).unwrap();
-        let flipped = translate_with_screen_coordinates(
-            &program, "main_ps", Stage::Pixel, &options,
-            ScreenCoordinates::FlippedHalfResolution { source: "color_map", depth: "depth_map" },
-        ).unwrap();
+        let screen = ScreenCoordinates::FlippedHalfResolution { source: "color_map", depth: "depth_map" };
+        let flipped = translate(&program, "main_ps", Stage::Pixel, &TranslateOptions { screen, ..options }).unwrap();
         assert_eq!(flipped.interface, native.interface);
         assert!(native.source.contains("gl_FragCoord.xyz"));
         assert!(!native.source.contains("hlsl_flipped_screen_fetch("));
@@ -4084,11 +4364,10 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
 }
 "#).unwrap();
         let program = parse(&tokens).unwrap();
-        let options = TranslateOptions { backend: Backend::Wgpu450, ..TranslateOptions::default() };
+        let options = TranslateOptions::default();
         let native = translate(&program, "main_ps", Stage::Pixel, &options).unwrap();
-        let flipped = translate_with_screen_coordinates(
-            &program, "main_ps", Stage::Pixel, &options, ScreenCoordinates::FlippedAtan2Y,
-        ).unwrap();
+        let screen = ScreenCoordinates::FlippedAtan2Y;
+        let flipped = translate(&program, "main_ps", Stage::Pixel, &TranslateOptions { screen, ..options }).unwrap();
         assert_eq!(flipped.interface, native.interface);
         assert!(native.source.contains("atan(l_uv.x, l_uv.y)"));
         assert!(!native.source.contains("hlsl_dx11_screen_atan2("));
@@ -4101,7 +4380,7 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
 
     /// Malformed kit source is an error, not a panic: missing intrinsic
     /// arguments, too many components assigned through a constructor, a bad
-    /// matrix swizzle and an oversized template vector all used to panic.
+    /// matrix swizzle and an oversized template vector.
     #[test]
     fn malformed_shader_source_is_refused_rather_than_panicking() {
         fn attempt(source: &str) -> Result<Translated, String> {
@@ -4129,15 +4408,15 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
     #[test]
     fn a_static_global_without_an_initializer_is_private_and_zeroed() {
         let source = pixel("static float4 g; float4 main_ps(float4 a : TEXCOORD0) : SV_Target { g = a; return g; }");
-        assert!(!source.contains("uniform vec4 g"), "{source}");
+        assert!(!source.contains(" vec4 g;"), "{source}");
         assert!(source.contains("vec4 g_g;"), "{source}");
         assert!(source.contains("g_g = vec4(0);"), "{source}");
     }
 
     /// An `out` argument of another shape is written back after the call.
-    /// In a condition that write-back used to be emitted straight after the
-    /// control line, where it became the `if`'s body (the real body then ran
-    /// every time) or the loop's.
+    /// In a condition that write-back must not come straight after the
+    /// control line, where it would be the `if`'s body, or the loop's, and the
+    /// real body run every time.
     #[test]
     fn a_write_back_in_a_condition_lands_before_the_branch() {
         let call = "bool f(out float3 v) { v = 1; return true; }";
@@ -4264,7 +4543,7 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
     fn a_row_major_mul_swaps_for_glsl() {
         let source = pixel("float4 main_ps(float3 a : TEXCOORD0) : SV_Target { float3 b = mul(t, a); return b.xyzz; }");
         assert!(source.contains("(l_a * t)"), "{source}");
-        assert!(source.contains("uniform mat4x3 t;"), "{source}");
+        assert!(source.contains("    mat4x3 t;"), "{source}");
     }
 
     #[test]
@@ -4278,39 +4557,40 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
     fn a_sampler_pair_collapses_to_its_texture() {
         let source = "struct texture_sampler_2d { sampler s; texture2D t; };\nsampler a; texture2D b;\nstatic const texture_sampler_2d pair = { a, b };\nfloat4 sample2D(in texture_sampler_2d s, in float2 uv) { return s.t.Sample(s.s, uv); }\nfloat4 main_ps(float2 uv : TEXCOORD0) : SV_Target { return sample2D(pair, uv); }\n";
         let translated = glsl(source, "main_ps", Stage::Pixel);
-        assert!(translated.source.contains("texture(l_s, l_uv)"), "{}", translated.source);
+        assert!(translated.source.contains("texture(sampler2D(l_s, l_s_s), l_uv)"), "{}", translated.source);
         assert_eq!(translated.textures, [("b".to_owned(), TextureKind::Flat)]);
     }
 
-    /// A buffer passed to a function is read through that function's own
-    /// parameter, and two buffers of one element type share one loader.
+    /// Each buffer has a loader of its own, since a storage buffer cannot be
+    /// a parameter; a function that takes one is refused.
     #[test]
-    fn a_structured_buffer_parameter_is_passed_to_its_loader() {
+    fn a_structured_buffer_has_its_own_loader() {
         let source = "struct s { float4 pos; };\nStructuredBuffer<s> b;\nStructuredBuffer<s> c;\n\
-                      float4 at(StructuredBuffer<s> l, int i) { return l[i].pos; }\n\
-                      float4 main_vs(uint id : SV_VertexID) : SV_Position { return at(b, id) + c[id].pos; }\n";
+                      float4 main_vs(uint id : SV_VertexID) : SV_Position { return b[id].pos + b[1].pos + c[id].pos; }\n";
         let text = glsl(source, "main_vs", Stage::Vertex).source;
-        assert!(text.contains("hlsl_load_T_s(l_l, "), "the parameter is passed in: {text}");
-        assert!(text.contains("hlsl_load_T_s(c, "), "{text}");
-        assert_eq!(text.matches("T_s hlsl_load_T_s(").count(), 1, "one loader per element type: {text}");
+        assert_eq!(text.matches("T_s hlsl_load_T_s_b(int i)").count(), 1, "{text}");
+        assert_eq!(text.matches("T_s hlsl_load_T_s_c(int i)").count(), 1, "{text}");
+        let passed = "struct s { float4 pos; };\nStructuredBuffer<s> b;\n\
+                      float4 at(StructuredBuffer<s> l, int i) { return l[i].pos; }\n\
+                      float4 main_vs(uint id : SV_VertexID) : SV_Position { return at(b, id); }\n";
+        assert!(with(passed, "main_vs", Stage::Vertex, &TranslateOptions::default()).is_err());
     }
 
     /// A `StructuredBuffer<T>[i]` reads `T`'s fields from `i` times its
-    /// size in words, each word a texel; a field of a type it cannot hold
-    /// fails.
+    /// size in words; a field of a type it cannot hold fails.
     #[test]
     fn a_structured_buffer_loads_its_struct_by_index() {
         let source = "struct s { float4 pos; uint2 vel; int k; };\nStructuredBuffer<s> b : register(t16);\n\
                       float4 main_vs(uint id : SV_VertexID) : SV_Position { s v = b[id / 4]; return v.pos + float4(v.vel, v.k, 0); }\n";
         let translated = glsl(source, "main_vs", Stage::Vertex);
         let text = &translated.source;
-        assert!(text.contains("uniform usamplerBuffer b;"), "{text}");
+        assert!(text.contains("readonly buffer hlsl_buffer_b { uint b[]; };"), "{text}");
         assert!(text.contains("int w = i * 7;"), "seven words to an element: {text}");
-        assert!(text.contains("r.pos = uintBitsToFloat(uvec4(texelFetch(hlsl_buffer, w + 0).r, texelFetch(hlsl_buffer, w + 1).r, texelFetch(hlsl_buffer, w + 2).r, texelFetch(hlsl_buffer, w + 3).r));"), "{text}");
-        assert!(text.contains("r.vel = uvec2(texelFetch(hlsl_buffer, w + 4).r, texelFetch(hlsl_buffer, w + 5).r);"), "{text}");
-        assert!(text.contains("r.k = int(texelFetch(hlsl_buffer, w + 6).r);"), "{text}");
-        assert!(text.contains("T_s hlsl_load_T_s(usamplerBuffer hlsl_buffer, int i)"), "{text}");
-        assert!(text.contains("hlsl_load_T_s(b, "), "the global buffer is passed in: {text}");
+        assert!(text.contains("r.pos = uintBitsToFloat(uvec4(b[w + 0], b[w + 1], b[w + 2], b[w + 3]));"), "{text}");
+        assert!(text.contains("r.vel = uvec2(b[w + 4], b[w + 5]);"), "{text}");
+        assert!(text.contains("r.k = int(b[w + 6]);"), "{text}");
+        assert!(text.contains("= hlsl_load_T_s_b("), "{text}");
+        assert_eq!(translated.interface.buffers.len(), 1);
         assert_eq!(translated.textures, [("b".to_owned(), TextureKind::Bytes)]);
         let mut include = |_: &str, _: &str| None;
         let matrix = "struct m { float4x4 x; };\nStructuredBuffer<m> b;\nfloat4 main_vs(uint id : SV_VertexID) : SV_Position { return b[id].x[0]; }\n";
@@ -4323,9 +4603,9 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         let source = "ByteAddressBuffer b : register(t17);\nfloat4 main_ps(uint a : TEXCOORD0) : SV_Target { uint2 w = b.Load2(a * 4); uint x = b.Load(8); return float4(w, x, 0); }\n";
         let translated = glsl(source, "main_ps", Stage::Pixel);
         let text = &translated.source;
-        assert!(text.contains("uniform usamplerBuffer b;"), "{text}");
-        assert!(text.contains("texelFetch(b, (int((l_a * uint(4)))) / 4 + 0).r, texelFetch(b, (int((l_a * uint(4)))) / 4 + 1).r"), "{text}");
-        assert!(text.contains("texelFetch(b, (8) / 4 + 0).r"), "{text}");
+        assert!(text.contains("readonly buffer hlsl_buffer_b { uint b[]; };"), "{text}");
+        assert!(text.contains("b[(int((l_a * uint(4)))) / 4 + 0], b[(int((l_a * uint(4)))) / 4 + 1]"), "{text}");
+        assert!(text.contains("b[(8) / 4 + 0]"), "{text}");
         assert_eq!(translated.textures, [("b".to_owned(), TextureKind::Bytes)]);
     }
 
@@ -4358,7 +4638,7 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
     fn a_three_level_array_is_indexed_and_initialized_flat() {
         let source = "float4 a[2][3][4];\nfloat4 main_vs(float4 p : POSITION) : SV_Position { return a[1][2][3]; }\n";
         let text = glsl(source, "main_vs", Stage::Vertex).source;
-        assert!(text.contains("uniform vec4 a[24];"), "{text}");
+        assert!(text.contains("    vec4 a[24];"), "{text}");
         assert!(text.contains("a[(1) * 12 + (2) * 4 + 3]"), "the element read: {text}");
 
         let source = "float4 main_vs(float4 p : POSITION) : SV_Position { float2 g[2][2] = {{p.xy, p.zw}, {p.xy, p.zw}}; return float4(g[1][0], 0, 1); }\n";
@@ -4370,9 +4650,9 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
 
     #[test]
     fn nested_arrays_are_stored_flat() {
-        let source = "float4 n[4][3];\nfloat4 main_vs(float4 p : POSITION) : SV_Position { float4 r[3] = n[1]; return n[2][1]; }\n";
+        let source = "float4 n[4][3];\nfloat4 main_vs(float4 p : POSITION) : SV_Position { float4 r[3] = n[1]; return n[2][1] + r[0]; }\n";
         let text = glsl(source, "main_vs", Stage::Vertex).source;
-        assert!(text.contains("uniform vec4 n[12];"), "{text}");
+        assert!(text.contains("    vec4 n[12];"), "{text}");
         assert!(text.contains("vec4[3](n[(1) * 3 + 0], n[(1) * 3 + 1], n[(1) * 3 + 2])"), "the row copy: {text}");
         assert!(text.contains("n[(2) * 3 + 1]"), "the element read: {text}");
     }
@@ -4415,7 +4695,7 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
             Stage::Pixel,
         );
         assert!(pixel.source.contains("flat in vec4 v_TEXCOORD0;"), "{}", pixel.source);
-        assert!(pixel.source.contains("\nin vec4 v_TEXCOORD2;"), "{}", pixel.source);
+        assert!(pixel.source.contains(") in vec4 v_TEXCOORD2;"), "{}", pixel.source);
     }
 
     #[test]
@@ -4435,7 +4715,7 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         let translated = glsl(source, "main_vs", Stage::Vertex);
         assert!(translated.source.contains("in vec4 a_POSITION0;"), "{}", translated.source);
         assert!(!translated.source.contains("a_TEXCOORD5") && !translated.source.contains("a_COLOR0"), "{}", translated.source);
-        assert_eq!(identifier_count("l_a l_ab (l_a)", "l_a"), 2);
+        assert_eq!(identifiers("l_a l_ab (l_a)", "l_a").collect::<Vec<_>>(), [0, 10]);
     }
 
     /// An integer input arrives as a float, converted, unless the caller
@@ -4578,9 +4858,6 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         );
         assert!(levels.contains("l_l = "), "the level count is written: {levels}");
         assert!(levels.contains("floor(log2(float(max(textureSize(q, 0).x, textureSize(q, 0).y))))"), "{levels}");
-        let line = pixel("Texture1D q; float4 main_ps() : SV_Target { uint w; uint l; q.GetDimensions(0u, w, l); return w; }");
-        assert!(line.contains("textureSize(q, int(0u))") && !line.contains("textureSize(q, int(0u)).x"), "{line}");
-        assert!(line.contains("l_l = "), "the 1D form writes its level count, not its mip: {line}");
         let volume = pixel(
             "Texture3D q; SamplerState s; float4 main_ps(float3 u : TEXCOORD0) : SV_Target { return q.Sample(s, u, int3(1, 0, 0)); }",
         );
@@ -4609,5 +4886,267 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
     fn an_octal_integer_literal_keeps_its_value_as_a_float() {
         let source = pixel("float4 main_ps() : SV_Target { float f = 010; return f; }");
         assert!(source.contains("float(010)"), "{source}");
+    }
+
+    const HALO3: TranslateOptions<'static> = TranslateOptions {
+        arguments: &[],
+        integer_inputs: &[],
+        lod_bias: false,
+        constants: ConstantFamily::Halo3,
+        scope: PassScope::Surface,
+        screen: ScreenCoordinates::Native,
+        turned_dfdy: false,
+        loaded: &[],
+    };
+
+    /// The names in `lifetime`'s block, each with its offset.
+    fn block(translated: &Translated, lifetime: BlockLifetime) -> Vec<(&str, u32)> {
+        let members = translated.interface.block(lifetime).map(|block| block.members.as_slice()).unwrap_or_default();
+        members.iter().map(|member| (member.name.as_str(), member.offset)).collect()
+    }
+
+    #[test]
+    fn a_uniform_stands_in_the_block_of_its_lifetime() {
+        let source = "float4 UserParameter_tint; float4 p_lighting_constant_3; float4 g_exposure; float fade; float4 mystery; float4 baboon_own;\n\
+                      float3 Camera_Position_PS;\n\
+                      float4 main_ps() : SV_Target { return mystery + baboon_own + UserParameter_tint + p_lighting_constant_3 * fade + g_exposure * Camera_Position_PS.x; }\n";
+        let table = ConstantTable::of(ConstantFamily::Halo3);
+        let at = |name: &str| table.named(name).unwrap().offset;
+        let surface = with(source, "main_ps", Stage::Pixel, &HALO3).unwrap();
+        let mut view = block(&surface, BlockLifetime::View);
+        view.sort_unstable();
+        assert_eq!(view, [("Camera_Position_PS", at("Camera_Position_PS")), ("g_exposure", at("g_exposure"))]);
+        assert_eq!(block(&surface, BlockLifetime::Material), [("UserParameter_tint", 0)]);
+        assert_eq!(block(&surface, BlockLifetime::Object), [("p_lighting_constant_3", at("p_lighting_constant_3"))]);
+        // In the order of the source, packed.
+        assert_eq!(block(&surface, BlockLifetime::Draw), [("fade", 0), ("mystery", 16), ("baboon_own", 32)]);
+        assert_eq!(surface.unknown, ["mystery"]);
+
+        let light = with(source, "main_ps", Stage::Pixel, &TranslateOptions { scope: PassScope::LightPass, ..HALO3 }).unwrap();
+        assert!(block(&light, BlockLifetime::Object).is_empty());
+        assert_eq!(block(&light, BlockLifetime::Material).len(), 1);
+        assert_eq!(block(&light, BlockLifetime::Draw).len(), 4);
+
+        let screen = with(source, "main_ps", Stage::Pixel, &TranslateOptions { scope: PassScope::Screen, ..HALO3 }).unwrap();
+        assert_eq!(block(&screen, BlockLifetime::View).len(), 2);
+        assert!(block(&screen, BlockLifetime::Material).is_empty() && block(&screen, BlockLifetime::Object).is_empty());
+        assert_eq!(block(&screen, BlockLifetime::Draw).len(), 5);
+        assert!(screen.unknown.is_empty());
+    }
+
+    /// A name whose declaration is not the table's is the draw's; a narrower
+    /// one is the front of the row.
+    #[test]
+    fn a_row_takes_only_what_fits_it() {
+        let source = |ty: &str| format!("{ty} simple_light_count; float4 main_ps() : SV_Target {{ return simple_light_count; }}\n");
+        let narrow = with(&source("float"), "main_ps", Stage::Pixel, &HALO3).unwrap();
+        assert_eq!(block(&narrow, BlockLifetime::Object).len(), 1);
+        assert!(narrow.unknown.is_empty());
+        let other = with(&source("int"), "main_ps", Stage::Pixel, &HALO3).unwrap();
+        assert_eq!(block(&other, BlockLifetime::Draw), [("simple_light_count", 0)]);
+        assert_eq!(other.unknown, ["simple_light_count"]);
+        let row = ConstantTable::of(ConstantFamily::Halo3).named("simple_lights").unwrap();
+        let rows = |count| Layout::Array(Box::new(Layout::Value(ValueType::Vec4)), count);
+        assert!(fits(row, &rows(40)) && fits(row, &rows(5)) && !fits(row, &rows(41)));
+        assert!(fits(row, &Layout::Struct(vec![("a".to_owned(), rows(2)), ("b".to_owned(), Layout::Value(ValueType::Vec4))])));
+        assert!(!fits(row, &Layout::Struct(vec![("a".to_owned(), Layout::Value(ValueType::Vec3))])));
+    }
+
+    #[test]
+    fn two_names_of_one_row_are_one_member() {
+        let source = "float4 simple_light_count; float4 v_simple_light_count; float4 main_vs() : SV_Position { return simple_light_count + v_simple_light_count; }\n";
+        let text = with(source, "main_vs", Stage::Vertex, &HALO3).unwrap();
+        assert_eq!(block(&text, BlockLifetime::Object).len(), 1);
+        assert!(text.source.contains("#define v_simple_light_count simple_light_count\n"), "{}", text.source);
+        assert!(text.unknown.is_empty());
+    }
+
+    /// A stage that names its node by a number declares one; one that works
+    /// it out, every one.
+    #[test]
+    fn a_rigid_stage_declares_one_node() {
+        let nodes = |index: &str| {
+            let source = format!(
+                "float4 Nodes[70][3]; float3 at(float4 p, float4 n[3]) {{ return float3(dot(p, n[0]), dot(p, n[1]), dot(p, n[2])); }}\n\
+                 float4 main_vs(float4 p : POSITION, float4 i : BLENDINDICES) : SV_Position {{ return float4(at(p, Nodes[{index}]), i.y); }}\n"
+            );
+            let text = with(&source, "main_vs", Stage::Vertex, &HALO3).unwrap();
+            text.interface.block(BlockLifetime::Object).unwrap().members[0].count
+        };
+        assert_eq!(nodes("0"), 3);
+        assert_eq!(nodes("1"), 210);
+        assert_eq!(nodes("i.x"), 210);
+    }
+
+    #[test]
+    fn an_index_of_numbers_has_a_value() {
+        for (text, value) in [("7", Some(7)), ("(0) * 3 + 2", Some(2)), ("((1) + 2) * 2", Some(6)), ("i", None), ("(1", None), ("1 - 1", None), ("", None)] {
+            assert_eq!(whole_number(text), value, "{text}");
+        }
+    }
+
+    /// A vertex stage turns clip y at its end; one that hands clip
+    /// coordinates on reads a turned matrix instead. The pixel stage takes no
+    /// notice of either, and the interface is the same.
+    #[test]
+    fn a_vertex_stage_turns_the_picture() {
+        let source = "float4x4 View_Projection; void main_vs(float3 p : POSITION, out float4 o : SV_Position, out float4 s : TEXCOORD0) { o = mul(float4(p, 1), View_Projection); s = o; }\n";
+        let native = with(source, "main_vs", Stage::Vertex, &HALO3).unwrap();
+        assert!(native.source.contains("    gl_Position.y = -gl_Position.y;\n"), "{}", native.source);
+        assert!(native.source.contains("    mat4x4 View_Projection;\n"), "{}", native.source);
+        let rows = with(source, "main_vs", Stage::Vertex, &TranslateOptions { screen: ScreenCoordinates::SourceRows, ..HALO3 }).unwrap();
+        assert!(!rows.source.contains("gl_Position.y"), "{}", rows.source);
+        assert!(rows.source.contains("    View_Projection = hlsl_u_View_Projection;\n"), "{}", rows.source);
+        for row in 0..4 {
+            assert!(rows.source.contains(&format!("    View_Projection[{row}].y = -View_Projection[{row}].y;\n")), "{}", rows.source);
+        }
+        assert_eq!(rows.interface, native.interface);
+
+        let pixel = "float4 main_ps(float4 a : TEXCOORD0) : SV_Target { return ddx(a) + ddy(a); }\n";
+        let native = with(pixel, "main_ps", Stage::Pixel, &HALO3).unwrap().source;
+        assert_eq!(with(pixel, "main_ps", Stage::Pixel, &TranslateOptions { screen: ScreenCoordinates::SourceRows, ..HALO3 }).unwrap().source, native);
+        assert!(native.contains("(dFdx(l_a) + dFdy(l_a))"), "{native}");
+        let turned = with(pixel, "main_ps", Stage::Pixel, &TranslateOptions { turned_dfdy: true, ..HALO3 }).unwrap().source;
+        assert!(turned.contains("(dFdx(l_a) + (-dFdy(l_a)))"), "{turned}");
+    }
+
+    #[test]
+    fn a_loaded_texture_is_filtered_by_hand() {
+        let source = "struct texture_sampler_2d { sampler s; texture2D t; };\nsampler a; texture2D b; Texture2D depth; Texture2D other; SamplerState c;\n\
+                      static const texture_sampler_2d pair = { a, b };\n\
+                      float4 main_ps(float2 u : TEXCOORD0) : SV_Target { return pair.t.Sample(pair.s, u) + depth.SampleLevel(c, u, 0) + other.Sample(c, u); }\n";
+        let options = TranslateOptions { loaded: &["pair", "depth", "absent"], lod_bias: true, ..TranslateOptions::default() };
+        let text = with(source, "main_ps", Stage::Pixel, &options).unwrap();
+        assert!(text.source.contains("hlsl_loaded(b, l_u)") && text.source.contains("hlsl_loaded(depth, l_u)"), "{}", text.source);
+        assert!(text.source.contains("texture(sampler2D(other, hlsl_s_other), l_u, other_lod_bias)"), "{}", text.source);
+        assert_eq!(text.source.matches("vec4 hlsl_loaded(in texture2D image_texture, vec2 uv) {").count(), 1);
+        assert_eq!(text.interface.textures.len(), 3);
+        let passed = "Texture2D depth; SamplerState c; float4 f(Texture2D t, float2 u) { return t.Sample(c, u); }\n\
+                      float4 main_ps(float2 u : TEXCOORD0) : SV_Target { return f(depth, u); }\n";
+        assert!(with(passed, "main_ps", Stage::Pixel, &options).is_err(), "a function samples its parameter as it is");
+    }
+
+    /// The side an `if` on literals never takes leaves nothing behind, and
+    /// neither does what follows the side it always takes and leaves by.
+    #[test]
+    fn a_branch_on_literals_is_the_side_it_takes() {
+        let shader = |body: &str| {
+            glsl(&format!("Texture2D t; SamplerState s; float4 k; float4 main_ps(float2 u : TEXCOORD0) : SV_Target {{ {body} }}\n"), "main_ps", Stage::Pixel)
+        };
+        for body in [
+            "if (false) { return t.Sample(s, u); } return k;",
+            "if (true && 4 > 2) { return k; } return t.Sample(s, u);",
+            "if (!(0 || false)) return k; else return t.Sample(s, u);",
+        ] {
+            let text = shader(body);
+            assert!(text.interface.textures.is_empty(), "{}", text.source);
+            assert!(!text.source.contains("if ("), "{}", text.source);
+        }
+        assert!(shader("if (k.x > 0) { return t.Sample(s, u); } return k;").source.contains("if ("));
+    }
+
+    /// A `static` that renames a uniform is that uniform, and a flag is read
+    /// where it is stored; what the shader writes has a variable of its own.
+    #[test]
+    fn a_renamed_uniform_has_no_copy() {
+        let read = pixel("float4 k; bool lit; static float3 n = k.xyz; static bool on = lit; float4 main_ps() : SV_Target { return on ? n.x : k.w; }");
+        assert!(read.contains("((hlsl_u_lit != 0u) ? k.xyz.x : k.w)"), "{read}");
+        assert!(!read.contains("g_n") && !read.contains("g_on") && !read.contains("bool lit"), "{read}");
+        let written = pixel("float4 k; bool lit; static float3 n = k.xyz; float4 main_ps() : SV_Target { n.x = 1; lit = false; return lit ? n.x : k.w; }");
+        assert!(written.contains("    g_n = k.xyz;") && written.contains("    lit = (hlsl_u_lit != 0u);"), "{written}");
+        let out = pixel("float4 k; static float3 n = k.xyz; void f(out float3 v) { v = 1; } float4 main_ps() : SV_Target { f(n); return n.x; }");
+        assert!(out.contains("    g_n = k.xyz;"), "{out}");
+    }
+
+    const VERTEX: &str = "float4x4 View_Projection; float4 UserParameter_scroll;\n\
+        void main_vs(float3 p : POSITION, float2 u : TEXCOORD0, out float4 o : SV_Position, out float2 t : TEXCOORD0, out float3 c : COLOR1) { o = mul(float4(p, 1), View_Projection); t = u + UserParameter_scroll.xy; c = p; }\n";
+
+    #[test]
+    fn a_linked_vertex_stage_does_not_depend_on_its_pixel_stage() {
+        let vertex = with(VERTEX, "main_vs", Stage::Vertex, &HALO3).unwrap();
+        let first = with(
+            "Texture2D t; SamplerState s; float4 UserParameter_tint; float4 main_ps(float2 u : TEXCOORD0) : SV_Target { return t.Sample(s, u) * UserParameter_tint; }\n",
+            "main_ps",
+            Stage::Pixel,
+            &HALO3,
+        )
+        .unwrap();
+        let second = with(
+            "float4 g_exposure; float4 main_ps(float4 c : COLOR1, float4 d : COLOR0) : SV_Target { return c * g_exposure + d; }\n",
+            "main_ps",
+            Stage::Pixel,
+            &HALO3,
+        )
+        .unwrap();
+        let alone = link(&vertex, None, None).unwrap();
+        let (first, second) = (link(&vertex, Some(&first), None).unwrap(), link(&vertex, Some(&second), None).unwrap());
+        assert_eq!(alone.vertex, first.vertex);
+        assert_eq!(alone.vertex, second.vertex);
+        assert!(alone.pixel.is_none() && alone.interface.varyings.is_empty());
+        assert_eq!(alone.interface.attributes, first.interface.attributes);
+        assert!(alone.interface.textures.is_empty());
+
+        // The material block: the vertex stage's members, then the pixel's.
+        let material = first.interface.block(BlockLifetime::Material).unwrap();
+        assert_eq!(material.members.iter().map(|member| (member.name.as_str(), member.offset)).collect::<Vec<_>>(), [("UserParameter_scroll", 0), ("UserParameter_tint", 16)]);
+        assert_eq!(first.interface.samplers.len(), 1);
+
+        // `COLOR1` is written three wide and read four; `COLOR0` is not
+        // written at all.
+        let pixel = second.pixel.unwrap();
+        assert!(pixel.contains("in vec3 hlsl_v_COLOR1;\n#define v_COLOR1 vec4(hlsl_v_COLOR1, 0.0)\n"), "{pixel}");
+        assert!(pixel.contains("\nvec4 v_COLOR0 = vec4(0);\n"), "{pixel}");
+        let varyings: Vec<_> = second.interface.varyings.iter().map(|varying| (varying.semantic.as_str(), varying.ty)).collect();
+        assert_eq!(varyings, [("COLOR1", ValueType::Vec3)]);
+    }
+
+    #[test]
+    fn a_pass_shares_the_samplers_it_is_told_to() {
+        let vertex = with(VERTEX, "main_vs", Stage::Vertex, &HALO3).unwrap();
+        let source = "Texture2D a; Texture2D b; Texture2D c; SamplerState s; float4 main_ps(float2 u : TEXCOORD0) : SV_Target { return a.Sample(s, u) + b.Sample(s, u) + c.Sample(s, u); }\n";
+        let pixel = with(source, "main_ps", Stage::Pixel, &HALO3).unwrap();
+        let apart = link(&vertex, Some(&pixel), None).unwrap();
+        assert_eq!(apart.interface.samplers.len(), 3);
+        let shared = link(&vertex, Some(&pixel), Some(&[0, 1, 0])).unwrap();
+        assert_eq!(shared.interface.samplers.len(), 2);
+        assert!(shared.pixel.unwrap().contains("#define hlsl_s_c hlsl_sampler0\n"));
+        assert!(link(&vertex, Some(&pixel), Some(&[0])).is_err(), "a texture without a slot");
+    }
+
+    #[test]
+    fn a_linked_pixel_stage_can_read_a_prefix_of_a_wider_varying() {
+        let vertex = with(VERTEX, "main_vs", Stage::Vertex, &HALO3).unwrap();
+        let source = "float4 main_ps(float2 color : COLOR1) : SV_Target { return float4(color, 0, 1); }";
+        let pixel = with(source, "main_ps", Stage::Pixel, &HALO3).unwrap();
+        let linked = link(&vertex, Some(&pixel), None).unwrap();
+        assert_eq!(linked.interface, link_interface(&vertex, Some(&pixel), None).unwrap());
+        assert_eq!(linked.interface.varyings[0].ty, ValueType::Vec3);
+        let text = linked.pixel.unwrap();
+        assert!(text.contains("in vec3 hlsl_v_COLOR1;\n#define v_COLOR1 hlsl_v_COLOR1.xy\n"), "{text}");
+    }
+
+    #[test]
+    fn a_reflected_stage_binds_what_its_text_does() {
+        let mut include = |_: &str, _: &str| None;
+        let tokens = Preprocessor::new(&[], &mut include).run(VERTEX).unwrap();
+        let program = parse(&tokens).unwrap();
+        let (text, shape) = (translate(&program, "main_vs", Stage::Vertex, &HALO3).unwrap(), reflect(&program, "main_vs", Stage::Vertex, &HALO3).unwrap());
+        assert!(shape.source.is_empty());
+        assert_eq!((shape.interface, shape.bindings, shape.uniforms, shape.attributes), (text.interface, text.bindings, text.uniforms, text.attributes));
+    }
+
+    #[test]
+    fn textures_read_by_position_are_known() {
+        let source = "Texture2D whole; Texture2D half_size; Texture2D gathered; SamplerState s;\n\
+                      float4 main_ps(float4 p : SV_Position, float2 u : TEXCOORD0) : SV_Target { int3 at = int3(p.xy, 0); return whole.Load(at) + half_size.Load(at) + whole.Load(at) + gathered.Gather(s, u); }\n";
+        let text = glsl(source, "main_ps", Stage::Pixel).source;
+        assert_eq!(texels_read_by_position(&text), ["whole", "half_size"]);
+        let size = |name: &str| match name {
+            "whole" => Some([64, 32]),
+            "half_size" => Some([32, 16]),
+            _ => None,
+        };
+        assert_eq!(texels_read_outside(&text, [64, 32], size), ["half_size"]);
+        assert!(texels_read_outside(&text, [32, 16], size).is_empty());
     }
 }

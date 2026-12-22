@@ -11,16 +11,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::hlsl::emit::{Backend, Stage, TranslateOptions, Translated, translate};
-use crate::hlsl::parse::{Program, parse};
-use crate::hlsl::pre::{Preprocessor, Token};
-use crate::shader_compiler::shader_sources::ShaderSources;
-
-/// A full-screen triangle for an explicit shader's pass (the vertex text of
-/// Halo 4's screen-space passes), its texcoord running up the picture as
-/// GL's targets do: v is GL's t. Baboon's hologram screen rectangles are
-/// handed over in the same terms.
-pub const SCREEN_VERTEX: &str = include_str!("screen_halo4.vert");
+use super::{Entry, PassRecipe, StageEntry, StageRecipe, StageText};
+use crate::hlsl::emit::ScreenCoordinates;
+use crate::hlsl::parse::{PassShader, Program, Technique};
+use crate::shader_library::{Gen3Dialect, VertexType};
 
 /// Where an `#include` falls back to when the including file's own folder
 /// doesn't hold it.
@@ -42,73 +36,36 @@ pub fn normalize_path(path: &str) -> String {
     parts.join("\\").to_ascii_lowercase()
 }
 
-/// One `material_shader`'s embedded sources.
+/// The files inside one `material_shader`, by name.
 #[derive(Debug)]
-pub struct H4ShaderSource {
+pub(crate) struct EmbeddedFiles {
     /// The `.fx` the material shader was compiled from.
-    pub main: Arc<str>,
-    /// Normalized path to the path as stored and the text.
-    files: HashMap<String, (Arc<str>, Arc<str>)>,
+    main: Arc<str>,
+    /// The name as the tag has it, by its normalized path.
+    names: HashMap<String, Arc<str>>,
 }
 
-impl H4ShaderSource {
-    /// The `material_shader` at `path`, its embedded files read through
-    /// `sources` ([`ShaderSources::material_shader_files`]).
-    pub fn read(sources: &impl ShaderSources, path: &str) -> Result<Self, String> {
-        let embedded = sources
-            .material_shader_files(path)
-            .map_err(|error| format!("{path}: {error}"))?;
-        let mut files = HashMap::new();
-        let mut main = None;
-        for (name, data) in embedded {
-            // The tool kept the bytes as read: CRLF line ends, a trailing NUL.
-            let text: String = String::from_utf8_lossy(&data)
-                .chars()
-                .filter(|&c| c != '\0' && c != '\r')
-                .collect();
-            let name: Arc<str> = Arc::from(name);
-            main.get_or_insert_with(|| name.clone());
-            files.insert(normalize_path(&name), (name, Arc::from(text)));
-        }
-        let main = main.ok_or_else(|| format!("{path}: no source shader files"))?;
-        Ok(Self { main, files })
+impl EmbeddedFiles {
+    /// From the list a source gives for the empty name: one name a line, the
+    /// main file first. `None`: the tag has no files.
+    pub(crate) fn of_list(list: &str) -> Option<Self> {
+        let names: Vec<Arc<str>> = list.lines().filter(|name| !name.is_empty()).map(Arc::from).collect();
+        let main = Arc::clone(names.first()?);
+        Some(Self { main, names: names.into_iter().map(|name| (normalize_path(&name), name)).collect() })
+    }
+
+    pub(crate) fn main(&self) -> &str {
+        &self.main
     }
 
     /// An `#include`: beside the including file first, then the include root.
-    pub fn resolve(&self, name: &str, includer: &str) -> Option<(Arc<str>, Arc<str>)> {
-        let folder = includer
-            .rsplit_once(['\\', '/'])
-            .map_or("", |(folder, _)| folder);
-        [
-            format!("{folder}\\{name}"),
-            format!("{INCLUDE_ROOT}\\{name}"),
-        ]
-        .iter()
-        .find_map(|candidate| self.files.get(&normalize_path(candidate)))
-        .map(|(path, text)| (path.clone(), text.clone()))
-    }
-
-    /// The whole effect, preprocessed.
-    pub fn tokens(&self, defines: &[(&str, &str)]) -> Result<Vec<Token>, String> {
-        let (main, text) = self
-            .files
-            .get(&normalize_path(&self.main))
-            .cloned()
-            .ok_or("main file missing")?;
-        // Each file is read once per effect, so it is split as it is read.
-        let mut include = |name: &str, includer: &str| {
-            let includer = if includer.is_empty() { &main } else { includer };
-            let (path, text) = self.resolve(name, includer)?;
-            // Every `material_shader` embeds its own copy of the shared
-            // includes: split once a load by their text (LOAD-PERF C).
-            Some((path, crate::hlsl::program_memo::memo_lines(&text)))
-        };
-        Preprocessor::new(defines, &mut include).run(&text)
-    }
-
-    /// The whole effect, preprocessed and parsed.
-    pub fn program(&self, defines: &[(&str, &str)]) -> Result<Program, String> {
-        parse(&self.tokens(defines)?)
+    /// Text of the main file itself names no includer.
+    pub(crate) fn resolve(&self, name: &str, includer: &str) -> Option<&Arc<str>> {
+        let includer = if includer.is_empty() { self.main() } else { includer };
+        let folder = includer.rsplit_once(['\\', '/']).map_or("", |(folder, _)| folder);
+        [format!("{folder}\\{name}"), format!("{INCLUDE_ROOT}\\{name}")]
+            .iter()
+            .find_map(|candidate| self.names.get(&normalize_path(candidate)))
     }
 }
 
@@ -134,163 +91,100 @@ pub static H4_DEFINES: std::sync::LazyLock<Vec<(&'static str, &'static str)>> =
             .collect()
     });
 
-/// One stage of a technique's pass, translated.
-#[cfg(any(test, feature = "test-support"))]
-pub fn translate_pass(
-    program: &Program,
-    technique: &str,
-    pass: &str,
-    stage: Stage,
-) -> Result<Translated, String> {
-    translate_pass_feeding(program, technique, pass, stage, &[])
+/// A stage of the effect in `shader`, with `extra` defines.
+pub(crate) fn effect_stage(shader: &str, entry: StageEntry, extra: &[(String, String)]) -> StageRecipe {
+    let mut defines: Vec<(String, String)> = H4_DEFINES.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
+    defines.extend_from_slice(extra);
+    StageRecipe { text: StageText::Effect(shader.to_owned()), defines, entry, integer_inputs: &[] }
 }
 
-/// [`translate_pass`], with the vertex inputs `integer_inputs` names fed as
-/// integers ([`TranslateOptions::integer_inputs`]).
-#[cfg(any(test, feature = "test-support"))]
-pub fn translate_pass_feeding(
-    program: &Program,
-    technique: &str,
-    pass: &str,
-    stage: Stage,
-    integer_inputs: &[&str],
-) -> Result<Translated, String> {
-    translate_pass_for(program, technique, pass, stage, integer_inputs, Backend::Gl410)
-}
-
-/// [`translate_pass_feeding`] for `backend`.
-#[cfg(any(test, feature = "test-support"))]
-pub fn translate_pass_for(
-    program: &Program,
-    technique: &str,
-    pass: &str,
-    stage: Stage,
-    integer_inputs: &[&str],
-    backend: Backend,
-) -> Result<Translated, String> {
-    pass_stage(program, technique, pass, stage, integer_inputs, backend, false)
-}
-
-/// [`translate_pass_for`], or with `reflect_only` its reflection alone.
-fn pass_stage(
-    program: &Program,
-    technique: &str,
-    pass: &str,
-    stage: Stage,
-    integer_inputs: &[&str],
-    backend: Backend,
-    reflect_only: bool,
-) -> Result<Translated, String> {
-    let stage_name = match stage {
-        Stage::Vertex => "vs",
-        Stage::Pixel => "ps",
-    };
-    // A material technique's pixel shader is its `_default` pass, beside one
-    // vertex pass per vertex type; an explicit shader's one pass holds both.
-    let pass = match stage {
-        Stage::Pixel
-            if program
-                .pass_function(technique, "_default", stage_name)
-                .is_some() =>
-        {
-            "_default"
-        }
-        _ => pass,
-    };
-    let shader = program
-        .pass_function(technique, pass, stage_name)
-        .ok_or_else(|| format!("no {stage_name} in {technique}/{pass}"))?;
-    let options = TranslateOptions { arguments: &shader.arguments, integer_inputs, backend, ..TranslateOptions::default() };
-    if reflect_only {
-        crate::hlsl::emit::reflect(program, &shader.function, stage, &options)
-    } else {
-        translate(program, &shader.function, stage, &options)
+/// A technique's pass on `vertex`. `from`: another technique's vertex stage,
+/// or, where no technique has the name, another vertex pass of this one.
+pub(crate) fn technique_recipe(shader: &str, technique: &str, vertex: VertexType, from: Option<&str>, lod_bias: bool) -> PassRecipe {
+    let pass = vertex_pass(vertex);
+    let (technique, from) = (technique.to_owned(), from.map(str::to_owned));
+    PassRecipe {
+        dialect: Gen3Dialect::Halo4,
+        vertex: effect_stage(shader, StageEntry::Vertex { technique: technique.clone(), pass, from: from.clone() }, &[]),
+        pixel: effect_stage(shader, StageEntry::Pixel { technique, pass: Some(pass), from }, &[]),
+        lod_bias,
+        // Its water finds its place by `SV_Position`.
+        screen: ScreenCoordinates::Native,
+        turned_dfdy: true,
+        loaded: &[],
     }
 }
 
-/// One stage of a technique's pass as the wgpu back end reflects it
-/// (`emit::reflect`: its uniforms and textures, no text, so no sampler
-/// limit): what a material binds by (GL removal P4).
-pub fn reflect_pass(program: &Program, technique: &str, pass: &str, stage: Stage) -> Result<Translated, String> {
-    pass_stage(program, technique, pass, stage, &[], Backend::Wgpu450, true)
-}
-
-/// One stage of `technique`'s pass for `vertex_pass` with the wgpu back end
-/// and `states` (the renderer's pick, as `translate_pass_feeding` picks):
-/// the pixel stage is the technique's `_default` pass where it has one, else
-/// the vertex pass's own; the material samplers' `MipLODBias` (`2 − 0.25 ×
-/// mode`, H2AMP sapien 0x140C96E60) is applied.
-pub fn technique_stage(program: &Program, technique: &str, vertex_pass: &str, stage: Stage, states: &[(&str, u32)]) -> Result<Translated, String> {
-    let stage_name = if stage == Stage::Vertex { "vs" } else { "ps" };
-    let pass = if stage == Stage::Pixel && program.pass_function(technique, "_default", stage_name).is_some() { "_default" } else { vertex_pass };
-    let shader = program.pass_function(technique, pass, stage_name).ok_or_else(|| format!("no {stage_name} in {technique}/{pass}"))?;
-    translate(
-        program,
-        &shader.function,
-        stage,
-        &TranslateOptions { arguments: &shader.arguments, backend: Backend::Wgpu450, sampler_states: states, lod_bias: true, ..TranslateOptions::default() },
-    )
-}
-
-/// Which of an explicit shader's two stages a path names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExplicitStage {
-    Vertex,
-    Pixel,
-}
-
-impl ExplicitStage {
-    /// The explicit shader's field naming this stage's `material_shader`.
-    pub fn field(self) -> &'static str {
-        match self {
-            Self::Vertex => "explicit vertex shader",
-            Self::Pixel => "explicit pixel shader",
-        }
+/// What the effects call the pass for a vertex type.
+pub(crate) fn vertex_pass(vertex: VertexType) -> &'static str {
+    match vertex {
+        VertexType::World => "world",
+        VertexType::Rigid => "rigid",
+        VertexType::Skinned => "skinned",
+        VertexType::FlatWorld => "flat_world",
+        VertexType::FlatRigid => "flat_rigid",
+        VertexType::ChudSimple => "chud_simple",
+        VertexType::ChudFancy => "chud_fancy",
+        VertexType::TinyPosition => "tiny_position",
+        VertexType::Decorator => "decorator",
+        VertexType::Screen => "screen",
+        VertexType::PatchyFog => "patchy_fog",
+        VertexType::Ripple => "ripple",
+        VertexType::InstanceImposter => "structure_instance_imposter",
+        VertexType::ObjectImposter => "object_imposter",
+        VertexType::Water => "water",
     }
 }
 
-/// The `material_shader` at `path` read and parsed with Halo 4's defines,
-/// once a level load for every reader on the load's thread (LOAD-PERF C:
-/// the object resolve and the wgpu passes parsed each shader apart). The
-/// error is [`H4ShaderSource::read`]'s or the parse's, as before.
-pub fn h4_parsed(sources: &impl ShaderSources, path: &str) -> Result<std::sync::Arc<Program>, String> {
-    use crate::hlsl::program_memo::memo_program;
-    let key = sources.loose_root().map(|root| format!("h4|{}|{path}", root.display()));
-    memo_program(key, || H4ShaderSource::read(sources, path)?.program(&H4_DEFINES))
-}
-
-/// One stage of the `index`th technique's `pass`, for an explicit shader
-/// whose techniques go unnamed and are picked by their place
-/// (`MAKE_SS_LIGHT_TECHNIQUE`'s sixteen, entry `flags`).
-pub fn translate_technique(
-    program: &Program,
-    index: usize,
-    pass: &str,
-    stage: Stage,
-) -> Result<Translated, String> {
-    let stage_name = match stage {
-        Stage::Vertex => "vs",
-        Stage::Pixel => "ps",
-    };
-    let technique = program
+/// The names an effect's techniques are asked for by, in the source's order: a
+/// technique without a name by its place.
+pub(crate) fn technique_names(program: &Program) -> Arc<[Box<str>]> {
+    program
         .techniques
-        .get(index)
-        .ok_or_else(|| format!("no technique {index}"))?;
-    let (_, shaders) = technique
-        .passes
         .iter()
-        .find(|(name, _)| &**name == pass)
-        .ok_or_else(|| format!("no pass {pass} in technique {index}"))?;
-    let shader = shaders
-        .iter()
-        .find(|shader| &*shader.stage == stage_name)
-        .ok_or_else(|| format!("no {stage_name} in technique {index}/{pass}"))?;
-    translate(program, &shader.function, stage, &TranslateOptions { arguments: &shader.arguments, ..TranslateOptions::default() })
+        .enumerate()
+        .map(|(place, technique)| -> Box<str> { if technique.name.is_empty() { place.to_string().into() } else { technique.name[..].into() } })
+        .collect()
+}
+
+fn technique<'a>(program: &'a Program, name: &str) -> Option<&'a Technique> {
+    let by_name = program.techniques.iter().find(|technique| !name.is_empty() && *technique.name == *name);
+    by_name.or_else(|| program.techniques.get(name.parse::<usize>().ok()?))
+}
+
+/// The passes of `technique` that `accepted` takes, and their function for
+/// `stage` (`vs`, `ps`).
+fn stage_function<'a>(technique: &'a Technique, accepted: impl Fn(&str) -> bool, stage: &str) -> Option<&'a PassShader> {
+    let passes = technique.passes.iter().filter(|(name, _)| accepted(name));
+    passes.flat_map(|(_, shaders)| shaders).find(|shader| *shader.stage == *stage)
+}
+
+pub(crate) fn vertex_entry<'a>(program: &'a Program, name: &str, pass: &str, from: Option<&str>) -> Entry<'a> {
+    let (found, pass) = match from.map(|from| (technique(program, from), from)) {
+        None => (technique(program, name), pass),
+        Some((Some(other), _)) => (Some(other), pass),
+        Some((None, from)) => (technique(program, name), from),
+    };
+    let shader = found.and_then(|technique| stage_function(technique, |known| known == pass, "vs"));
+    shader.map_or(Entry::Missing, |shader| Entry::Function(&shader.function, &shader.arguments))
+}
+
+pub(crate) fn pixel_entry<'a>(program: &'a Program, name: &str, pass: Option<&str>, from: Option<&str>) -> Entry<'a> {
+    let Some(found) = technique(program, name) else { return Entry::Missing };
+    // The pass the vertex stage is from, where it is one of this technique's.
+    let pass = pass.map(|pass| from.filter(|from| technique(program, from).is_none()).unwrap_or(pass));
+    let shader = stage_function(found, |known| known == "_default", "ps")
+        .or_else(|| stage_function(found, |known| pass.is_none_or(|pass| pass == known), "ps"));
+    match shader {
+        Some(shader) => Entry::Function(&shader.function, &shader.arguments),
+        None => Entry::NoStage,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hlsl::parse::Expression;
 
     #[test]
     fn paths_fold_case_folders_and_parents() {
@@ -305,38 +199,58 @@ mod tests {
 
     #[test]
     fn includes_look_beside_the_includer_before_the_root() {
-        let file =
-            |path: &str, text: &str| (normalize_path(path), (Arc::from(path), Arc::from(text)));
-        let source = H4ShaderSource {
-            main: Arc::from("data\\shaders\\material_shaders\\materials\\a.fx"),
-            files: HashMap::from([
-                file("data\\shaders\\material_shaders\\materials\\a.fx", "main"),
-                file(
-                    "data\\shaders\\material_shaders\\materials\\common.fxh",
-                    "beside",
-                ),
-                file(
-                    "data\\shaders\\material_shaders\\include\\common.fxh",
-                    "root",
-                ),
-                file(
-                    "data\\shaders\\material_shaders\\include\\core\\core.fxh",
-                    "core",
-                ),
-            ]),
+        const ROOT: &str = "data\\shaders\\material_shaders";
+        let list = ["materials\\a.fx", "materials\\common.fxh", "include\\common.fxh", "include\\core\\core.fxh"].map(|name| format!("{ROOT}\\{name}"));
+        let files = EmbeddedFiles::of_list(&list.join("\n")).unwrap();
+        let resolved = |name: &str, includer: &str| files.resolve(name, includer).map(|name| name.to_string());
+        assert_eq!(files.main(), list[0]);
+        assert_eq!(resolved("common.fxh", &list[0]), Some(list[1].clone()), "beside");
+        assert_eq!(resolved("common.fxh", ""), Some(list[1].clone()), "the main file's own");
+        assert_eq!(resolved("common.fxh", &list[3]), Some(list[2].clone()), "the root");
+        assert_eq!(resolved("Core/Core.fxh", &list[0]), Some(list[3].clone()));
+        assert_eq!(resolved("missing.fxh", &list[0]), None);
+        assert!(EmbeddedFiles::of_list("").is_none());
+    }
+
+    /// `(pass, its stages' functions)`.
+    fn effect(techniques: &[(&str, &[(&str, &[(&str, &str)])])]) -> Program {
+        let shader = |(stage, function): &(&str, &str)| PassShader {
+            stage: Arc::from(*stage),
+            function: Arc::from(*function),
+            arguments: vec![Expression::Number(Arc::from("1"))],
         };
-        let materials = "data\\shaders\\material_shaders\\materials\\a.fx";
-        assert_eq!(
-            &*source.resolve("common.fxh", materials).unwrap().1,
-            "beside"
-        );
-        let core = "data\\shaders\\material_shaders\\include\\core\\core.fxh";
-        assert_eq!(&*source.resolve("common.fxh", core).unwrap().1, "root");
-        assert_eq!(
-            &*source.resolve("core/core.fxh", materials).unwrap().1,
-            "core"
-        );
-        assert!(source.resolve("missing.fxh", materials).is_none());
+        let techniques = techniques.iter().map(|(name, passes)| Technique {
+            name: Arc::from(*name),
+            passes: passes.iter().map(|(name, shaders)| (Arc::from(*name), shaders.iter().map(shader).collect())).collect(),
+        });
+        Program { techniques: techniques.collect(), ..Program::default() }
+    }
+
+    fn found(entry: Entry<'_>) -> &str {
+        match entry {
+            Entry::Function(name, _) => name,
+            Entry::NoStage => "no stage",
+            Entry::Missing => "missing",
+        }
+    }
+
+    #[test]
+    fn a_pixel_stage_is_the_default_pass_else_the_vertex_passs_own() {
+        let program = effect(&[
+            ("albedo", &[("_default", &[("ps", "albedo_ps")]), ("world", &[("vs", "world_vs")]), ("skinned", &[("vs", "skinned_vs")])]),
+            ("shadow_generate", &[("_default", &[("vs", "depth_vs")]), ("world", &[("vs", "depth_world_vs")])]),
+            ("", &[("screen", &[("vs", "screen_vs"), ("ps", "screen_ps")]), ("tracer", &[("vs", "tracer_vs"), ("ps", "tracer_ps")])]),
+        ]);
+        assert_eq!(found(vertex_entry(&program, "albedo", "skinned", None)), "skinned_vs");
+        assert_eq!(found(pixel_entry(&program, "albedo", Some("skinned"), None)), "albedo_ps");
+        assert_eq!(found(vertex_entry(&program, "albedo", "tiny_position", None)), "missing");
+        assert_eq!(found(pixel_entry(&program, "shadow_generate", Some("world"), None)), "no stage", "it only writes depth");
+        assert_eq!(found(vertex_entry(&program, "albedo", "world", Some("shadow_generate"))), "depth_world_vs", "another technique's");
+        assert_eq!(found(vertex_entry(&program, "2", "world", Some("tracer"))), "tracer_vs", "another pass");
+        assert_eq!(found(pixel_entry(&program, "2", Some("world"), Some("tracer"))), "tracer_ps");
+        assert_eq!(found(pixel_entry(&program, "2", None, None)), "screen_ps", "under our own triangle");
+        assert_eq!(found(pixel_entry(&program, "none", None, None)), "missing");
+        assert_eq!(*technique_names(&program), ["albedo", "shadow_generate", "2"].map(Box::<str>::from));
     }
 
     /// The effect shaders' `BLEND_MODE_<mode>` defines are the engine enum's

@@ -1,6 +1,10 @@
-//! The C preprocessor HLSL inherits, working in tokens.
+//! The C preprocessor HLSL inherits, working in tokens. It reads the text of
+//! every game: the templates from Halo 3 on, Halo CE's `.fx` and Halo 2's
+//! `.psh` files. A directive it does not know, such as the `#const` and
+//! `#case` of a `.psh`, is nothing to it; whoever knows it reads it first.
 
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// How deep `#include`s may go before a cycle is assumed.
@@ -143,6 +147,40 @@ pub fn tokenize(line: &str) -> Vec<Token> {
 struct Macro {
     parameters: Option<Vec<Arc<str>>>,
     body: Vec<Token>,
+    /// One of the defines the run was given, not the text's own.
+    given: bool,
+}
+
+/// What a run asked the defines it was given, "not defined" included: each name
+/// the text looked up while the answer was theirs, and that answer. Under any
+/// other defines that agree with it, the same text and includes give the same
+/// tokens (or the same error), so a program is kept by this and not by defines
+/// that it never reads: of Reach's 449 pixel programs of a level 151 differ.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefinesRead(Vec<(Arc<str>, Option<Arc<str>>)>);
+
+impl DefinesRead {
+    /// Whether a run under `defines` gets the same answers.
+    pub fn agrees(&self, defines: &[(&str, &str)]) -> bool {
+        let same = |(name, value): &(Arc<str>, Option<Arc<str>>)| given(defines, name) == value.as_deref();
+        self.0.iter().filter(|(_, value)| value.is_some()).all(same)
+            && defines.iter().all(|(name, _)| match self.0.binary_search_by(|(known, _)| <str as Ord>::cmp(known, name)) {
+                Ok(at) => self.0[at].1.is_some(),
+                Err(_) => true,
+            })
+    }
+
+    /// The names in alphabetical order, each with its value; `None`: the run
+    /// was told that it is not defined.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        self.0.iter().map(|(name, value)| (&**name, value.as_deref()))
+    }
+}
+
+/// The value `defines` give `name`: the last one's, as a later define replaces
+/// an earlier one.
+fn given<'d>(defines: &[(&str, &'d str)], name: &str) -> Option<&'d str> {
+    defines.iter().rev().find(|(known, _)| *known == name).map(|(_, value)| *value)
 }
 
 /// A token and the macros that may no longer expand in it.
@@ -204,6 +242,13 @@ pub struct Preprocessor<'a> {
     macros: HashMap<Arc<str>, Macro>,
     include: &'a mut Include<'a>,
     output: Vec<Token>,
+    /// What the names in [`Self::asked`] had for a value at the start.
+    defines: Vec<(Arc<str>, Arc<str>)>,
+    /// The names whose answer came from the defines of the run.
+    asked: RefCell<HashSet<Arc<str>>>,
+    /// The names the text took away with `#undef`: a "no" is its own from then
+    /// on.
+    removed: HashSet<Arc<str>>,
 }
 
 impl<'a> Preprocessor<'a> {
@@ -213,14 +258,46 @@ impl<'a> Preprocessor<'a> {
     ) -> Self {
         let mut macros = HashMap::new();
         for (name, value) in defines {
-            macros.insert(Arc::from(*name), Macro { parameters: None, body: tokenize(value) });
+            macros.insert(Arc::from(*name), Macro { parameters: None, body: tokenize(value), given: true });
         }
-        Self { macros, include, output: Vec::new() }
+        Self {
+            macros,
+            include,
+            output: Vec::new(),
+            defines: defines.iter().map(|(name, value)| (Arc::from(*name), Arc::from(*value))).collect(),
+            asked: RefCell::default(),
+            removed: HashSet::new(),
+        }
     }
 
-    pub fn run(mut self, source: &str) -> Result<Vec<Token>, String> {
-        self.file(&Lines::of(source), "", 0)?;
-        Ok(self.output)
+    pub fn run(self, source: &str) -> Result<Vec<Token>, String> {
+        self.run_noting(source).0
+    }
+
+    /// [`Self::run`], and what it asked the defines, also where it fails.
+    pub fn run_noting(mut self, source: &str) -> (Result<Vec<Token>, String>, DefinesRead) {
+        let result = self.file(&Lines::of(source), "", 0);
+        let mut asked: Vec<_> = self
+            .asked
+            .into_inner()
+            .into_iter()
+            .map(|name| {
+                let value = self.defines.iter().rev().find(|(known, _)| *known == name).map(|(_, value)| Arc::clone(value));
+                (name, value)
+            })
+            .collect();
+        asked.sort_unstable();
+        (result.map(|()| self.output), DefinesRead(asked))
+    }
+
+    /// The macro `name` is now, noting where the defines of the run answered.
+    fn lookup(&self, name: &str) -> Option<&Macro> {
+        let found = self.macros.get(name);
+        let own = found.map_or_else(|| self.removed.contains(name), |found| !found.given);
+        if !own && !self.asked.borrow().contains(name) {
+            self.asked.borrow_mut().insert(Arc::from(name));
+        }
+        found
     }
 
     fn file(&mut self, lines: &Lines, path: &str, depth: usize) -> Result<(), String> {
@@ -247,7 +324,7 @@ impl<'a> Preprocessor<'a> {
                             "if" => self.condition(rest)?,
                             _ => {
                                 let name = rest.trim();
-                                self.macros.contains_key(name) == (word == "ifdef")
+                                self.lookup(name).is_some() == (word == "ifdef")
                             }
                         }
                     };
@@ -276,7 +353,9 @@ impl<'a> Preprocessor<'a> {
                 }
                 "undef" => {
                     self.flush(&mut pending)?;
-                    self.macros.remove(rest.trim());
+                    let name = rest.trim();
+                    self.macros.remove(name);
+                    self.removed.insert(Arc::from(name));
                 }
                 "include" => {
                     self.flush(&mut pending)?;
@@ -327,7 +406,7 @@ impl<'a> Preprocessor<'a> {
             }
             None => (None, after),
         };
-        self.macros.insert(Arc::from(name), Macro { parameters, body: tokenize(body) });
+        self.macros.insert(Arc::from(name), Macro { parameters, body: tokenize(body), given: false });
         Ok(())
     }
 
@@ -345,7 +424,7 @@ impl<'a> Preprocessor<'a> {
             let name = &next.token.text;
             let definition = (next.token.kind == TokenKind::Identifier
                 && !next.hidden.iter().any(|hidden| hidden == name))
-            .then(|| self.macros.get(name))
+            .then(|| self.lookup(name))
             .flatten();
             let Some(definition) = definition else {
                 output.push(next);
@@ -407,7 +486,7 @@ impl<'a> Preprocessor<'a> {
             // fxc expands an argument even beside `##`, unlike C, and the
             // kit relies on it: `CALC_MATERIAL(material_type)`.
             // An argument that expands to nothing still keeps its
-            // neighbours apart: they must not paste together.
+            // neighbors apart: they must not paste together.
             let expanded = self.expand_painted(argument.iter().cloned().collect())?;
             if expanded.is_empty() {
                 body.push(Painted { token: Token::new(TokenKind::Text, ""), hidden: Arc::clone(hidden) });
@@ -436,7 +515,7 @@ impl<'a> Preprocessor<'a> {
             if tokens[at].is("defined") {
                 let bracketed = tokens.get(at + 1).is_some_and(|token| token.is("("));
                 let name = tokens.get(at + if bracketed { 2 } else { 1 }).ok_or("defined of nothing")?;
-                let found = self.macros.contains_key(&name.text);
+                let found = self.lookup(&name.text).is_some();
                 resolved.push(Token::new(TokenKind::Number, if found { "1" } else { "0" }));
                 at += if bracketed { 4 } else { 2 };
             } else {
@@ -738,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn an_argument_that_expands_to_nothing_keeps_its_neighbours_apart() {
+    fn an_argument_that_expands_to_nothing_keeps_its_neighbors_apart() {
         let source = "#define EMPTY\n#define C(a, b, c) a ## b c\nC(x, EMPTY, y)\n";
         assert_eq!(text(source, &[]), "x y");
     }
@@ -746,6 +825,48 @@ mod tests {
     #[test]
     fn a_line_comment_ending_in_a_backslash_swallows_the_next_line() {
         assert_eq!(text("a // note \\\nhidden\nb\n", &[]), "a b");
+    }
+
+    /// What a run asked for, in alphabetical order.
+    fn asked(source: &str, defines: &[(&str, &str)]) -> DefinesRead {
+        let mut include = |_: &str, _: &str| None;
+        Preprocessor::new(defines, &mut include).run_noting(source).1
+    }
+
+    #[test]
+    fn a_run_notes_the_defines_it_looked_at() {
+        let source = "#ifdef pc\na\n#endif\n#if defined(xenon) || DX == 11\nvalue\n#endif\n#if 0\n#ifdef hidden\n#endif\n#endif\n";
+        let defines = [("pc", "1"), ("DX", "11"), ("value", "b"), ("entry_point", "albedo")];
+        let read = asked(source, &defines);
+        assert_eq!(
+            read.iter().collect::<Vec<_>>(),
+            [("DX", Some("11")), ("a", None), ("b", None), ("pc", Some("1")), ("value", Some("b")), ("xenon", None)]
+        );
+        assert!(read.agrees(&defines));
+        assert!(read.agrees(&[("value", "b"), ("DX", "11"), ("pc", "1"), ("entry_point", "static_sh"), ("hidden", "1")]), "neither was read");
+        assert!(read.agrees(&[("DX", "9"), ("DX", "11"), ("pc", "1"), ("value", "b")]), "a later define replaces an earlier one");
+        for other in [
+            &[("pc", "1"), ("DX", "9"), ("value", "b")][..],
+            &[("pc", "1"), ("DX", "11")],
+            &[("pc", "1"), ("DX", "11"), ("value", "b"), ("xenon", "1")],
+            &[("pc", "1"), ("DX", "11"), ("value", "b"), ("a", "c")],
+        ] {
+            assert!(!read.agrees(other), "{other:?}");
+        }
+    }
+
+    /// A define read inside another's body or an argument counts; a name the
+    /// text defines or takes away itself does not.
+    #[test]
+    fn a_run_notes_what_macros_read_and_not_its_own() {
+        let read = asked("#define PICK(x) calc_##x\nPICK(kind)\n", &[("kind", "deep"), ("deep", "far")]);
+        assert_eq!(read.iter().collect::<Vec<_>>(), [("calc_far", None), ("deep", Some("far")), ("far", None), ("kind", Some("deep"))]);
+        let read = asked("#define own 1\n#undef gone\n#if own && !defined(gone)\n1\n#endif\n", &[("own", "2"), ("gone", "1")]);
+        assert_eq!(read, DefinesRead::default());
+        let mut include = |_: &str, _: &str| None;
+        let (result, read) = Preprocessor::new(&[], &mut include).run_noting("#ifndef needed\n#error no\n#endif\n");
+        assert!(result.is_err());
+        assert!(!read.agrees(&[("needed", "1")]), "a failure depends on what it read too");
     }
 
     #[test]

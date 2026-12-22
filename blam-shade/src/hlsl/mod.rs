@@ -13,9 +13,8 @@ pub mod emit;
 pub mod parse;
 pub mod pre;
 pub mod wgpu_layout;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "naga"))]
 pub mod naga_check;
-pub mod program_memo;
 
 /// Serde for an `Arc<str>` (the crate's serde has no `rc` feature): as a
 /// string. A translation kept on disk (the shader translation cache) holds
