@@ -1,27 +1,19 @@
-//! Halo 4's tracers (`tracer_system`), which replace Halo 3's and Reach's
-//! beams and contrails. A point-to-point tracer runs between an effect part's
-//! two locations and is worked out whole each frame, as
-//! `tracer_stateless_setup.fx` does on the card; it is drawn through the
-//! tracer's material from each profile's packed state
-//! (`h4_tracer_pass`). A trailing tracer leaves profiles behind as its
-//! location moves, so one on an object at rest draws nothing (the game's
-//! `TracerGpu::Render` skips one profile or fewer); those are not built.
+//! Halo 4 and Halo 2 Anniversary tracers in world space. Point-to-point
+//! tracers are stateless; moving locations leave profiles that age in place.
 
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::has_flag;
-use crate::render::render_view::PartFollow;
-use crate::render::render_view::PlacementTurn;
-use crate::effects::effects::EffectOnsets;
-use crate::effects::effects::EffectTimes;
-use crate::effects::effects::for_each_attached_part;
-use crate::effects::effects::part_frame;
-use crate::effects::effects::read_part_placement;
-use crate::objects::object_functions::FunctionValues;
-use crate::objects::object_attachments::attached;
-use crate::objects::object_markers::MarkerFrame;
-use blam_tags::math::real_math::length;
-use crate::math::random_math::high16_over_65535;
-use crate::math::random_math::lcg_step;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use blam_tags::math::real_math::{length, minus};
+
+use crate::effects::effect_world::{PartKey, RunningPart, WorldStep};
+use crate::effects::effects::definition::EffectPartKind;
+use crate::effects::light_volumes::{VolumeLocation, attachment_key, origin};
+use crate::effects::tracer_properties_halo4::TracerState;
+use crate::math::random_math::Random;
+use crate::objects::object_attachments::{Carried, CarriedThings};
+use crate::objects::object_placement::ObjectIndex;
+use crate::render::render_view::View;
 
 pub mod tracer_definitions;
 pub use tracer_definitions::*;
@@ -32,158 +24,149 @@ pub use tracer_trails::*;
 #[cfg(test)]
 mod tests;
 
-// A Halo 4 tracer on an object, and reading the tracers an object carries.
-
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::tag_files::tag_loader::TagLoader;
-use crate::math::random_math::indexed_seeds;
-use std::sync::Arc;
-
-/// A tracer at a marker of the object it is attached to.
-#[derive(Debug, Clone)]
-pub struct H4TracerAt {
-    pub object: u8,
-    pub start: (usize, [f32; 3]),
-    pub path: TracerPath,
-    pub only_under: Option<(String, String)>,
-    pub scale_by: String,
-    pub secondary_by: String,
-    /// `real_random_range(0, 1)` twice, the tracer's correlations.
-    pub seeds: [f32; 2],
-    pub times: Arc<EffectTimes>,
-    pub event: usize,
-    pub lod: TracerLod,
-    pub definition: Arc<H4TracerDefinition>,
-    /// How its location follows its node ([`PartFollow`]): `use parent
-    /// position but world orientation` keeps a trailing tracer's forward
-    /// still; one at a world vector was laid out on the world's axes.
-    pub follow: PartFollow,
+struct TracerRun {
+    definition: Arc<TracerDefinition>,
+    location: VolumeLocation,
+    end: Option<[f32; 3]>,
+    progress: f32,
+    since: f32,
+    live: bool,
+    elements: Vec<TrailElement>,
 }
 
-impl H4TracerAt {
-    /// Itself on an object placed with `turn`, if either end kept the
-    /// world's axes when its effect was made ([`PartFollow::placed_by`]);
-    /// none if both turn with their object.
-    pub fn placed_by(&self, turn: &PlacementTurn) -> Option<Self> {
-        let start = self.follow.placed_by(turn);
-        let path = match self.path {
-            TracerPath::PointToPoint { end: (node, end, follow) } => {
-                let end = follow.placed_by(turn).map_or(end, |placed| placed.point(end));
-                TracerPath::PointToPoint { end: (node, end, follow) }
-            }
-            TracerPath::Trailing { forward } => TracerPath::Trailing {
-                forward: start.map_or(forward, |placed| placed.direction(forward)),
-            },
-        };
-        if start.is_none() && path == self.path {
-            return None;
+struct TrailElement {
+    seeds: [f32; 2],
+    trail: RunningTracer,
+}
+
+impl TracerRun {
+    fn new(key: PartKey, definition: &Arc<TracerDefinition>, location: VolumeLocation) -> Self {
+        let mut random = Random::seeded(&[key.run, key.slot]);
+        let elements = definition.tracers.iter().map(|_| TrailElement {
+            seeds: [random.unit(), random.unit()],
+            trail: RunningTracer { random: random.bits(), ..RunningTracer::default() },
+        }).collect();
+        Self { definition: Arc::clone(definition), location, end: None, progress: 0.0, since: 0.0, live: false, elements }
+    }
+
+    fn draws(&self) -> bool {
+        if self.definition.point_to_point {
+            self.live && self.end.is_some() && self.definition.tracers.iter().any(|element| element.most_profiles > 0)
+        } else {
+            self.elements.iter().any(|element| element.trail.count() > 1)
         }
-        let position = start.map_or(self.start.1, |placed| placed.point(self.start.1));
-        Some(Self { start: (self.start.0, position), path, ..self.clone() })
     }
 }
 
-/// The tracers of an object's attached effects, one for each location (and,
-/// point to point, each location pair). A part runs only when the system's
-/// `point-to-point` agrees with its having a secondary location
-/// (`UpdateLocations` X 0x8296EB50).
-/// `resolve_material` is the host's resolve of a tracer's `actual material`.
-pub fn read_h4_tracers(
-    reader: &TagLoader,
-    object: &blam_tags::TagFile,
-    owner: u8,
-    markers: &[RenderModelPreviewMarker],
-    frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
-    resolve_material: &TracerMaterialResolve<'_>,
-) -> Vec<H4TracerAt> {
-    let mut tracers = Vec::new();
-    let tracer_group = u32::from_be_bytes(*b"trac");
-    for_each_attached_part(reader, object, |part| {
-        if part.group != tracer_group {
-            return;
+#[derive(Default)]
+pub struct TracerWorld {
+    attached: Vec<Carried<TracerDefinition>>,
+    runs: BTreeMap<PartKey, TracerRun>,
+}
+
+impl TracerWorld {
+    pub(crate) fn new(carried: &CarriedThings) -> Self {
+        Self { attached: carried.tracers.clone(), ..Self::default() }
+    }
+
+    pub(crate) fn replace_objects(&mut self, family: &[ObjectIndex], carried: &CarriedThings) {
+        self.attached.retain(|item| !family.contains(&item.at.object));
+        self.attached.extend(carried.tracers.iter().filter(|item| family.contains(&item.at.object)).cloned());
+        self.runs.retain(|_, run| run.location.now().object.is_none_or(|object| !family.contains(&object)));
+    }
+
+    pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
+        for run in self.runs.values_mut() {
+            run.live = false;
         }
-        let tag = match reader.load(&part.path, "tracer_system", *b"trac") {
-            Ok(tag) => tag,
-            Err(error) => {
-                reader.note(format!("Halo 4 tracer system {} not read: {error}", part.path));
-                return;
+        let mut slots = BTreeMap::<ObjectIndex, u32>::new();
+        for item in &self.attached {
+            let slot = slots.entry(item.at.object).or_default();
+            let key = attachment_key(item.at.object, *slot);
+            *slot += 1;
+            if !item.definition.point_to_point && let Some(location) = VolumeLocation::attached(item, cx) {
+                Self::refresh(&mut self.runs, key, &item.definition, location, None, 0.0, location.now().age);
             }
-        };
-        let root = tag.root();
-        let point_to_point = has_flag(root, "tracer system flags", "point-to-point");
-        if point_to_point != part.secondary_marker.is_some() {
-            // "… It won't render."
+        }
+        for part in cx.started.parts() {
+            let EffectPartKind::Tracer(definition) = &part.part.kind else { continue };
+            let Some(progress) = part.age(cx.moment.time) else { continue };
+            // Both marker frames are evaluated by StartedEffects, including node-local
+            // markers on world-oriented effects (Halo 4 0x14064D2E0, 0x14064D760).
+            let end = part.end.map(|end| origin(&cx.started.frame(part.run, &end, cx.states)));
+            if definition.point_to_point != end.is_some() {
+                continue;
+            }
+            let location = VolumeLocation::event(&part, cx);
+            Self::refresh(&mut self.runs, part.key, definition, location, end, progress, (cx.moment.time - part.run.began) as f32);
+        }
+        let mut spawned = 0;
+        let eye = cx.moment.eyes.first().map(|view| view.position);
+        self.runs.retain(|_, run| {
+            if run.definition.point_to_point {
+                return run.live;
+            }
+            run.location.set_time(cx.moment.time);
+            let now = run.location.now();
+            let at = origin(&now.frame);
+            let distance = eye.map_or(0.0, |eye| length(minus(eye, at)));
+            for (element, running) in run.definition.tracers.iter().zip(&mut run.elements) {
+                if element.most_profiles <= 0 { continue; }
+                let trail = &mut running.trail;
+                let dt = cx.moment.dt.max(0.0);
+                if run.live {
+                    let last = trail.location.replace(at);
+                    if last.is_none() { trail.last_placed = at; }
+                    trail.speed = last.filter(|_| dt > 0.0).map_or(0.0, |last| length(minus(last, at)) / dt);
+                }
+                let state = element.state(&now, cx.moment.time, running.seeds, run.progress, distance, trail.speed, trail.length);
+                if run.live {
+                    trail.place_to(element, &state, at, &mut spawned);
+                }
+                trail.update(element, &state, dt);
+            }
+            if !run.live {
+                run.since += cx.moment.dt.max(0.0);
+            }
+            run.live || run.elements.iter().any(|element| element.trail.count() > 0)
+        });
+    }
+
+    fn refresh(runs: &mut BTreeMap<PartKey, TracerRun>, key: PartKey, definition: &Arc<TracerDefinition>, location: VolumeLocation, end: Option<[f32; 3]>, progress: f32, since: f32) {
+        if location.now().scales[0].or_zero() <= 0.0 {
             return;
         }
-        let lod = TracerLod::read(root);
-        let definitions: Vec<Arc<H4TracerDefinition>> = elements(root, "tracers")
-            .into_iter()
-            .filter_map(|element| read_tracer(reader, element, resolve_material))
-            .map(Arc::new)
-            .collect();
-        let (offset, yaw, pitch) = read_part_placement(part.part);
-        let starts = part.effect.locations(markers, &part.marker, &frame);
-        let ends = match &part.secondary_marker {
-            Some(secondary) => part
-                .effect
-                .locations(markers, secondary, &frame)
-                .into_iter()
-                .map(Some)
-                .collect(),
-            None => vec![None; starts.len()],
-        };
-        // A location as `effect_get_part_to_world` (H4 X360 0x82977828)
-        // places it: the part's offset and turn on the location, its axes
-        // the world's where the part asks, on the location's node.
-        let placed = |location: &RenderModelPreviewMarker, name: &str| {
-            let (place, node) = frame(location);
-            let (place, _, follow) = part.placed_on(place, node, name);
-            (part_frame(&place, offset, yaw, pitch), node, follow)
-        };
-        for (start, end) in starts.iter().zip(ends) {
-            let (place, node, follow, path) = match end {
-                // `UpdateLocationsPointToPoint` (under 0x8296EB50) gives both
-                // ends that same transform every update and reads the part's
-                // `never attached to object` for neither, so both follow
-                // their nodes.
-                Some(end) => {
-                    let (place, node, follow) = placed(start, &part.marker);
-                    let secondary = part.secondary_marker.as_deref().unwrap_or_default();
-                    let (far, far_node, far_follow) = placed(&end, secondary);
-                    let path = TracerPath::PointToPoint {
-                        end: (far_node, far.position, far_follow),
-                    };
-                    (place, node, follow, path)
-                }
-                None => {
-                    let (place, node) = frame(start);
-                    // Halo 4's markers carry no node bind (`own_marker_frame`),
-                    // so a world-oriented tracer's follow is the flag alone.
-                    let (place, node, follow) = part.placed(place, node);
-                    let place = part_frame(&place, offset, yaw, pitch);
-                    let path = TracerPath::Trailing {
-                        forward: place.axes[0],
-                    };
-                    (place, node, follow, path)
-                }
+        let run = runs.entry(key).or_insert_with(|| TracerRun::new(key, definition, location));
+        (run.location, run.end, run.progress, run.since, run.live) = (location, end, progress, since, true);
+    }
+
+    pub fn moves(&self) -> bool {
+        self.runs.values().any(TracerRun::draws)
+    }
+
+    pub fn parts(&self) -> impl Iterator<Item = RunningPart<'_, TracerDefinition>> {
+        self.runs.iter().filter(|(_, run)| run.draws())
+            .map(|(&key, run)| run.location.part(key, &run.definition, 0.0))
+    }
+
+    pub fn frame(&self, key: PartKey, view: &View) -> Option<TracerFrame> {
+        let run = self.runs.get(&key)?;
+        let now = run.location.now();
+        let start = origin(&now.frame);
+        let distance = length(minus(start, view.position));
+        let elements: Vec<_> = run.definition.tracers.iter().zip(&run.elements).enumerate().filter_map(|(index, (element, running))| {
+            if element.most_profiles <= 0 { return None; }
+            let trail = &running.trail;
+            let mut state = element.state(&now, now.time, running.seeds, run.progress, distance, trail.speed, trail.length);
+            let rows = if let Some(end) = run.end {
+                vec![element.stateless(&mut state, start, end)]
+            } else if trail.count() > 1 {
+                trail.rows.iter().map(|row| row.slots.clone()).collect()
+            } else {
+                return None;
             };
-            for definition in &definitions {
-                tracers.push(H4TracerAt {
-                    object: owner,
-                    start: (node, place.position),
-                    path,
-                    only_under: start.only_under.clone(),
-                    scale_by: part.effect.scale_by.clone(),
-                    secondary_by: part.effect.secondary_by.clone(),
-                    seeds: indexed_seeds(tracers.len()),
-                    times: Arc::clone(&part.times),
-                    event: part.event,
-                    lod,
-                    definition: Arc::clone(definition),
-                    follow,
-                });
-            }
-        }
-    });
-    tracers
+            Some(TracerElementFrame { element: index as u16, state, since: run.since, live: run.live, rows })
+        }).collect();
+        (!elements.is_empty()).then_some(TracerFrame { elements })
+    }
 }

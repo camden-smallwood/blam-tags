@@ -1,9 +1,26 @@
 //! A tracer's profiles and frame: each profile's state, the properties
 //! that set it, and a tracer's state for a frame.
 
-use super::tracer_definitions::TracerDefinition;
+use super::tracer_definitions::TracerElement;
+use blam_tags::math::real_math::{length, minus, plus_scaled};
+use crate::effects::effect_world::CarriedNow;
 use crate::effects::tracer_properties_halo4::MOST_PROFILES;
 use crate::effects::tracer_properties_halo4::TracerState;
+use crate::game::game_clock::{TimeWrap, game_time_input};
+
+#[derive(Debug)]
+pub struct TracerFrame {
+    pub elements: Vec<TracerElementFrame>,
+}
+
+#[derive(Debug)]
+pub struct TracerElementFrame {
+    pub element: u16,
+    pub state: TracerState,
+    pub since: f32,
+    pub live: bool,
+    pub rows: Vec<Vec<ProfileState>>,
+}
 
 /// `TracerProfileState`, as the card holds it between frames.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -30,7 +47,54 @@ pub struct ProfileState {
     pub initial_color: [f32; 4],
 }
 
-impl TracerDefinition {
+impl TracerElement {
+    pub(super) fn state(
+        &self, now: &CarriedNow<'_>, time: f64, tracer_seeds: [f32; 2], progress: f32, distance: f32, speed: f32, length: f32,
+    ) -> TracerState {
+        TracerState {
+            game_time: game_time_input(TimeWrap::Fraction, time),
+            tracer_seeds,
+            speed,
+            length,
+            system_age: progress,
+            lod: self.lod.map_or(1.0, |lod| lod.at(distance)),
+            effect_a: now.scales[0].or_zero(),
+            effect_b: now.scales[1].or_zero(),
+            ..TracerState::default()
+        }
+    }
+
+    pub(super) fn stateless(&self, state: &mut TracerState, start: [f32; 3], end: [f32; 3]) -> Vec<ProfileState> {
+        let span = minus(end, start);
+        let cap = length(span);
+        let prescribed = self.length.scalar(state);
+        let (direction, capped) = if cap > 0.0 {
+            (span.map(|axis| axis / cap), prescribed.min(cap))
+        } else {
+            ([1.0, 0.0, 0.0], prescribed)
+        };
+        state.length = capped;
+        let offset = self.offset.scalar(state);
+        let density = self.density.scalar(state);
+        let count = profile_count(capped, density);
+        let step = percentile_step(capped, density);
+        let mut profile_state = *state;
+        (0..count).map(|index| {
+            let percentile = if index + 1 == count { 1.0 } else { index as f32 * step };
+            profile_state.percentile = percentile;
+            let mut profile = ProfileState {
+                position: plus_scaled(start, direction, offset + capped * percentile),
+                initial_alpha: 1.0,
+                percentile,
+                length: capped * percentile,
+                initial_color: [1.0; 4],
+                ..ProfileState::default()
+            };
+            self.apply_properties(&profile_state, &mut profile);
+            profile
+        }).collect()
+    }
+
     /// What `tracer_stateless_setup.fx` and `tracer_update.fx` both set from
     /// the properties: rotation, colour, size, offset, intensity, black
     /// point and palette.
@@ -72,100 +136,3 @@ pub fn profile_count(length: f32, density: f32) -> usize {
     }
 }
 
-// A tracer's state for a frame.
-
-use super::tracer_definitions::TracerPath;
-use super::H4TracerAt;
-use super::{FunctionValues, length};
-
-/// The per-tracer part of a frame: its states, and the seconds its system
-/// has run.
-pub struct TracerFrame {
-    pub state: TracerState,
-    pub since: f32,
-    /// Its event is running and its effect on: it lays profiles down.
-    pub live: bool,
-}
-
-impl H4TracerAt {
-    pub fn scale_names(&self) -> [&str; 2] {
-        [&self.scale_by, &self.secondary_by]
-    }
-
-    pub fn scale_name(&self) -> &str {
-        &self.scale_by
-    }
-
-    pub fn sort_layer(&self) -> crate::render::render_quads::GlobalSortLayer {
-        self.definition.sort_layer
-    }
-
-    /// World units nearer the camera it sorts.
-    pub fn sort_bias(&self) -> f32 {
-        self.definition.tracer.sort_bias
-    }
-
-    /// Its location this frame, and its forward.
-    pub fn location(&self, bones: Option<&[[f32; 4]]>) -> ([f32; 3], [f32; 3]) {
-        let forward = match self.path {
-            TracerPath::Trailing { forward } => forward,
-            TracerPath::PointToPoint { .. } => [1.0, 0.0, 0.0],
-        };
-        self.follow.pose(self.start.0, self.start.1, forward, bones)
-    }
-
-    /// Its sort position: `Tracer::Submit` hands over its location's.
-    pub fn origin(&self, bones: Option<&[[f32; 4]]>) -> [f32; 3] {
-        self.location(bones).0
-    }
-
-    /// `TracerStates::UpdateStates` (X 0x82991E10) at `time`, from `at`.
-    pub fn frame(
-        &self,
-        values: Option<&FunctionValues>,
-        at: [f32; 3],
-        eye: [f32; 3],
-        time: f32,
-        onset: f32,
-    ) -> TracerFrame {
-        let read = |name: &str| {
-            if name.is_empty() {
-                return 1.0;
-            }
-            values
-                .and_then(|values| values.get(name))
-                .copied()
-                .unwrap_or(0.0)
-        };
-        let since = time - onset;
-        let effect_a = read(&self.scale_by);
-        let age = self.times.age(self.event, since);
-        let from_eye: [f32; 3] = std::array::from_fn(|axis| at[axis] - eye[axis]);
-        TracerFrame {
-            state: TracerState {
-                game_time: time,
-                tracer_seeds: self.seeds,
-                system_age: age.unwrap_or(1.0),
-                lod: self.lod.at(length(from_eye)),
-                effect_a,
-                effect_b: read(&self.secondary_by),
-                ..Default::default()
-            },
-            since,
-            live: effect_a > 0.0 && age.is_some(),
-        }
-    }
-
-    /// Whether it trails its location, and so runs in an [`crate::effects::tracers_halo4::H4TracerField`].
-    pub fn trails(&self) -> bool {
-        matches!(self.path, TracerPath::Trailing { .. })
-    }
-
-    /// The strips its shape draws (`TracerDefinition::strips`): the trail
-    /// mesh is laid out before any draw says it (OF-H4).
-    pub fn strips(&self) -> u32 {
-        self.definition.tracer.strips()
-    }
-
-
-}

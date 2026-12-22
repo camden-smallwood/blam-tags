@@ -3,35 +3,25 @@
 //! reach, so of the tag's types only `standard` shows, and only when an effect
 //! attachment of the object is running it.
 
-use crate::objects::attachment_markers_halo2::h2_markers;
-use crate::objects::object_attachments::attachments_of;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use blam_tags::{TagFile, TagFunction, TagStruct};
+use blam_tags::{TagFunction, TagLoadError, TagStruct};
+use blam_tags::math::real_math::{clamped_unit, cross, dot};
 
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::has_flag;
-use crate::tag_files::tag_fields::object_block;
-use crate::bitmaps::bitmap_images::Image;
+use crate::effects::effect_world::{CarriedNow, PartKey, RunningPart, WorldStep};
+use crate::effects::light_volumes::{VolumeLocation, VolumeQuad, attachment_key, origin};
+use crate::effects::light_volumes_halo2::{camera_fade, tag_image};
+use crate::effects::tag_image::TagImage;
 use crate::math::function_definitions::function_of;
-use crate::render::render_view::ViewFrame;
-use crate::render::render_view::posed_on;
-use crate::effects::effects::marker_name;
-use crate::objects::object_functions::FunctionValues;
+use crate::math::random_math::{high16_times_inverse_65535, lcg_step};
+use crate::objects::object_attachments::{Carried, CarriedThings};
+use crate::objects::object_placement::ObjectIndex;
 use crate::render::rasterizer_glow::read_glow;
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::tag_files::tag_loader::TagLoader;
-use crate::bitmaps::bitmap_images::read_bitmap_2d;
-use crate::objects::lights_halo2::attachment_value;
-use crate::objects::object_attachments::attached;
-use crate::objects::object_markers::MarkerFrame;
-use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::dot;
-use crate::math::random_math::high16_times_inverse_65535;
-use crate::math::random_math::lcg_step;
-use crate::render::render_quads::AntennaQuad;
-use crate::render::render_quads::facing_quad;
-use crate::render::render_quads::screen_axes;
+use crate::render::render_quads::{facing_quad, screen_axes};
+use crate::render::render_view::{View, ViewFrame, view_frame_of};
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::tag_files::tag_fields::{elements, has_flag};
 
 pub const OCTAVES: usize = 9;
 /// `liquid_arc_state_new`'s random starts, which never need to be the game's.
@@ -68,30 +58,94 @@ pub struct LiquidArc {
     pub range_scale: TagFunction,
     pub brightness_scale: TagFunction,
     pub cores: Vec<LiquidCore>,
-    pub bitmap: Option<Arc<Image>>,
+    pub image: Option<TagImage>,
+    noise_weights: Vec<[f32; OCTAVES]>,
 }
 
-/// A `liquid` at a marker of the object.
-#[derive(Debug, Clone)]
-pub struct H2LiquidAt {
-    pub object: u8,
-    /// The region and permutation its marker belongs to, if only one.
-    pub only_under: Option<(String, String)>,
-    pub node: usize,
-    pub position: [f32; 3],
-    pub forward: [f32; 3],
-    pub up: [f32; 3],
-    pub scale_by: String,
+#[derive(Debug)]
+pub struct LiquidDefinition {
     pub falloff: [f32; 2],
-    pub arcs: Arc<Vec<LiquidArc>>,
+    pub arcs: Vec<LiquidArc>,
 }
 
-pub fn read_arc(
-    reader: &TagLoader,
-    arc: TagStruct<'_>,
-    glow: Option<&Arc<Image>>,
-) -> Option<LiquidArc> {
-    let sprites = arc
+impl RuntimeTag for LiquidDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let glow = read_glow(cx);
+        let arcs = if root.read_enum_option("type").as_deref() == Some("standard") {
+            elements(root, "arcs").into_iter().filter_map(|arc| read_arc(arc, glow.as_ref())).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            falloff: [root.real("falloff distance from camera"), root.real("cutoff distance from camera")],
+            arcs,
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.arcs.capacity() * (size_of::<LiquidArc>() + 5 * 96) + self.arcs.iter().map(|arc| {
+            arc.noise_weights.capacity() * size_of::<[f32; OCTAVES]>() + arc.cores.capacity() * (size_of::<LiquidCore>() + 5 * 96)
+        }).sum::<usize>()
+    }
+}
+
+#[derive(Default)]
+pub struct LiquidWorld {
+    attached: Vec<Carried<LiquidDefinition>>,
+    runs: BTreeMap<PartKey, (Arc<LiquidDefinition>, VolumeLocation)>,
+}
+
+impl LiquidWorld {
+    pub(crate) fn new(carried: &CarriedThings) -> Self {
+        Self { attached: carried.liquids.clone(), ..Self::default() }
+    }
+
+    pub(crate) fn replace_objects(&mut self, family: &[ObjectIndex], carried: &CarriedThings) {
+        self.runs.retain(|_, (_, location)| location.now().object.is_none_or(|object| !family.contains(&object)));
+        self.attached.retain(|item| !family.contains(&item.at.object));
+        self.attached.extend(carried.liquids.iter().filter(|item| family.contains(&item.at.object)).cloned());
+    }
+
+    pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
+        self.runs.clear();
+        let mut slots = BTreeMap::<ObjectIndex, u32>::new();
+        // Effect parts scale the widget already carried by the object (`sub_515280`).
+        for item in &self.attached {
+            let slot = slots.entry(item.at.object).or_default();
+            let key = attachment_key(item.at.object, *slot);
+            *slot += 1;
+            if !item.definition.arcs.is_empty()
+                && let Some(location) = VolumeLocation::attached(item, cx)
+                && location.now().scales[0].or_zero() > 0.0
+            {
+                self.runs.insert(key, (Arc::clone(&item.definition), location));
+            }
+        }
+    }
+
+    pub fn moves(&self) -> bool {
+        !self.runs.is_empty()
+    }
+
+    pub fn parts(&self) -> impl Iterator<Item = RunningPart<'_, LiquidDefinition>> {
+        self.runs.iter().map(|(&key, (definition, location))| location.part(key, definition, 0.0))
+    }
+
+    pub fn quads(&self, key: PartKey, view: &View, out: &mut Vec<VolumeQuad>) {
+        let Some((definition, location)) = self.runs.get(&key) else { return };
+        let view = view_frame_of(view);
+        let mut scratch = LiquidScratch::default();
+        definition.draw(&location.now(), &view, &mut scratch, out);
+    }
+}
+
+fn read_arc(arc: TagStruct<'_>, glow: Option<&TagImage>) -> Option<LiquidArc> {
+    let sprites: usize = arc
         .read_enum_option("sprite count")?
         .split(' ')
         .next()?
@@ -106,12 +160,15 @@ pub fn read_arc(
             along: function_of(core, "along-axis scale")?,
         })
     });
-    let own = arc
-        .read_tag_ref_path("bitmap")
-        .filter(|path| !path.is_empty());
-    let bitmap = own
-        .and_then(|path| read_bitmap_2d(reader, &path, 0))
-        .or_else(|| glow.cloned());
+    if !sprites.is_power_of_two() || sprites > 1 << OCTAVES {
+        return None;
+    }
+    let roughness = function_of(arc, "roughness")?;
+    let noise_weights = (0..=sprites).map(|at| {
+        let along = at as f32 / sprites as f32;
+        let roughness = roughness.evaluate(along, 0.0);
+        std::array::from_fn(|octave| 2.0_f32.powf(-(1.0 - roughness) * octave as f32))
+    }).collect();
     Some(LiquidArc {
         sprites,
         relative_up: has_flag(arc, "flags", "basis marker-relative"),
@@ -122,7 +179,7 @@ pub fn read_arc(
         horizontal: function_of(arc, "horizontal range")?,
         vertical: function_of(arc, "vertical range")?,
         negative: arc.read_real("vertical negative scale")?,
-        roughness: function_of(arc, "roughness")?,
+        roughness,
         frequencies: std::array::from_fn(|octave| {
             arc.read_real(&format!("octave {} frequency", octave + 1))
                 .unwrap_or(0.0)
@@ -133,97 +190,9 @@ pub fn read_arc(
         range_scale: function_of(arc, "range-scale")?,
         brightness_scale: function_of(arc, "brightness-scale")?,
         cores: cores.collect(),
-        bitmap,
+        image: tag_image(arc, glow),
+        noise_weights,
     })
-}
-
-/// The attachment whose effect has a part of this `liquid`, and so runs it:
-/// `standard` ones start at nothing until `liquid_set_scale`.
-pub fn driver_of(reader: &TagLoader, object: &TagFile, liquid: &str) -> Option<String> {
-    let group = u32::from_be_bytes(*b"effe");
-    let wanted = u32::from_be_bytes(*b"tdtl");
-    attachments_of(object, group)
-        .find_map(|(path, attachment)| {
-            let effect = reader.load(&path, "effect", *b"effe").ok()?;
-            let events = elements(effect.root(), "events");
-            let found = events
-                .iter()
-                .flat_map(|event| elements(*event, "parts"))
-                .any(|part| {
-                    part.read_tag_ref_with_group("type")
-                        .is_some_and(|(kind, path)| {
-                            kind == wanted && path.eq_ignore_ascii_case(liquid)
-                        })
-                });
-            found.then(|| {
-                attachment
-                    .read_string_id("primary scale")
-                    .unwrap_or_default()
-            })
-        })
-}
-
-/// `liquid_new` for an object's `widgets`.
-pub fn read_h2_liquids(
-    reader: &TagLoader,
-    object: &TagFile,
-    owner: u8,
-    markers: &[RenderModelPreviewMarker],
-    frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
-) -> Vec<H2LiquidAt> {
-    let group = u32::from_be_bytes(*b"tdtl");
-    let mut found = Vec::new();
-    let Some(block) = object_block(object, "widgets") else {
-        return found;
-    };
-    let widgets = elements(block, "widgets");
-    let paths: Vec<String> = widgets
-        .iter()
-        .filter_map(|widget| widget.read_tag_ref_with_group("type"))
-        .filter_map(|(kind, path)| (kind == group && !path.is_empty()).then_some(path))
-        .collect();
-    if paths.is_empty() {
-        return found;
-    }
-    let glow = read_glow(reader);
-    for path in paths {
-        let Ok(tag) = reader.load(&path, "liquid", *b"tdtl") else {
-            continue;
-        };
-        let root = tag.root();
-        if root.read_enum_option("type").as_deref() != Some("standard") {
-            continue;
-        }
-        let Some(scale_by) = driver_of(reader, object, &path) else {
-            continue;
-        };
-        let name = marker_name(root, "attachment marker name");
-        // `object_get_markers_by_string_id` for one.
-        let Some(marker) = h2_markers(markers, &name, 1).into_iter().next() else {
-            continue;
-        };
-        let arcs = elements(root, "arcs")
-            .into_iter()
-            .filter_map(|arc| read_arc(reader, arc, glow.as_ref()))
-            .collect();
-        let (place, node) = frame(&marker);
-        found.push(H2LiquidAt {
-            object: owner,
-            only_under: marker.only_under,
-            node,
-            position: place.position,
-            forward: place.axes[0],
-            up: place.axes[2],
-            scale_by,
-            falloff: [
-                root.read_real("falloff distance from camera")
-                    .unwrap_or(0.0),
-                root.read_real("cutoff distance from camera").unwrap_or(0.0),
-            ],
-            arcs: Arc::new(arcs),
-        });
-    }
-    found
 }
 
 pub fn scrambled(seed: u32) -> impl FnMut() -> f32 {
@@ -238,7 +207,7 @@ impl LiquidArc {
     /// `liquid_build_arc`'s noise: where each of `sprites + 1` points is thrown,
     /// sideways and up, as `-1..1`, into `scratch.noise`. The nine octaves'
     /// seeds step on with `frequency * time` and each blends across three of them.
-    pub fn noise(&self, instance: usize, time: f32, scratch: &mut LiquidScratch) {
+    fn noise(&self, instance: usize, time: f32, scratch: &mut LiquidScratch) {
         let count = self.sprites;
         let octaves = (count.trailing_zeros() as usize).min(OCTAVES);
         let LiquidScratch {
@@ -296,9 +265,7 @@ impl LiquidArc {
                 }
             }
             for at in 0..=count {
-                let along = at as f32 / count as f32;
-                let weight =
-                    2.0_f32.powf(-(1.0 - self.roughness.evaluate(along, 0.0)) * octave as f32);
+                let weight = self.noise_weights[at][octave];
                 sums[at] = std::array::from_fn(|axis| sums[at][axis] + layer[at][axis] * weight);
                 weights[at] += weight;
             }
@@ -313,55 +280,49 @@ impl LiquidArc {
         }));
     }
 
-    pub fn bitmap(&self) -> Option<&Arc<Image>> {
-        self.bitmap.as_ref()
-    }
 }
 
-impl H2LiquidAt {
-    pub fn scale_name(&self) -> &str {
-        &self.scale_by
-    }
-
-    pub fn arcs(&self) -> &[LiquidArc] {
-        &self.arcs
-    }
-
+impl LiquidDefinition {
     /// `rasterizer_liquid_draw`, a sprite at each point but the last, turned
-    /// along the line to the next, into `scratch.quads` (cleared first).
-    pub fn quads(
+    /// along the line to the next.
+    fn draw(
         &self,
-        arc: &LiquidArc,
-        values: Option<&FunctionValues>,
-        bones: Option<&[[f32; 4]]>,
+        now: &CarriedNow<'_>,
         view: &ViewFrame,
-        time: f32,
         scratch: &mut LiquidScratch,
+        out: &mut Vec<VolumeQuad>,
     ) {
-        scratch.quads.clear();
         // `sub_515280`: what an effect's part of no duration asks for is all
         // of it. `rasterizer_liquid_draw` keeps the scale as a byte and dims
         // the whole arc by it.
-        let scale = attachment_value(&self.scale_by, values).clamp(0.0, 1.0);
+        let scale = now.scales[0].or_zero().clamp(0.0, 1.0);
         if scale <= 0.0 {
             return;
         }
-        let (origin, forward) = posed_on(self.node, self.position, self.forward, bones);
-        let (_, marker_up) = posed_on(self.node, self.position, self.up, bones);
+        let time = now.time as f32;
+        let origin = origin(&now.frame);
+        let forward = clamped_unit([now.frame[0], now.frame[1], now.frame[2]]);
+        let marker_up = clamped_unit([now.frame[6], now.frame[7], now.frame[8]]);
+        let to_eye: [f32; 3] = std::array::from_fn(|axis| view.eye[axis] - origin[axis]);
+        let fade = camera_fade(self.falloff, dot(to_eye, to_eye).sqrt());
+        for (image, arc) in (0..).zip(&self.arcs) {
+            arc.quads(image, origin, forward, marker_up, scale, fade, view, time, scratch, out);
+        }
+    }
+}
+
+impl LiquidArc {
+    fn quads(
+        &self, image: u16, origin: [f32; 3], forward: [f32; 3], marker_up: [f32; 3], scale: f32,
+        fade: f32, view: &ViewFrame, time: f32, scratch: &mut LiquidScratch, out: &mut Vec<VolumeQuad>,
+    ) {
+        let arc = self;
         let up = if arc.relative_up {
             marker_up
         } else {
             [0.0, 0.0, 1.0]
         };
         let right = cross(forward, up);
-        let to_eye: [f32; 3] = std::array::from_fn(|axis| view.eye[axis] - origin[axis]);
-        let distance = dot(to_eye, to_eye).sqrt();
-        let [falloff, cutoff] = self.falloff;
-        let fade = if cutoff > falloff {
-            ((cutoff - distance) / (cutoff - falloff)).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
         let reach = arc.range_scale.evaluate(1.0, 0.0);
         let shine = arc.brightness_scale.evaluate(1.0, 0.0) * fade;
         let camera = cross(view.right, view.up);
@@ -386,7 +347,6 @@ impl H2LiquidAt {
             let LiquidScratch {
                 noise,
                 points,
-                quads,
                 ..
             } = &mut *scratch;
             points.clear();
@@ -454,7 +414,7 @@ impl H2LiquidAt {
                     // map's colour, and an alpha of 0, so under `ONE, INV_SRC_ALPHA`
                     // it only adds light and never darkens what is behind.
                     let color = [tint[0], tint[1], tint[2], 0.0];
-                    quads.push(facing_quad(center, side, lift, [long, thick], color));
+                    out.push(VolumeQuad { image, ..facing_quad(center, side, lift, [long, thick], color) });
                 }
             }
         }
@@ -463,18 +423,15 @@ impl H2LiquidAt {
 
 /// What a liquid's quads are built from each frame, kept between frames:
 /// the noise's octave sums and weights, an octave's layer, the noise, the
-/// arc's points and the quads themselves.
+/// arc's points.
 #[derive(Debug, Default)]
-pub struct LiquidScratch {
+struct LiquidScratch {
     pub sums: Vec<[f32; 2]>,
     pub weights: Vec<f32>,
     pub layer: Vec<[f32; 2]>,
     pub noise: Vec<[f32; 2]>,
     pub points: Vec<[f32; 3]>,
-    pub quads: Vec<AntennaQuad>,
 }
-
-attached!(keeps function: H2LiquidAt);
 
 #[cfg(test)]
 mod tests {

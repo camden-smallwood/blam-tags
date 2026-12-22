@@ -1,4 +1,6 @@
-use crate::effects::tracer_properties_halo4::TracerPropertyExt;
+use crate::effects::particles::seeds::{SeedRule, allocate_seeds};
+use crate::effects::particles::shader::SpriteShader;
+use crate::effects::sort_bias::SortBias;
 use crate::effects::tracer_properties_halo4::INVALID;
 use crate::effects::tracer_properties_halo4::MOST_PROFILES;
 use crate::effects::tracer_properties_halo4::PROFILE_RANDOM;
@@ -7,7 +9,6 @@ use crate::effects::tracer_properties_halo4::TRACER_SEED_1;
 use crate::effects::tracer_properties_halo4::TRACER_SEED_2;
 use crate::effects::tracer_properties_halo4::TracerInput;
 use crate::effects::tracer_properties_halo4::TracerProperty;
-use crate::effects::tracer_properties_halo4::TracerState;
 use crate::effects::tracer_properties_halo4::state_named;
 use super::*;
 use crate::math::random_math::indexed_seeds;
@@ -44,26 +45,19 @@ fn inputs_read_by_their_names() {
 /// `tracer random` the first free of two; a constant takes none.
 #[test]
 fn randoms_take_seeds_as_the_postprocess_hands_them_out() {
-    let mut used = 0;
     let mut first = property(FunctionType::Identity, PROFILE_RANDOM, 0);
-    first.allocate_seeds(&mut used);
-    assert_eq!(first.input.0, 4);
     let mut second = property(FunctionType::Identity, PROFILE_RANDOM, 0);
-    second.allocate_seeds(&mut used);
-    assert_eq!(second.input.0, 5);
     let mut tracer = property(FunctionType::Identity, TRACER_RANDOM, 0);
-    tracer.allocate_seeds(&mut used);
-    assert_eq!(tracer.input.0, TRACER_SEED_1);
     let mut again = property(FunctionType::Identity, TRACER_RANDOM, 0);
-    again.allocate_seeds(&mut used);
-    assert_eq!(again.input.0, TRACER_SEED_2);
     let mut constant = property(FunctionType::Constant, PROFILE_RANDOM, 0);
-    constant.allocate_seeds(&mut used);
+    allocate_seeds(&mut [&mut first, &mut second, &mut tracer, &mut again, &mut constant], SeedRule::AfterHighest, 0);
+    assert_eq!([first.input.0, second.input.0], [4, 5]);
+    assert_eq!([tracer.input.0, again.input.0], [TRACER_SEED_1, TRACER_SEED_2]);
     assert_eq!(constant.input.0, PROFILE_RANDOM, "a constant reads nothing");
     // A tag that names correlation 3 itself pushes the next past it.
-    let mut named = 1 << 6;
+    let mut named = property(FunctionType::Identity, 6, 0);
     let mut after = property(FunctionType::Identity, PROFILE_RANDOM, 0);
-    after.allocate_seeds(&mut named);
+    allocate_seeds(&mut [&mut after, &mut named], SeedRule::AfterHighest, 0);
     assert_eq!(after.input.0, 7);
 }
 
@@ -98,6 +92,36 @@ fn the_far_lod_ramps_between_its_distances() {
     assert_eq!(lod.at(25.0), 0.0);
 }
 
+#[test]
+fn a_tracer_reads_fractional_time_and_live_scales() {
+    use crate::effects::effect_world::CarriedNow;
+    use crate::objects::object_functions::names::{FunctionValue, FunctionsAt};
+
+    let now = CarriedNow {
+        object: None,
+        frame: [0.0; 12],
+        functions: FunctionsAt::EMPTY,
+        change_color: None,
+        scales: [FunctionValue { on: true, value: 0.5 }, FunctionValue::ON],
+        time: 8_192.25,
+        age: 42.0,
+        made_by_effect: true,
+    };
+    let state = trail(1.0, None).state(&now, now.time, [0.1, 0.2], 0.75, 5.0, 3.0, 4.0);
+    assert_eq!([state.game_time, state.system_age, state.effect_a, state.effect_b], [0.25, 0.75, 0.5, 1.0]);
+}
+
+#[test]
+fn self_acceleration_turns_between_opposite_vectors() {
+    let mut acceleration = fixed(0.5);
+    acceleration.ends = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]];
+    finish_acceleration(&mut acceleration);
+    assert_eq!(acceleration.ends, [[1.0, 0.0, 0.0], [-1.0, 0.01, 0.0]]);
+    let middle = acceleration.around(&TracerState::default());
+    assert!(middle.iter().all(|axis| axis.is_finite()));
+    assert!(middle[1] > 0.9);
+}
+
 fn fixed(value: f32) -> TracerProperty {
     TracerProperty {
         function: std::sync::Arc::new(function(FunctionType::Constant, value, value)),
@@ -106,8 +130,8 @@ fn fixed(value: f32) -> TracerProperty {
 }
 
 /// A ribbon two profiles a unit, each living `lifespan`.
-fn trail(lifespan: f32, origin_fade: Option<[f32; 2]>) -> TracerDefinition {
-    TracerDefinition {
+fn trail(lifespan: f32, origin_fade: Option<[f32; 2]>) -> TracerElement {
+    TracerElement {
         shape: crate::effects::tracers_halo4::TracerShape::Ribbon,
         ngon_sides: 0,
         appearance: 0,
@@ -129,13 +153,15 @@ fn trail(lifespan: f32, origin_fade: Option<[f32; 2]>) -> TracerDefinition {
         intensity: fixed(1.0),
         uv_tiling: [1.0; 2],
         uv_scroll: [0.0; 2],
-        sort_bias: 0.0,
+        sort: SortBias::default(),
+        lod: None,
+        shader: Arc::new(SpriteShader::plain(blam_tags::render_method::AlphaBlendMode::AlphaBlend)),
         most_profiles: 2,
     }
 }
 
 /// Run `running` along `path`, a frame of `dt` at each point.
-fn run(tracer: &TracerDefinition, running: &mut RunningTracer, path: &[[f32; 3]], dt: f32) {
+fn run(tracer: &TracerElement, running: &mut RunningTracer, path: &[[f32; 3]], dt: f32) {
     let state = TracerState {
         effect_a: 1.0,
         ..Default::default()
@@ -200,7 +226,7 @@ fn a_moving_trail_lays_profiles_behind_it() {
 /// none.
 #[test]
 fn an_origin_fade_gets_profiles_at_its_ends() {
-    let tracer = TracerDefinition {
+    let tracer = TracerElement {
         density: fixed(0.1),
         ..trail(10.0, Some([1.0, 0.5]))
     };
@@ -227,7 +253,7 @@ fn an_origin_fade_gets_profiles_at_its_ends() {
 /// No more than ten profiles a frame, two once the frame has had 25.
 #[test]
 fn a_frame_lays_down_no_more_than_its_allowance() {
-    let tracer = TracerDefinition {
+    let tracer = TracerElement {
         density: fixed(100.0),
         ..trail(10.0, None)
     };

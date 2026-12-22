@@ -1,33 +1,75 @@
-//! Reading a light volume definition, and the volumes on an object's markers.
+//! The finished form of a light volume tag: Halo 2's `light_volume`, and the
+//! later games' `light_volume_system` with each of its volumes.
 
-use crate::render::render_blend::RenderMethodDefinitionBlend;
-use crate::render_methods::render_method_definitions::{
-    DepthFadeOption, LightVolumeAlbedo, RenderMethodCategory as Category, RenderMethodOptions,
-};
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::tag_files::tag_loader::TagLoader;
-use super::light_volume_definitions_reach::{DistanceVolumeLod, max_profile_count, precompiles};
-use super::light_volume_properties::{Gen3VolumeProperty, Gen3VolumeState, SEEDS, VolumeProperties, volume_seeds};
-use super::{
-    EffectTimes, Extension, FIXED_EXPOSURE, Gen3Bitmap, AlphaBlendMode, MarkerFrame, PartFollow, Sampler,
-    SamplerKind, elements, for_each_attached_part, has_flag, inline_real, part_frame,
-    read_gen3_bitmap, read_h3_definition, read_part_placement, resolve_embedded_method,
-    stops_alt_exposure,
-};
-use blam_tags::TagStruct;
 use std::sync::Arc;
+
+use blam_tags::game::GameId;
+use blam_tags::render_method::{AlphaBlendMode, GlobalSortLayer};
+use blam_tags::{TagLoadError, TagStruct};
+
+use super::light_volume_definitions_reach::{DistanceVolumeLod, precompiled_rows};
+use super::light_volume_properties::{Gen3VolumeProperty, Gen3VolumeState, VolumeProperties};
+use crate::effects::light_volumes_halo2::{H2VolumeDefinition, read_light_volume_halo2};
+use crate::effects::particles::shader::SpriteShader;
+use crate::effects::sort_bias::SortBias;
+use crate::render::camera_fx_settings::{ExposureStops, SelfIllum};
+use crate::render::render_exposure::H3_RENDER_EXPOSURE;
+use crate::render_methods::render_method_definitions::{LightVolumeAlbedo, RenderMethodCategory, RenderMethodOptionName};
+use crate::render_methods::render_method_forms::{FinishedRenderMethod, MethodPlace};
+use crate::render_methods::render_method_types::Gen3Value;
+use crate::render_methods::surface_shader::SurfaceShader;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// What a volume's row can hold, whatever its tag says; also the most
 /// Reach's postprocess bakes.
 pub const MOST_PROFILES: i32 = 128;
 
-/// Reach's postprocess (tool 0x140DD0FA0): an `LOD out distance` of none
-/// is this far.
-pub const DEFAULT_LOD_OUT: f32 = 20.0;
+/// A `light_volume` or a `light_volume_system`.
+#[derive(Debug)]
+pub enum LightVolumeDefinition {
+    /// A `light_volume`, with all its volumes.
+    Halo2(H2VolumeDefinition),
+    /// One element of a `light_volume_system`: the first of its tag, which
+    /// holds the others ([`LightVolumeDefinition::elements`]).
+    Later(Gen3VolumeDefinition),
+}
+
+impl RuntimeTag for LightVolumeDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        if cx.key().group == u32::from_be_bytes(*b"MGS2") {
+            read_light_volume_halo2(cx).map(Self::Halo2)
+        } else {
+            read_light_volumes(cx).map(Self::Later)
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Halo2(volume) => volume.heap_bytes(),
+            Self::Later(volume) => volume.heap_bytes(),
+        }
+    }
+}
+
+impl LightVolumeDefinition {
+    /// Every volume the tag of `definition` stands for: itself, and a system's
+    /// further elements. Each runs as a part of its own.
+    pub fn elements(definition: &Arc<Self>) -> impl Iterator<Item = &Arc<Self>> {
+        let others: &[Arc<Self>] = match &**definition {
+            Self::Halo2(_) => &[],
+            Self::Later(volume) => &volume.others,
+        };
+        std::iter::once(definition).chain(others)
+    }
+}
 
 /// One of a `light_volume_system`'s `light_volumes`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Gen3VolumeDefinition {
+    pub game: GameId,
     pub length: Gen3VolumeProperty,
     pub offset: Gen3VolumeProperty,
     pub density: Gen3VolumeProperty,
@@ -37,37 +79,57 @@ pub struct Gen3VolumeDefinition {
     pub alpha: Gen3VolumeProperty,
     pub intensity: Gen3VolumeProperty,
     pub brightness_ratio: f32,
-    pub blend: AlphaBlendMode,
-    /// None for Reach's `circular`, which samples no map.
-    pub bitmap: Option<Gen3Bitmap>,
-    pub sampler: Option<Sampler>,
-    pub sort_layer: crate::render::render_quads::GlobalSortLayer,
-    /// Reach's and Halo 4's: its own colour, exposure and level of detail.
+    /// Reach's and Halo 4's: its own color, exposure and level of detail.
     pub own_terms: bool,
-    /// Reach's `albedo` `circular`: `center_offset` and `falloff`.
+    /// Reach's `albedo` `circular`: `center_offset` and `falloff`. Such a
+    /// volume samples no map.
     pub circular: Option<[f32; 2]>,
-    /// Reach's `depth_fade` `on`: `depth_fade_range`.
-    pub depth_fade: Option<f32>,
     pub lod: Option<DistanceVolumeLod>,
     /// Reach's precompiled rows (`s_light_volume_pre_vertex`), at
-    /// `max profile count`: each profile's colour times its intensity
+    /// `max profile count`: each profile's color times its intensity
     /// squared times its alpha, and its thickness.
     pub precompiled: Option<Vec<([f32; 3], f32)>>,
-    /// Halo 4's: the `actual material` it draws through, and its
-    /// `appearance flags`.
-    pub effect_material: Option<(Box<dyn Extension>, u32)>,
-    /// The `fog` option `on` (Halo 3's `light_volume_fx.hlsl` l.152–158,
-    /// Reach's `lights\light_volume.hlsl`): each
-    /// profile's colour is dimmed by the atmosphere's extinction from the eye
-    /// to the profile and gains its in-scatter at `v_exposure.x`. Only a
-    /// level has an atmosphere to read.
-    pub fog: bool,
+    pub sort: SortBias,
+    /// Halo 4's and Halo 2 Anniversary's `appearance flags`, which their update
+    /// shader reads.
+    pub appearance: u32,
+    /// The `actual shader`, or the `actual material` it draws through. Its fog
+    /// (Halo 3's `light_volume_fx.hlsl` l.152-158, Reach's
+    /// `lights\light_volume.hlsl` l.287-296) dims each profile's color by the
+    /// atmosphere's extinction from the eye to the profile, and adds its
+    /// in-scatter at `v_exposure.x` in Halo 3 and ODST.
+    pub shader: Arc<SpriteShader>,
+    /// The tag's further elements, each a volume that runs beside this one.
+    /// Empty in an element.
+    pub others: Vec<Arc<LightVolumeDefinition>>,
+    static_profiles: Option<Vec<ProfileValues>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ProfileValues {
+    pub color: [f32; 3],
+    pub alpha: f32,
+    pub intensity: f32,
+    pub thickness: f32,
+}
+
+#[derive(Default)]
+pub(super) struct ProfileCache {
+    color: Option<[f32; 3]>,
+    alpha: Option<f32>,
+    intensity: Option<f32>,
+    thickness: Option<f32>,
+}
+
+fn profile_value<T: Copy>(slot: &mut Option<T>, varies: bool, evaluate: impl FnOnce() -> T) -> T {
+    if varies { evaluate() } else { *slot.get_or_insert_with(evaluate) }
 }
 
 impl Gen3VolumeDefinition {
-    /// The baked rows: profile `i` at `i / (max − 0.5)` with every other
-    /// state 0 (a fresh `c_light_volume_states`), unclamped.
-    pub fn bake(&self, most: usize) -> Vec<([f32; 3], f32)> {
+    /// `postprocess_build_precompiled_verts_if_needed`'s rows: profile `i` of
+    /// `most` at `i / (most - 0.5)` with every other state 0 (a fresh
+    /// `c_light_volume_states`), unclamped.
+    pub(super) fn bake(&self, most: usize) -> Vec<([f32; 3], f32)> {
         let place = |index: usize| index as f32 / ((most as f32 + 0.5) - 1.0);
         (0..most)
             .map(|index| {
@@ -85,245 +147,185 @@ impl Gen3VolumeDefinition {
             .collect()
     }
 
-    /// `light_volume.hlsl`'s profile colour, before the map: Halo 3's colour
-    /// at its exposure with alpha unscaled by intensity; Reach's
-    /// (`lights__light_volume.hlsl`) with alpha by intensity too and its
-    /// colour at `V_ILLUM_EXPOSURE` unless it multiplies, or a baked row's,
-    /// which carries both and an alpha and intensity of 1. Alpha goes by the
-    /// brightness `ratio` over the `overdraw`.
-    pub fn profile_color(
-        &self,
-        state: &Gen3VolumeState,
-        baked: Option<[f32; 3]>,
-        [ratio, overdraw]: [f32; 2],
-        stops: f32,
-    ) -> [f32; 4] {
+    /// What `light_volume.hlsl` multiplies a profile's color by in a view whose
+    /// exposure is `stops` away: `V_ILLUM_EXPOSURE`, unless it multiplies what
+    /// is behind it.
+    pub(super) fn exposure(&self, stops: f32) -> f32 {
         if !self.own_terms {
-            // `light_volume_fx.hlsl`'s `STATE.m_color * STATE.m_intensity` is a
-            // float4, so intensity scales alpha too (Halo 3 and ODST alike).
-            let color = self
-                .color
-                .color(state)
-                .map(|channel| channel.clamp(0.0, 1.0));
-            let intensity = self.intensity.scalar(state);
-            let [red, green, blue] = color.map(|channel| channel * intensity * FIXED_EXPOSURE);
-            let alpha = self.alpha.scalar(state).clamp(0.0, 1.0) * intensity;
-            return [red, green, blue, alpha * ratio / overdraw];
-        }
-        let exposure = if self.blend == AlphaBlendMode::Multiply {
+            H3_RENDER_EXPOSURE
+        } else if self.shader.blend == AlphaBlendMode::Multiply {
             1.0
         } else {
-            stops_alt_exposure(stops)[1]
-        };
-        // TODO(reach-effects spec §3.4): Reach premultiplies and writes an
-        // alpha of 1, which the flare program's `(rgb, a)` under SRC_ALPHA,
-        // ONE matches; an alpha-blended volume (none in the kit) would not.
-        let ([red, green, blue], alpha) = match baked {
-            Some(baked) => (baked, 1.0),
-            None => {
-                let intensity = self.intensity.scalar(state);
-                let color = self
-                    .color
-                    .color(state)
-                    .map(|channel| channel.clamp(0.0, 1.0) * intensity);
-                (color, self.alpha.scalar(state).clamp(0.0, 1.0) * intensity)
-            }
-        };
-        [
-            red * exposure,
-            green * exposure,
-            blue * exposure,
-            alpha * ratio / overdraw,
-        ]
-    }
-}
-
-/// A volume at a marker of the object it is attached to.
-#[derive(Debug, Clone)]
-pub struct Gen3LightVolumeAt {
-    pub object: u8,
-    pub node: usize,
-    pub position: [f32; 3],
-    pub forward: [f32; 3],
-    /// How it follows its node: `use parent position but world orientation`
-    /// keeps its forward still ([`PartFollow`]).
-    pub follow: PartFollow,
-    pub only_under: Option<(String, String)>,
-    pub scale_by: String,
-    /// `secondary scale`, the effect's `b`.
-    pub secondary_by: String,
-    pub seeds: [f32; SEEDS],
-    pub times: Arc<EffectTimes>,
-    pub event: usize,
-    pub definition: Arc<Gen3VolumeDefinition>,
-}
-
-pub fn read_definition(
-    reader: &TagLoader,
-    element: TagStruct<'_>,
-) -> Option<Gen3VolumeDefinition> {
-    let rules = reader.rules();
-    if let Some(read) = rules.light_volume_reader {
-        return read(reader, element);
-    }
-    let own_terms = rules.light_volume_terms;
-    let shader = element.descend("actual shader?")?;
-    let definition = shader
-        .read_tag_ref_path("definition")
-        .filter(|path| !path.is_empty())?;
-    let definition = read_h3_definition(reader, &definition)?;
-    let options: Vec<usize> = elements(shader, "options")
-        .iter()
-        .map(|option| option.read_int_any("short").unwrap_or(0).max(0) as usize)
-        .collect();
-    let chosen = RenderMethodOptions::new(&definition, &options);
-    let resolved = resolve_embedded_method(reader, shader);
-    let resolved_real =
-        |name: &str, default: f32| inline_real(resolved.as_ref(), name).unwrap_or(default);
-    // `lights__light_volume.hlsl` l.288–296; `albedo_circular.render_method_option`'s defaults.
-    let circular = (own_terms && chosen.is(Category::Albedo, LightVolumeAlbedo::Circular)).then(|| {
-        [
-            resolved_real("center_offset", 1.1),
-            resolved_real("falloff", 2.0),
-        ]
-    });
-    let (bitmap, sampler) = if circular.is_some() {
-        (None, None)
-    } else {
-        // The resolved method first: it also holds a map the shader leaves
-        // at its option's default, which its own parameters don't list.
-        let baked = resolved.as_ref().and_then(|resolved| {
-            crate::render_methods::render_method_types::read_resolved_map(
-                reader, resolved, "base_map",
-            )
-        });
-        match baked {
-            Some((bitmap, sampler)) => (Some(bitmap), Some(sampler)),
-            None => {
-                let parameters = elements(shader, "parameters");
-                let base = parameters.iter().find(|parameter| {
-                    parameter.read_string_id("parameter name").as_deref() == Some("base_map")
-                })?;
-                let map = base
-                    .read_tag_ref_path("bitmap")
-                    .filter(|path| !path.is_empty())?;
-                (
-                    Some(read_gen3_bitmap(reader, &map, 0, SamplerKind::Texture2D)?),
-                    None,
-                )
-            }
+            ExposureStops { stops, illum: SelfIllum { preferred: 0.0, scale: 0.3 } }.alt_exposure()[1]
         }
+    }
+
+    pub(super) fn animates(&self) -> bool {
+        [&self.length, &self.offset, &self.density, &self.profile_length, &self.thickness, &self.color, &self.alpha, &self.intensity]
+            .iter().any(|property| property.reads(|input| input == super::Gen3VolumeInput::GameTime))
+    }
+
+    fn profile_properties(&self) -> [&Gen3VolumeProperty; 4] {
+        [&self.color, &self.alpha, &self.intensity, &self.thickness]
+    }
+
+    fn bake_static_profiles(&self) -> Option<Vec<ProfileValues>> {
+        if ![&self.length, &self.density].iter().all(|property| property.function.is_constant() && property.adds.is_none())
+            || !self.profile_properties().iter().all(|property| property.is_a_row())
+        {
+            return None;
+        }
+        let mut state = Gen3VolumeState::default();
+        let (count, profiles, _) = super::profile_layout(self.length.scalar(&state), self.density.scalar(&state));
+        let mut cache = ProfileCache::default();
+        Some((0..count).map(|index| {
+            state.percentile = super::percentile(index, profiles);
+            self.profile(index, &state, &mut cache)
+        }).collect())
+    }
+
+    pub(super) fn profile(&self, index: i32, state: &Gen3VolumeState, cache: &mut ProfileCache) -> ProfileValues {
+        if let Some(values) = self.static_profiles.as_ref().and_then(|rows| rows.get(index as usize)) {
+            return *values;
+        }
+        let along = |property: &Gen3VolumeProperty| property.reads(|input| input == super::Gen3VolumeInput::Percentile);
+        ProfileValues {
+            color: profile_value(&mut cache.color, along(&self.color), || self.color.color(state)),
+            alpha: profile_value(&mut cache.alpha, along(&self.alpha), || self.alpha.scalar(state)),
+            intensity: profile_value(&mut cache.intensity, along(&self.intensity), || self.intensity.scalar(state)),
+            thickness: profile_value(&mut cache.thickness, along(&self.thickness), || self.thickness.scalar(state)),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        // A mapping function's data, as most tags have it.
+        const FUNCTION: usize = 96;
+        let rows = self.precompiled.as_ref().map_or(0, |rows| size_of_val(rows.as_slice()));
+        let others = self.others.iter().map(|other| size_of::<LightVolumeDefinition>() + other.heap_bytes());
+        let static_rows = self.static_profiles.as_ref().map_or(0, |rows| size_of_val(rows.as_slice()));
+        8 * FUNCTION + size_of::<SpriteShader>() + rows + static_rows + others.sum::<usize>()
+    }
+}
+
+/// The tag's elements. One without a property or a shader the game needs is
+/// left out.
+fn read_light_volumes(cx: &BuildContext<'_>) -> Result<Gen3VolumeDefinition, TagLoadError> {
+    let tag = cx.own()?;
+    let elements = tag.root().elements("light_volumes").into_iter().enumerate();
+    let mut volumes = elements.filter_map(|(at, element)| read_light_volume(cx, at, element));
+    let Some(first) = volumes.next() else {
+        return Err(TagLoadError::NotUsable {
+            file: format!("{}.light_volume_system", cx.key().name),
+            why: "none of its light_volumes can be drawn".into(),
+        });
     };
-    let blend = definition.blend(&options);
-    // `depth_fade_on.render_method_option`'s range. `biased`'s option tag is
-    // not in the kit, and no volume uses it.
-    let depth_fade = (own_terms && chosen.is(Category::DepthFade, DepthFadeOption::On) && blend != AlphaBlendMode::Opaque)
-        .then(|| resolved_real("depth_fade_range", 0.1).max(1e-4));
-    let flagged = |wanted: &str| has_flag(element, "flags", wanted);
-    let lod = if own_terms {
-        DistanceVolumeLod::read(element, flagged)
+    let others = volumes.map(|volume| Arc::new(LightVolumeDefinition::Later(volume))).collect();
+    Ok(Gen3VolumeDefinition { others, ..first })
+}
+
+fn read_light_volume(cx: &BuildContext<'_>, at: usize, element: TagStruct<'_>) -> Option<Gen3VolumeDefinition> {
+    let by_material = match cx.game() {
+        Some(GameId::Halo4 | GameId::Halo2Amp) => true,
+        Some(
+            GameId::HaloCe
+            | GameId::Halo2
+            | GameId::Halo3
+            | GameId::Halo3Odst
+            | GameId::HaloReach
+            | GameId::CampaignEvolved
+            | GameId::Halo5,
+        )
+        | None => false,
+    };
+    let (shader, circular) = if by_material {
+        (read_volume_material(cx, at, element)?, None)
     } else {
-        None
+        read_volume_method(cx, at, element)?
     };
-    let properties = VolumeProperties::read(element)?;
-    // The postprocess tests what the properties read before it narrows the
-    // per-volume four's inputs.
-    let most = max_profile_count(&properties.density, &properties.length);
-    let precompiled = own_terms && precompiles(flagged, &properties.all(), most);
-    let mut volume = properties.postprocessed(element, |properties| Gen3VolumeDefinition {
-        blend,
-        sampler,
-        bitmap,
-        sort_layer: crate::effects::particles::gen3_sort_layer(shader),
+    let own_terms = by_material || cx.rules().effects.light_volume_terms;
+    let read = VolumeProperties::read(element)?;
+    let brightness_ratio = read.brightness_ratio(element);
+    // Halo 4's postprocess (0x1403ABF50) clears its rows every time, and could
+    // not draw them ("not implemented for D3D11").
+    let rows = if own_terms && !by_material { precompiled_rows(element, &read) } else { None };
+    let VolumeProperties { length, offset, density, profile_length, thickness, color, alpha, intensity } = read.postprocessed();
+    let mut volume = Gen3VolumeDefinition {
+        game: cx.game()?,
+        length,
+        offset,
+        density,
+        profile_length,
+        thickness,
+        color,
+        alpha,
+        intensity,
+        brightness_ratio,
         own_terms,
         circular,
-        depth_fade,
-        lod,
+        lod: if own_terms { DistanceVolumeLod::read(element) } else { None },
         precompiled: None,
-        effect_material: None,
-        // Halo 3's `light_volume_fx.hlsl` l.152–158 and Reach's
-        // `lights\light_volume.hlsl` l.287–296 (RH-FX) alike.
-        fog: chosen.on(Category::Fog),
-        ..properties
-    });
-    if precompiled {
-        volume.precompiled = Some(volume.bake(most));
+        // No game's light volumes have one (Reach 0x140937950, 0x140937A90 and
+        // 0x140937C60 submit with 0).
+        sort: SortBias::default(),
+        appearance: if by_material { element.int("appearance flags") as u32 } else { 0 },
+        shader: Arc::new(shader),
+        others: Vec::new(),
+        static_profiles: None,
+    };
+    volume.precompiled = rows.map(|most| volume.bake(most));
+    if volume.precompiled.is_none() {
+        volume.static_profiles = volume.bake_static_profiles();
     }
     Some(volume)
 }
 
-/// A volume drawn through an effect material rather than a render method:
-/// Reach's terms with no precompiled rows, sorted in `sort_layer`. The
-/// game's reader resolves the material, which only its drawing reads.
-pub fn read_material_definition(
-    element: TagStruct<'_>,
-    sort_layer: crate::render::render_quads::GlobalSortLayer,
-    material: (Box<dyn Extension>, u32),
-) -> Option<Gen3VolumeDefinition> {
-    let flagged = |wanted: &str| has_flag(element, "flags", wanted);
-    let lod = DistanceVolumeLod::read(element, flagged);
-    let properties = VolumeProperties::read(element)?;
-    Some(
-        properties.postprocessed(element, |properties| Gen3VolumeDefinition {
-            // The material blends; this only sorts.
-            blend: AlphaBlendMode::Additive,
-            sampler: None,
-            bitmap: None,
-            sort_layer,
-            own_terms: true,
-            circular: None,
-            depth_fade: None,
-            lod,
-            precompiled: None,
-            effect_material: Some(material),
-            ..properties
-        }),
-    )
+/// Halo 4's `actual material`, which it sorts by within the passes: an invalid
+/// layer is the pre-pass.
+fn read_volume_material(cx: &BuildContext<'_>, at: usize, element: TagStruct<'_>) -> Option<SpriteShader> {
+    let place = MethodPlace::Embedded(format!("light_volumes[{at}]/actual material?").into());
+    let mut shader = SpriteShader::read(cx, element.descend("actual material?")?, &place)?;
+    shader.sort_layer = shader.sort_layer.clamp(GlobalSortLayer::PrePass, GlobalSortLayer::PostPass);
+    Some(shader)
 }
 
-/// The volumes an object's attached effects run, one at each marker of a
-/// location.
-pub fn read_h3_light_volumes(
-    reader: &TagLoader,
-    object: &blam_tags::TagFile,
-    owner: u8,
-    markers: &[RenderModelPreviewMarker],
-    frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
-) -> Vec<Gen3LightVolumeAt> {
-    let mut volumes = Vec::new();
-    let volume_group = u32::from_be_bytes(*b"ltvl");
-    for_each_attached_part(reader, object, |part| {
-        if part.group != volume_group {
-            return;
+/// The earlier games' `actual shader`, and Reach's disc where its albedo is one.
+fn read_volume_method(cx: &BuildContext<'_>, at: usize, element: TagStruct<'_>) -> Option<(SpriteShader, Option<[f32; 2]>)> {
+    let place = MethodPlace::Embedded(format!("light_volumes[{at}]/actual shader?").into());
+    let mut shader = SpriteShader::read(cx, element.descend("actual shader?")?, &place)?;
+    if !cx.rules().effects.light_volume_terms {
+        // `light_volume_fx.hlsl` has no such option.
+        shader.depth_fade = None;
+        shader.maps[0].as_ref()?;
+        return Some((shader, None));
+    }
+    // `lights__light_volume.hlsl` l.288-296; the defaults are
+    // `albedo_circular.render_method_option`'s.
+    let circular = match &shader.material {
+        SurfaceShader::Method(method) if is_circular(method) => {
+            Some([number(method, "center_offset", 1.1), number(method, "falloff", 2.0)])
         }
-        let Ok(tag) = reader.load(&part.path, "light_volume_system", *b"ltvl") else {
-            return;
-        };
-        let (offset, yaw, pitch) = read_part_placement(part.part);
-        for element in elements(tag.root(), "light_volumes") {
-            let Some(definition) = read_definition(reader, element).map(Arc::new) else {
-                continue;
-            };
-            for marker in &part.effect.locations(markers, &part.marker, &frame) {
-                let (place, node) = frame(marker);
-                let (place, node, follow) = part.placed(place, node);
-                let place = part_frame(&place, offset, yaw, pitch);
-                volumes.push(Gen3LightVolumeAt {
-                    object: owner,
-                    node,
-                    position: place.position,
-                    forward: place.axes[0],
-                    follow,
-                    only_under: marker.only_under.clone(),
-                    scale_by: part.effect.scale_by.clone(),
-                    secondary_by: part.effect.secondary_by.clone(),
-                    seeds: volume_seeds(volumes.len()),
-                    times: Arc::clone(&part.times),
-                    event: part.event,
-                    definition: Arc::clone(&definition),
-                });
-            }
-        }
-    });
-    volumes
+        SurfaceShader::Method(_)
+        | SurfaceShader::Material(_)
+        | SurfaceShader::Halo1(_)
+        | SurfaceShader::Halo2(_)
+        | SurfaceShader::Failed { .. } => None,
+    };
+    if circular.is_some() {
+        shader.maps = [const { None }; 4];
+    } else {
+        shader.maps[0].as_ref()?;
+    }
+    Some((shader, circular))
+}
+
+fn is_circular(method: &FinishedRenderMethod) -> bool {
+    method.option(RenderMethodCategory::Albedo.name()).and_then(LightVolumeAlbedo::named) == Some(LightVolumeAlbedo::Circular)
+}
+
+fn number(method: &FinishedRenderMethod, name: &str, missing: f32) -> f32 {
+    match method.parameter(name).map(|parameter| &parameter.value) {
+        Some(Gen3Value::Floats([first, ..])) => *first,
+        Some(Gen3Value::Integer(number)) => *number as f32,
+        Some(Gen3Value::FloatArray(_)) | None => missing,
+    }
 }

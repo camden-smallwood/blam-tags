@@ -1,215 +1,235 @@
-//! Halo 3's dynamic cubemaps in a level: which image of which BSP's cubemap
-//! bitmap each drawn thing binds as `dynamic_environment_map_0/1`, and the
-//! texture source that loads it. Owned by B-7.
+//! The dynamic cubemaps of a level (`dynamic_environment_map_0/1`): one table
+//! of cubes for a whole level ([`LevelCubes`]), which a draw asks with the BSP
+//! and the image number of its row.
 //!
-//! The rules (1-h3-level E.2.2, 2-h3-placed §4):
+//! Which number a row has:
 //! - a cluster mesh part (and water): both maps = the cluster list's entry
 //!   0 (`NONE` for an empty list), blend 1 (Ares
 //!   `render/render_structure.cpp:1050`, G `sub_1802B6B5C`);
 //! - an instanced-geometry instance: both maps = its stored `cubemap 0 bitmap
 //!   index`, as stored; `cubemap 1` and the blend are never read. Kit sbsps
 //!   hold 0 on every instance outside three maps, so instances reflect image
-//!   0 of their BSP: the engine's behaviour, never "improved" by a nearer
+//!   0 of their BSP: the engine's behavior, never "improved" by a nearer
 //!   pick;
 //! - an object: the nearest entry of its cluster's list
-//!   ([`blam_sim::cubemaps::cubemap::nearest_cluster_cubemap`]), blend 1 when still;
-//! - the extern resolves (`render_method_submit_dynamic_cubemap`, Ares
-//!   `render_method_submit.cpp:346–385`): a valid index of an active BSP
-//!   whose reference names a cubemap bitmap with that many images → that
-//!   image; otherwise the default cube texture. Clamp on every axis,
-//!   trilinear; `dynamic_environment_blend` = the blend.
+//!   ([`nearest_cluster_cubemap`](blam_sim::cubemaps::cubemap::nearest_cluster_cubemap)),
+//!   blend 1 when still.
 //!
-//! The cluster lists are E-F's (`structure_bsp_build_cubemaps_from_scenario`
-//! through E-H); when the scenario has no cubemaps the tool leaves the
-//! sbsp's own lists, which E-B keeps (`StructureClusterInfo::cubemaps`).
+//! The extern resolves it (`render_method_submit_dynamic_cubemap`, Ares
+//! `render_method_submit.cpp:346-385`): a valid index of an active BSP whose
+//! reference names a cubemap bitmap with that many images is that image;
+//! anything else is the default cube texture. Halo 4 and Halo 2 Anniversary
+//! have no default: an invalid selection leaves the material's own binding
+//! alone (`MaterialSubmitDynamicCubemap`, H4 MCC `0x1408CA520`, H2AMP Sapien
+//! `0x140C259C0`).
 
-use std::path::PathBuf;
-
+use blam_shade::interface::TextureKind;
 use blam_sim::cubemaps::cubemap::{CubemapChoice, DEFAULT_DYNAMIC_CUBE_MAP};
-use blam_tags::TagFile;
-use blam_tags::bitmap::Bitmap;
+use blam_sim::render_methods::render_method_forms::BitmapUse;
+use blam_sim::scenario::scenario_constants::BspIndex;
+use blam_sim::scenario::scenario_zone_state::Level;
+use blam_tags::bitmap::{BitmapHeader, BitmapType};
 use blam_tags::game::GameId;
+use blam_tags_definitions::runtime::TagReference;
 
-use crate::cache::texture_cache::OwnedTexture;
-use crate::cache::texture_cache::TextureKey;
-use crate::cache::texture_cache::TextureSource;
-use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_textures::TextureKind;
-
-/// The texture key a choice loads under, from the tags under `root`
-/// (another kit's tags of the same path are another texture).
-pub fn cubemap_texture_key(root: &std::path::Path, choice: &CubemapChoice) -> TextureKey {
-    match choice {
-        CubemapChoice::Bitmap { path, image } => TextureKey::in_source(root, path, *image),
-        CubemapChoice::Default => TextureKey::in_source(root, DEFAULT_DYNAMIC_CUBE_MAP, 0),
-    }
-}
+use crate::cache::texture_table::TextureTable;
+use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
+use crate::render_methods::engine_rows::ExternTexture;
+use crate::render_methods::gen3_entries::CubeChoice;
+use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::material_pass_rules::Gen3Rules;
+use crate::render_methods::render_method_submit::MaterialTexture;
 
 /// The sampler the extern binds: clamp on all axes, trilinear.
 pub fn cubemap_sampler() -> SamplerState {
     SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Trilinear, anisotropy: 1, border: None, lod: [None; 2] }
 }
 
-/// Whether a cube image's colour reads sRGB: the rule every bitmap image
-/// takes ([`super::level_frame::curve_reads_srgb`]). Tests may force the old
-/// linear read with `BABOON_H3_CUBE_LINEAR=1`, for a control picture.
-fn cube_reads_srgb(curve: blam_tags::bitmap::BitmapCurve, format: blam_tags::bitmap::BitmapFormat) -> bool {
-    #[cfg(test)]
-    if std::env::var("BABOON_H3_CUBE_LINEAR").is_ok_and(|v| v == "1") {
-        return false;
-    }
-    crate::render::views::render_player_view::curve_reads_srgb(curve, format)
+/// The cube of a choice. `None`: the bitmap has no such image, or it is no
+/// cube.
+pub fn cubemap_texture(cx: &MaterialBuild<'_>, choice: &CubemapChoice) -> Option<MaterialTexture> {
+    let (key, image) = match choice {
+        CubemapChoice::Bitmap { path, image } => {
+            let key = cx.tags.noted(cx.tags.key((b"bitm", path.as_str())))?;
+            let header = cx.tags.noted(cx.tags.runtime::<BitmapHeader>(&key, &()))?;
+            let stored = header.images.get(*image as usize)?;
+            if stored.bitmap_type.get() != BitmapType::CubeMap {
+                return None;
+            }
+            (key, *image)
+        }
+        // The table shows the game's stand-in where a kit has not even this.
+        CubemapChoice::Default => (cx.tags.noted(cx.tags.key((b"bitm", DEFAULT_DYNAMIC_CUBE_MAP)))?, 0),
+    };
+    cx.textures.get(cx.tags, &BitmapUse::Tag(key), image, TextureKind::Cube, cubemap_sampler())
 }
 
-/// Image `image` of a cubemap bitmap as the texture cache uploads it: a
-/// cube, its faces level by level as the kits store them.
-pub fn cubemap_texture(tag: &TagFile, image: u32) -> Result<OwnedTexture, String> {
-    let bitmap = Bitmap::new(tag).map_err(|e| e.to_string())?;
-    let image = bitmap.image(image as usize).ok_or_else(|| format!("no image {image}"))?;
-    if !image.is_cube() {
-        return Err("not a cube map".to_owned());
-    }
-    let format = image.format().map_err(|e| e.to_string())?;
-    Ok(OwnedTexture::Bitmap {
-        format,
-        kind: TextureKind::Cube,
-        width: image.width(),
-        height: image.height(),
-        mips: image.mipmap_levels().max(1),
-        // A cube is allocated as every bitmap image is
-        // (`c_rasterizer_texture_ref::allocate_placement`): its colour by
-        // its curve, so the level cubes (BC3, curve xRGB) read sRGB and the
-        // shader's `rgb * a * 256` takes linear colour; the alpha (the
-        // intensity) stays linear.
-        srgb: cube_reads_srgb(image.curve(), format),
-        order: image.subresource_order(),
-        bytes: image.pixel_bytes().map_err(|e| e.to_string())?.to_vec(),
-    })
+/// `four times log2 size` of each image: Reach shifts a material's sharpness by
+/// it. The header does not keep the field.
+fn stored_sharpness(cx: &MaterialBuild<'_>, bitmap: &TagReference) -> Vec<u8> {
+    let Some(tag) = cx.tags.noted(cx.tags.skim(bitmap)) else { return Vec::new() };
+    let images = tag.root().elements("bitmaps");
+    images.iter().map(|image| image.read_int_any("four times log2 size").map_or(0, |stored| stored as u8)).collect()
 }
 
-/// A cube image from a loose kit, loaded whenever the cache needs it.
+/// An image of a BSP's cubemap bitmap.
 #[derive(Debug, Clone)]
-pub struct CubemapSource {
-    pub tags_root: PathBuf,
-    pub game: GameId,
-    pub definitions_root: PathBuf,
-    pub choice: CubemapChoice,
+struct LevelCube {
+    texture: MaterialTexture,
+    /// Reach alone reads it.
+    choice: CubeChoice,
 }
 
-impl TextureSource for CubemapSource {
-    fn load(&self) -> Result<OwnedTexture, String> {
-        let (path, image) = match &self.choice {
-            CubemapChoice::Bitmap { path, image } => (path.as_str(), *image),
-            CubemapChoice::Default => (DEFAULT_DYNAMIC_CUBE_MAP, 0),
+/// Every cube a level's rows can name.
+#[derive(Debug, Clone, Default)]
+pub struct LevelCubes {
+    /// The images of each active BSP's cubemap bitmap, by their number; `None`
+    /// for one that is no cube.
+    bsps: Vec<(BspIndex, Box<[Option<LevelCube>]>)>,
+    /// What any other number binds. `None` in Halo 4 and Halo 2 Anniversary.
+    default: Option<MaterialTexture>,
+}
+
+impl LevelCubes {
+    /// Reads the bitmaps' headers; no pixels.
+    pub fn build(cx: &MaterialBuild<'_>, level: &Level) -> Self {
+        let has_default = match cx.game {
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => true,
+            GameId::Halo4 | GameId::Halo2Amp => false,
+            // They bind no dynamic cubemap.
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return Self::default(),
         };
-        // Read once for every cube of the bitmap a burst decodes (TAG-LOAD W1):
-        // Reach's 30_settlement read its cubemaps bitmap 20 times.
-        let source = blam_tags::tag_file_backends::TagSource::LooseFolder {
-            root: self.tags_root.clone(),
-            game: Some(self.game),
-            definitions_root: self.definitions_root.clone(),
+        let bsps = level.bsps.iter().filter_map(|bsp| {
+            let entry = level.scenario.bsps.get(usize::from(bsp.index))?;
+            let reference = match cx.game {
+                GameId::Halo4 | GameId::Halo2Amp | GameId::HaloReach => entry.cubemap_bitmaps.as_ref().or(entry.cubemap.as_ref()),
+                GameId::Halo3 | GameId::Halo3Odst => entry.cubemap_bitmaps.as_ref(),
+                GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+            }?;
+            let key = cx.tags.noted(cx.tags.key(reference))?;
+            let header = cx.tags.noted(cx.tags.runtime::<BitmapHeader>(&key, &()))?;
+            let bitmap = BitmapUse::Tag(key);
+            let sharpness = if cx.game == GameId::HaloReach { stored_sharpness(cx, reference) } else { Vec::new() };
+            let images = header.images.iter().take(usize::from(u16::MAX)).enumerate().map(|(image, stored)| {
+                if stored.bitmap_type.get() != BitmapType::CubeMap {
+                    return None;
+                }
+                let texture = cx.textures.get(cx.tags, &bitmap, image as u32, TextureKind::Cube, cubemap_sampler())?;
+                let choice = CubeChoice { size: stored.width, sharpness: sharpness.get(image).copied().unwrap_or(0) };
+                Some(LevelCube { texture, choice })
+            }).collect();
+            Some((bsp.index, images))
+        });
+        Self {
+            bsps: bsps.collect(),
+            default: has_default.then(|| cubemap_texture(cx, &CubemapChoice::Default)).flatten(),
+        }
+    }
+
+    /// The cube a row of `bsp` with the image number `image` binds. `None`: the
+    /// material's own binding stays.
+    pub fn texture(&self, bsp: BspIndex, image: Option<u16>) -> Option<&MaterialTexture> {
+        let own = image.and_then(|image| self.images(bsp).get(usize::from(image))?.as_ref());
+        own.map(|cube| &cube.texture).or(self.default.as_ref())
+    }
+
+    /// `image` as a row of `bsp` keeps it: `None` where the BSP has no such
+    /// cube.
+    pub fn number(&self, bsp: BspIndex, image: Option<u16>) -> Option<u16> {
+        image.filter(|&image| self.images(bsp).get(usize::from(image)).is_some_and(Option::is_some))
+    }
+
+    /// Rows bound to [`Self::pictures`] use its final image for the default
+    /// cube. Games without a default leave the material's own binding in place.
+    pub fn material_number(&self, bsp: BspIndex, image: Option<u16>) -> Option<u16> {
+        self.number(bsp, image).or_else(|| {
+            self.default.as_ref()?;
+            u16::try_from(self.images(bsp).len()).ok()
+        })
+    }
+
+    /// The cubes of `bsp` for both externs, by their number, to stand on every
+    /// page of its [`LightmapPages`](crate::render_methods::material_build::LightmapPages):
+    /// there an instance's number ([`Self::number`]) picks one. One entry more
+    /// than there are images: a role with a single picture would be bound to
+    /// rows without a number too.
+    pub fn pictures(&self, bsp: BspIndex) -> Vec<(ExternTexture, MaterialTexture)> {
+        let images = self.images(bsp);
+        if images.is_empty() && self.default.is_none() {
+            return Vec::new();
+        }
+        let stand_in = match &self.default {
+            Some(default) => default.clone(),
+            None => TextureTable::constant(TextureKind::Cube, [0, 0, 0, 255], cubemap_sampler()),
         };
-        let tag = crate::cache::texture_cache_burst_tags::bitmap_tag(&source, path)?;
-        cubemap_texture(&tag, image)
+        let of_images = images.iter().map(|cube| cube.as_ref().map_or(&stand_in, |cube| &cube.texture));
+        let cubes: Vec<&MaterialTexture> = of_images.chain([&stand_in]).collect();
+        let of_role = |role: ExternTexture| cubes.iter().map(move |&cube| (role, cube.clone()));
+        of_role(ExternTexture::DynamicCube0).chain(of_role(ExternTexture::DynamicCube1)).collect()
+    }
+
+    /// The blend row of each entry of [`Self::pictures`], for
+    /// `DynamicEnvironmentBlend`: Reach's row holds what the cube's size does to
+    /// the sharpness. The other games' is the same for every cube, so the
+    /// material asks its rules alone.
+    pub fn blends(&self, bsp: BspIndex, rules: &Gen3Rules) -> Box<[[f32; 4]]> {
+        let of_images = self.images(bsp).iter().map(|cube| cube.as_ref().map(|cube| cube.choice));
+        of_images.chain([None]).map(rules.environment_blend).collect()
+    }
+
+    fn images(&self, bsp: BspIndex) -> &[Option<LevelCube>] {
+        self.bsps.iter().find(|(index, _)| *index == bsp).map_or(&[], |(_, images)| images)
     }
 }
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
 
-    /// The default choice loads the default dynamic cube map.
-    #[test]
-    fn the_default_cube_keys_the_default_bitmap() {
-        let root = std::path::Path::new("/halo3/tags");
-        assert_eq!(cubemap_texture_key(root, &CubemapChoice::Default).tag.as_ref(), DEFAULT_DYNAMIC_CUBE_MAP);
+    fn cube(value: u8) -> MaterialTexture {
+        TextureTable::constant(TextureKind::Cube, [value; 4], cubemap_sampler())
     }
 
-    /// `allocate_placement`'s rule: xRGB and sRGB curves read sRGB, an
-    /// unknown curve the format's default, the rest linear.
+    /// The extern's rule: an image the BSP's bitmap has is bound, everything
+    /// else is the default cube, and Halo 4 has none.
     #[test]
-    fn a_cube_reads_srgb_by_its_curve() {
-        use blam_tags::bitmap::{BitmapCurve, BitmapFormat};
-        assert!(cube_reads_srgb(BitmapCurve::XrgbGamma2, BitmapFormat::Dxt5));
-        assert!(cube_reads_srgb(BitmapCurve::Srgb, BitmapFormat::Dxt5));
-        assert!(cube_reads_srgb(BitmapCurve::Unknown, BitmapFormat::Dxt5), "BC3's default");
-        assert!(!cube_reads_srgb(BitmapCurve::Unknown, BitmapFormat::Abgrfp16), "a float format's default");
-        for linear in [BitmapCurve::Gamma2, BitmapCurve::Linear, BitmapCurve::OffsetLog] {
-            assert!(!cube_reads_srgb(linear, BitmapFormat::Dxt5), "{linear:?}");
+    fn a_number_without_a_cube_takes_the_default() {
+        let image = |value| LevelCube { texture: cube(value), choice: CubeChoice { size: 128, sharpness: 0 } };
+        let cubes = LevelCubes { bsps: vec![(2, Box::new([Some(image(1)), None]))], default: Some(cube(9)) };
+        let key = |cubes: &LevelCubes, bsp, image| cubes.texture(bsp, image).map(|texture| texture.key.clone());
+        assert_eq!(key(&cubes, 2, Some(0)), Some(cube(1).key));
+        for (bsp, image, why) in [
+            (2, Some(1), "an image that is no cube"),
+            (2, Some(2), "past the image count"),
+            (2, None, "an empty list"),
+            (0, Some(0), "a BSP without a bitmap"),
+        ] {
+            assert_eq!(key(&cubes, bsp, image), Some(cube(9).key), "{why}");
         }
+        let halo4 = LevelCubes { default: None, ..cubes };
+        assert_eq!(key(&halo4, 2, Some(0)), Some(cube(1).key));
+        assert_eq!(key(&halo4, 2, Some(2)), None, "the material's own binding stays");
     }
 
-    /// Riverworld's dynamic cubemaps (BC3, curve xRGB) upload as sRGB, as
-    /// the game allocates them, so the forerunner metal's reflection
-    /// (`rgb * a * 256`) takes linear colour, not the stored bytes: the dam
-    /// wall reflected near-white with the stored bytes read as linear.
-    /// Control: the image's curve is xRGB, which the old binding
-    /// (`srgb: false` whatever the curve) read linear.
+    /// A page's list keeps the numbers of the bitmap, and never holds one cube
+    /// alone, which would answer for rows without a number too.
     #[test]
-    fn riverworld_cubemaps_upload_as_srgb() {
-        use blam_tags::bitmap::BitmapCurve;
-        const PATH: &str = "levels\\multi\\riverworld\\riverworld_riverworld_cubemaps";
-        let tags = blam_tags::test_kits::game_kit_tags(GameId::Halo3).unwrap_or_default();
-        let file = tags.join("levels/multi/riverworld/riverworld_riverworld_cubemaps.bitmap");
-        if !file.exists() {
-            blam_tags::test_kits::skip_missing("BLAM_TEST_H3EK", &file);
-            return;
+    fn a_page_lists_the_cubes_by_their_number() {
+        let image = |value| LevelCube { texture: cube(value), choice: CubeChoice { size: 128, sharpness: 0 } };
+        let cubes = LevelCubes { bsps: vec![(2, Box::new([None, Some(image(1))])), (3, Box::new([Some(image(4))]))], default: Some(cube(9)) };
+        let listed = |cubes: &LevelCubes, bsp, role: ExternTexture| -> Vec<_> {
+            cubes.pictures(bsp).into_iter().filter(|(of, _)| *of == role).map(|(_, texture)| texture.key).collect()
+        };
+        for role in [ExternTexture::DynamicCube0, ExternTexture::DynamicCube1] {
+            assert_eq!(listed(&cubes, 2, role), [cube(9).key, cube(1).key, cube(9).key]);
+            assert_eq!(listed(&cubes, 3, role), [cube(4).key, cube(9).key]);
+            assert_eq!(listed(&cubes, 0, role), [cube(9).key], "a BSP without a bitmap");
         }
-        let definitions = blam_tags::test_kits::definitions_root();
-        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::Halo3, &tags, &definitions);
-        let tag = provider.read_tag("bitmap", PATH).expect("the cubemap bitmap reads");
-        let bitmap = Bitmap::new(&tag).expect("a bitmap");
-        assert!(!bitmap.is_empty());
-        for index in 0..bitmap.len() {
-            let image = bitmap.image(index).expect("an image");
-            assert_eq!(image.curve(), BitmapCurve::XrgbGamma2, "image {index}: the curve the old binding ignored");
-            match cubemap_texture(&tag, index as u32).expect("a cube") {
-                OwnedTexture::Bitmap { srgb, kind, .. } => {
-                    assert_eq!(kind, TextureKind::Cube);
-                    assert!(srgb, "image {index}: an xRGB cube reads sRGB, as the game allocates it");
-                }
-                OwnedTexture::Raw { .. } => panic!("a bitmap image"),
-            }
-        }
-    }
-
-    /// Guardian's cubemap bitmap (26 images: 1×128, 25×32, 1-h3-level E.2.1)
-    /// loads each image as a cube.
-    #[test]
-    fn guardian_cubemaps_load_as_cubes() {
-        use blam_sim::objects::object_placement::CreationOptions;
-        use blam_sim::scenario::scenario_zone_state::level_load;
-        let tags = blam_tags::test_kits::game_kit_tags(GameId::Halo3).unwrap_or_default();
-        let file = tags.join("levels/multi/guardian/guardian.scenario");
-        if !file.exists() {
-            blam_tags::test_kits::skip_missing("BLAM_TEST_H3EK", &file);
-            return;
-        }
-        let definitions = blam_tags::test_kits::definitions_root();
-        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::Halo3, &tags, &definitions);
-        let level = level_load(&provider, "levels\\multi\\guardian\\guardian", None, &CreationOptions::default()).expect("guardian loads");
-        let mut cubemaps = blam_sim::cubemaps::cubemap::Halo3Cubemaps::new(&level);
-        let warnings = cubemaps.read_image_counts(&provider);
-        let counts: Vec<_> = cubemaps.bsps.iter().map(|b| b.images).collect();
-        println!("guardian: cubemap images per BSP {counts:?}, scenario cubemaps {}, {warnings:?}", level.scenario.cubemaps.len());
-        let first = cubemaps.bsps.iter().find(|b| b.images.is_some_and(|n| n > 0)).expect("a BSP with cubemaps");
-        let n = first.images.unwrap_or(0);
-        assert_eq!(n, level.scenario.cubemaps.len(), "one image per scenario cubemap on a one-BSP level");
-        let mut sizes = Vec::new();
-        for image in 0..n as u32 {
-            let source = CubemapSource { tags_root: tags.clone(), game: GameId::Halo3, definitions_root: definitions.clone(), choice: cubemaps.resolve(first.bsp, Some(image as u16)) };
-            match source.load().expect("the image loads") {
-                OwnedTexture::Bitmap { kind, width, bytes, .. } => {
-                    assert_eq!(kind, TextureKind::Cube);
-                    assert!(!bytes.is_empty());
-                    sizes.push(width);
-                }
-                OwnedTexture::Raw { .. } => panic!("a bitmap image"),
-            }
-        }
-        println!("guardian: cube sizes {sizes:?}");
-        assert_eq!(cubemaps.resolve(first.bsp, Some(n as u16)), CubemapChoice::Default, "one past the last is the default");
+        assert_eq!([Some(0), Some(1), Some(2), None].map(|image| cubes.number(2, image)), [None, Some(1), None, None]);
+        assert_eq!([Some(0), Some(1), Some(2), None].map(|image| cubes.material_number(2, image)), [Some(2), Some(1), Some(2), Some(2)]);
+        let halo4 = LevelCubes { default: None, ..cubes };
+        assert_eq!(halo4.material_number(2, None), None);
+        assert_eq!(listed(&halo4, 3, ExternTexture::DynamicCube0).len(), 2);
+        assert!(halo4.pictures(0).is_empty(), "nothing takes the place of the material's own cube");
     }
 }

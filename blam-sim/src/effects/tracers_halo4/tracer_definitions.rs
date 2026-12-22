@@ -1,24 +1,58 @@
 //! A tracer definition: its shape, level of detail and path, as read off the tag.
 
-use crate::effects::tracer_properties_halo4::TracerPropertyExt;
-use crate::tag_files::tag_loader::TagLoader;
+use std::sync::Arc;
+
+use blam_tags::render_method::GlobalSortLayer;
+use blam_tags::{TagLoadError, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::effects::particles::property::nudge_opposite_ends;
+use crate::effects::particles::seeds::{SeedRule, allocate_seeds};
+use crate::effects::particles::shader::SpriteShader;
+use crate::effects::sort_bias::SortBias;
 use crate::effects::tracer_properties_halo4::ANGLE_FADED;
 use crate::effects::tracer_properties_halo4::EDGE_FADED;
 use crate::effects::tracer_properties_halo4::ORIGIN_FADED;
 use crate::effects::tracer_properties_halo4::PROPERTY_NAMES;
 use crate::effects::tracer_properties_halo4::RADIANS;
-use crate::effects::tracer_properties_halo4::SORT_BIAS_STEP;
 use crate::effects::tracer_properties_halo4::TracerProperty;
-use crate::effects::tracer_properties_halo4::UPLOADED_STATES;
 use crate::effects::tracer_properties_halo4::read_appearance_flags;
-use super::has_flag;
-use crate::tag_files::extension::Extension;
-use blam_tags::TagStruct;
+use crate::render_methods::render_method_forms::MethodPlace;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+
+#[derive(Debug)]
+pub struct TracerDefinition {
+    pub tag: TagReference,
+    pub tracers: Vec<TracerElement>,
+    pub(super) point_to_point: bool,
+}
+
+impl RuntimeTag for TracerDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let lod = TracerLod::read(root);
+        let tracers = root.elements("tracers").into_iter().enumerate()
+            .filter_map(|(at, element)| read_tracer(cx, at, element, lod)).collect();
+        Ok(Self {
+            tag: TagReference { group: Some(cx.key().group), path: cx.key().name.to_string() },
+            tracers,
+            point_to_point: root.has_flag("tracer system flags", "point-to-point"),
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.tag.path.capacity() + self.tracers.capacity() * (size_of::<TracerElement>() + size_of::<SpriteShader>() + 14 * 96)
+    }
+}
 
 /// One of a `tracer_system`'s `tracers` as `PostprocessBlockCallback`
 /// (X 0x831FC270) leaves it, but for its material.
 #[derive(Debug)]
-pub struct TracerDefinition {
+pub struct TracerElement {
     /// `profile shape`.
     pub shape: TracerShape,
     pub ngon_sides: u32,
@@ -46,18 +80,11 @@ pub struct TracerDefinition {
     pub intensity: TracerProperty,
     pub uv_tiling: [f32; 2],
     pub uv_scroll: [f32; 2],
-    pub sort_bias: f32,
+    pub sort: SortBias,
     /// `m_maxProfileCount`: none draws at 0.
     pub most_profiles: i32,
-}
-
-/// A tracer and the material it draws through: the host's resolve of its
-/// `actual material` (Halo 4's effect material, with its pass).
-#[derive(Debug)]
-pub struct H4TracerDefinition {
-    pub tracer: TracerDefinition,
-    pub material: Box<dyn Extension>,
-    pub sort_layer: crate::render::render_quads::GlobalSortLayer,
+    pub lod: Option<TracerLod>,
+    pub shader: Arc<SpriteShader>,
 }
 
 /// `tracerProfileShapeEnum`, by option name.
@@ -97,38 +124,27 @@ impl TracerShape {
     }
 }
 
-/// The host's resolve of a tracer's `actual material`: what it draws
-/// through, or why it will not draw.
-pub type TracerMaterialResolve<'a> = dyn Fn(&blam_tags::material::Material) -> Result<Box<dyn Extension>, String> + 'a;
-
-pub fn read_tracer(
-    reader: &TagLoader,
+fn read_tracer(
+    cx: &BuildContext<'_>,
+    at: usize,
     element: TagStruct<'_>,
-    resolve_material: &TracerMaterialResolve<'_>,
-) -> Option<H4TracerDefinition> {
-    if has_flag(element, "flags", "disabled for debugging") {
+    lod: TracerLod,
+) -> Option<TracerElement> {
+    if element.has_flag("flags", "disabled for debugging") {
         return None;
     }
-    let material =
-        blam_tags::material::Material::from_struct(&element.descend("actual material?")?);
-    let resolved = resolve_material(&material)
-        .map_err(|error| reader.note(format!("Halo 4 tracer material not drawn: {error}")))
-        .ok()?;
+    let place = MethodPlace::Embedded(format!("tracers[{at}]/actual material?").into());
+    let mut shader = SpriteShader::read(cx, element.descend("actual material?")?, &place)?;
+    shader.sort_layer = shader.sort_layer.clamp(GlobalSortLayer::PrePass, GlobalSortLayer::PostPass);
     let mut properties = Vec::with_capacity(PROPERTY_NAMES.len());
     for name in PROPERTY_NAMES {
-        properties.push(TracerProperty::read(element, name)?);
+        properties.push(TracerProperty::unallocated(element.descend(name)?)?);
     }
     // The used states, then each property's seeds in turn.
-    let mut used = properties
-        .iter()
-        .fold(0, |mask, property| mask | property.used_states())
-        & UPLOADED_STATES;
-    for property in &mut properties {
-        property.allocate_seeds(&mut used);
-    }
+    allocate_seeds(&mut properties.iter_mut().collect::<Vec<_>>(), SeedRule::AfterHighest, 0);
     let [
         lifespan,
-        acceleration,
+        mut acceleration,
         length,
         offset,
         size,
@@ -163,7 +179,8 @@ pub fn read_tracer(
     // `uv tiling` of 0 is 1, each way.
     let uv_tiling = vector("uv tiling").map(|tiling| if tiling == 0.0 { 1.0 } else { tiling });
     let most_profiles = (length.range_most() * density.range_most()) as i32;
-    let tracer = TracerDefinition {
+    finish_acceleration(&mut acceleration);
+    Some(TracerElement {
         shape: TracerShape::named(
             &element
                 .read_enum_option("profile shape")
@@ -197,17 +214,20 @@ pub fn read_tracer(
         intensity,
         uv_tiling,
         uv_scroll: vector("uv scrolling"),
-        sort_bias: element.read_int_any("sort bias").unwrap_or(0) as f32 * SORT_BIAS_STEP,
+        sort: SortBias::steps(element.int("sort bias") as i32),
         most_profiles,
-    };
-    Some(H4TracerDefinition {
-        tracer,
-        sort_layer: crate::render::render_quads::held_sort_layer(material.sort_layer),
-        material: resolved,
+        lod: Some(lod),
+        shader: Arc::new(shader),
     })
 }
 
-impl TracerDefinition {
+pub(super) fn finish_acceleration(acceleration: &mut TracerProperty) {
+    // Halo 4 0x1406D7F10 and H2A 0x1406D6600 nudge only self acceleration.
+    let [start, end] = acceleration.ends;
+    acceleration.ends[1] = nudge_opposite_ends(start, end);
+}
+
+impl TracerElement {
     /// Ribbons, horizontals and verticals are one strip, a cross two, an
     /// n-gon one a side.
     pub fn strips(&self) -> u32 {
@@ -265,12 +285,3 @@ impl TracerLod {
     }
 }
 
-/// Where a tracer runs.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum TracerPath {
-    /// From its location to the part's secondary location: its node, place
-    /// and how it follows ([`PartFollow`](super::PartFollow)).
-    PointToPoint { end: (usize, [f32; 3], super::PartFollow) },
-    /// Behind its location as it moves, its forward the marker's.
-    Trailing { forward: [f32; 3] },
-}

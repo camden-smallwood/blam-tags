@@ -1,148 +1,120 @@
-//! The strips' field, stepped a tick at a time.
+//! One running beam or contrail.
 
-use crate::effects::strips::contrail::RunningContrail;
-use crate::effects::strips::load::{Gen3StripAt, StripKind, StripState};
-use crate::effects::strips::{EffectOnsets, FunctionValues, ParticleCorner, attached, dot, minus};
-use crate::effects::particles::{ParticleDraw, SimFrame};
-use crate::game::game_clock::SimClock;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use blam_tags::math::real_math::BoundingSphere;
 
-/// What a slot keeps of its contrails from frame to frame.
-#[derive(Debug, Clone, Default)]
-pub struct Gen3StripField {
-    clock: SimClock,
-    running: Vec<RunningContrail>,
-    /// Per strip, one for each particle it follows, with when that began.
-    /// Ordered by the particle's id, so they draw in the same order every run.
-    pub carried: Vec<BTreeMap<u64, (f32, RunningContrail)>>,
+use crate::effects::effect_world::CarriedNow;
+use crate::effects::particles::shader::{ParticleCorner, ParticleDraw};
+use crate::effects::strips::contrail::{ContrailRun, RunningContrail};
+use crate::effects::strips::geometry::{beam_bounds, beam_vertices, contrail_bounds, contrail_vertices};
+use crate::effects::strips::load::{OWN_SEEDS, StripDefinition, StripKind, StripState};
+use crate::game::game_clock::{TimeWrap, game_time_input};
+use crate::math::random_math::indexed_seeds;
+
+/// Where and when a strip runs: what its properties read besides its own
+/// numbers.
+#[derive(Clone, Copy)]
+pub(in crate::effects) struct StripMoment<'a> {
+    pub now: CarriedNow<'a>,
+    /// How far its event is, 0 to 1; none while its event isn't running.
+    pub progress: Option<f32>,
+    /// `secondary location (beams)`: where a beam runs to, instead of its
+    /// length.
+    pub end: Option<[f32; 3]>,
 }
 
-impl Gen3StripField {
-    /// Run contrails up to `to.time`, with their locations where `to.bones`
-    /// has them; no strip reads the eye.
-    pub fn advance<'v>(
-        &mut self,
-        strips: &[Arc<Gen3StripAt>],
-        values: impl Fn(u8) -> Option<&'v FunctionValues>,
-        onsets: &mut EffectOnsets,
-        tracks: impl Fn(&Arc<Gen3StripAt>) -> Vec<(u64, [f32; 3])>,
-        to: SimFrame<'_>,
-    ) {
-        let SimFrame { bones, time, load, .. } = to;
-        if self.clock.needs_reset(time, load) {
-            self.running = (0..strips.len())
-                .map(|at| RunningContrail {
-                    random: at as u32 * 977 + 1,
-                    ..Default::default()
-                })
-                .collect();
-            self.carried = vec![BTreeMap::new(); strips.len()];
-            self.clock.start(time);
+impl StripMoment<'_> {
+    /// Its location.
+    pub(super) fn place(&self) -> [f32; 3] {
+        let frame = &self.now.frame;
+        [frame[9], frame[10], frame[11]]
+    }
+
+    pub(super) fn forward(&self) -> [f32; 3] {
+        let frame = &self.now.frame;
+        [frame[0], frame[1], frame[2]]
+    }
+
+    fn game_time(&self) -> f32 {
+        game_time_input(TimeWrap::Fraction, self.now.time)
+    }
+
+    /// The states of a strip that runs; none while its event isn't running or
+    /// its scale is nothing.
+    pub(super) fn state(&self, seeds: [f32; OWN_SEEDS]) -> Option<StripState> {
+        let [effect_a, effect_b] = self.now.scales.map(|scale| scale.or_zero());
+        if effect_a <= 0.0 {
+            return None;
         }
-        let dt = self.clock.gap(time);
-        if dt <= 0.0 {
-            return;
-        }
-        for (index, (strip, running)) in strips.iter().zip(&mut self.running).enumerate() {
-            let StripKind::Contrail(contrail) = &*strip.kind else {
-                continue;
-            };
-            if strip.carried {
-                let live = tracks(strip);
-                let carried = &mut self.carried[index];
-                for &(id, place) in &live {
-                    let (born, follower) = carried.entry(id).or_insert_with(|| {
-                        (
-                            time,
-                            RunningContrail {
-                                random: (id as u32).wrapping_mul(977) | 1,
-                                previous: place,
-                                location: Some(place),
-                                ..Default::default()
-                            },
-                        )
-                    });
-                    if let Some(state) = strip.state(None, time, *born) {
-                        follower.location = Some(place);
-                        follower.pulse(contrail, &strip.look, &state, place, dt);
-                    }
-                }
-                // A set, so finding which followers lost their particle is
-                // not a scan of the particles per follower.
-                let live: std::collections::HashSet<u64> = live.iter().map(|(id, _)| *id).collect();
-                for (id, (born, follower)) in carried.iter_mut() {
-                    let state = strip.state(None, time, *born).unwrap_or_default();
-                    follower.update(contrail, &state, dt);
-                    if !live.contains(id) {
-                        follower.location = None;
-                    }
-                }
-                carried.retain(|_, (_, follower)| {
-                    follower.location.is_some() || !follower.profiles.is_empty()
-                });
-                continue;
-            }
-            let at = strip.origin(bones);
-            let last = running.location.replace(at);
-            if last.is_none() {
-                running.previous = at;
-            }
-            running.speed = last.map_or(0.0, |last| {
-                let moved = minus(at, last);
-                dot(moved, moved).sqrt() / dt
-            });
-            let values = values(strip.object);
-            let onset = onsets.of(strip.object, &strip.scale_by, values, time);
-            let state = strip.state(values, time, onset);
-            if let Some(state) = state {
-                let state = StripState {
-                    speed: running.speed,
-                    ..state
-                };
-                running.pulse(contrail, &strip.look, &state, at, dt);
+        Some(StripState { game_time: self.game_time(), age: self.progress?, seeds, effect_a, effect_b, ..Default::default() })
+    }
+
+    /// The states of a contrail that lets no profile go any more: what is left
+    /// of it goes on aging.
+    pub(super) fn rest(&self, seeds: [f32; OWN_SEEDS]) -> StripState {
+        StripState { game_time: self.game_time(), age: 1.0, seeds, ..Default::default() }
+    }
+}
+
+/// What a strip keeps from frame to frame: its own numbers and, for a
+/// contrail, its profiles. A beam is worked out whole each time it is drawn.
+#[derive(Debug, Clone)]
+pub(in crate::effects) struct RunningStrip {
+    seeds: [f32; OWN_SEEDS],
+    contrail: RunningContrail,
+}
+
+impl RunningStrip {
+    /// `seed` is the strip's alone, and always the same for the same strip.
+    pub(in crate::effects) fn new(strip: &StripDefinition, seed: u32) -> Self {
+        let mut seeds = indexed_seeds::<OWN_SEEDS>(seed as usize);
+        seeds.iter_mut().skip(usize::from(strip.own_seeds)).for_each(|unread| *unread = 0.0);
+        Self { seeds, contrail: RunningContrail::new(seed.wrapping_mul(977) | 1) }
+    }
+
+    /// Whether nothing of it is left to draw once it doesn't run.
+    pub(in crate::effects) fn is_spent(&self) -> bool {
+        self.contrail.profiles.is_empty()
+    }
+
+    /// Runs a contrail for `dt` seconds, up to `moment`.
+    pub(in crate::effects) fn step(&mut self, strip: &StripDefinition, moment: &StripMoment<'_>, dt: f32) {
+        let StripKind::Contrail(contrail) = &strip.kind else { return };
+        let at = moment.place();
+        let running = &mut self.contrail;
+        running.locate(at, dt);
+        match moment.state(self.seeds) {
+            Some(state) => {
+                let state = StripState { speed: running.speed, ..state };
+                let run = ContrailRun { contrail, look: &strip.look, most_profiles: usize::from(strip.most_profiles) };
+                running.pulse(run, &state, at, dt);
                 running.update(contrail, &state, dt);
-            } else {
-                let rest = StripState {
-                    game_time: time.rem_euclid(1.0),
-                    age: 1.0,
-                    seeds: strip.seeds,
-                    ..Default::default()
-                };
-                running.update(contrail, &rest, dt);
             }
+            None => running.update(contrail, &moment.rest(self.seeds), dt),
         }
     }
 
-    /// The triangles of a beam or contrail this frame, at the area screen
-    /// effects' exposure `draw.stops`.
-    pub fn vertices(
+    /// A sphere round it. A beam's is the one the game tests against the view,
+    /// round its origin by its length (Halo 3 0x1406E9580, ODST 0x140776A50,
+    /// Reach 0x14093B050); a contrail, which no game tests (ODST 0x140773170,
+    /// Reach 0x1409325F0), has the one its profiles fill.
+    pub(in crate::effects) fn bounds(&self, strip: &StripDefinition, moment: &StripMoment<'_>) -> BoundingSphere {
+        match &strip.kind {
+            StripKind::Beam(beam) => beam_bounds(beam, moment, self.seeds),
+            StripKind::Contrail(contrail) => contrail_bounds(contrail, &self.contrail, moment, self.seeds),
+        }
+    }
+
+    /// Its triangles, seen from `draw.view`.
+    pub(in crate::effects) fn vertices(
         &self,
-        index: usize,
-        strip: &Gen3StripAt,
-        draw: ParticleDraw<'_>,
-    ) -> Vec<ParticleCorner> {
-        match &*strip.kind {
-            StripKind::Contrail(contrail) if strip.carried => {
-                let followers = self.carried.get(index).into_iter().flatten();
-                followers
-                    .flat_map(|(_, (born, follower))| {
-                        strip.contrail_vertices(
-                            contrail,
-                            follower,
-                            ParticleDraw { values: None, onset: *born, ..draw },
-                        )
-                    })
-                    .collect()
-            }
-            StripKind::Beam(beam) => strip.beam_vertices(beam, draw),
-            StripKind::Contrail(contrail) => {
-                self.running.get(index).map_or_else(Vec::new, |running| {
-                    strip.contrail_vertices(contrail, running, draw)
-                })
-            }
+        strip: &StripDefinition,
+        moment: &StripMoment<'_>,
+        draw: &ParticleDraw<'_>,
+        out: &mut Vec<ParticleCorner>,
+    ) {
+        match &strip.kind {
+            StripKind::Beam(beam) => beam_vertices(beam, &strip.look, moment, self.seeds, draw, out),
+            StripKind::Contrail(contrail) => contrail_vertices(contrail, &strip.look, &self.contrail, moment, self.seeds, draw, out),
         }
     }
 }
-
-attached!(Gen3StripAt);

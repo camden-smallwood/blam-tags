@@ -1,15 +1,12 @@
 //! Running tracers and their trails, stepped a tick at a time.
 
-use super::tracer_definitions::TracerDefinition;
-use super::tracer_states::TracerFrame;
+use super::tracer_definitions::TracerElement;
 use super::tracer_states::{ProfileState, percentile_step};
 use crate::effects::tracer_properties_halo4::MOST_PROFILES;
 use crate::effects::tracer_properties_halo4::OPACITY_FROM_SCALE_A;
 use crate::effects::tracer_properties_halo4::TracerState;
-use super::H4TracerAt;
-use crate::game::game_clock::SimClock;
-use crate::effects::particles::SimFrame;
-use super::{EffectOnsets, FunctionValues, attached, high16_over_65535, lcg_step, length};
+use blam_tags::math::real_math::length;
+use crate::math::random_math::{high16_over_65535, lcg_step};
 
 /// `TracerGpu::k_profilesPerRow`.
 const PROFILES_PER_ROW: usize = 16;
@@ -85,17 +82,18 @@ impl RunningTracer {
         {
             self.rows.push(TrailRow::default());
         }
-        let row = self.rows.last_mut().expect("a row");
-        row.slots.push(profile);
-        row.timer = row.timer.max(timer);
-        self.leading_temporary = temporary;
+        if let Some(row) = self.rows.last_mut() {
+            row.slots.push(profile);
+            row.timer = row.timer.max(timer);
+            self.leading_temporary = temporary;
+        }
     }
 
     /// `CreateProfile` and `InitializeProfile` (X 0x829C2A98, 0x82B9B070):
     /// `distance` on from the last real profile.
     fn create(
         &mut self,
-        tracer: &TracerDefinition,
+        tracer: &TracerElement,
         state: &TracerState,
         temporary: bool,
         direction: [f32; 3],
@@ -144,7 +142,7 @@ impl RunningTracer {
     /// both its ends; with none, the first stretch gets a tiny one.
     fn extend(
         &mut self,
-        tracer: &TracerDefinition,
+        tracer: &TracerElement,
         state: &TracerState,
         temporary: bool,
         direction: [f32; 3],
@@ -170,7 +168,7 @@ impl RunningTracer {
     /// itself while the effect runs.
     pub fn place_to(
         &mut self,
-        tracer: &TracerDefinition,
+        tracer: &TracerElement,
         state: &TracerState,
         at: [f32; 3],
         spawned: &mut usize,
@@ -214,7 +212,7 @@ impl RunningTracer {
     /// `TracerGpu::FrameAdvance`'s spawned branch: rows past their time go;
     /// the rest age, move and take their properties (`tracer_update.fx`),
     /// each by its buffer slot's place.
-    pub fn update(&mut self, tracer: &TracerDefinition, state: &TracerState, dt: f32) {
+    pub fn update(&mut self, tracer: &TracerElement, state: &TracerState, dt: f32) {
         // Lifespans can fall over time, so the newest row, which holds the
         // temporary leading profile, may run out before an older one. With
         // it gone the newest slot left is a real profile, which a temporary
@@ -238,7 +236,7 @@ impl RunningTracer {
                     profile_seeds: profile.random,
                     ..*state
                 };
-                profile.age += dt / profile.lifespan;
+                profile.age = if profile.lifespan > 0.0 { profile.age + dt / profile.lifespan } else { 1.0 };
                 let acceleration = tracer.acceleration.around(&before);
                 let moving = profile.position.iter_mut().zip(&mut profile.velocity);
                 for ((place, velocity), push) in moving.zip(acceleration) {
@@ -257,66 +255,3 @@ impl RunningTracer {
     }
 }
 
-/// What a slot keeps of its trailing tracers from frame to frame.
-#[derive(Debug, Clone, Default)]
-pub struct H4TracerField {
-    clock: SimClock,
-    pub running: Vec<RunningTracer>,
-}
-
-impl H4TracerField {
-    /// Run the trailing tracers up to `to.time`, their locations where
-    /// `to.bones` has them: `PulseAll`, then each one's update.
-    pub fn advance<'v>(
-        &mut self,
-        tracers: &[H4TracerAt],
-        values: impl Fn(u8) -> Option<&'v FunctionValues>,
-        onsets: &mut EffectOnsets,
-        to: SimFrame<'_>,
-    ) {
-        let SimFrame { bones, eye, time, load } = to;
-        if self.clock.needs_reset(time, load) {
-            self.running = (0..tracers.len())
-                .map(|at| RunningTracer {
-                    random: (at as u32).wrapping_mul(977) | 1,
-                    ..Default::default()
-                })
-                .collect();
-            self.clock.start(time);
-        }
-        let dt = self.clock.gap(time);
-        if dt <= 0.0 {
-            return;
-        }
-        // `PulseAll` sets the frame's allowance going once for every tracer.
-        let mut spawned = 0;
-        for (tracer, running) in tracers.iter().zip(&mut self.running) {
-            if !tracer.trails() {
-                continue;
-            }
-            let (at, _) = tracer.location(bones);
-            let last = running.location.replace(at);
-            if last.is_none() {
-                running.last_placed = at;
-            }
-            running.speed = last.map_or(0.0, |last| {
-                length(std::array::from_fn(|axis| last[axis] - at[axis])) / dt
-            });
-            let values = values(tracer.object);
-            let onset = onsets.of(tracer.object, &tracer.scale_by, values, time);
-            let TracerFrame {
-                mut state, live, ..
-            } = tracer.frame(values, at, eye, time, onset);
-            state.speed = running.speed;
-            state.length = running.length;
-            if live {
-                running.place_to(&tracer.definition.tracer, &state, at, &mut spawned);
-            }
-            running.update(&tracer.definition.tracer, &state, dt);
-        }
-    }
-
-
-}
-
-attached!(H4TracerAt);

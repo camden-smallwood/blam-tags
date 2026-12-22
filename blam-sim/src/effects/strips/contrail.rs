@@ -1,14 +1,23 @@
 //! A running contrail and its profiles.
 
+use blam_tags::math::real_math::{dot, minus};
+
 use crate::effects::strips::load::{
-    ContrailDefinition, EPSILON, MOST_PROFILES, MOST_PULSED_EMISSION_RATE, PROFILE_SEEDS,
-    StripLook, StripState,
+    ContrailDefinition, EPSILON, MOST_PULSED_EMISSION_RATE, PROFILE_SEEDS, StripLook, StripState,
 };
-use crate::effects::strips::{dot, high24_over_2_24, lcg_step, minus};
+use crate::math::random_math::{high24_over_2_24, lcg_step};
+
+/// What a contrail steps by: its element of the tag.
+#[derive(Clone, Copy)]
+pub(super) struct ContrailRun<'a> {
+    pub contrail: &'a ContrailDefinition,
+    pub look: &'a StripLook,
+    pub most_profiles: usize,
+}
 
 /// `c_contrail_profile`, and what its update keeps.
 #[derive(Debug, Clone, Copy)]
-pub struct ContrailProfile {
+pub(super) struct ContrailProfile {
     pub place: [f32; 3],
     velocity: [f32; 3],
     pub age: f32,
@@ -16,24 +25,45 @@ pub struct ContrailProfile {
     pub length: f32,
     pub seeds: [f32; PROFILE_SEEDS],
     pub alpha: f32,
-    pub temporary: bool,
+    /// The end that follows the location, until a profile that stays takes its
+    /// place.
+    temporary: bool,
 }
 
 /// `c_contrail`.
 #[derive(Debug, Clone, Default)]
-pub struct RunningContrail {
+pub(super) struct RunningContrail {
     /// Oldest first.
     pub profiles: Vec<ContrailProfile>,
-    pub accumulator: f32,
-    pub previous: [f32; 3],
-    pub length: f32,
-    pub initialized: bool,
-    pub location: Option<[f32; 3]>,
+    accumulator: f32,
+    /// Where the last profile that stays was let go.
+    previous: [f32; 3],
+    length: f32,
+    initialized: bool,
+    /// Where it was at the last step, and how fast it moved in it.
+    location: Option<[f32; 3]>,
     pub speed: f32,
-    pub random: u32,
+    random: u32,
 }
 
 impl RunningContrail {
+    pub(super) fn new(seed: u32) -> Self {
+        Self { random: seed, ..Self::default() }
+    }
+
+    /// Moves it to `at`, which its speed goes by and its first profile stands
+    /// on.
+    pub(super) fn locate(&mut self, at: [f32; 3], dt: f32) {
+        let last = self.location.replace(at);
+        if last.is_none() {
+            self.previous = at;
+        }
+        self.speed = last.map_or(0.0, |last| {
+            let moved = minus(at, last);
+            dot(moved, moved).sqrt() / dt
+        });
+    }
+
     fn next_seed(&mut self) -> f32 {
         self.random = lcg_step(self.random);
         high24_over_2_24(self.random)
@@ -42,7 +72,7 @@ impl RunningContrail {
     /// `create_profile`.
     fn create(
         &mut self,
-        contrail: &ContrailDefinition,
+        run: ContrailRun<'_>,
         state: &StripState,
         temporary: bool,
         direction: [f32; 3],
@@ -55,7 +85,7 @@ impl RunningContrail {
         {
             self.profiles.pop();
         }
-        if self.profiles.len() >= MOST_PROFILES {
+        if self.profiles.len() >= run.most_profiles {
             return;
         }
         let seeds: [f32; PROFILE_SEEDS] = std::array::from_fn(|_| self.next_seed());
@@ -65,7 +95,7 @@ impl RunningContrail {
         } else {
             0.0
         };
-        let lifespan = contrail.lifespan.scalar(&StripState {
+        let lifespan = run.contrail.lifespan.scalar(&StripState {
             profile_seeds: seeds,
             ..*state
         });
@@ -76,7 +106,7 @@ impl RunningContrail {
             lifespan,
             length,
             seeds,
-            alpha: if contrail.opacity_from_a {
+            alpha: if run.contrail.opacity_from_a {
                 state.effect_a
             } else {
                 1.0
@@ -93,8 +123,7 @@ impl RunningContrail {
     /// `extend`: origin fades need profiles at their ends.
     fn extend(
         &mut self,
-        contrail: &ContrailDefinition,
-        look: &StripLook,
+        run: ContrailRun<'_>,
         state: &StripState,
         temporary: bool,
         direction: [f32; 3],
@@ -102,26 +131,19 @@ impl RunningContrail {
     ) {
         let mut current = self.length;
         let last = self.length + by;
-        if let (true, Some([inverse, cutoff])) = (self.initialized, look.origin_fade) {
+        if let (true, Some([inverse, cutoff])) = (self.initialized, run.look.origin_fade) {
             for boundary in [cutoff, cutoff + inverse.recip()] {
                 if boundary > current + EPSILON && boundary < last - EPSILON {
-                    self.create(contrail, state, false, direction, boundary - current);
+                    self.create(run, state, false, direction, boundary - current);
                     current = boundary;
                 }
             }
         }
-        self.create(contrail, state, temporary, direction, last - current);
+        self.create(run, state, temporary, direction, last - current);
     }
 
     /// `c_contrail::pulse`.
-    pub fn pulse(
-        &mut self,
-        contrail: &ContrailDefinition,
-        look: &StripLook,
-        state: &StripState,
-        at: [f32; 3],
-        dt: f32,
-    ) {
+    pub(super) fn pulse(&mut self, run: ContrailRun<'_>, state: &StripState, at: [f32; 3], dt: f32) {
         let moved = minus(at, self.previous);
         let total = dot(moved, moved).sqrt();
         // `normalize3d`: what is too short to have a direction has no length.
@@ -135,15 +157,15 @@ impl RunningContrail {
         // which `c_contrail::pulse` turns into a permanent profile where it
         // starts; `pulse_all` then pulses with the flag clear.
         if !self.initialized {
-            self.extend(contrail, look, state, false, direction, total);
+            self.extend(run, state, false, direction, total);
             return;
         }
         if total <= EPSILON {
             return;
         }
         let mut remaining = total;
-        let rate = contrail.emission_rate.scalar(state);
-        let rate = if look.own_terms {
+        let rate = run.contrail.emission_rate.scalar(state);
+        let rate = if run.look.own_terms {
             rate.min(MOST_PULSED_EMISSION_RATE)
         } else {
             rate
@@ -156,7 +178,7 @@ impl RunningContrail {
                 // the count changes nothing. Halo 3 leaves the rate uncapped,
                 // and a long step can owe more than an `f32` can count down
                 // by ones.
-                let full = self.profiles.len() >= MOST_PROFILES
+                let full = self.profiles.len() >= run.most_profiles
                     && !self.profiles.last().is_some_and(|profile| profile.temporary);
                 if full {
                     let skipped = self.accumulator.floor();
@@ -164,18 +186,18 @@ impl RunningContrail {
                     self.accumulator -= skipped;
                     break;
                 }
-                self.extend(contrail, look, state, false, direction, each);
+                self.extend(run, state, false, direction, each);
                 remaining -= each;
                 self.accumulator -= 1.0;
             }
         }
         if remaining > EPSILON {
-            self.extend(contrail, look, state, true, direction, remaining);
+            self.extend(run, state, true, direction, remaining);
         }
     }
 
     /// `contrail_main`.
-    pub fn update(&mut self, contrail: &ContrailDefinition, state: &StripState, dt: f32) {
+    pub(super) fn update(&mut self, contrail: &ContrailDefinition, state: &StripState, dt: f32) {
         self.profiles.retain_mut(|profile| {
             let state = StripState {
                 profile_age: profile.age,

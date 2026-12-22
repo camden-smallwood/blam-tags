@@ -1,10 +1,10 @@
 //! A light volume's animated properties: their inputs, states and seeds.
 
-use super::light_volume_definitions::Gen3VolumeDefinition;
-use super::{AlphaBlendMode, high16_over_65535, lcg_step};
-use crate::effects::particles::EditableProperty;
-use crate::effects::particles::PropertyInput;
 use blam_tags::TagStruct;
+
+use crate::effects::particles::property::{EditableProperty, PropertyInput};
+use crate::effects::particles::seeds::{RandomInput, SeedRule, SeededInput, allocate_seeds};
+use crate::math::random_math::Random;
 
 /// `c_light_volume::k_random_seed_count`.
 pub const SEEDS: usize = 2;
@@ -46,7 +46,7 @@ impl Gen3VolumeInput {
     pub fn per_volume(self) -> Self {
         match self {
             Self::Percentile | Self::Random => Self::Invalid,
-            other => other,
+            Self::GameTime | Self::Age | Self::Seed(_) | Self::Lod | Self::EffectA | Self::EffectB | Self::Invalid => self,
         }
     }
 
@@ -55,7 +55,7 @@ impl Gen3VolumeInput {
             Self::Percentile => state.percentile,
             Self::GameTime => state.game_time,
             Self::Age => state.age,
-            Self::Seed(seed) => state.seeds[seed],
+            Self::Seed(seed) => state.seeds.get(seed).copied().unwrap_or(0.0),
             Self::EffectA => state.effect_a,
             Self::EffectB => state.effect_b,
             Self::Lod => state.lod,
@@ -68,6 +68,7 @@ impl Gen3VolumeInput {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Gen3VolumeState {
     pub percentile: f32,
+    /// The fraction of the second (Reach 0x1409656C0, Halo 4 0x140A5C890).
     pub game_time: f32,
     pub age: f32,
     pub seeds: [f32; SEEDS],
@@ -91,116 +92,74 @@ impl PropertyInput for Gen3VolumeInput {
     }
 }
 
+/// `allocate_random_seed`: the seed after the highest one taken; when both are,
+/// they go round.
+impl SeededInput for Gen3VolumeInput {
+    const RANDOMS: &'static [RandomInput<Self>] =
+        &[RandomInput { random: Self::Random, seeds: &[Self::Seed(0), Self::Seed(1)], reuse: &[Self::Seed(0), Self::Seed(1)] }];
+}
+
 /// A light volume's `c_editable_property_base` ([`EditableProperty`]).
 pub type Gen3VolumeProperty = EditableProperty<Gen3VolumeInput>;
 
-/// The methods the Gen3VolumeProperty alias had inherently, on a type now defined in
-/// `blam_sim` (an inherent impl must live in the type's crate).
-pub trait VolumePropertyExt: Sized {
-    fn read(holder: TagStruct<'_>, name: &str) -> Option<Self>;
-    /// What `postprocess` makes of one of the four properties worked out once
-    /// per volume.
-    fn per_volume(self) -> Self;
-    /// `get_uses_any_of_these_states` (tool 0x140DD1C30) for every state but
-    /// the profile's place: never for a constant; else its input's, its
-    /// range's when the function is ranged, and its modifier's when it has one.
-    fn reads_more_than_its_place(&self) -> bool;
-    fn inputs(&self) -> impl Iterator<Item = Gen3VolumeInput>;
-    /// `allocate_random_seed`, for this property's turn: each `random` takes
-    /// the next seed, in the order input, range, modifier. A constant needs none.
-    fn allocate_seeds(&mut self, next: &mut usize);
-}
-
-impl VolumePropertyExt for Gen3VolumeProperty {
+impl Gen3VolumeProperty {
     fn read(holder: TagStruct<'_>, name: &str) -> Option<Self> {
         Self::unallocated(holder.descend(name)?)
     }
 
     /// What `postprocess` makes of one of the four properties worked out once
     /// per volume.
-    fn per_volume(mut self) -> Self {
-        self.input = self.input.per_volume();
-        self.range = self.range.per_volume();
-        self.modifier = self.modifier.per_volume();
-        self
+    fn per_volume(self) -> Self {
+        Self { input: self.input.per_volume(), range: self.range.per_volume(), modifier: self.modifier.per_volume(), ..self }
+    }
+
+    /// Whether its value depends on an input that `is_one` of those asked for.
+    pub(super) fn reads(&self, is_one: impl Fn(Gen3VolumeInput) -> bool) -> bool {
+        is_one(self.input) || (self.function.is_ranged() && is_one(self.range)) || (self.adds.is_some() && is_one(self.modifier))
     }
 
     /// `get_uses_any_of_these_states` (tool 0x140DD1C30) for every state but
     /// the profile's place: never for a constant; else its input's, its
     /// range's when the function is ranged, and its modifier's when it has one.
-    fn reads_more_than_its_place(&self) -> bool {
-        if self.function.is_constant() {
-            return false;
-        }
-        let range = self.function.is_ranged().then_some(self.range);
-        let mut inputs = [Some(self.input), range, self.adds.map(|_| self.modifier)]
-            .into_iter()
-            .flatten();
-        inputs.any(|input| input != Gen3VolumeInput::Percentile)
+    pub(super) fn reads_more_than_its_place(&self) -> bool {
+        !self.function.is_constant() && self.reads(|input| input != Gen3VolumeInput::Percentile)
     }
 
-    fn inputs(&self) -> impl Iterator<Item = Gen3VolumeInput> {
-        let modifier = self.adds.map(|_| self.modifier);
-        [self.input, self.range].into_iter().chain(modifier)
-    }
-
-    /// `allocate_random_seed`, for this property's turn: each `random` takes
-    /// the next seed, in the order input, range, modifier. A constant needs none.
-    fn allocate_seeds(&mut self, next: &mut usize) {
-        if self.function.as_constant().is_some() {
-            return;
-        }
-        let modified = self.adds.is_some();
-        for input in [&mut self.input, &mut self.range] {
-            allocate_seed(input, next);
-        }
-        if modified {
-            allocate_seed(&mut self.modifier, next);
-        }
-    }
-}
-
-pub fn allocate_seed(input: &mut Gen3VolumeInput, next: &mut usize) {
-    if *input == Gen3VolumeInput::Random {
-        *input = Gen3VolumeInput::Seed(*next % SEEDS);
-        *next += 1;
-    }
-}
-
-/// The first seed free: past the highest a tag named for itself.
-pub fn first_free_seed(properties: &[&Gen3VolumeProperty]) -> usize {
-    let named = properties.iter().flat_map(|property| property.inputs());
-    named
-        .filter_map(|input| {
-            if let Gen3VolumeInput::Seed(seed) = input {
-                Some(seed + 1)
-            } else {
-                None
-            }
+    /// Whether every volume of its tag has the same value of it at the same
+    /// place of the row, at any time. Stricter than the postprocess's
+    /// question: a constant with a modifier follows the modifier.
+    pub(super) fn is_a_row(&self) -> bool {
+        !self.reads(|input| match input {
+            Gen3VolumeInput::Percentile | Gen3VolumeInput::Random | Gen3VolumeInput::Invalid => false,
+            Gen3VolumeInput::GameTime
+            | Gen3VolumeInput::Age
+            | Gen3VolumeInput::Seed(_)
+            | Gen3VolumeInput::Lod
+            | Gen3VolumeInput::EffectA
+            | Gen3VolumeInput::EffectB => true,
         })
-        .max()
-        .unwrap_or(0)
+    }
 }
 
-/// `real_internal_random_range`'s generator, for a volume's own seeds.
-pub fn volume_seeds(index: usize) -> [f32; SEEDS] {
-    let first = lcg_step(index as u32);
-    [first, lcg_step(first)].map(high16_over_65535)
+/// The volume's own numbers, `real_internal_random_range`'s.
+pub(super) fn volume_seeds(mut random: Random) -> [f32; SEEDS] {
+    std::array::from_fn(|_| random.unit())
 }
 
-/// The eight properties of a `light_volumes` element, as read.
-pub struct VolumeProperties {
+/// The eight properties of a `light_volumes` element.
+pub(super) struct VolumeProperties {
     pub length: Gen3VolumeProperty,
-    offset: Gen3VolumeProperty,
+    pub offset: Gen3VolumeProperty,
     pub density: Gen3VolumeProperty,
-    profile_length: Gen3VolumeProperty,
-    thickness: Gen3VolumeProperty,
-    color: Gen3VolumeProperty,
-    alpha: Gen3VolumeProperty,
-    intensity: Gen3VolumeProperty,
+    pub profile_length: Gen3VolumeProperty,
+    pub thickness: Gen3VolumeProperty,
+    pub color: Gen3VolumeProperty,
+    pub alpha: Gen3VolumeProperty,
+    pub intensity: Gen3VolumeProperty,
 }
 
 impl VolumeProperties {
+    /// As the tag has them.
     pub fn read(element: TagStruct<'_>) -> Option<Self> {
         let each = |name: &str| Gen3VolumeProperty::read(element, name);
         Some(Self {
@@ -228,65 +187,36 @@ impl VolumeProperties {
         ]
     }
 
-    /// `postprocess`'s brightness ratio, narrowed inputs and seeds, into
-    /// the definition `rest` fills out.
-    pub fn postprocessed(
-        self,
-        element: TagStruct<'_>,
-        rest: impl FnOnce(Gen3VolumeDefinition) -> Gen3VolumeDefinition,
-    ) -> Gen3VolumeDefinition {
-        let Self {
-            length,
-            offset,
-            density,
-            profile_length,
-            mut thickness,
-            mut color,
-            mut alpha,
-            mut intensity,
-        } = self;
-        // With none given, what the functions themselves make of it. A tag
-        // older than the field has none either.
-        let brightness_ratio = element
-            .read_real("brightness ratio")
-            .filter(|ratio| *ratio != 0.0)
-            .unwrap_or_else(|| alpha.peak_over_mean() * intensity.peak_over_mean());
-        let [length, offset, density, profile_length] =
-            [length, offset, density, profile_length].map(Gen3VolumeProperty::per_volume);
-        let mut next = first_free_seed(&[
-            &length,
-            &offset,
-            &density,
-            &profile_length,
-            &thickness,
-            &color,
-            &alpha,
-            &intensity,
-        ]);
-        for property in [&mut thickness, &mut color, &mut alpha, &mut intensity] {
-            property.allocate_seeds(&mut next);
-        }
-        rest(Gen3VolumeDefinition {
-            length,
-            offset,
-            density,
-            profile_length,
-            thickness,
-            color,
-            alpha,
-            intensity,
-            brightness_ratio,
-            blend: AlphaBlendMode::Additive,
-            bitmap: None,
-            sampler: None,
-            sort_layer: crate::render::render_quads::GlobalSortLayer::Normal,
-            own_terms: false,
-            circular: None,
-            depth_fade: None,
-            lod: None,
-            precompiled: None,
-            effect_material: None,
-            fog: false,
-        })
+    /// `brightness ratio`, as `postprocess` leaves it: with none given, what
+    /// the functions themselves make of it. A tag older than the field has none
+    /// either.
+    pub fn brightness_ratio(&self, element: TagStruct<'_>) -> f32 {
+        let given = element.real("brightness ratio");
+        if given != 0.0 { given } else { self.alpha.peak_over_mean() * self.intensity.peak_over_mean() }
+    }
+
+    /// `postprocess`'s narrowed inputs and seeds. The four worked out once per
+    /// volume keep no random, so only the others are given seeds; what the four
+    /// name themselves counts as taken.
+    pub fn postprocessed(self) -> Self {
+        let mut done = Self {
+            length: self.length.per_volume(),
+            offset: self.offset.per_volume(),
+            density: self.density.per_volume(),
+            profile_length: self.profile_length.per_volume(),
+            ..self
+        };
+        let mut every = [
+            &mut done.length,
+            &mut done.offset,
+            &mut done.density,
+            &mut done.profile_length,
+            &mut done.thickness,
+            &mut done.color,
+            &mut done.alpha,
+            &mut done.intensity,
+        ];
+        allocate_seeds(&mut every, SeedRule::AfterHighest, 0);
+        done
     }
 }

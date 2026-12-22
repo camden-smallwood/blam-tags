@@ -1,14 +1,10 @@
 //! A tracer's constants, states and animated properties.
 
-use crate::effects::particles::EditableProperty;
-use crate::effects::particles::PropertyInput;
-use blam_tags::TagStruct;
+use crate::effects::particles::property::{EditableProperty, PropertyInput};
+use crate::effects::particles::seeds::{RandomInput, SeededInput};
 
 /// `TracerGpu::k_maxProfilesPerInstance`.
 pub const MOST_PROFILES: usize = 128;
-
-/// `get_sort_bias`'s world units a step, as Reach's strips.
-pub const SORT_BIAS_STEP: f32 = 0.05;
 
 /// Degrees to radians, as the game writes it.
 pub const RADIANS: f32 = 0.017_453_292;
@@ -54,8 +50,6 @@ pub fn read_appearance_flags(element: blam_tags::TagStruct<'_>) -> u32 {
 pub const STATE_COUNT: usize = 19;
 
 pub const PROFILE_RANDOM: u8 = 3;
-
-pub const PROFILE_SEEDS: std::ops::RangeInclusive<u8> = 4..=7;
 
 pub const TRACER_RANDOM: u8 = 9;
 
@@ -148,93 +142,20 @@ impl PropertyInput for TracerInput {
     }
 }
 
+impl SeededInput for TracerInput {
+    const CONSTANTS_TAKE: bool = false;
+    const RANDOMS: &'static [RandomInput<Self>] = &[
+        RandomInput { random: Self(PROFILE_RANDOM), seeds: &[Self(4), Self(5), Self(6), Self(7)], reuse: &[Self(4)] },
+        RandomInput { random: Self(TRACER_RANDOM), seeds: &[Self(TRACER_SEED_1), Self(TRACER_SEED_2)], reuse: &[] },
+    ];
+
+    fn state_bit(self) -> u32 {
+        1 << self.0 & UPLOADED_STATES
+    }
+}
+
 /// `tracerProperty_*` ([`EditableProperty`]).
 pub type TracerProperty = EditableProperty<TracerInput>;
-
-/// The methods the TracerProperty alias had inherently, on a type now defined in
-/// `blam_sim` (an inherent impl must live in the type's crate).
-pub trait TracerPropertyExt: Sized {
-    fn read(holder: TagStruct<'_>, name: &str) -> Option<Self>;
-    /// The states it reads: its input, its range when ranged, its modifier's
-    /// when it has one; none for a constant.
-    fn inputs(&self) -> impl Iterator<Item = u8> + '_;
-    fn used_states(&self) -> u32;
-    /// `TracerStates::AllocateRandomSeed` (X 0x8382B928) for this property's
-    /// turn: `profile random` takes the profile correlation above the highest
-    /// used, `tracer random` the first tracer correlation free.
-    fn allocate_seeds(&mut self, used: &mut u32);
-}
-
-impl TracerPropertyExt for TracerProperty {
-    fn read(holder: TagStruct<'_>, name: &str) -> Option<Self> {
-        Self::unallocated(holder.descend(name)?)
-    }
-
-    /// The states it reads: its input, its range when ranged, its modifier's
-    /// when it has one; none for a constant.
-    fn inputs(&self) -> impl Iterator<Item = u8> + '_ {
-        let constant = self.function.is_constant();
-        let range = self.function.is_ranged().then_some(self.range);
-        let modifier = self.adds.map(|_| self.modifier);
-        [Some(self.input), range, modifier]
-            .into_iter()
-            .flatten()
-            .map(|input| input.0)
-            .filter(move |_| !constant)
-    }
-
-    fn used_states(&self) -> u32 {
-        self.inputs().fold(0, |mask, input| mask | (1 << input))
-    }
-
-    /// `TracerStates::AllocateRandomSeed` (X 0x8382B928) for this property's
-    /// turn: `profile random` takes the profile correlation above the highest
-    /// used, `tracer random` the first tracer correlation free.
-    fn allocate_seeds(&mut self, used: &mut u32) {
-        if self.function.is_constant() {
-            return;
-        }
-        let ranged = self.function.is_ranged();
-        let modified = self.adds.is_some();
-        for (input, reads) in [
-            (&mut self.input, true),
-            (&mut self.range, ranged),
-            (&mut self.modifier, modified),
-        ] {
-            if !reads {
-                continue;
-            }
-            let seed = match input.0 {
-                PROFILE_RANDOM => {
-                    let profile = *used & 0xF0;
-                    if profile == 0 {
-                        4
-                    } else {
-                        (31 - profile.leading_zeros()) as u8 + 1
-                    }
-                }
-                TRACER_RANDOM => {
-                    if *used & (1 << TRACER_SEED_2) != 0 {
-                        INVALID
-                    } else if *used & (1 << TRACER_SEED_1) != 0 {
-                        TRACER_SEED_2
-                    } else {
-                        TRACER_SEED_1
-                    }
-                }
-                _ => continue,
-            };
-            // Past the last correlation the game logs and cycles [inferred: no kit tag does].
-            let seed = if input.0 == PROFILE_RANDOM && !PROFILE_SEEDS.contains(&seed) {
-                4
-            } else {
-                seed
-            };
-            *input = TracerInput(seed);
-            *used |= 1 << seed;
-        }
-    }
-}
 
 /// The tag's properties, in its order (the seed allocation's).
 pub const PROPERTY_NAMES: [&str; 15] = [

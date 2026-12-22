@@ -3,9 +3,10 @@
 //! profile's state as `light_volume_main` writes it, before the packing the
 //! card reads (blam-render `gpu_particle::light_volume_gpu_halo4`).
 
-use crate::effects::light_volumes::{Gen3LightVolumeAt, Gen3VolumeInput, VolumeLayout, percentile};
-use crate::objects::object_functions::FunctionValues;
-use crate::render::render_view::ViewFrame;
+use super::light_volume_definitions::{ProfileCache, ProfileValues};
+use super::{Gen3VolumeDefinition, Gen3VolumeInput, SEEDS, VolumeLayout, percentile};
+use crate::effects::effect_world::CarriedNow;
+use crate::render::render_view::View;
 
 /// `light_volume_state_input_enum`'s order, the order of
 /// `LightVolumeOverallState.inputs`; `allocate_random_seed` leaves nothing
@@ -37,7 +38,7 @@ pub struct H4ProfileState {
 /// One Halo 4 volume's frame: `LightVolumeOverallState` and its profiles'
 /// states, in row order.
 #[derive(Debug, Clone)]
-pub struct H4VolumeFrame {
+pub struct VolumeFrame {
     pub appearance: f32,
     pub brightness_ratio: f32,
     pub offset: f32,
@@ -53,19 +54,14 @@ pub struct H4VolumeFrame {
     pub states: Vec<H4ProfileState>,
 }
 
-impl Gen3LightVolumeAt {
-    /// Halo 4's frame with `appearance flags` of `appearance`, or none while
-    /// it draws no profile.
-    pub fn h4_volume_frame(
+impl Gen3VolumeDefinition {
+    pub(super) fn frame(
         &self,
-        appearance: u32,
-        values: Option<&FunctionValues>,
-        bones: Option<&[[f32; 4]]>,
-        view: &ViewFrame,
-        time: f32,
-        onset: f32,
-    ) -> Option<H4VolumeFrame> {
-        let volume = &*self.definition;
+        now: &CarriedNow<'_>,
+        progress: Option<f32>,
+        seeds: [f32; SEEDS],
+        view: &View,
+    ) -> Option<VolumeFrame> {
         let VolumeLayout {
             mut state,
             origin,
@@ -75,7 +71,7 @@ impl Gen3LightVolumeAt {
             distance,
             offset,
             side_length,
-        } = self.layout(values, bones, view, time, onset)?;
+        } = self.layout(now, progress, seeds, view)?;
         if count <= 0 {
             return None;
         }
@@ -85,25 +81,35 @@ impl Gen3LightVolumeAt {
             Gen3VolumeInput::Percentile => 0.0,
             other => other.of(&state),
         });
-        let states = (0..count)
+        let mut cache = ProfileCache::default();
+        let baked = self.precompiled.as_deref();
+        let rows = baked.map_or(count, |rows| rows.len() as i32);
+        let states = (0..rows)
             .map(|index| {
                 state.percentile = percentile(index, profiles);
                 let along = offset + distance * index as f32;
                 let position: [f32; 3] =
                     std::array::from_fn(|axis| origin[axis] + direction[axis] * along);
-                let [red, green, blue] = volume.color.color(&state);
+                let profile = match baked {
+                    Some(rows) => {
+                        let (color, thickness) = rows[index as usize];
+                        ProfileValues { color, thickness, alpha: 1.0, intensity: 1.0 }
+                    }
+                    None => self.profile(index, &state, &mut cache),
+                };
+                let [red, green, blue] = profile.color;
                 H4ProfileState {
                     position,
                     percentile: state.percentile,
-                    color: [red, green, blue, volume.alpha.scalar(&state)],
-                    thickness: volume.thickness.scalar(&state),
-                    intensity: volume.intensity.scalar(&state),
+                    color: [red, green, blue, profile.alpha],
+                    thickness: profile.thickness,
+                    intensity: profile.intensity,
                 }
             })
             .collect();
-        Some(H4VolumeFrame {
-            appearance: appearance as f32,
-            brightness_ratio: volume.brightness_ratio,
+        Some(VolumeFrame {
+            appearance: self.appearance as f32,
+            brightness_ratio: if self.game == blam_tags::game::GameId::HaloReach { 1.0 } else { self.brightness_ratio },
             offset,
             profiles,
             distance,

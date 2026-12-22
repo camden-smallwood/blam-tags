@@ -4,35 +4,25 @@
 //! Halo 4 draws them through their material from each profile's packed
 //! state (`h4_light_volume_pass`), which is worked out here the same way.
 
-use crate::tag_files::extension::Extension;
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::has_flag;
-use crate::render::render_view::PartFollow;
-use crate::render::render_view::ViewFrame;
-use crate::effects::effects::EffectTimes;
-use crate::effects::effects::for_each_attached_part;
-use crate::effects::effects::part_frame;
-use crate::effects::effects::read_part_placement;
-use crate::objects::object_functions::FunctionValues;
-use crate::bitmaps::bitmap_images::read_gen3_bitmap;
-use crate::render_methods::render_method_types::resolve_embedded_method;
-use crate::bitmaps::bitmap_images::Gen3Bitmap;
-use crate::render::render_exposure::stops_alt_exposure;
-use crate::effects::particles::inline_real;
-use crate::effects::strips::EPSILON;
-use crate::render::render_exposure::H3_RENDER_EXPOSURE as FIXED_EXPOSURE;
-use blam_tags::render_method::AlphaBlendMode;
-use crate::render_methods::render_method_types::read_gen3_definition as read_h3_definition;
-use crate::objects::object_attachments::attached;
-use crate::bitmaps::bitmap_images::Sampler;
-use crate::objects::object_markers::MarkerFrame;
-use blam_tags::math::real_math::clamped_unit;
-use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::length;
-use crate::math::random_math::high16_over_65535;
-use crate::math::random_math::lcg_step;
-use crate::render::render_quads::AntennaQuad;
-use blam_tags::bitmap::SamplerKind;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use blam_tags::game::GameId;
+use blam_tags::math::real_math::{BoundingSphere, clamped_unit, cross, length};
+
+use crate::effects::effect_world::{CarriedNow, PartKey, RunningPart, WorldStep};
+use crate::effects::effects::definition::EffectPartKind;
+use crate::effects::effects::started::{EffectHost, PartAt};
+use crate::game::game_clock::{TimeWrap, game_time_input};
+use crate::math::random_math::Random;
+use crate::objects::object_attachments::{Carried, CarriedThings, Scales};
+use crate::objects::object_functions::names::{FunctionName, FunctionValue, FunctionsAt};
+use crate::objects::object_placement::ObjectIndex;
+use crate::render::render_view::{View, view_frame_of};
+use crate::structures::structure_bsp_constants::ClusterReference;
+
+use self::light_volume_definitions::ProfileCache;
+use self::light_volume_definitions_reach::lod_amount;
 
 pub mod light_volume_properties;
 pub use light_volume_properties::*;
@@ -40,11 +30,196 @@ pub mod light_volume_definitions;
 pub mod light_volume_definitions_reach;
 pub mod light_volumes_halo4;
 pub use light_volume_definitions::*;
+pub use light_volumes_halo4::{H4ProfileState, VolumeFrame};
 
-// A light volume evaluated for a frame: its profile layout, quads and draws.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VolumeQuad {
+    pub corners: [([f32; 3], [f32; 2]); 4],
+    pub color: [f32; 4],
+    pub image: u16,
+}
 
-use self::light_volume_definitions_reach::lod_amount;
-use crate::render::render_view::PlacementTurn;
+/// Sampled at the world step so several views can use the same marker and scales.
+#[derive(Clone, Copy)]
+pub(super) struct VolumeLocation {
+    object: Option<ObjectIndex>,
+    frame: [f32; 12],
+    functions: [(FunctionName, f32); 2],
+    change_color: Option<[f32; 3]>,
+    scales: [FunctionValue; 2],
+    time: f64,
+    age: f32,
+    made_by_effect: bool,
+    pub(super) cluster: Option<ClusterReference>,
+}
+
+impl VolumeLocation {
+    fn new(now: CarriedNow<'_>, names: Scales, cluster: Option<ClusterReference>) -> Self {
+        let CarriedNow { object, frame, functions, change_color, scales, time, age, made_by_effect } = now;
+        let functions = [names.primary, names.secondary].map(|name| (name, functions.get(name).or_zero()));
+        Self { object, frame, functions, change_color, scales, time, age, made_by_effect, cluster }
+    }
+
+    pub(super) fn attached<D>(carried: &Carried<D>, cx: &WorldStep<'_>) -> Option<Self> {
+        let row = cx.states.row(carried.at.object);
+        row.shown.then(|| Self::new(cx.states.now(carried), carried.scales, row.cluster))
+    }
+
+    pub(super) fn event(part: &PartAt<'_>, cx: &WorldStep<'_>) -> Self {
+        let mut now = cx.started.now(part, cx.states);
+        now.frame = part.left.unwrap_or(now.frame);
+        let cluster = match &part.run.host {
+            EffectHost::Object(at) => {
+                now.object = Some(at.object);
+                cx.states.row(at.object).cluster
+            }
+            EffectHost::World { cluster, .. } => *cluster,
+            EffectHost::Flight { .. } => None,
+        }.or_else(|| cx.around.cluster([now.frame[9], now.frame[10], now.frame[11]]));
+        Self::new(now, part.run.scales, cluster)
+    }
+
+    pub(super) fn now(&self) -> CarriedNow<'_> {
+        let &Self { object, frame, ref functions, change_color, scales, time, age, made_by_effect, cluster: _ } = self;
+        CarriedNow { object, frame, functions: FunctionsAt::fixed(functions), change_color, scales, time, age, made_by_effect }
+    }
+
+    pub(super) fn set_time(&mut self, time: f64) {
+        self.time = time;
+    }
+
+    pub(super) fn part<'a, D>(&'a self, key: PartKey, definition: &'a Arc<D>, radius: f32) -> RunningPart<'a, D> {
+        RunningPart { key, definition, now: self.now(), cluster: self.cluster, bounds: BoundingSphere { center: origin(&self.frame), radius } }
+    }
+}
+
+pub(super) fn origin(frame: &[f32; 12]) -> [f32; 3] {
+    [frame[9], frame[10], frame[11]]
+}
+
+pub(super) fn attachment_key(object: ObjectIndex, slot: u32) -> PartKey {
+    PartKey { run: 0x8000_0000 | object.0, slot }
+}
+
+struct VolumeRun {
+    definition: Arc<LightVolumeDefinition>,
+    location: VolumeLocation,
+    seeds: [f32; SEEDS],
+    progress: Option<f32>,
+    radius: f32,
+    touched: bool,
+}
+
+#[derive(Default)]
+pub struct VolumeWorld {
+    attached: Vec<Carried<LightVolumeDefinition>>,
+    runs: BTreeMap<PartKey, VolumeRun>,
+}
+
+impl VolumeWorld {
+    pub(crate) fn new(carried: &CarriedThings) -> Self {
+        Self { attached: carried.volumes.clone(), ..Self::default() }
+    }
+
+    pub(crate) fn replace_objects(&mut self, family: &[ObjectIndex], carried: &CarriedThings) {
+        self.attached.retain(|item| !family.contains(&item.at.object));
+        self.attached.extend(carried.volumes.iter().filter(|item| family.contains(&item.at.object)).cloned());
+        self.runs.retain(|_, run| run.location.object.is_none_or(|object| !family.contains(&object)));
+    }
+
+    pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
+        for run in self.runs.values_mut() {
+            run.touched = false;
+        }
+        let mut slots = BTreeMap::<ObjectIndex, u32>::new();
+        for item in &self.attached {
+            for definition in LightVolumeDefinition::elements(&item.definition) {
+                let slot = slots.entry(item.at.object).or_default();
+                let key = attachment_key(item.at.object, *slot);
+                *slot += 1;
+                if let Some(location) = VolumeLocation::attached(item, cx) {
+                    Self::update(&mut self.runs, key, definition, location, None);
+                }
+            }
+        }
+        for part in cx.started.parts() {
+            let EffectPartKind::Volume(definition) = &part.part.kind else { continue };
+            let Some(progress) = part.age(cx.moment.time) else { continue };
+            let mut location = VolumeLocation::event(&part, cx);
+            let progress = if let LightVolumeDefinition::Halo2(_) = &**definition {
+                if location.scales[0].or_zero() <= 0.0 { continue; }
+                // Halo 2's 0x515280 uses the A and B scales only where the
+                // part flags ask, and leaves short events at full tint.
+                for (scale, selected) in location.scales.iter_mut().zip(part.part.type_specific) {
+                    if !selected { *scale = FunctionValue::ON; }
+                }
+                let fades = part.run.times.duration(part.event).is_some_and(|seconds| seconds > 0.033_433_337);
+                if fades { progress } else { 0.0 }
+            } else {
+                progress
+            };
+            for (slot, definition) in (0..).zip(LightVolumeDefinition::elements(definition)) {
+                let key = PartKey { slot: part.key.slot | (slot << 28), ..part.key };
+                Self::update(&mut self.runs, key, definition, location, Some(progress));
+            }
+        }
+        self.runs.retain(|_, run| run.touched);
+    }
+
+    fn update(runs: &mut BTreeMap<PartKey, VolumeRun>, key: PartKey, definition: &Arc<LightVolumeDefinition>, location: VolumeLocation, progress: Option<f32>) {
+        let run = runs.entry(key).or_insert_with(|| VolumeRun {
+            definition: Arc::clone(definition), location,
+            seeds: volume_seeds(Random::seeded(&[key.run, key.slot])),
+            progress, radius: 0.0, touched: true,
+        });
+        // ODST 0x140775F40 stores the evaluated length at +24; the
+        // submission at 0x140776A50 uses that field as the sphere radius.
+        run.radius = match &**definition {
+            LightVolumeDefinition::Later(volume) if volume.game == GameId::Halo3Odst =>
+                volume.length.scalar(&volume_state(&location.now(), progress, run.seeds)).max(0.0),
+            LightVolumeDefinition::Halo2(_) | LightVolumeDefinition::Later(_) => 0.0,
+        };
+        (run.location, run.progress, run.touched) = (location, progress, true);
+    }
+
+    pub fn moves(&self) -> bool {
+        self.runs.values().any(|run| run.progress.is_some() || match &*run.definition {
+            LightVolumeDefinition::Halo2(_) => false,
+            LightVolumeDefinition::Later(volume) => volume.animates(),
+        })
+    }
+
+    pub fn parts(&self) -> impl Iterator<Item = RunningPart<'_, LightVolumeDefinition>> {
+        self.runs.iter().map(|(&key, run)| run.location.part(key, &run.definition, run.radius))
+    }
+
+    pub fn quads(&self, key: PartKey, view: &View, stops: f32, out: &mut Vec<VolumeQuad>) {
+        let Some(run) = self.runs.get(&key) else { return };
+        let now = run.location.now();
+        match &*run.definition {
+            LightVolumeDefinition::Halo2(volume) => volume.quads(&now, run.progress, &view_frame_of(view), out),
+            LightVolumeDefinition::Later(volume) => volume.quads(&now, run.progress, run.seeds, view, stops, out),
+        }
+    }
+
+    pub fn frame(&self, key: PartKey, view: &View) -> Option<VolumeFrame> {
+        let run = self.runs.get(&key)?;
+        let LightVolumeDefinition::Later(volume) = &*run.definition else { return None };
+        volume.frame(&run.location.now(), run.progress, run.seeds, view)
+    }
+}
+
+fn volume_state(now: &CarriedNow<'_>, progress: Option<f32>, seeds: [f32; SEEDS]) -> Gen3VolumeState {
+    let [effect_a, effect_b] = now.scales.map(FunctionValue::or_zero);
+    Gen3VolumeState {
+        game_time: game_time_input(TimeWrap::Fraction, now.time),
+        age: progress.unwrap_or(0.0),
+        seeds,
+        effect_a,
+        effect_b,
+        ..Gen3VolumeState::default()
+    }
+}
 
 /// What a volume's frame lays out before its profiles.
 pub struct VolumeLayout {
@@ -89,145 +264,34 @@ pub fn overdraw(profiles: f32, profile_length: f32, spacing: f32) -> f32 {
     .max(1e-6)
 }
 
-impl Gen3LightVolumeAt {
-    /// Itself on an object placed with `turn`, if it kept the world's axes
-    /// when its effect was made ([`placed_by`]); none if it turns with its
-    /// object.
-    ///
-    /// [`placed_by`]: crate::render::render_view::PartFollow::placed_by
-    pub fn placed_by(&self, turn: &PlacementTurn) -> Option<Self> {
-        let placed = self.follow.placed_by(turn)?;
-        Some(Self { position: placed.point(self.position), forward: placed.direction(self.forward), ..self.clone() })
-    }
-
-    /// The functions it reads off its object.
-    pub fn scale_names(&self) -> [&str; 2] {
-        [&self.scale_by, &self.secondary_by]
-    }
-
-    pub fn scale_name(&self) -> &str {
-        &self.scale_by
-    }
-
-    /// Whether it changes with time alone.
-    pub fn animates(&self) -> bool {
-        let volume = &*self.definition;
-        let reads_time = [
-            &volume.length,
-            &volume.offset,
-            &volume.density,
-            &volume.profile_length,
-            &volume.thickness,
-            &volume.color,
-            &volume.alpha,
-            &volume.intensity,
-        ];
-        self.times.moves()
-            || reads_time.iter().any(|property| {
-                property
-                    .inputs()
-                    .any(|input| input == Gen3VolumeInput::GameTime)
-            })
-    }
-
-    /// Its sort position: `submit` hands the transparents its location.
-    pub fn origin(&self, bones: Option<&[[f32; 4]]>) -> [f32; 3] {
-        self.follow.place(self.node, self.position, bones)
-    }
-
-    pub fn sampler(&self) -> Option<Sampler> {
-        self.definition.sampler
-    }
-
-    pub fn bitmap(&self) -> Option<&Gen3Bitmap> {
-        self.definition.bitmap.as_ref()
-    }
-
-    /// Reach's `circular` albedo's `center_offset` and `falloff`.
-    pub fn circular(&self) -> Option<[f32; 2]> {
-        self.definition.circular
-    }
-
-    /// Reach's `depth_fade_range`, when it fades against the scene.
-    pub fn depth_fade(&self) -> Option<f32> {
-        self.definition.depth_fade
-    }
-
-    pub fn sort_layer(&self) -> crate::render::render_quads::GlobalSortLayer {
-        self.definition.sort_layer
-    }
-
-    pub fn blend(&self) -> AlphaBlendMode {
-        self.definition.blend
-    }
-
-    /// The states this frame, or none while its event is not running.
-    fn state(
-        &self,
-        values: Option<&FunctionValues>,
-        time: f32,
-        onset: f32,
-    ) -> Option<Gen3VolumeState> {
-        let read = |name: &str, none: f32| {
-            if name.is_empty() {
-                return none;
-            }
-            values
-                .and_then(|values| values.get(name))
-                .copied()
-                .unwrap_or(0.0)
-        };
-        // The effect runs while its function is on. An attachment's
-        // `force always on` (Reach, Halo 4) only keeps `attachments_update`
-        // from deleting the effect while the function is off: the effect is
-        // made with the primary scale as its `a` function, and
-        // `effect_update_object` stops a looping effect each update its `a`
-        // function is inactive (Reach 360 tag_debug 0x82EB3128, Halo 4 360
-        // tag_debug 0x82F148D8, Halo 3: Ares 0x180309AD0, which has no such flag), and a
-        // stopped effect's events read dormant (`effect_get_event_status`),
-        // so `c_light_volume_system::query_effect` renders nothing.
-        let effect_a = read(&self.scale_by, 1.0);
-        if effect_a <= 0.0 {
-            return None;
-        }
-        Some(Gen3VolumeState {
-            percentile: 0.0,
-            game_time: time.rem_euclid(1.0),
-            age: self.times.age(self.event, time - onset)?,
-            seeds: self.seeds,
-            lod: 0.0,
-            effect_a,
-            effect_b: read(&self.secondary_by, 1.0),
-        })
-    }
-
+impl Gen3VolumeDefinition {
     /// What `c_light_volume_gpu::render` works out once a frame, or none
     /// while it draws nothing.
-    pub fn layout(
+    fn layout(
         &self,
-        values: Option<&FunctionValues>,
-        bones: Option<&[[f32; 4]]>,
-        view: &ViewFrame,
-        time: f32,
-        onset: f32,
+        now: &CarriedNow<'_>,
+        progress: Option<f32>,
+        seeds: [f32; SEEDS],
+        view: &View,
     ) -> Option<VolumeLayout> {
-        let mut state = self.state(values, time, onset)?;
-        let volume = &*self.definition;
-        let (origin, direction) = self.follow.pose(self.node, self.position, self.forward, bones);
-        if volume.own_terms {
+        let mut state = volume_state(now, progress, seeds);
+        if state.effect_a <= 0.0 { return None; }
+        let origin = origin(&now.frame);
+        let direction = [now.frame[0], now.frame[1], now.frame[2]];
+        if self.own_terms {
             // `c_light_volume_gpu::render` (Reach: the 360's 0x826B80B8, MCC
             // sub_140887B70; Halo 4: MCC 0x1408ECFD0): by the eye's whole
             // distance from the location, nothing at no amount, and the
             // amount is state 6.
-            let from_eye = std::array::from_fn(|axis| origin[axis] - view.eye[axis]);
-            let amount = lod_amount(volume.lod.as_ref(), length(from_eye));
+            let from_eye = std::array::from_fn(|axis| origin[axis] - view.position[axis]);
+            let amount = lod_amount(self.lod.as_ref(), length(from_eye));
             if amount <= 0.0 {
                 return None;
             }
             state.lod = amount;
         }
-        let length = volume.length.scalar(&state);
-        let density = volume.density.scalar(&state);
+        let length = self.length.scalar(&state);
+        let density = self.density.scalar(&state);
         let (count, profiles, distance) = profile_layout(length, density);
         Some(VolumeLayout {
             state,
@@ -236,29 +300,22 @@ impl Gen3LightVolumeAt {
             count,
             profiles,
             distance,
-            offset: volume.offset.scalar(&state),
-            side_length: volume.profile_length.scalar(&state),
+            offset: self.offset.scalar(&state),
+            side_length: self.profile_length.scalar(&state),
         })
-    }
-
-    /// The material it draws through, when it draws through one: the
-    /// game's own, a `T`.
-    pub fn effect_material<T: 'static>(&self) -> Option<&T> {
-        let (material, _) = self.definition.effect_material.as_ref()?;
-        (**material).of()
     }
 
     /// Each profile's quad this frame, nearest the marker first, at the area
     /// screen effects' exposure `stops`.
-    pub fn quads(
+    fn quads(
         &self,
-        values: Option<&FunctionValues>,
-        bones: Option<&[[f32; 4]]>,
-        view: &ViewFrame,
-        time: f32,
-        onset: f32,
+        now: &CarriedNow<'_>,
+        progress: Option<f32>,
+        seeds: [f32; SEEDS],
+        view: &View,
         stops: f32,
-    ) -> Vec<AntennaQuad> {
+        quads: &mut Vec<VolumeQuad>,
+    ) {
         let Some(VolumeLayout {
             mut state,
             origin,
@@ -268,28 +325,32 @@ impl Gen3LightVolumeAt {
             distance,
             offset,
             side_length,
-        }) = self.layout(values, bones, view, time, onset)
+        }) = self.layout(now, progress, seeds, view)
         else {
-            return Vec::new();
+            return;
         };
-        let volume = &*self.definition;
         // A baked volume draws `max profile count` rows, spaced and overdrawn
         // by the live settings; that it draws none where they make none was
         // not traced.
-        let baked = volume.precompiled.as_deref().filter(|_| count > 0);
+        let baked = self.precompiled.as_deref().filter(|_| count > 0);
         let count = baked.map_or(count, |rows| rows.len() as i32);
-        let mut quads = Vec::with_capacity(count.max(0) as usize);
+        let exposure = self.exposure(stops);
+        let mut cache = ProfileCache::default();
         for index in 0..count {
             state.percentile = percentile(index, profiles);
             let along = offset + distance * index as f32;
             let place: [f32; 3] =
                 std::array::from_fn(|axis| origin[axis] + direction[axis] * along);
             let row = baked.map(|rows| rows[index as usize]);
-            let thickness = row.map_or_else(
-                || volume.thickness.scalar(&state),
-                |(_, thickness)| thickness,
-            );
-            let to_profile = clamped_unit(std::array::from_fn(|axis| place[axis] - view.eye[axis]));
+            let (color, thickness) = match row {
+                Some(([r, g, b], thickness)) => ([r, g, b, 1.0], thickness),
+                None => {
+                    let profile = self.profile(index, &state, &mut cache);
+                    let [r, g, b] = profile.color.map(|channel| channel.clamp(0.0, 1.0) * profile.intensity);
+                    ([r, g, b, profile.alpha.clamp(0.0, 1.0) * profile.intensity], profile.thickness)
+                }
+            };
+            let to_profile = clamped_unit(std::array::from_fn(|axis| place[axis] - view.position[axis]));
             let sine = length(cross(direction, to_profile)).min(1.0);
             let drawn_length = thickness + (side_length - thickness) * sine;
             let up = clamped_unit(cross(to_profile, direction));
@@ -298,27 +359,22 @@ impl Gen3LightVolumeAt {
                 let (x, y) = ((u - 0.5) * drawn_length, (v - 0.5) * thickness);
                 let [a, b, c] =
                     std::array::from_fn(|axis| place[axis] + across[axis] * x + up[axis] * y);
-                [a, b, c, u, v]
+                ([a, b, c], [u, v])
             };
-            let ratio = volume.brightness_ratio + (1.0 - volume.brightness_ratio) * sine;
+            let ratio = self.brightness_ratio + (1.0 - self.brightness_ratio) * sine;
             let overdrawn = overdraw(profiles, drawn_length, distance * sine);
-            quads.push(AntennaQuad {
+            let [red, green, blue, alpha] = color;
+            quads.push(VolumeQuad {
                 corners: [
                     corner(0.0, 0.0),
                     corner(1.0, 0.0),
                     corner(0.0, 1.0),
                     corner(1.0, 1.0),
                 ],
-                color: volume.profile_color(
-                    &state,
-                    row.map(|(color, _)| color),
-                    [ratio, overdrawn],
-                    stops,
-                ),
+                color: [red * exposure, green * exposure, blue * exposure, alpha * ratio / overdrawn],
+                image: 0,
             });
         }
-        quads
     }
 }
 
-attached!(Gen3LightVolumeAt);
