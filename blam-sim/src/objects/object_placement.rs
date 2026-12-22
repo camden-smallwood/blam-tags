@@ -1428,7 +1428,7 @@ fn build_objects(
     }
     pass.hang(edited.scenario, hangs);
     pass.make_children(None);
-    pass.finish();
+    pass.finish_with_scenario(Some(edited.scenario));
     pass.out
 }
 
@@ -2025,13 +2025,37 @@ impl<'a> ObjectPass<'a> {
     /// What follows from the rows' places: roots, spheres, clusters and their
     /// cubemaps, shadows.
     fn finish(&mut self) {
+        self.finish_with_scenario(None);
+    }
+
+    fn finish_with_scenario(&mut self, scenario: Option<&ScenarioModel>) {
         let made = self.from..self.out.objects.len();
+        let mut sound_ranges = HashMap::new();
         for at in made.clone() {
             let object = &self.out.objects[at];
-            let sphere = self.out.definition_of(ObjectIndex(at as u32)).map_or(
+            let definition = self.out.definition_of(ObjectIndex(at as u32));
+            let mut sphere = definition.map_or(
                 BoundingSphere { center: position_of(&object.transform), radius: 0.0 },
                 |definition| definition.bounds.world(&object.transform),
             );
+            if object.kind == ObjectType::SoundScenery && matches!(self.out.game, GameId::Halo4 | GameId::Halo2Amp) {
+                let placed = match (scenario, object.origin) {
+                    (Some(scenario), ObjectOrigin::Placed { placement, .. }) => scenario.placements.get(placement as usize)
+                        .and_then(|row| row.sound?.distances)
+                        .map(|bounds| bounds.maximum)
+                        .filter(|value| value.is_finite() && *value > 0.0),
+                    _ => None,
+                };
+                let reach = placed.or_else(|| {
+                    let path = &definition?.tag.path;
+                    *sound_ranges.entry(object.definition?).or_insert_with(|| {
+                        crate::sound::sound_scenery::wwise_scenery_reach(self.tags, path)
+                    })
+                });
+                if let Some(radius) = reach {
+                    sphere = BoundingSphere { center: position_of(&object.transform), radius };
+                }
+            }
             let root = ultimate_parent(&self.out.objects, at);
             let object = &mut self.out.objects[at];
             object.sphere = sphere;

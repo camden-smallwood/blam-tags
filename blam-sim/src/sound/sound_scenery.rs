@@ -328,6 +328,19 @@ fn wwise_definition_distances(looping: &LoopingSoundDefinition, sound: &dyn Fn(&
     (minimum, maximum)
 }
 
+/// Culling uses the finished sound range even before the listener starts.
+/// The object's load-time radius of one remains the fallback for a silent tag.
+pub(crate) fn wwise_scenery_reach(tags: &Tags, path: &str) -> Option<f32> {
+    let definition = definition_sound(tags, path, &mut Vec::new());
+    let sound = |name: &str| tags.runtime::<SoundDefinition>((b"snd!", name), &SoundParams::default()).ok();
+    definition.loops.iter()
+        .filter_map(|name| tags.runtime::<LoopingSoundDefinition>((b"lsnd", name.as_str()), &()).ok())
+        .map(|looping| wwise_definition_distances(&looping, &sound).1)
+        .chain(definition.stored_maximum)
+        .filter(|maximum| maximum.is_finite() && *maximum > 0.0)
+        .reduce(f32::max)
+}
+
 /// An authored override's distance pair as the bounds resolver wants it:
 /// `None` when neither bound is a positive finite distance.
 fn override_of(lower: f32, upper: f32) -> Option<(f32, f32)> {
@@ -485,6 +498,7 @@ mod tests {
             let mut warnings = Vec::new();
             let read = definition_sound(&kit.tags(), "scenery\\emitter", &mut warnings);
             assert_eq!(read.stored_maximum, Some(54.25), "{game:?}: {warnings:?}");
+            assert_eq!(wwise_scenery_reach(&kit.tags(), "scenery\\emitter"), Some(54.25));
             let mut data = SoundData {
                 scenery: vec![SoundSceneryMarker {
                     subject: SubjectRef::Placement { source: PlacementSource::Scenario, kind: ObjectType::SoundScenery, block_index: 0 },
