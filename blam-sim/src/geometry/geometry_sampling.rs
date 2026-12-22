@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use blam_tags::bitmap::decode_block_rgba8;
 use blam_tags::bitmap::level::decode_level;
-use blam_tags::bitmap::{BitmapFormat, BitmapHeader, P8Palette, PixelEncoding, StoredLevel};
+use blam_tags::bitmap::{BitmapCurve, BitmapFormat, BitmapHeader, P8Palette, PixelEncoding, StoredLevel};
 use blam_tags::game::GameId;
 use blam_tags::math::color_math::rgb_luminance_halo3;
 use blam_tags::math::floating_point_tools::half_to_f32;
@@ -777,8 +777,32 @@ pub struct CollisionMaterialInfo {
 /// map and its albedo color. Indices are into [`LevelSampling::textures`].
 #[derive(Debug, Clone)]
 pub enum MaterialAlbedo {
-    Single { base: Option<usize>, color: [f32; 3] },
-    Blend { blend: usize, bases: [Option<usize>; 4] },
+    Single { base: Option<DiffuseMap>, color: [f32; 3] },
+    Blend { blend: DiffuseMap, bases: [Option<DiffuseMap>; 4] },
+}
+
+/// A surface may tile the same bitmap differently in each material slot.
+#[derive(Debug, Clone, Copy)]
+pub struct DiffuseMap {
+    pub texture: usize,
+    pub transform: [f32; 4],
+    pub curve: BitmapCurve,
+}
+
+impl DiffuseMap {
+    fn sample(self, textures: &[StoredTexels], [u, v]: [f32; 2]) -> Option<[f32; 4]> {
+        let [sx, sy, x, y] = self.transform;
+        let mut sample = textures.get(self.texture)?.texel_at(0, [u * sx + x, v * sy + y], true)?;
+        // Reach Sapien bitmap_2d_get_real_pixel (0x1404D1F00) leaves the
+        // fourth blend weight alone. Its sRGB case is a plain power of 2.2.
+        for c in &mut sample[..3] {
+            *c = match self.curve {
+                BitmapCurve::Srgb => c.powf(2.2),
+                curve => super::material_albedo_halo4::apply_curve(curve, *c),
+            };
+        }
+        Some(sample)
+    }
 }
 
 /// A sky's lighting: its render model's `default lightprobe` and its last
@@ -945,9 +969,8 @@ const fn surfaces_have_diffuse_maps(game: GameId) -> bool {
 struct DiffuseMaps<'a> {
     tags: &'a Tags,
     textures: Vec<StoredTexels>,
-    /// By bitmap and image: its place in `textures`, `None` for one that
-    /// cannot be read.
-    places: HashMap<(TagKey, u32), Option<usize>>,
+    /// A blend mask and a base can use different mips of the same image.
+    places: HashMap<(TagKey, u32, u32), Option<(usize, BitmapCurve)>>,
 }
 
 impl DiffuseMaps<'_> {
@@ -971,14 +994,31 @@ impl DiffuseMaps<'_> {
     }
 
     /// The map a material binds as `name`.
-    fn bound(&mut self, material: &FinishedRenderMethod, name: &str) -> Option<usize> {
-        let bound = material.parameter(name)?.bitmap.as_ref()?;
+    fn bound(&mut self, material: &FinishedRenderMethod, name: &str) -> Option<DiffuseMap> {
+        let parameter = material.parameter(name)?;
+        let bound = parameter.bitmap.as_ref()?;
         let BitmapUse::Tag(bitmap) = &bound.bitmap else { return None };
         let (tags, textures) = (self.tags, &mut self.textures);
-        *self.places.entry((bitmap.clone(), bound.image)).or_insert_with(|| {
-            textures.push(StoredTexels::load(tags, bitmap, bound.image)?);
-            Some(textures.len() - 1)
-        })
+        // Reach Sapien 0x14052BB60 asks for mip 3 only on the blend map.
+        // 0x140B277C0 applies the slot's scale and translation before wrapping.
+        let reach = tags.game() == Some(GameId::HaloReach);
+        let mip = if reach && name == "blend_map" { 3 } else { 0 };
+        let (texture, curve) = (*self.places.entry((bitmap.clone(), bound.image, mip)).or_insert_with(|| {
+            if !reach {
+                textures.push(StoredTexels::load(tags, bitmap, bound.image)?);
+                return Some((textures.len() - 1, BitmapCurve::Linear));
+            }
+            let header = tags.noted(tags.runtime::<BitmapHeader>(bitmap, &()))?;
+            let (image, _) = header.image(bound.image, tags.rules().bitmaps.past_end)?;
+            let level = header.first_part_of_level(image, mip)?;
+            textures.push(StoredTexels::load_level(tags, bitmap, &level)?);
+            Some((textures.len() - 1, level.curve))
+        }))?;
+        let transform = match &parameter.value {
+            Gen3Value::Floats(row) if reach => *row,
+            _ => [1.0, 1.0, 0.0, 0.0],
+        };
+        Some(DiffuseMap { texture, transform, curve })
     }
 
     /// A material's albedo inputs: `blend_map` with `base_map_m_0..3`
@@ -1332,7 +1372,7 @@ pub fn sample_lightprobe_textures(bs: &BspSampling, lightmap: &LightmapBsp, arra
 /// base map × albedo color; zero without a material.
 pub fn sample_diffuse_textures(bs: &BspSampling, textures: &[StoredTexels], material: Option<u16>, uv: [f32; 2]) -> [f32; 3] {
     let Some(albedo) = material.and_then(|m| bs.albedo.get(m as usize)).and_then(Option::as_ref) else { return [0.0; 3] };
-    let fetch = |i: Option<usize>| i.and_then(|i| textures.get(i)).and_then(|t| t.texel_at(0, uv, true));
+    let fetch = |map: Option<DiffuseMap>| map?.sample(textures, uv);
     match albedo {
         MaterialAlbedo::Blend { blend, bases } => {
             let Some(w) = fetch(Some(*blend)) else { return [0.0; 3] };
@@ -1512,6 +1552,37 @@ pub fn sample_air_probes(level: &Level, zone_set_bsps: BspMask, point: RealPoint
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reach_ground_tint_uses_each_slots_transform_and_keeps_blend_alpha_linear() {
+        let textures = [StoredTexels::from_raw(BitmapFormat::A8r8g8b8, 2, 1, 1, vec![0, 0, 0, 255, 64, 128, 192, 32]).unwrap()];
+        let base = DiffuseMap { texture: 0, transform: [1.0, 1.0, 0.0, 0.0], curve: BitmapCurve::Linear };
+        let mask = DiffuseMap { transform: [2.0, 1.0, -0.5, 0.0], curve: BitmapCurve::Srgb, ..base };
+        let uv = [0.125, 0.0];
+        assert_eq!(base.sample(&textures, uv), Some([0.0, 0.0, 0.0, 1.0]));
+        let [r, g, b, a] = mask.sample(&textures, uv).unwrap();
+        assert_eq!([r, g, b], [192.0_f32, 128.0, 64.0].map(|c| (c / 255.0).powf(2.2)));
+        assert_eq!(a, 32.0 / 255.0);
+    }
+
+    #[test]
+    fn reach_kiva_samples_a_coarser_mask_than_the_tiled_grass() {
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let terrain = (b"rmtr", r"levels\solo\m10\shaders\m10_040_ground_a");
+        let method = tags.runtime::<FinishedRenderMethod>(terrain, &MethodPlace::Tag).unwrap();
+        let mut maps = DiffuseMaps { tags: &tags, textures: Vec::new(), places: HashMap::new() };
+        for (name, scale, mip) in [("blend_map", 1.0, 3), ("base_map_m_1", 90.0, 0)] {
+            let map = maps.bound(&method, name).unwrap();
+            assert_eq!(map.transform, [scale, scale, 0.0, 0.0]);
+            let binding = method.parameter(name).unwrap().bitmap.as_ref().unwrap();
+            let BitmapUse::Tag(bitmap) = &binding.bitmap else { panic!("expected a terrain bitmap") };
+            let header = tags.runtime::<BitmapHeader>(bitmap, &()).unwrap();
+            let level = header.first_part_of_level(binding.image, mip).unwrap();
+            let loaded = &maps.textures[map.texture];
+            assert_eq!((loaded.width, loaded.height, map.curve), (level.width, level.height, level.curve));
+        }
+    }
 
     /// Which triangles the eldo search passes, on a two-triangle floor and a
     /// wall standing on x = 0: the floor triangle under a point just above it
