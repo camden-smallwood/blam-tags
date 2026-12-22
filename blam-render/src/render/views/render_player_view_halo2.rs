@@ -57,7 +57,6 @@ use blam_tags::math::RealPoint3d;
 use blam_tags::math::real_math::{Aabb, clamped_unit, cross, dot, unit_or_unchanged};
 
 use crate::rasterizer::rasterizer_render_targets::{DEPTH_CLEAR, LDR_FORMAT};
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::render::render_debug_structure::DebugColor;
 use crate::render::render_frame_ids::{StageId, TargetId};
@@ -72,7 +71,7 @@ use crate::render::render_scene::Scene;
 use crate::render::render_scene_patch::{EditRefused, EditReport, EditView, PlacementPose, WorldEdit, WorldEditor};
 use crate::render::render_stages::{
     ClearValues, CopyBefore, CopyWhen, DrawOrder, DrawOverrides, DrawStage, FrameDesc, Halo2TransparentGroup, HdrFormat,
-    OverrideValue, PassFilter, Read, Select, StageDesc, StageKind, StageParts, StageView, TargetDesc, TargetRef, TargetSet, TextureSlot,
+    OverrideValue, PassFilter, Read, Select, StageDesc, StageKind, StageParts, StageView, TargetDesc, TargetRef, TargetSet,
 };
 use crate::render::render_studio::{Backdrop, StudioInput, studio_light_direction};
 use crate::render::render_view_features::{H2Outside, PlanarFogSplit};
@@ -1436,10 +1435,10 @@ impl SelfShadow {
         if dot(toward, toward) == 0.0 {
             return None;
         }
-        let map = MaterialTexture::frame(TargetRef::Frame(TargetId::SelfShadowMap), SamplerState::point_clamp());
+        // Both stages use the light matrix. The mask material alone owns
+        // the texture binding; the caster has that map attached for writing.
         let overrides = DrawOverrides {
             values: vec![(None, "u_shadow_matrix", OverrideValue::Matrix(shadow_matrix(bounds, toward)))],
-            textures: vec![(None, TextureSlot::Name("u_shadow_map"), map)],
             ..DrawOverrides::default()
         };
         Some(Self { overrides: Arc::new(overrides) })
