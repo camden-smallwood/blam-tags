@@ -23,14 +23,17 @@
 //!
 //! Here a deleted placement is kept in place with `never placed` set, so the
 //! placement indices other blocks hold stay valid; the game removes it.
-//! What M `0x546420` writes is `[inferred]` from its uses: the definition
-//! from the environment palette, position and rotation, and the name
-//! matched in `object names` by `scenario object name`.
+//! MCC Sapien `0x574000` maps BSP palette entries by name into the scenario
+//! palette for the receiving object type, using that type's group tag for a
+//! new reference. The BSP's stored `definition` group can be `scen` even for
+//! machines. `0x5739B0` (tag test M `0x546420`) applies this map when type
+//! is locked.
 
 use blam_tags::{TagFieldData, TagStruct};
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealQuaternion};
 
 use crate::objects::object_placement::ObjectType;
+use crate::objects::object_types::object_type_definitions;
 use crate::scenario::scenario::{BspPolicy, ObjectIdSource, Placement, PlacementFlags, PlacementSource, ScenarioModel};
 use crate::scenario::scenario_constants::{BspIndex, BspMask, FIRST_COPIED_ROW, PlacementSlot};
 use crate::scenario::scenario_layers::reference;
@@ -97,11 +100,14 @@ pub fn euler_of_quaternion(q: RealQuaternion) -> RealEulerAngles3d {
     RealEulerAngles3d { yaw: (-left_x).atan2(forward_x), pitch, roll: (-up[1]).atan2(up[2]) }
 }
 
-fn apply(m: &mut ScenarioModel, placement: PlacementSlot, o: &Halo2EnvironmentObject) {
+fn apply(m: &mut ScenarioModel, placement: PlacementSlot, o: &Halo2EnvironmentObject, group: u32) {
     let name = m.object_names.iter().position(|n| !o.scenario_object_name.is_empty() && n.name.eq_ignore_ascii_case(&o.scenario_object_name)).map(|i| i as u16);
     let p = m.placements.edit(placement);
-    if o.definition.is_some() {
-        p.definition.clone_from(&o.definition);
+    if p.flags.lock_type_to_env_object
+        && let Some(definition) = &o.definition
+    {
+        let existing = m.palettes.get(p.source, p.kind).iter().flatten().find(|entry| entry.path.eq_ignore_ascii_case(&definition.path));
+        p.definition = Some(existing.cloned().unwrap_or_else(|| TagReference { group: Some(group), path: definition.path.clone() }));
     }
     p.position = o.translation;
     p.rotation = euler_of_quaternion(o.rotation);
@@ -113,7 +119,9 @@ fn apply(m: &mut ScenarioModel, placement: PlacementSlot, o: &Halo2EnvironmentOb
 /// The sync and create for BSP `bsp` (module doc).
 pub(crate) fn scenario_structure_objects_sync_halo2(m: &mut ScenarioModel, bsp: BspIndex, objects: &[Halo2EnvironmentObject]) {
     let mut taken = vec![false; objects.len()];
-    for t in ObjectType::creation_order(m.game) {
+    for ty in object_type_definitions(m.game).iter().filter(|ty| ty.object_type.is_placeable()) {
+        let t = ty.object_type;
+        let group = u32::from_be_bytes(ty.group_tag);
         // The sync.
         let from_structure = |p: &Placement| p.kind == t && p.id_source == Some(ObjectIdSource::Structure) && !p.flags.never_placed;
         let rows: Vec<PlacementSlot> = m.placements.living().filter(|(_, p)| from_structure(p)).map(|(slot, _)| slot).collect();
@@ -129,7 +137,7 @@ pub(crate) fn scenario_structure_objects_sync_halo2(m: &mut ScenarioModel, bsp: 
                     match found {
                         Some(k) if !lock_type || objects[k].exported_type.is_none() || objects[k].exported_type == Some(t) => {
                             taken[k] = true;
-                            apply(m, slot, &objects[k]);
+                            apply(m, slot, &objects[k], group);
                         }
                         // Retyped: deleted here, re-created as its new type.
                         Some(_) => m.placements.edit(slot).flags.never_placed = true,
@@ -149,7 +157,7 @@ pub(crate) fn scenario_structure_objects_sync_halo2(m: &mut ScenarioModel, bsp: 
             let block_index = FIRST_COPIED_ROW + m.placements.slots() as u32;
             let slot = m.placements.push(Placement {
                 kind: t,
-                definition: o.definition.clone(),
+                definition: None,
                 name: None,
                 position: o.translation,
                 rotation: euler_of_quaternion(o.rotation),
@@ -184,7 +192,7 @@ pub(crate) fn scenario_structure_objects_sync_halo2(m: &mut ScenarioModel, bsp: 
                 sound: None,
                 gone: false,
             });
-            apply(m, slot, o);
+            apply(m, slot, o, group);
         }
     }
 }
