@@ -23,6 +23,7 @@ use crate::render::render_frame_slots::Halo1Slot;
 use crate::render::render_game_frame::{ExposureRule, FrameContext, FrameFeature, GameFrame, StageList, StepContext, ViewContext};
 use crate::render::render_instance::{DrawableTags, Instance, PartChoice};
 use crate::render::render_layer_filter::{AvailableLayers, FeatureList, Layer, available, hide_layers};
+use crate::render::render_lights_halo1::point_overrides;
 use crate::render::render_mesh::{MeshEntry, MeshPart};
 use crate::render::render_object_layer::{ObjectLayer, ObjectView};
 use crate::render::render_objects_halo1::CeModelRules;
@@ -33,6 +34,7 @@ use crate::render::render_stages::{
 };
 use crate::render::render_structure_halo1::surfaces::{SurfaceFlags, SurfaceGeometry, SurfaceRuns};
 use crate::render::render_studio::Backdrop;
+use crate::render::render_transparents_halo1::RIPPLE_TARGET;
 use crate::render::render_visibility::{VisibleLevel, WalkLimit, walk_level};
 use crate::render::render_world::{SimWorld, WorldRef};
 use crate::render::views::game_views::{Halo1Game, Halo1View, Halo1ViewState, MirrorView};
@@ -152,7 +154,33 @@ impl Halo1Frame {
                 ..draw
             });
         }
-        FrameDesc { targets, stages: join_transparents(stages.finish()), ..FrameDesc::default() }
+        let mut stages = join_transparents(stages.finish());
+        if stages.iter().any(|stage| stage.id == StageId::RippleSlope) {
+            for stage in &mut stages {
+                if matches!(stage.id, StageId::Sky | StageId::StructureTransparent | StageId::Water | StageId::Transparents) {
+                    // The DX9 material binds this through an extern, which
+                    // the planner's preloaded image list cannot discover.
+                    stage.reads.push((RIPPLE_TARGET, Read::Sample));
+                }
+            }
+        }
+        if let Some(view) = cx.game.halo1() {
+            let points = point_overrides(cx, &view.lights.lights);
+            if !points.values.is_empty() {
+                for stage in &mut stages {
+                    let StageKind::Draw(draw) = &mut stage.kind else { continue };
+                    if !draw.select.tags.intersects(DrawableTags::OBJECT) || !matches!(draw.entry, OPAQUE | DECAL | TRANSPARENT | CAMOUFLAGE) {
+                        continue;
+                    }
+                    if let Some(overrides) = &mut draw.overrides {
+                        Arc::make_mut(overrides).values.extend(points.values.iter().cloned());
+                    } else {
+                        draw.overrides = Some(Arc::clone(&points));
+                    }
+                }
+            }
+        }
+        FrameDesc { targets, stages, ..FrameDesc::default() }
     }
 
     fn clear(&self, cx: &FrameContext<'_>) -> StageDesc {
@@ -319,6 +347,7 @@ impl GameFrame for Halo1Frame {
                     view: cx.input.view,
                     far: CameraRules::HALO1.far.unwrap_or(out.fog.z_far),
                     visible: cx.visible.clone(),
+                    lighting_visibility: None,
                     surfaces: Arc::clone(surfaces),
                     objects: out.objects.clone(),
                     fog: out.fog,
@@ -431,9 +460,9 @@ mod tests {
 
     #[test]
     fn mesh_transparency_weather_and_effects_share_one_sorted_stage() {
-        let effect = || ce_effect_stage(Arc::new(EffectStage {
-            draws: Vec::new(), indices: Vec::new(), storage: StorageData::new(Arc::from([])), terms: Default::default(),
-        }));
+        let effect = || ce_effect_stage(Arc::new(EffectStage::new(
+            Vec::new(), Vec::new(), StorageData::new(Arc::from([])), Default::default(), &View::default(),
+        )));
         let draws = picture_draw(StageId::Transparents, TRANSPARENT, DrawableTags::OBJECT, PassFilter::Transparent, DrawOrder::BackToFront);
         let stages = join_transparents(vec![draws, effect(), effect(), StageDesc::clear(StageId::FogScreen)]);
         assert_eq!(stages.len(), 2);

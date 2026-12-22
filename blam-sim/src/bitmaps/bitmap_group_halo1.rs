@@ -28,6 +28,8 @@ pub struct CeSecondaryMap {
     pub anchor: Anchor,
     pub image: TagImage,
     pub animation: CeMapAnimation,
+    /// The secondary map's own `unfiltered` flag (`0x753E10`, +94).
+    pub point_sampled: bool,
     /// `zsprite radius scale`, where nothing means one.
     pub zsprite_scale: f32,
 }
@@ -75,10 +77,17 @@ pub fn read_secondary_map(
         .read_tag_ref_path(bitmap_field)
         .filter(|path| !path.is_empty())?;
     bitmap_header(tags, &path)?;
+    // On a `particle`, the root also has `flags` before the primary bitmap.
+    let point_sampled = holder.fields()
+        .skip_while(|field| blam_tags::clean_field_name(field.name()) != "anchor")
+        .find(|field| blam_tags::clean_field_name(field.name()) == "flags")
+        .and_then(|field| field.flag("unfiltered"))
+        .is_some_and(|flag| flag.is_set());
     Some(Arc::new(CeSecondaryMap {
         anchor: Anchor::read_or_primary(holder),
         image: TagImage { bitmap: bitmap_reference(&path), image: 0 },
         animation: read_effect_map_animation(holder),
+        point_sampled,
         zsprite_scale: holder.read_real("zsprite radius scale").unwrap_or(0.0),
     }))
 }

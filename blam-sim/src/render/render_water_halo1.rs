@@ -18,6 +18,11 @@ use crate::render_methods::halo1_shader::{Halo1Ripple, Halo1WaterShader};
 /// Pixels a side of the picture's largest level.
 pub const RIPPLE_SIDE: u32 = 128;
 
+/// Stage 0's reflection-only MipLODBias (MCC Sapien 0x624558–0x6245C9).
+pub fn reflection_mip_bias(view_height: u32, detail_bias: f32) -> f32 {
+    ((view_height.max(1) as f32 / 480.0).log2() - detail_bias).min(3.0)
+}
+
 /// What one level of the picture is drawn with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RippleLevel {
@@ -104,6 +109,13 @@ mod tests {
         let four = water(ripples, 4);
         assert_eq!([0, 3].map(|level| RippleLevel::new(&four, level, 0.0).flatness), [0.0, 0.5]);
         assert_eq!(RippleLevel::new(&water(ripples, 1), 0, 0.0).flatness, 0.0);
+    }
+
+    #[test]
+    fn reflection_bias_uses_view_height_and_only_caps_the_top() {
+        assert_eq!(reflection_mip_bias(480, 2.0), -2.0);
+        assert_eq!(reflection_mip_bias(960, 0.25), 0.75);
+        assert_eq!(reflection_mip_bias(3840, -1.0), 3.0);
     }
 
     #[test]

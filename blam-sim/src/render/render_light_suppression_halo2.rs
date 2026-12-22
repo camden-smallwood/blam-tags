@@ -3,25 +3,20 @@
 //! addresses).
 //!
 //! `render_lights` (`0x8136B0`) and the lightmap shadows (`0x813300`) hand
-//! what the camera collected to a tracker of the same kind, one per window
-//! ([`Halo2WindowSuppression`]), each frame: an update (`0x834640`), then a
-//! limit (`0x834BC0`). The lights keep three, the shadows four.
+//! what the camera collected to a list of the same kind, one of each per
+//! window ([`Halo2SuppressionTracker`]), each frame: an update (`0x834640`),
+//! then a limit (`0x834BC0`). The lights keep three, the shadows four.
 //!
 //! The player's own first-person lights go ahead of the rest in the game;
 //! the preview has no player.
 
 use crate::game::game_rules::MCC_TICK_RATE;
-use crate::render::render_view::View;
 
-/// The most lights or shadows a tracker follows (`0x834640`).
-pub const HALO2_SUPPRESSION_COLLECT: usize = 32;
+/// The most lights or shadows a list follows (`0x834640`).
+const COLLECT: usize = 32;
 
-/// Frames a second the tracker steps at `[inferred: it steps once a drawn
-/// frame; taken at the game's tick, game_rules::MCC_TICK_RATE]`.
-pub const HALO2_SUPPRESSION_RATE: f32 = MCC_TICK_RATE;
-
-/// The most frames [`Halo2SuppressionTracker::settle`] runs (a fade from 1
-/// takes 20 at the slower step).
+/// The most frames [`Followed::settle`] runs (a fade from 1 takes 20 at the
+/// slower step).
 const SETTLE_FRAMES: usize = 256;
 
 /// What one of the two hands the limit (`0x834BC0`'s last arguments).
@@ -33,37 +28,33 @@ pub struct Halo2SuppressionLimit {
     pub step: f32,
 }
 
+impl Halo2SuppressionLimit {
+    /// `0x8136B0`.
+    pub const LIGHTS: Self = Self { kept: 3, step: 0.01 };
+    /// `0x813300`.
+    pub const SHADOWS: Self = Self { kept: 4, step: 0.005 };
+}
+
 /// One light or shadow the camera collected.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Halo2SuppressionCandidate {
     /// Any id stable from frame to frame.
-    pub key: usize,
+    pub key: u64,
     /// The strength it fades in to: its fade by distance.
     pub alpha: f32,
-    /// [`halo2_projected_size`].
+    /// How large it shows, [`View::sphere_pixels`] (`0x7FA6D0`). That goes by
+    /// the depth in the view, not the distance: of two the same distance away
+    /// the one off to the side ranks higher.
+    ///
+    /// [`View::sphere_pixels`]: crate::render::render_view::View::sphere_pixels
     pub size: f32,
     /// The ultimate parent of the object it hangs on.
-    pub parent: Option<usize>,
+    pub parent: Option<u32>,
     /// It hangs on a weapon.
     pub on_weapon: bool,
     /// The light's `light framerate killer`: never faded out, and never put
     /// out for another light of its object.
     pub framerate_killer: bool,
-}
-
-/// How large a sphere of `radius` whose centre lies `depth` along the view
-/// direction shows (`0x7FA6D0`: `2·r·k / max(|depth|, 0.1)`, k the
-/// projection's pixel scale, the same for a whole view and dropped here).
-/// The view depth, not the distance: two the same distance away rank by how
-/// far ahead they lie.
-pub fn halo2_projected_size(radius: f32, depth: f32) -> f32 {
-    radius / depth.abs().max(0.1)
-}
-
-/// [`halo2_projected_size`] of the sphere round `center` in `view`.
-pub fn halo2_projected_size_in(view: &View, center: [f32; 3], radius: f32) -> f32 {
-    let depth: f32 = (0..3).map(|k| (center[k] - view.position[k]) * view.forward[k]).sum();
-    halo2_projected_size(radius, depth)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -76,19 +67,21 @@ struct Tracked {
     joined: bool,
 }
 
-/// The tracker. Each frame [`Self::update`] matches what was collected by
-/// key: a known one takes the new values and keeps its strength and speed, a
-/// new one joins at full strength (its alpha), and one not collected is
-/// dropped at once. Then [`Self::limit`] picks who fades.
+/// The lights or the shadows of one window. Each frame [`Self::update`] matches
+/// what was collected by key: a known one takes the new values and keeps its
+/// strength and speed, a new one joins at full strength (its alpha), and one
+/// not collected is dropped at once. Then [`Self::limit`] picks who fades.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Halo2SuppressionTracker {
+struct Followed {
     entries: Vec<Tracked>,
+    /// On the level's clock.
+    stepped_at: Option<f64>,
 }
 
-impl Halo2SuppressionTracker {
-    /// `0x834640`: at most [`HALO2_SUPPRESSION_COLLECT`] followed. The last
-    /// entry takes a dropped one's place.
-    pub fn update(&mut self, collected: &[Halo2SuppressionCandidate]) {
+impl Followed {
+    /// `0x834640`: at most [`COLLECT`] followed. The last entry takes a dropped
+    /// one's place.
+    fn update(&mut self, collected: &[Halo2SuppressionCandidate]) {
         let mut matched = vec![false; collected.len()];
         let mut kept = vec![false; self.entries.len()];
         for (e, entry) in self.entries.iter_mut().enumerate() {
@@ -108,7 +101,7 @@ impl Halo2SuppressionTracker {
             }
         }
         for (k, candidate) in collected.iter().enumerate() {
-            if !matched[k] && self.entries.len() < HALO2_SUPPRESSION_COLLECT {
+            if !matched[k] && self.entries.len() < COLLECT {
                 self.entries.push(Tracked { candidate: *candidate, strength: candidate.alpha, velocity: 0.0, joined: true });
             }
         }
@@ -119,7 +112,7 @@ impl Halo2SuppressionTracker {
     /// (the entry swapped into a put-out one's place is not itself looked
     /// at, so three on one object take two frames). The largest on screen
     /// then stay or fade in, and the ones past the limit fade out.
-    pub fn limit(&mut self, limit: Halo2SuppressionLimit) {
+    fn limit(&mut self, limit: Halo2SuppressionLimit) {
         // Those past `live` have been put out this frame.
         let mut live = self.entries.len();
         if live > limit.kept {
@@ -170,7 +163,7 @@ impl Halo2SuppressionTracker {
 
     /// The settled state for `collected`: updated, then limited until no
     /// fade moves (a still view's picture).
-    pub fn settle(&mut self, collected: &[Halo2SuppressionCandidate], limit: Halo2SuppressionLimit) {
+    fn settle(&mut self, collected: &[Halo2SuppressionCandidate], limit: Halo2SuppressionLimit) {
         self.update(collected);
         for _ in 0..SETTLE_FRAMES {
             let before = self.clone();
@@ -181,62 +174,51 @@ impl Halo2SuppressionTracker {
         }
     }
 
-    /// Each tracked key's strength.
-    pub fn strengths(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
-        self.entries.iter().map(|e| (e.candidate.key, e.strength))
-    }
-
-    /// Whether a fade is under way (a live view keeps drawing).
-    pub fn fading(&self) -> bool {
-        self.entries.iter().any(|e| e.velocity != 0.0)
+    /// The strengths after the frame at `time`: limited once for each frame of
+    /// the game since it last stepped, or settled where the clock stands.
+    fn frame(&mut self, collected: &[Halo2SuppressionCandidate], limit: Halo2SuppressionLimit, time: f64, dt: f32) -> Vec<f32> {
+        if dt <= 0.0 {
+            self.settle(collected, limit);
+        } else {
+            let frames = self.stepped_at.map_or(1, |at| frames_between(at, time));
+            self.update(collected);
+            for _ in 0..frames {
+                self.limit(limit);
+            }
+        }
+        self.stepped_at = Some(time);
+        let strength = |candidate: &Halo2SuppressionCandidate| self.entries.iter().find(|entry| entry.candidate.key == candidate.key).map_or(0.0, |entry| entry.strength);
+        collected.iter().map(strength).collect()
     }
 }
 
-/// The tracker frames between level times `from` and `to` (seconds) at
-/// [`HALO2_SUPPRESSION_RATE`]: whole frames crossed, none going back.
-pub fn halo2_suppression_frames(from: f32, to: f32) -> usize {
-    let frame = |t: f32| (t.max(0.0) * HALO2_SUPPRESSION_RATE).floor() as i64;
+/// The frames the game draws between `from` and `to` (seconds) `[inferred: a
+/// list steps once a drawn frame; taken at the game's tick]`: whole frames
+/// crossed, none going back.
+fn frames_between(from: f64, to: f64) -> usize {
+    let frame = |time: f64| (time.max(0.0) * f64::from(MCC_TICK_RATE)).floor() as i64;
     (frame(to) - frame(from)).max(0) as usize
 }
 
-/// One window's tracker on the level's clock.
-#[derive(Debug, Clone, Default)]
-pub struct Halo2WindowSuppression {
-    tracker: Halo2SuppressionTracker,
-    stepped_at: Option<f32>,
-    time: f32,
-    dt: f32,
+/// What one window remembers of its lights and of its shadows, so that both
+/// fade over time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Halo2SuppressionTracker {
+    lights: Followed,
+    shadows: Followed,
 }
 
-impl Halo2WindowSuppression {
-    /// This frame's moment: `dt` 0 is a still.
-    pub fn set_moment(&mut self, time: f32, dt: f32) {
-        (self.time, self.dt) = (time, dt);
+impl Halo2SuppressionTracker {
+    /// How strongly each of `collected` shines this frame, in their order.
+    /// `time`: the level's clock; `dt`: what passed since the window's last
+    /// frame, 0 for a still picture, which shows every fade at its end.
+    pub fn lights(&mut self, collected: &[Halo2SuppressionCandidate], time: f64, dt: f32) -> Vec<f32> {
+        self.lights.frame(collected, Halo2SuppressionLimit::LIGHTS, time, dt)
     }
 
-    /// The level time of this frame.
-    pub fn time(&self) -> f32 {
-        self.time
-    }
-
-    /// The tracker after this frame: limited once per tracker frame crossed
-    /// since it last stepped, or settled for a still.
-    pub fn frame(&mut self, collected: &[Halo2SuppressionCandidate], limit: Halo2SuppressionLimit) -> &Halo2SuppressionTracker {
-        if self.dt <= 0.0 {
-            self.tracker.settle(collected, limit);
-        } else {
-            let frames = self.stepped_at.map_or(1, |at| halo2_suppression_frames(at, self.time));
-            self.tracker.update(collected);
-            for _ in 0..frames {
-                self.tracker.limit(limit);
-            }
-        }
-        self.stepped_at = Some(self.time);
-        &self.tracker
-    }
-
-    pub fn fading(&self) -> bool {
-        self.tracker.fading()
+    /// How dark the shadow of each of `collected` is this frame.
+    pub fn shadows(&mut self, collected: &[Halo2SuppressionCandidate], time: f64, dt: f32) -> Vec<f32> {
+        self.shadows.frame(collected, Halo2SuppressionLimit::SHADOWS, time, dt)
     }
 }
 
@@ -244,38 +226,29 @@ impl Halo2WindowSuppression {
 mod tests {
     use super::*;
 
-    const LIMIT: Halo2SuppressionLimit = Halo2SuppressionLimit { kept: 3, step: 0.01 };
+    const LIMIT: Halo2SuppressionLimit = Halo2SuppressionLimit::LIGHTS;
 
-    fn candidate(key: usize, size: f32) -> Halo2SuppressionCandidate {
+    fn candidate(key: u64, size: f32) -> Halo2SuppressionCandidate {
         Halo2SuppressionCandidate { key, alpha: 1.0, size, ..Halo2SuppressionCandidate::default() }
     }
 
-    fn on(key: usize, size: f32, parent: usize) -> Halo2SuppressionCandidate {
+    fn on(key: u64, size: f32, parent: u32) -> Halo2SuppressionCandidate {
         Halo2SuppressionCandidate { parent: Some(parent), ..candidate(key, size) }
     }
 
     /// The strengths by key; none for one not tracked.
-    fn strengths(tracker: &Halo2SuppressionTracker, keys: usize) -> Vec<Option<f32>> {
-        (0..keys).map(|key| tracker.strengths().find(|&(k, _)| k == key).map(|(_, strength)| strength)).collect()
+    fn strengths(tracker: &Followed, keys: u64) -> Vec<Option<f32>> {
+        (0..keys).map(|key| tracker.entries.iter().find(|entry| entry.candidate.key == key).map(|entry| entry.strength)).collect()
+    }
+
+    fn fading(tracker: &Followed) -> bool {
+        tracker.entries.iter().any(|entry| entry.velocity != 0.0)
     }
 
     fn settled(collected: &[Halo2SuppressionCandidate]) -> Vec<Option<f32>> {
-        let mut tracker = Halo2SuppressionTracker::default();
+        let mut tracker = Followed::default();
         tracker.settle(collected, LIMIT);
-        strengths(&tracker, collected.len())
-    }
-
-    /// The ordering key divides by the view depth (floored at 0.1), not the
-    /// distance: one off to the side at the same distance ranks larger.
-    #[test]
-    fn the_ordering_key_is_the_view_depth() {
-        assert_eq!(halo2_projected_size(0.5, 5.0), 0.1);
-        assert_eq!(halo2_projected_size(0.5, -5.0), 0.1);
-        assert_eq!(halo2_projected_size(0.5, 0.0), 5.0);
-        // Distance 5 both, one ahead (depth 5), one 60° off (depth 2.5).
-        assert!(halo2_projected_size(0.5, 2.5) > halo2_projected_size(0.5, 5.0));
-        let view = View { position: [1.0, 0.0, 0.0], forward: [1.0, 0.0, 0.0], ..View::default() };
-        assert_eq!(halo2_projected_size_in(&view, [6.0, 9.0, 0.0], 0.5), 0.1);
+        strengths(&tracker, collected.len() as u64)
     }
 
     /// Of any number of lights the largest three on screen stay; ownerless
@@ -283,7 +256,7 @@ mod tests {
     #[test]
     fn the_largest_on_screen_stay() {
         let sizes = [1.0, 5.0, 2.0, 4.0, 3.0];
-        let collected: Vec<_> = sizes.iter().enumerate().map(|(key, &size)| candidate(key, size)).collect();
+        let collected: Vec<_> = (0..).zip(sizes).map(|(key, size)| candidate(key, size)).collect();
         assert_eq!(settled(&collected), [0.0, 1.0, 0.0, 1.0, 1.0].map(Some));
         assert_eq!(settled(&collected[..3]), [1.0; 3].map(Some), "the control: three fit");
     }
@@ -303,7 +276,7 @@ mod tests {
     /// being looked at, so it goes a frame later.
     #[test]
     fn a_third_light_of_an_object_goes_a_frame_later() {
-        let mut tracker = Halo2SuppressionTracker::default();
+        let mut tracker = Followed::default();
         tracker.update(&[on(0, 3.0, 7), on(1, 2.0, 7), on(2, 1.0, 7)]);
         tracker.limit(LIMIT);
         assert_eq!(strengths(&tracker, 3), [Some(1.0), Some(0.0), Some(1.0)]);
@@ -317,14 +290,14 @@ mod tests {
     fn one_past_the_limit_fades_out_unless_it_is_a_framerate_killer() {
         let killer = Halo2SuppressionCandidate { framerate_killer: true, ..candidate(4, 0.5) };
         let collected = [candidate(0, 5.0), candidate(1, 4.0), candidate(2, 3.0), candidate(3, 1.0), killer];
-        let mut tracker = Halo2SuppressionTracker::default();
+        let mut tracker = Followed::default();
         tracker.update(&collected);
         tracker.limit(LIMIT);
         tracker.limit(LIMIT);
         let strengths = strengths(&tracker, 5);
         assert!((strengths[3].unwrap() - 0.97).abs() < 1e-6, "{strengths:?}");
         assert_eq!(strengths[4], Some(1.0));
-        assert!(tracker.fading());
+        assert!(fading(&tracker));
     }
 
     /// A weapon's light that joins where there are too many comes up from
@@ -332,35 +305,61 @@ mod tests {
     #[test]
     fn a_weapons_light_joins_dark_where_there_are_too_many() {
         let weapon = Halo2SuppressionCandidate { on_weapon: true, ..on(3, 9.0, 7) };
-        let mut tracker = Halo2SuppressionTracker::default();
+        let mut tracker = Followed::default();
         tracker.update(&[candidate(0, 3.0), candidate(1, 2.0), candidate(2, 1.0), weapon]);
         tracker.limit(LIMIT);
         assert_eq!(strengths(&tracker, 4)[3], Some(0.0));
         tracker.limit(LIMIT);
         assert!((strengths(&tracker, 4)[3].unwrap() - 0.01).abs() < 1e-6, "the largest now, it fades in");
-        let mut room = Halo2SuppressionTracker::default();
+        let mut room = Followed::default();
         room.update(&[candidate(0, 3.0), weapon]);
         room.limit(LIMIT);
         assert_eq!(strengths(&room, 4)[3], Some(1.0));
     }
 
+    /// Four shadows stay. The fifth fades out with a growing speed (1 − 0.005 x
+    /// n(n+1)/2: 0.895 after 6 frames, gone in 20); ranked back in it fades in
+    /// alike, while the one that is now the fifth goes. A shadow no longer
+    /// collected is dropped at once, a new one joins at its full alpha.
+    #[test]
+    fn a_fifth_shadow_fades_out_and_back_in() {
+        let near = |a: Option<f32>, b: f32| a.is_some_and(|a| (a - b).abs() < 1e-5);
+        let sized = |sizes: [f32; 5]| -> Vec<_> { (0..).zip(sizes).map(|(key, size)| candidate(key, size)).collect() };
+        let mut t = Followed::default();
+        let run = |t: &mut Followed, frames: usize| (0..frames).for_each(|_| t.limit(Halo2SuppressionLimit::SHADOWS));
+        t.update(&sized([5.0, 4.0, 3.0, 2.0, 1.0]));
+        assert_eq!(strengths(&t, 5), [Some(1.0); 5], "new ones join at full");
+        run(&mut t, 6);
+        assert!(near(strengths(&t, 5)[4], 1.0 - 0.005 * 21.0));
+        assert_eq!(strengths(&t, 4), [Some(1.0); 4]);
+        run(&mut t, 14);
+        assert_eq!(strengths(&t, 5)[4], Some(0.0), "gone after 20 frames");
+        // Its speed is cleared a frame later (`0x6DF410` of the test build), so
+        // the way back starts from rest.
+        run(&mut t, 1);
+        assert!(!fading(&t));
+        let swapped = sized([5.0, 4.0, 3.0, 2.0, 6.0]);
+        t.update(&swapped);
+        run(&mut t, 2);
+        assert!(near(strengths(&t, 5)[4], 0.015) && near(strengths(&t, 5)[3], 0.985));
+        run(&mut t, 18);
+        assert_eq!(strengths(&t, 5)[3..], [Some(0.0), Some(1.0)]);
+        t.update(&[swapped[0], swapped[1], Halo2SuppressionCandidate { alpha: 0.8, ..candidate(9, 0.5) }]);
+        assert_eq!((strengths(&t, 10)[4], strengths(&t, 10)[9]), (None, Some(0.8)));
+    }
+
     /// A window steps one frame per tick of the level's clock crossed, and
-    /// settles where the clock stands.
+    /// settles where the clock stands. Its shadows do not count as lights.
     #[test]
     fn a_window_steps_on_the_levels_clock() {
-        // 0.1 s at the tracker's rate (MCC's 60 ticks a second: six frames).
-        assert_eq!([(0.0, 0.1), (0.1, 0.1), (0.5, 0.1)].map(|(from, to)| halo2_suppression_frames(from, to)), [6, 0, 0], "never back");
+        assert_eq!([(0.0, 0.1), (0.1, 0.1), (0.5, 0.1)].map(|(from, to)| frames_between(from, to)), [6, 0, 0], "never back");
         let collected: Vec<_> = (0..4).map(|key| candidate(key, 4.0 - key as f32)).collect();
-        let last = |window: &mut Halo2WindowSuppression| strengths(window.frame(&collected, LIMIT), 4)[3].unwrap();
-        let mut window = Halo2WindowSuppression::default();
-        window.set_moment(1.0, 0.1);
-        assert!((last(&mut window) - 0.99).abs() < 1e-6, "its first frame");
-        assert!((last(&mut window) - 0.99).abs() < 1e-6, "no tick crossed");
-        window.set_moment(1.0 + 1.5 / HALO2_SUPPRESSION_RATE, 0.1);
-        assert!((last(&mut window) - 0.97).abs() < 1e-6);
-        assert!(window.fading());
-        window.set_moment(1.1, 0.0);
-        assert_eq!(last(&mut window), 0.0);
-        assert!(!window.fading());
+        let mut window = Halo2SuppressionTracker::default();
+        let mut last = |time: f64, dt: f32| window.lights(&collected, time, dt)[3];
+        assert!((last(1.0, 0.1) - 0.99).abs() < 1e-6, "its first frame");
+        assert!((last(1.0, 0.1) - 0.99).abs() < 1e-6, "no tick crossed");
+        assert!((last(1.0 + 1.5 / f64::from(MCC_TICK_RATE), 0.1) - 0.97).abs() < 1e-6);
+        assert_eq!(last(1.1, 0.0), 0.0);
+        assert_eq!(window.shadows(&collected, 1.1, 0.0), [1.0; 4]);
     }
 }

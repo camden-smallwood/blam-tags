@@ -320,11 +320,13 @@ fn translate_body_line(
     let mut code = rewrite_registers(code, constants);
     // A texture can be read through another's sampler state.
     for slot in 0..MAX_TEXTURES {
-        let call = format!("Texture{slot}.Sample(");
-        while let Some(start) = code.find(&call) {
-            let arguments = start + call.len();
-            let comma = code[arguments..].find(',').map_or(arguments, |at| arguments + at);
-            code.replace_range(start..comma, &format!("texture(s{slot}"));
+        for method in ["Sample", "SampleBias"] {
+            let call = format!("Texture{slot}.{method}(");
+            while let Some(start) = code.find(&call) {
+                let arguments = start + call.len();
+                let comma = code[arguments..].find(',').map_or(arguments, |at| arguments + at);
+                code.replace_range(start..comma, &format!("texture(s{slot}"));
+            }
         }
     }
     let code = truncate_to_rgb(&splat_scalars(&code, widths), widths);
@@ -536,8 +538,8 @@ impl Input {
     }
 }
 
-/// `body` with each declared texture's `Name.Sample(` as
-/// `Texture{slot}.Sample(` (the form the statement translation turns into
+/// `body` with each declared texture's `Sample` or `SampleBias` call named by
+/// `Texture{slot}` (the form the statement translation turns into
 /// `texture(s{slot}`), marking the textures it samples.
 fn name_texture_samples(body: &str, textures: &mut [DeclaredTexture]) -> String {
     let calls = |text: &str, call: &str| -> Vec<usize> {
@@ -546,17 +548,18 @@ fn name_texture_samples(body: &str, textures: &mut [DeclaredTexture]) -> String 
             .filter(|&at| at == 0 || !(text.as_bytes()[at - 1].is_ascii_alphanumeric() || text.as_bytes()[at - 1] == b'_'))
             .collect()
     };
-    for texture in textures.iter_mut() {
-        texture.used |= !calls(body, &format!("{}.Sample(", texture.name)).is_empty();
-    }
     let mut out = body.to_owned();
-    for texture in textures.iter() {
-        let (call, plain) = (format!("{}.Sample(", texture.name), format!("Texture{}.Sample(", texture.slot));
-        if call == plain {
-            continue;
-        }
-        for at in calls(&out, &call).into_iter().rev() {
-            out.replace_range(at..at + call.len(), &plain);
+    for texture in textures.iter_mut() {
+        for method in ["Sample", "SampleBias"] {
+            let call = format!("{}.{method}(", texture.name);
+            texture.used |= !calls(body, &call).is_empty();
+            let plain = format!("Texture{}.{method}(", texture.slot);
+            if call == plain {
+                continue;
+            }
+            for at in calls(&out, &call).into_iter().rev() {
+                out.replace_range(at..at + call.len(), &plain);
+            }
         }
     }
     out

@@ -1,243 +1,478 @@
-//! Halo 2's dynamic lights in a level (W9d): the scenario's `light volumes`
-//! and the `light` attachments of placed objects (the engine's
-//! `object_attachments_halo2`), drawn on what they reach by `render_lights`
-//! (`render_scene` step 9, right after self-illumination).
-//!
-//! The game (MCC `halo2_tag_test.exe`, M addresses):
-//!
-//! - **Which lights** (`sub_6BBFE0`): on (`sub_8ED2A0`: size above 0, a
-//!   colour not black), not first-person only, in a cluster; then of those
-//!   the view collects and its distance has not faded out, the three largest
-//!   on screen, one to an object
-//!   ([`H2LightSuppression`](crate::render::render_light_suppression_halo2::H2LightSuppression)).
-//! - **What they reach** (`render_lights` M `0x6BB660`): per light its own
-//!   visibility collection (1) of sections, structure clusters, instances
-//!   and objects, each also in the camera's collection. Here: the
-//!   structure copies and objects whose bounds meet the light's sphere,
-//!   each drawn again as a receiver instance. Receivers carry the rig's
-//!   `LIGHT_VOLUME` tag, which the frame's cull never keeps (`cull` skips
-//!   [`DrawableTags::RIG`]), so the light stage names its own per view
-//!   (`receivers_in_camera`): those of the lights it draws whose source is
-//!   in the camera collection. The light's own
-//!   portal collection is approximated by its sphere. Without a complete
-//!   camera collection, use the receiver's frustum test.
-//! - **How** (`rasterizer_render_light` M `0x6B9840`): render layer 14
-//!   (`lightaccum albedo`, into the texaccum target), then 12 (`lightaccum
-//!   diffuse`, the template's `diffuse` layer of the light's `diffuse
-//!   contrast`, a sphere's implementation 1). Layer 13 (specular) never
-//!   draws for a sphere outside a cinematic: `rasterizer_light_begin` (M
-//!   `0x947870`) zeroes the specular colour, and the layer needs it above
-//!   0.01. The pass reads the light's position and radius (the stage's
-//!   `to_light × −0.5/radius + 0.5` into `LIGHT falloff`, texture extern 9:
-//!   `globals.rasterizer data.distance attenuation`, M `0x917510` case 9)
-//!   and `LIGHT diffuse color` (the colour × brightness, × the light's fade
-//!   by distance × the strength the view's tracker gives it).
-//!
-//! Every light's albedo passes go in one `h2 light albedo (lights)` stage
-//! (layer 14, template layer `light albedo`, into the texaccum target; G-H2)
-//! and every light's diffuse passes in the `h2 light diffuse` stage right
-//! after it: the albedo a surface writes does not depend on the light, and
-//! the diffuse passes add (their own blend), so the game's per-light order
-//! (albedo, diffuse, next light) gives the same targets. Of the kit's
-//! templates only `tex_bump_one_change_color` has a `light albedo` layer.
-//! - **Effects' lights** (H2-FX-AUDIT, the engine's
-//!   `lights_halo2::H2LevelEffectLight`): the
-//!   started effects' `light` parts on created objects, lit per draw at the
-//!   level's clock; a receiver is any surface its largest sphere meets.
-//!
-//! Not composed (labelled): frustum lights (their gel passes, layer 12
-//! implementation 3; they do take a place among the view's three) and the
-//! light shadows (layers 10 and 11).
+//! Halo 2 draws the camera's surfaces again for each admitted light (MCC Sapien `0x815DC0`).
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
-use crate::render_methods::render_method_submit_halo2::TEXACCUM_TARGET;
-use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use blam_sim::render::render_view::View;
-use blam_tags::math::real_math::BoundingSphere;
-use blam_tags::math::real_math::SphereTest;
-use blam_tags::math::real_math::sphere_test;
-use crate::render::render_instance::DrawableTags;
-use crate::render_methods::render_method_submit::EntryName;
-use blam_sim::visibility::visibility_collection::FadeRange;
-use crate::render::render_visibility::VisibleSet;
-use crate::render::render_stages::TargetRef;
-use crate::render::render_stages::DrawOrder;
-use crate::render::render_stages::FrameDesc;
-use crate::render::render_stages::PassFilter;
-use crate::render::render_stages::Select;
-use crate::render::render_stages::StageDesc;
-use crate::render::render_stages::StageKind;
-use crate::render::render_stages::StageView;
-use crate::render::render_stages::TargetSet;
-use crate::rasterizer::rasterizer_shader_include::fill;
-use crate::render_methods::render_method_submit_dx9::Dx9Compare;
-use crate::render_methods::render_method_submit_dx9::Dx9DrawPass;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
-use crate::render_methods::render_method_submit_dx9::PASS_GLSL_VERSION;
-use crate::render::render_lightmap_shadows_dx9::shadow_pass;
-use crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage;
 
-/// The diffuse light layer's entry and stage.
-pub const LIGHT_DIFFUSE: EntryName = EntryName("h2 light diffuse");
-pub const LIGHT_STAGE: &str = "h2 light diffuse";
-/// Each light's albedo layer (render layer 14): entry and stage (G-H2).
-pub const LIGHT_ALBEDO: EntryName = EntryName("h2 light albedo (lights)");
-pub const LIGHT_ALBEDO_STAGE: &str = "h2 light albedo (lights)";
-/// The receivers: drawn only by the light stage.
-pub const LIGHT_RECEIVER: DrawableTags = DrawableTags::LIGHT_VOLUME;
+use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
+use crate::render::render_instance::DrawableTags;
+use crate::render::render_stages::{DrawOrder, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
+use crate::render::render_visibility::VisibleSet;
 
-/// The `LIGHT falloff` volume's sampler: clamped, bilinear `[inferred: the
-/// stage's sampler state was not read]`; past the radius the coordinate
-/// leaves 0..1 and reads the volume's edge.
+/// Extern 9 at `0xD8E5E0`: linear min, mag and mip, with a black border
+/// on all three axes. The distance attenuation volume has six mip levels.
 pub fn falloff_sampler() -> SamplerState {
-    SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Bilinear, anisotropy: 1, border: None, lod: [None; 2] }
+    SamplerState {
+        address: [wgpu::AddressMode::ClampToBorder; 3],
+        filter: Filter::Trilinear,
+        anisotropy: 1,
+        border: Some([0.0; 4]),
+        lod: [None, Some(5)],
+    }
 }
 
-/// One receiver instance: the light it draws (an index into the level's
-/// lights), its placed sphere and its source's fade.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct H2LightReceiver {
-    pub instance: u32,
-    /// The camera collection holds the original drawable, not the light's copy.
-    pub source: u32,
-    pub light: usize,
-    pub sphere: BoundingSphere,
-    pub fade: FadeRange,
+use blam_sim::objects::light_definitions::{LightDefinition, LitLight};
+use blam_sim::objects::light_locations::LightListing;
+use blam_sim::objects::lights_halo2::{H2GelRows, H2LightDefinition, H2LitLight, overbrighten};
+use blam_sim::objects::object_placement::ObjectType;
+use blam_sim::render::render_light_suppression_halo2::Halo2SuppressionCandidate;
+use blam_sim::render::render_lights_dx9::Dx9Light;
+use blam_sim::render::render_view::{View, look_along, reversed_projection};
+use blam_sim::render_methods::render_method_forms::BitmapUse;
+use blam_sim::scenario::scenario_level_assembly::{LevelLight, LevelLightDefinition};
+use blam_tags::math::real_math::{SphereTest, dot, length, scaled, sphere_test, unit_above};
+
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_frame_slots::Halo2Slot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
+use crate::render::render_lightmap_shadows_dx9::{LAMP_CASTER, LAMP_MAP, LAMP_MASK};
+use crate::render::render_light_patterns::{LightImage, LightPattern, RerenderLight};
+use crate::render::render_light_suppression_halo2::light_levels;
+use crate::render::render_lights_screen::{LightVolume, light_bounds};
+use crate::render::render_receivers::{ReceiverKinds, ReceiverQuery, draw_again};
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_shadow_pass::{CasterMap, ShadowGenerate, map_key};
+use crate::render::render_stages::{ClearValues, DrawOverrides, DrawStage, OverrideValue, Read, TargetDesc, TextureSlot};
+use crate::rasterizer::rasterizer_states::PassState;
+use crate::render::shadow_rules::ShadowRules;
+use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
+use crate::render_methods::dx9_material::layer_entry;
+use crate::render_methods::engine_rows::ExternTexture;
+use crate::render_methods::render_method_submit::MaterialTexture;
+
+use blam_shade::interface::TextureKind;
+use blam_tags_definitions::runtime::TagReference;
+
+struct PlacedLight {
+    placement: LevelLight,
+    definition: Arc<LightDefinition>,
+    listed: LightListing,
 }
 
-/// Those of `receivers` (of the lights `view` draws) in its frustum, faded
-/// as the cull fades their source (module doc).
-pub fn receivers_in_view(receivers: &[H2LightReceiver], view: &View) -> Vec<(u32, f32)> {
-    receivers_in_camera(receivers, view, None)
+pub struct Halo2Lights {
+    placed: Vec<PlacedLight>,
+    images: Vec<(TagReference, usize, MaterialTexture)>,
+    immediate: Vec<TagReference>,
+    in_level: bool,
 }
 
-/// Intersect light receivers with camera collection 0 (`render_lights`,
-/// MCC `0x6BB660`). The source was already tested against its cluster's
-/// volumes; a whole cluster section is admitted as a section.
-pub(crate) fn receivers_in_camera(receivers: &[H2LightReceiver], view: &View, camera: Option<&HashSet<u32>>) -> Vec<(u32, f32)> {
-    let frustum = view.frustum();
-    let seen = |sphere: &BoundingSphere| sphere_test(&frustum, sphere) != SphereTest::Outside;
-    receivers
-        .iter()
-        .filter(|r| camera.map_or_else(|| seen(&r.sphere), |camera| camera.contains(&r.source)))
-        .map(|r| (r.instance, r.fade.alpha(view, &r.sphere)))
-        .filter(|(_, alpha)| *alpha > 0.0)
-        .collect()
+impl Halo2Lights {
+    pub fn load(cx: &LoadCx<'_>, _sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        let mut placed = Vec::new();
+        if let Some(level) = cx.level {
+            for light in &level.assembly.lights.lights {
+                let LevelLightDefinition::Tag(tag) = &light.definition else { continue };
+                let Some(listed) = LightListing::of_level(&level.level, &light.search) else { continue };
+                match cx.tags.runtime::<LightDefinition>(tag, &()) {
+                    Ok(definition) => placed.push(PlacedLight { placement: light.clone(), definition, listed }),
+                    Err(error) => cx.note(error.to_string()),
+                }
+            }
+        }
+        let definitions = placed.iter().map(|row| &row.definition)
+            .chain(cx.carried.lights.iter().map(|light| &light.definition))
+            .chain(&cx.effects.runnable().lights);
+        let build = cx.materials()?;
+        let mut images = Vec::new();
+        let mut immediate = Vec::new();
+        for definition in definitions {
+            let LightDefinition::Halo2(definition) = &**definition else { continue };
+            if !immediate.contains(&definition.tag)
+                && cx.tags.tag(&definition.tag).is_ok_and(|tag| tag.root().has_flag("flags", "light framerate killer"))
+            {
+                immediate.push(definition.tag.clone());
+            }
+            let Some(image) = definition.gel.as_ref() else { continue };
+            let index = image.image as usize;
+            if images.iter().any(|(tag, at, _)| tag == &image.bitmap && *at == index) {
+                continue;
+            }
+            if let Ok(key) = cx.tags.key(&image.bitmap)
+                && let Some(texture) = build.textures.get(cx.tags, &BitmapUse::Tag(key), index as u32, TextureKind::D2, SamplerState::LINEAR_CLAMP)
+            {
+                images.push((image.bitmap.clone(), index, texture));
+            }
+        }
+        Ok(Some(Self { placed, images, immediate, in_level: cx.level.is_some() }))
+    }
+
+    fn definition<'a>(&'a self, cx: &'a FrameContext<'_>, light: u32) -> Option<&'a H2LightDefinition> {
+        let index = light as usize;
+        let definition = if let Some(placed) = self.placed.get(index) {
+            &placed.definition
+        } else {
+            let world = &cx.sim.effects.lights;
+            world.definition(world.iter().nth(index - self.placed.len())?.key)?
+        };
+        match &**definition {
+            LightDefinition::Halo2(definition) => Some(definition),
+            _ => None,
+        }
+    }
+
+    fn receives(&self, cx: &ViewContext<'_>, index: u32, lit: &H2LitLight, level: f32, shadow: bool) -> Option<RerenderLight> {
+        let &H2LitLight { light, gel, size_sphere, .. } = lit;
+        let volume = match gel {
+            Some(_) => LightVolume::sphere(size_sphere.center, size_sphere.radius)?,
+            None => {
+                // The coarsest of the six mips is one texel per axis. Each
+                // axis can extend by half of that texel past the 0..1 domain.
+                LightVolume::sphere(light.position, light.radius)?.grown((2.0 * 3f32.sqrt() - 1.0) * light.radius)
+            }
+        };
+        let bounds = light_bounds(&cx.input.view, &volume)?;
+        let planes = gel.map(projector_planes);
+        let receivers = draw_again(&ReceiverQuery {
+            world: cx.world,
+            visible: cx.visible,
+            sphere: volume.bounds(),
+            planes: planes.as_ref(),
+            want: ReceiverKinds { structure: true, instances: true, objects: true, transparents: false },
+        });
+        if receivers.instances.is_empty() {
+            return None;
+        }
+        let color = scaled(light.color, level);
+        let specular = if lit.no_specular { [0.0; 3] } else { scaled(light.specular, level) };
+        let mut constants = [[0.0; 4]; 5];
+        if let Some(gel) = gel {
+            constants[..4].copy_from_slice(&gel.rows);
+            // U and V have no offsets. Keep the specular color in those two
+            // slots and the sphere-only falloff slot until making the draw.
+            constants[0][3] = specular[0];
+            constants[1][3] = specular[1];
+        }
+        let [x, y, z] = light.position;
+        constants[4] = [x, y, z, if gel.is_some() { specular[2] } else { light.falloff_scale() }];
+        let pattern = gel.zip(lit.gel_image.as_ref()).and_then(|(gel, image)| {
+            let (_, _, texture) = self.images.iter().find(|(tag, at, _)| *tag == image.bitmap && *at == image.image as usize)?;
+            let [u, v, along, _] = gel.rows;
+            Some(Arc::new(LightPattern { image: LightImage::Flat(texture.clone()), rows: [u, v, along], scroll: [0.0; 2] }))
+        });
+        Some(RerenderLight {
+            light: index, color, volume, scissor: bounds.scissor, receivers: Arc::new(receivers), pattern,
+            shadow: (shadow && gel.is_some()).then_some(0), constants,
+        })
+    }
 }
 
-/// `render_lights` (step 9): right after the self-illumination stage (step
-/// 8), the `h2 light albedo (lights)` stage (layer 14 into the texaccum
-/// target) then the `h2 light diffuse` stage, both drawing `visible` (the
-/// receivers this view draws, [`receivers_in_view`]) seen from `view`: their
-/// light parts, opaque, back to front. The stages name their instances
-/// themselves, because the frame's culled set never holds a receiver
-/// (module doc). `false` when the frame has no self-illumination stage (no
-/// world) or the view has no eligible receiver.
-pub fn light_stage_at(frame: &mut FrameDesc, view: View, visible: Option<Vec<(u32, f32)>>) -> bool {
-    let Some(at) = frame.stages.iter().position(|stage| stage.name == "h2 self-illumination") else { return false };
-    let Some(instances) = visible.filter(|instances| !instances.is_empty()) else { return false };
-    let own = Some(Arc::new(StageView { view, visible: Some(VisibleSet { instances, objects: Vec::new() }), viewport: None }));
-    frame.stages.insert(at + 1, StageDesc {
-        name: LIGHT_ALBEDO_STAGE,
-        kind: StageKind::Draw,
-        targets: TargetSet { color: vec![TEXACCUM_TARGET], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-        select: Select { tags: LIGHT_RECEIVER, pass: PassFilter::Opaque },
-        entry: LIGHT_ALBEDO,
-        order: DrawOrder::BackToFront,
-        view: own.clone(),
-        ..StageDesc::default()
-    });
-    frame.stages.insert(at + 2, StageDesc {
-        name: LIGHT_STAGE,
-        kind: StageKind::Draw,
-        targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-        select: Select { tags: LIGHT_RECEIVER, pass: PassFilter::Opaque },
-        entry: LIGHT_DIFFUSE,
-        order: DrawOrder::BackToFront,
-        view: own,
-        ..StageDesc::default()
-    });
-    true
+fn projector_camera(gel: H2GelRows, side: u32, near_floor: f32) -> Option<View> {
+    let [u, v, along, near] = gel.rows;
+    let axis = [along[0], along[1], along[2]];
+    let scale = length(axis);
+    let forward = unit_above(scaled(axis, -1.0), 1e-6)?;
+    let vertical = std::array::from_fn(|axis| along[axis] - 2.0 * v[axis]);
+    let up = unit_above(vertical, 1e-6)?;
+    let height = scale / length(vertical);
+    let width = scale / length(std::array::from_fn(|axis| along[axis] - 2.0 * u[axis]));
+    let front = ((0.5 - near[3]) / length([near[0], near[1], near[2]])).max(near_floor);
+    let back = (1.0 - along[3]) / scale;
+    if !height.is_finite() || !width.is_finite() || front >= back {
+        return None;
+    }
+    Some(View {
+        position: gel.apex, forward, size: [side; 2],
+        view: look_along(gel.apex, forward, up),
+        projection: reversed_projection(2.0 * height.atan(), width / height, front, Some(back)),
+        ..View::default()
+    })
 }
 
-// Halo 2's gel mask pass (from h2/gel_mask): a frustum light's gel alpha
-// laid into the target before the light's pass.
+fn projector_planes(gel: H2GelRows) -> [[f32; 4]; 6] {
+    let [u, v, along, near] = gel.rows;
+    let plane = |row: [f32; 4], limit: f32| {
+        let [x, y, z, offset] = row;
+        let normal = [-x, -y, -z];
+        let norm = length(normal).max(f32::MIN_POSITIVE);
+        [normal[0] / norm, normal[1] / norm, normal[2] / norm, (dot(normal, gel.apex) + limit - offset) / norm]
+    };
+    let opposite_side = |row: [f32; 4]| std::array::from_fn(|axis| row[axis] - if axis == 3 { 0.0 } else { along[axis] });
+    [
+        plane(u.map(|value| -value), 0.0),
+        plane(opposite_side(u), 0.0),
+        plane(v.map(|value| -value), 0.0),
+        plane(opposite_side(v), 0.0),
+        plane(near.map(|value| -value), 0.0),
+        plane(along, 1.0),
+    ]
+}
 
-/// The gel mask a frustum light with a gel draws first: the gel's alpha into
-/// the target's, where the lit pass is.
-pub fn gel_mask_pass() -> (Dx9Layer, Dx9DrawPass) {
-    (
-        Dx9Layer::GelMask,
-        Dx9DrawPass {
-            channels: [false, false, false, true],
-            ..shadow_pass(
-                Dx9VertexStage::LightGel,
-                fill(
-                    include_str!("shaders/gel_mask.frag"),
-                    &[("version", &PASS_GLSL_VERSION)],
-                ),
-                Dx9Compare::Equal,
-                false,
-            )
-        },
-    )
+impl FrameFeature<Halo2Game> for Halo2Lights {
+    fn view(&self, cx: &ViewContext<'_>, state: &mut Halo2ViewState, out: &mut Halo2View) {
+        if out.outside.is_some() {
+            return;
+        }
+        let eye = cx.input.view.position;
+        let planes = cx.input.view.frustum();
+        let world = &cx.sim.effects.lights;
+        let mut lights = Vec::new();
+        let mut candidates = Vec::new();
+        let listed = |listing: Option<&LightListing>| {
+            !self.in_level || listing.is_some_and(|listing| {
+                cx.visible.and_then(|visible| visible.walk.as_deref()).is_none_or(|walk| {
+                    use blam_sim::structures::cluster_partitions::engine_point;
+                    use blam_sim::visibility::visibility_projections_and_volumes::{SphereTest, visibility_volume_test_sphere};
+                    let center = engine_point(listing.bounds.center);
+                    walk.region.clusters.iter().any(|cluster| {
+                        listing.clusters.contains(&cluster.cluster)
+                            && walk.region.cluster_volumes(cluster).iter().any(|volume| {
+                                visibility_volume_test_sphere(volume, center, listing.bounds.radius) != SphereTest::Outside
+                            })
+                    })
+                })
+            })
+        };
+        let mut add = |key, index, lit: H2LitLight, definition: &H2LightDefinition, parent, weapon, shadow| {
+            let fade = definition.fade(&lit, eye);
+            if fade > 0.0001 && sphere_test(&planes, &lit.size_sphere) != SphereTest::Outside {
+                let size = cx.input.view.sphere_pixels(&lit.size_sphere);
+                candidates.push(Halo2SuppressionCandidate {
+                    key, alpha: fade, size, parent, on_weapon: weapon,
+                    framerate_killer: self.immediate.contains(&definition.tag),
+                });
+                let shadow = if shadow { definition.shadow_strength(&lit, eye) } else { 0.0 };
+                lights.push((index, lit, shadow));
+            }
+        };
+        for (index, row) in self.placed.iter().enumerate() {
+            let LightDefinition::Halo2(definition) = &*row.definition else { continue };
+            if row.placement.cinematic_only || definition.first_person_only || !listed(Some(&row.listed)) {
+                continue;
+            }
+            if let Some(lit) = definition.lit_in_level(&row.placement, cx.time) {
+                add(u64::MAX - index as u64, index as u32, lit, definition, None, false, row.placement.casts_shadow && !definition.no_shadow);
+            }
+        }
+        for (index, row) in world.iter().enumerate() {
+            let Some(LitLight::Halo2(lit)) = &row.lit else { continue };
+            let Some(LightDefinition::Halo2(definition)) = world.definition(row.key).map(Arc::as_ref) else { continue };
+            if row.policy.first_person_only || !listed(row.listing.as_ref()) {
+                continue;
+            }
+            let objects = cx.world.objects.objects();
+            let owner = row.object.and_then(|object| objects.get(object));
+            let root = owner.and_then(|owner| objects.get(owner.root));
+            if cx.input.only.is_none() && root.is_some_and(|root| cx.input.hidden.contains(&root.kind)) {
+                continue;
+            }
+            let parent = owner.filter(|_| !row.made_by_effect).map(|owner| owner.root.0);
+            let weapon = owner.is_some_and(|owner| owner.kind == ObjectType::Weapon);
+            let key = u64::from(row.key.run) << 32 | u64::from(row.key.slot);
+            add(key, (index + self.placed.len()) as u32, lit.clone(), definition, parent, weapon, !row.policy.no_shadow);
+        }
+        let levels = light_levels(&mut state.light.suppression, &candidates, cx.time, cx.dt);
+        let mut by_light = vec![0.0; self.placed.len() + world.iter().count()];
+        let mut maps = 0;
+        let rerender = lights.into_iter().zip(levels).filter_map(|((index, lit, shadow), level)| {
+            by_light[index as usize] = level;
+            if level <= 0.0 {
+                return None;
+            }
+            let mut redraw = self.receives(cx, index, &lit, level, shadow > 0.0)?;
+            if redraw.shadow.is_some() {
+                redraw.shadow = Some(maps);
+                maps += 1;
+            }
+            Some(redraw)
+        }).collect::<Vec<_>>();
+        out.lights.levels = by_light.into();
+        out.lights.rerender = rerender.into();
+    }
+
+    fn images(&self, _cx: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
+        for (_, _, texture) in &self.images {
+            visit(texture.clone(), TextureKind::D2);
+        }
+    }
+
+    fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+        if cx.game.halo2().is_some_and(|view| view.lights.rerender.iter().any(|light| light.shadow.is_some()))
+            && let Some(lamp) = ShadowRules::HALO2.lamp
+        {
+            out.push(TargetDesc::sized(TargetId::LightShadowMap, wgpu::TextureFormat::Depth32Float, [lamp.side; 2]));
+        }
+    }
+
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        let Some(view) = cx.game.halo2() else { return };
+        for light in view.lights.rerender.iter() {
+            let Some(definition) = self.definition(cx, light.light) else { continue };
+            let mut constants = light.constants;
+            let [x, y, z, falloff] = constants[4];
+            let frustum = constants[2][..3] != [0.0; 3];
+            let specular = if frustum { [constants[0][3], constants[1][3], falloff] } else { [0.0; 3] };
+            let with_specular = specular.iter().any(|&v| v > 0.01);
+            let (colors, draws) = overbrighten(&Dx9Light { position: [x, y, z], color: light.color, specular, radius: 1.0 });
+            constants[0][3] = 0.0;
+            constants[1][3] = 0.0;
+            let rows = [constants[0], constants[1], constants[2], constants[3]];
+            let lamp = ShadowRules::HALO2.lamp;
+            let map = light.shadow.and_then(|_| {
+                let lamp = lamp?;
+                projector_camera(H2GelRows { apex: [x, y, z], rows }, lamp.side, lamp.near)
+            });
+            let row = |[r, g, b]| OverrideValue::Vec4([r, g, b, 0.0]);
+            let mut overrides = DrawOverrides::default();
+            overrides.values.extend([
+                (None, "u_light_position", row([x, y, z])),
+                (None, "u_light_falloff", row([if frustum { 0.5 } else { falloff }, 0.0, 0.0])),
+                (None, "u_gel_rows", OverrideValue::Rows(Arc::from(rows))),
+                (None, "light_diffuse_color", row(colors.color)),
+                (None, "light_specular_color", row(colors.specular)),
+            ]);
+            if let Some(LightPattern { image: LightImage::Flat(texture), .. }) = light.pattern.as_deref() {
+                overrides.textures.push((None, TextureSlot::Role(ExternTexture::AnalyticGobo), texture.clone()));
+            }
+            let index = light.light as usize;
+            let running = index.checked_sub(self.placed.len()).and_then(|index| cx.sim.effects.lights.iter().nth(index));
+            let owner = running.filter(|light| !light.made_by_effect).and_then(|light| light.object);
+            let objects = cx.world.objects.objects();
+            let parent = |object| {
+                owner.is_some_and(|owner| {
+                    object == owner || definition.ignore_all_parents
+                        && std::iter::successors(objects.get(owner).and_then(|row| row.parent), |&parent| objects.get(parent)?.parent)
+                            .take(16).any(|ancestor| ancestor == object)
+                })
+            };
+            let mut has_map = false;
+            if let Some(map) = map {
+                let planes = map.frustum();
+                let mut casters = Vec::new();
+                for &(slot, _) in &cx.visible.set.instances {
+                    let row = cx.world.instance(slot);
+                    let can_cast = match row.object {
+                        Some(object) => {
+                            definition.objects_cast && !(definition.ignore_parent && parent(object))
+                                && objects.definition_of(object).is_some_and(|definition| !definition.shadow.does_not_cast)
+                        }
+                        None => definition.environment_casts && row.tags.intersects(DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE)),
+                    };
+                    if can_cast && sphere_test(&planes, &cx.world.sphere(slot)) != SphereTest::Outside {
+                        casters.push(slot);
+                    }
+                }
+                if !casters.is_empty() {
+                    let generate = ShadowGenerate {
+                        entry: LAMP_CASTER, state: PassState::depth_only(), clear: ClearValues { depth: Some(0.0), ..ClearValues::default() },
+                    };
+                    let caster_map = CasterMap {
+                        id: StageId::LightShadowMap, map: TargetId::LightShadowMap, format: wgpu::TextureFormat::Depth32Float,
+                        generate: &generate, view: map, side: map.size[0], casters: &casters,
+                    };
+                    let key = map_key(cx.world, &map, map.size[0], (StageId::LightShadowMap, light.light), &casters);
+                    out.push(Halo2Slot::LightReceivers, caster_map.stage(cx, key));
+                    let matrix = map.view_projection();
+                    let matrix = std::array::from_fn(|index| matrix[index / 4][index % 4]);
+                    overrides.values.push((None, "shadow_projection", OverrideValue::Matrix(matrix)));
+                    let placed = self.placed.get(index).and_then(|row| definition.lit_in_level(&row.placement, f64::from(cx.time)));
+                    let lit = running.and_then(|light| match &light.lit {
+                        Some(LitLight::Halo2(light)) => Some(light),
+                        _ => None,
+                    }).or(placed.as_ref());
+                    let fade = lit.map_or(0.0, |lit| definition.shadow_strength(lit, cx.input.view.position));
+                    overrides.values.push((None, "lamp_fade", row([fade, 0.0, 0.0])));
+                    has_map = true;
+                }
+            }
+            let overrides = Arc::new(overrides);
+            let parts = light.receivers.instances.iter().filter_map(|&(slot, _)| {
+                Some((slot, Arc::clone(cx.visible.set.parts_of(slot)?)))
+            }).collect();
+            let mut visible = VisibleSet::new(light.receivers.instances.clone(), parts);
+            if definition.ignore_parent {
+                visible.instances.retain(|&(slot, _)| cx.world.instance(slot).object.is_none_or(|object| !parent(object)));
+            }
+            let mut mask = visible.clone();
+            if definition.dont_shadow_parent {
+                mask.instances.retain(|&(slot, _)| cx.world.instance(slot).object.is_none_or(|object| !parent(object)));
+            }
+            let own_mask = Arc::new(StageView { view: cx.input.view, visible: Some(mask), viewport: None });
+            let own = Arc::new(StageView { view: cx.input.view, visible: Some(visible), viewport: None });
+            let mut push = |id, layer, color| out.push(Halo2Slot::LightReceivers, StageDesc {
+                view: Some(Arc::clone(if layer == Dx9Layer::ShadowMask { &own_mask } else { &own })),
+                scissor: Some(light.scissor),
+                depth_read_only: true,
+                reads: match layer {
+                    Dx9Layer::ShadowMask => vec![(LAMP_MAP, Read::Material)],
+                    Dx9Layer::LightAlbedo | Dx9Layer::GelMask => Vec::new(),
+                    _ => vec![(TargetRef::Frame(TargetId::TexAccum), Read::Material)],
+                },
+                targets: TargetSet { color: vec![color], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+                ..StageDesc::draw(id, DrawStage {
+                    entry: if layer == Dx9Layer::ShadowMask { LAMP_MASK } else { layer_entry(layer) },
+                    select: Select { tags: DrawableTags::ALL, pass: PassFilter::Opaque },
+                    parts: Some(Arc::clone(&light.receivers.parts)),
+                    overrides: Some(Arc::clone(&overrides)),
+                    order: DrawOrder::BackToFront,
+                    ..DrawStage::default()
+                })
+            });
+            push(StageId::LightAlbedo, Dx9Layer::LightAlbedo, TargetRef::Frame(TargetId::TexAccum));
+            if with_specular || has_map {
+                push(StageId::LightReceivers, Dx9Layer::GelMask, TargetRef::Ldr);
+                if has_map {
+                    push(StageId::LightReceivers, Dx9Layer::ShadowMask, TargetRef::Ldr);
+                }
+                for _ in 0..draws {
+                    push(StageId::LightDiffuse, Dx9Layer::LightFrustum, TargetRef::Ldr);
+                    if with_specular {
+                        push(StageId::LightSpecular, Dx9Layer::LightSpecular, TargetRef::Ldr);
+                    }
+                }
+            } else {
+                let layer = if frustum { Dx9Layer::LightGel } else { definition.diffuse_layer };
+                for _ in 0..draws {
+                    push(StageId::LightDiffuse, layer, TargetRef::Ldr);
+                }
+            }
+        }
+    }
+}
+
+impl LayerOutput for Halo2Lights {
+    fn rebase(&mut self, _at: SceneBase) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The albedo stage goes right after self-illumination, into the
-    /// texaccum target, and the diffuse stage right after it, both naming
-    /// the receivers they were given; the control: with no receiver nothing
-    /// is staged.
     #[test]
-    fn the_light_stage_follows_self_illumination() {
-        use crate::render::views::render_player_view_halo2::H2LevelOptions;
-        use crate::render::views::render_player_view_halo2::h2_level_frame;
-        use crate::render::views::render_player_view_halo2::z_target_stage;
-        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([64, 64]);
-        let options = H2LevelOptions { world: true, ..H2LevelOptions::default() };
-        let mut frame = h2_level_frame(&view, 0, [0.0; 3], options, z_target_stage(0.01, 1024.0, 0.01));
-        let selfillum = frame.stages.iter().position(|s| s.name == "h2 self-illumination").expect("self-illumination");
-        assert!(light_stage_at(&mut frame, view, Some(vec![(7, 1.0)])));
-        let albedo = &frame.stages[selfillum + 1];
-        assert_eq!((albedo.name, albedo.entry, albedo.targets.color.as_slice()), (LIGHT_ALBEDO_STAGE, LIGHT_ALBEDO, &[TEXACCUM_TARGET][..]));
-        let named = albedo.view.as_ref().and_then(|v| v.visible.as_ref()).map(|v| v.instances.clone());
-        assert_eq!(named, Some(vec![(7, 1.0)]));
-        let stage = &frame.stages[selfillum + 2];
-        assert_eq!(stage.name, LIGHT_STAGE);
-        assert_eq!(stage.select.tags, LIGHT_RECEIVER);
-        let named = stage.view.as_ref().and_then(|v| v.visible.as_ref()).map(|v| v.instances.clone());
-        assert_eq!(named, Some(vec![(7, 1.0)]), "the stage names its receivers (the cull never keeps one)");
-        let mut empty = h2_level_frame(&view, 0, [0.0; 3], options, z_target_stage(0.01, 1024.0, 0.01));
-        assert!(!light_stage_at(&mut empty, view, None));
-        assert!(!light_stage_at(&mut empty, view, Some(Vec::new())));
-        assert!(!empty.stages.iter().any(|s| s.name == LIGHT_STAGE || s.name == LIGHT_ALBEDO_STAGE));
-    }
-
-    /// A receiver in view is drawn; the control: one behind the camera is
-    /// not. Which lights draw at all is `H2LightSuppression`'s.
-    #[test]
-    fn receivers_behind_the_view_are_left_out() {
-        // The default free camera looks along +x.
-        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([64, 64]);
-        let at = |x: f32| BoundingSphere { center: [x, 0.0, 0.0], radius: 1.0 };
-        let receiver = |instance, x| H2LightReceiver { instance, source: instance + 10, light: 0, sphere: at(x), fade: FadeRange::default() };
-        assert_eq!(receivers_in_view(&[receiver(1, 10.0), receiver(2, -10.0)], &view), vec![(1, 1.0)]);
+    fn h2_falloff_volume_uses_all_six_mips_and_a_black_border() {
+        let sampler = falloff_sampler();
+        assert_eq!(sampler.address, [wgpu::AddressMode::ClampToBorder; 3]);
+        assert_eq!(sampler.border, Some([0.0; 4]));
+        assert_eq!(sampler.filter, Filter::Trilinear);
+        assert_eq!(sampler.lod, [None, Some(5)]);
     }
 
     #[test]
-    fn light_receivers_intersect_the_camera_collection_by_source() {
-        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([64, 64]);
-        let sphere = BoundingSphere { center: [10.0, 0.0, 0.0], radius: 1.0 };
-        let receiver = |instance, source| H2LightReceiver { instance, source, light: 0, sphere, fade: FadeRange::default() };
-        let receivers = [receiver(20, 10), receiver(21, 11), receiver(22, 10)];
-        let camera = HashSet::from([10, 21]);
-        assert_eq!(receivers_in_camera(&receivers, &view, Some(&camera)), [(20, 1.0), (22, 1.0)]);
-        assert!(receivers_in_camera(&receivers, &view, Some(&HashSet::new())).is_empty());
-        assert_eq!(receivers_in_view(&receivers, &view), [(20, 1.0), (21, 1.0), (22, 1.0)]);
+    fn projector_receivers_are_inside_its_actual_shape() {
+        use blam_sim::objects::lights_halo2::H2Frustum;
+        use blam_tags::math::real_math::BoundingSphere;
+        let form = H2Frustum { near_width: 1.0, stretch: 0.5, half_view: 0.5, falloff: 2.0, cutoff: 5.0, gel: None };
+        let gel = form.rows([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0).expect("valid frustum");
+        let planes = projector_planes(gel);
+        let test = |center| sphere_test(&planes, &BoundingSphere { center, radius: 0.01 });
+        assert_ne!(test([2.0, 0.0, 0.0]), SphereTest::Outside);
+        assert_eq!(test([-1.0, 0.0, 0.0]), SphereTest::Outside);
+        assert_eq!(test([6.0, 0.0, 0.0]), SphereTest::Outside);
+        assert_eq!(test([2.0, 0.0, 2.0]), SphereTest::Outside);
+        let map = projector_camera(gel, 1024, 0.001).expect("map camera");
+        assert_eq!(map.size, [1024; 2]);
+        assert_eq!(map.position, gel.apex);
+        assert_eq!(map.forward, [1.0, 0.0, 0.0]);
     }
 }
+

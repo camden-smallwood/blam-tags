@@ -1,524 +1,124 @@
-//! Halo CE's object shadows on the structure (pass 7). Package W10b.
-//!
-//! The game (MCC `haloce_mcc_tag_test.exe`, 2-ce §3), once per caster:
-//!
-//! 1. **Who** (`render_object` MCC `0x82FDE0`): a rendered object whose
-//!    object flag `0x40000` is clear (CE-E's `casts_shadow`), not hidden
-//!    without a parent ([`object_may_cast_shadow`](blam_sim::render::render_objects_static_lighting_halo1::object_may_cast_shadow)), more than 30
-//!    pixels tall (`object_get_level_of_detail_pixels`), whose lighting's
-//!    `1 − brightness(shadow colour)` is above 0.19; fade `clamp01((px −
-//!    30)/15) × clamp01((darkness − 0.19)/0.11)`, colour sent `shadow colour
-//!    × fade + 1 − fade`; the matrix at its bounding-sphere centre, up its
-//!    `shadow vector` ([`Halo1ShadowMatrix`]).
-//! 2. **The map** (`rasterizer_environment_shadow_begin` `0x85C8A0`,
-//!    `_model_draw` `0x85D370`): target 3 (128²) cleared to 0; each
-//!    `shader_model` part of the object redrawn by `model_shadow.vsh` +
-//!    `fx/model_shadow.psh` (`return color.aaaa` of the base map), the
-//!    orthographic view of [`Halo1ShadowMatrix::map_constants`], RGB
-//!    written, no blend, depth off, alpha test above 127 with the base map
-//!    (none set under `not alpha-tested`), culled CCW unless `two-sided`.
-//! 3. **The blur** (`rasterizer_shadow_convolve` `0x85D740`, on by default):
-//!    `fx/shadow_convolve.psh` from target 3 into 4, four bilinear taps half
-//!    a texel off on the diagonals, border 0: a 3×3 tent.
-//! 4. **Onto the structure** (`structure_render_shadow` `0x894360`,
-//!    `rasterizer_environment_shadow_draw` `0x85CC60`): the structure
-//!    surfaces in the box (±r across, −0.5r to 4r along the shadow vector)
-//!    redrawn by `environment_shadow.vsh` + `fx/env_shadow.psh`; texture 0
-//!    the blurred map (border 0, linear), 1 `rasterizer data.linear corner
-//!    fade` (clamped); c13–c17 [`Halo1ShadowMatrix::receiver_constants`];
-//!    pixel c0 one minus the colour sent; blend ZERO, INVSRCCOLOR, alpha
-//!    test above 0, RGBA written, depth EQUAL, not written, culled CCW.
-//!
-//! Here each caster's map is drawn from a mirror of its object (the same
-//! vertex bytes, one part per `shader_model` part) whose instance transform
-//! is the shadow projection composed with the placement, so the map's clip
-//! x and y are the transform's first two rows ([`shadow_projection`]). An
-//! animated caster's mirror is skinned by its pose at the scene's time, as
-//! the game redraws the object's current nodes into the map
-//! ([`CeShadowMapMaterial::posed`]); a still one keeps the bind pose. Not
-//! ported: stencil mode 2 (nothing in the level frame writes the stencil),
-//! the base map's texture animation in the map (its scale is applied), a
-//! camouflaged unit's fade (no unit is camouflaged at rest).
+//! Halo CE's projected object shadows (MCC `0x82FDE0`, `0x85CC60`).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use blam_sim::objects::object_attachments_halo1::{HALO1_SHADOW_MAP_SIZE, Halo1ShadowMatrix, halo1_level_of_detail_pixels, halo1_shadow_color_sent};
-use blam_sim::render::render_objects_static_lighting_halo1::halo1_shadow_fade;
-use blam_tags::math::real_math::{Aabb, BoundingSphere};
+use blam_sim::objects::object_states::ObjectLight;
+use blam_sim::render::render_lightmap_shadows::ShadowBox;
+use blam_sim::render::render_view::{MAT4_IDENTITY, View};
+use blam_tags::math::color_math::rgb_brightness_halo1;
+use blam_tags::math::real_math::{Aabb, BoundingSphere, dot, plus_scaled};
 
-use crate::render_methods::render_method_submit_halo1::materials::clamp_bilinear;
-use crate::render_methods::render_method_submit_halo1::materials::image_texture;
-use crate::render_methods::render_method_submit_halo1::materials::put;
-use crate::render_methods::render_method_submit_halo1::materials::put_register;
-use crate::render_methods::render_method_submit_halo1::materials::solid;
-use crate::render::render_structure_halo1::receiver_surfaces::ReceiverVolume;
-use crate::render::render_structure_halo1::receivers::{ReceiverMesh, place};
-use crate::render::render_structure_halo1::surfaces::SurfaceGeometry;
-use blam_sim::render::render_objects_static_lighting_halo1::dark_enough;
-use blam_sim::render::render_sky_halo1::CeSkyAnimation;
-use crate::render::render_structure_halo1::CeLinkedPass;
-use crate::render::render_structure_halo1::CeStructureBuilder;
-use crate::render::render_structure_halo1::SHADOW_BLUR;
-use crate::render::render_structure_halo1::SHADOW_MAP;
-use crate::render::render_structure_halo1::STRUCTURE_CULL;
-use crate::render::render_structure_halo1::by_slot;
-use crate::render::render_structure_halo1::put_view;
-use crate::render::render_structure_halo1::structure_layout;
-use blam_sim::bitmaps::bitmap_images::Image;
-use blam_sim::objects::object_edits::{ObjectEdit, ObjectEdits, ObjectMove};
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use blam_sim::render::render_view::View;
-use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
-use crate::rasterizer::rasterizer_states::BlendKey;
-use crate::rasterizer::rasterizer_states::CompareKey;
-use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::Filter;
-use crate::rasterizer::PassState;
-use crate::rasterizer::SamplerState;
-use crate::rasterizer::ShaderId;
-use crate::rasterizer::VertexLayoutId;
-use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render_methods::render_method_submit::DrawContext;
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::rasterizer::rasterizer_states::{CompareKey, CullKey, PassState};
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_frame_slots::Halo1Slot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
 use crate::render::render_instance::DrawableTags;
-use crate::render_methods::render_method_submit::EntryName;
+use crate::render::render_lights_halo1::receivers::{CeReceiverKind, CeReceiverMaterial};
+use crate::render::render_mesh::{MeshPart, PartKind};
+use crate::render::render_scene_patch::EditReport;
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_shadow_pass::{CasterRules, CasterSet, CasterShape, SHADOW_GENERATE, ShadowDraw, ShadowGenerate, ShadowKeys, ShadowMode, ShadowPass, shadow_stages};
+use crate::render::render_stages::{ClearValues, DrawStage, PassFilter, Read, Select, StageDesc, TargetDesc, TargetRef, TargetSet};
+use crate::render::render_structure_halo1::{ReceiverGather, ReceiverVolume};
+use crate::render::render_structure_halo1::surfaces::SurfaceGeometry;
+use crate::render::screen_postprocess::ScreenPass;
+use crate::render::views::game_views::{Halo1Game, Halo1View, Halo1ViewState};
 use crate::render_methods::render_method_submit::MaterialEntry;
-use crate::render_methods::render_method_submit::MaterialId;
-use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render_methods::render_method_submit::PassRef;
-use crate::render::render_scene::Scene;
-use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_visibility::VisibleSet;
-use crate::render::render_stages::ClearValues;
-use crate::render::render_stages::DrawOrder;
-use crate::render::render_stages::PassFilter;
-use crate::render::render_stages::Select;
-use crate::render::render_stages::StageKind;
-use crate::render::render_stages::StageView;
-use crate::render::render_stages::TargetRef;
-use crate::render::render_stages::TargetSet;
-use crate::render::render_stages::StageDesc;
-use blam_shade::interface::TextureKind as InterfaceTextureKind;
-use blam_tags::bitmap::SamplerKind;
 
-/// The shadow map's pass of a caster's mirror.
-pub const SHADOW_MAP_ENTRY: EntryName = EntryName("ce shadow map");
-/// The structure triangles' pass under a shadow.
-pub const SHADOW_RECEIVE: EntryName = EntryName("ce shadow receive");
-/// Casters' mirrors: drawn only by their shadow map's stage.
-pub const SHADOW_MIRROR: DrawableTags = DrawableTags::SHADOW_CASTER;
-/// The structure triangles under a shadow: drawn only by its stage.
-pub const SHADOW_RECEIVER: DrawableTags = DrawableTags::SHADOW_VOLUME;
-/// The receivers' and mirrors' pick kind (as Halo 3's rig).
-pub const SHADOW_PICK_KIND: u8 = 11;
+const MAP: TargetRef = TargetRef::Frame(TargetId::ShadowMap);
+const BLUR: TargetRef = TargetRef::Frame(TargetId::ShadowMapBlur);
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-const SHADOW_VERTEX: &str = "environment_shadow.vsh";
-const SHADOW_PIXEL: &str = "env_shadow.psh";
-/// `SHADOW_OFFSET`: c13–c17.
-const SHADOW_REGISTERS: u32 = 13;
-/// The alpha test's reference (`D3DRS_ALPHAREF` 127, `0x85C8A0`).
-const ALPHA_REFERENCE: f32 = 127.0 / 255.0;
+struct CeCasterRules;
 
-/// The instance records and clip rule every renderer WGSL stage follows.
-const RECORDS_WGSL: &str = r"
-struct Record {
-    row0: vec4<f32>,
-    row1: vec4<f32>,
-    row2: vec4<f32>,
-    fade: vec4<f32>,
-    ids: vec4<u32>,
-};
-@group(3) @binding(0) var<storage, read> records: array<Record>;
-
-fn place(r: Record, p: vec3<f32>) -> vec3<f32> {
-    let q = vec4<f32>(p, 1.0);
-    return vec3<f32>(dot(r.row0, q), dot(r.row1, q), dot(r.row2, q));
-}
-
-fn to_clip(c: vec4<f32>) -> vec4<f32> {
-    var o = c;
-    if (draw.params.x > 0.5) {
-        o.z = (o.z + o.w) * 0.5;
+impl CasterRules for CeCasterRules {
+    fn shape(&self, material: &MaterialEntry, part: &MeshPart, _layer: DrawableTags) -> Option<CasterShape> {
+        if part.kind != PartKind::Opaque {
+            return None;
+        }
+        let mut cutout = false;
+        material.passes.passes(&mut |entry, _, pass| cutout |= entry == SHADOW_GENERATE && pass.fragment.is_some());
+        Some(if cutout { CasterShape::Cutout } else { CasterShape::Solid })
     }
-    o.y = -o.y;
-    return o;
-}
-";
-
-/// Bones a mirror's block holds: the object stages' (`stages::OBJECT_BONES`).
-const MIRROR_BONES: usize = crate::rasterizer::rasterizer_shader_definitions_halo1::OBJECT_BONES;
-
-/// The map pass: the mirror's records already hold the projection, so a
-/// vertex's map position is its placed x and y; `model_shadow.psh` writes
-/// the base map's alpha, cut at the reference when `uv_scale.z` is 1. With
-/// `animated.x` 1 the vertex is first skinned by `bones` (three rows a node,
-/// bind-relative), as the object stages' `ce_skinned_pose` does.
-pub fn shadow_map_source() -> String {
-    let at = |semantic: &str| blam_shade::hlsl::wgpu_layout::attribute_location(semantic).unwrap_or(0);
-    let rows = MIRROR_BONES * 3;
-    format!(
-        "struct Draw {{\n    view_proj: mat4x4<f32>,\n    eye: vec4<f32>,\n    params: vec4<f32>,\n    uv_scale: vec4<f32>,\n    animated: vec4<f32>,\n    bones: array<vec4<f32>, {rows}>,\n}};\n\
-@group(0) @binding(0) var<uniform> draw: Draw;\n\
-@group(1) @binding(0) var base_map: texture_2d<f32>;\n\
-@group(1) @binding(1) var base_sampler: sampler;\n\
-{RECORDS_WGSL}\n\
-struct VsOut {{\n    @builtin(position) clip: vec4<f32>,\n    @location(0) uv: vec2<f32>,\n}};\n\
-fn bone_point(index: f32, p: vec4<f32>) -> vec3<f32> {{\n\
-    let base = u32(index + 0.5) * 3u;\n\
-    return vec3<f32>(dot(draw.bones[base], p), dot(draw.bones[base + 1u], p), dot(draw.bones[base + 2u], p));\n}}\n\
-fn skinned(position: vec3<f32>, nodes: vec4<f32>, weights: vec4<f32>) -> vec3<f32> {{\n\
-    let total = weights.x + weights.y + weights.z + weights.w;\n\
-    if (draw.animated.x < 0.5 || total <= 0.0001) {{\n        return position;\n    }}\n\
-    let p = vec4<f32>(position, 1.0);\n    var sum = vec3<f32>(0.0);\n\
-    if (weights.x > 0.0) {{ sum += weights.x * bone_point(nodes.x, p); }}\n\
-    if (weights.y > 0.0) {{ sum += weights.y * bone_point(nodes.y, p); }}\n\
-    if (weights.z > 0.0) {{ sum += weights.z * bone_point(nodes.z, p); }}\n\
-    if (weights.w > 0.0) {{ sum += weights.w * bone_point(nodes.w, p); }}\n\
-    return sum / total;\n}}\n\
-@vertex\nfn vs_shadow_map(@location({position}) position: vec3<f32>, @location({texcoord}) uv: vec2<f32>, \
-@location({nodes}) nodes: vec4<f32>, @location({weights}) weights: vec4<f32>, @builtin(instance_index) i: u32) -> VsOut {{\n\
-    let p = place(records[i], skinned(position, nodes, weights));\n    var out: VsOut;\n    out.clip = to_clip(vec4<f32>(p.x, p.y, 0.5, 1.0));\n    out.uv = uv * draw.uv_scale.xy;\n    return out;\n}}\n\
-@fragment\nfn fs_shadow_map(i: VsOut) -> @location(0) vec4<f32> {{\n\
-    let a = textureSample(base_map, base_sampler, i.uv).a;\n\
-    if (draw.uv_scale.z > 0.5 && a <= {ALPHA_REFERENCE}) {{\n        discard;\n    }}\n\
-    return vec4<f32>(a, a, a, a);\n}}\n",
-        position = at("POSITION0"),
-        texcoord = at("TEXCOORD0"),
-        nodes = at("BLENDINDICES0"),
-        weights = at("BLENDWEIGHT0"),
-    )
 }
 
-/// `shadow_convolve.psh main_T0_P0` over the 128² map as a full-screen
-/// stage: each of the four taps is the mean of the 2 × 2 texels it falls
-/// between (a bilinear tap half a texel off), texels outside the map 0.
-pub const SHADOW_BLUR_WGSL: &str = r"
-@group(0) @binding(0) var map: texture_2d<f32>;
+pub struct Halo1Shadows {
+    walls: Arc<SurfaceGeometry>,
+    casters: CasterSet,
+    blur: ScreenPass,
+}
 
-fn texel(p: vec2<i32>) -> f32 {
-    let size = vec2<i32>(textureDimensions(map));
-    if (p.x < 0 || p.y < 0 || p.x >= size.x || p.y >= size.y) {
-        return 0.0;
+impl Halo1Shadows {
+    pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink, walls: Option<&Arc<SurfaceGeometry>>) -> Result<Option<Self>, LoadError> {
+        let Some(walls) = walls else { return Ok(None) };
+        let walls = Arc::clone(walls);
+        let casters = CasterSet::load(cx, sink, &CeCasterRules, false);
+        let blur = ScreenPass::new("ce shadow blur", 1, 0, BLUR_WGSL);
+        cx.sink.stage(blur.stage());
+        Ok(Some(Self { walls, casters, blur }))
     }
-    return textureLoad(map, p, 0).b;
+
+    pub fn falling(&self, cx: &ViewContext<'_>, keys: &mut ShadowKeys) -> Vec<ShadowDraw> {
+        let states = cx.world.objects;
+        let view = &cx.input.view;
+        let mut draws = Vec::new();
+        for (object, row) in states.objects().iter() {
+            let state = states.row(object);
+            let ObjectLight::Halo1(light) = &state.light else { continue };
+            let (center, radius) = light.sphere;
+            if !light.casts_shadow || (!state.shown && row.parent.is_none()) || !radius.is_finite() || radius <= 0.0 {
+                continue;
+            }
+            let mut casters = self.casters.of_object(object).to_vec();
+            casters.retain(|&slot| {
+                cx.input.shows(cx.world, slot) && cx.visible.is_none_or(|visible| {
+                    visible.set.contains(super::render_lightmap_shadows_halo2::caster_source(cx.world.instance(slot), slot))
+                })
+            });
+            if casters.is_empty() {
+                continue;
+            }
+            let matrix = Halo1ShadowMatrix::new(center, radius, light.lighting.shadow_vector);
+            let fade = shadow_fade(caster_pixels(&matrix, view), light.lighting.shadow_color);
+            if fade <= 0.0 {
+                continue;
+            }
+            let bounds = ShadowBox {
+                center: plus_scaled(center, matrix.up, 1.75 * radius),
+                forward: matrix.up, left: matrix.forward, up: matrix.left,
+                extents: [2.25 * radius, radius, radius],
+            };
+            draws.push(ShadowDraw {
+                object: Some(object), slot: 0, view: camera(&matrix), side: HALO1_SHADOW_MAP_SIZE,
+                bounds, alpha: fade, mode: ShadowMode::Projected, casters,
+            });
+        }
+        keys.choose(cx.world, &mut draws);
+        draws
+    }
 }
 
-fn tap(p: vec2<i32>, o: vec2<i32>) -> f32 {
-    // The block from p + min(o, 0) to p + max(o, 0).
-    let a = p + min(o, vec2<i32>(0));
-    return (texel(a) + texel(a + vec2<i32>(1, 0)) + texel(a + vec2<i32>(0, 1)) + texel(a + vec2<i32>(1, 1))) * 0.25;
-}
-
-@fragment
-fn fs_shadow_blur(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(frag.xy);
-    let t0 = tap(p, vec2<i32>(-1, -1));
-    let t1 = tap(p, vec2<i32>(1, 1));
-    let t2 = tap(p, vec2<i32>(-1, 1));
-    let t3 = tap(p, vec2<i32>(1, -1));
-    let rgb = (t2 + t3) * 0.25 + (t0 + t1) * 0.25;
-    return vec4<f32>(rgb, rgb, rgb, (t0 + t1) * 0.5);
-}
-";
-
-/// The blur's fragment stage.
-pub fn shadow_blur_stage() -> ShaderStage {
-    ShaderStage { label: "ce shadow blur", source: StageSource::Wgsl(Arc::from(SHADOW_BLUR_WGSL)), entry: "fs_shadow_blur".to_owned() }
-}
-
-/// A mirror instance's transform: the map's two projection rows
-/// ([`Halo1ShadowMatrix::map_constants`]) composed with the placement
-/// `placement` (scene transform: three columns, then the translation); the
-/// third row keeps the placement's.
-pub fn shadow_projection(matrix: &Halo1ShadowMatrix, placement: &[f32; 12]) -> [f32; 12] {
+fn camera(matrix: &Halo1ShadowMatrix) -> View {
     let rows = matrix.map_constants();
-    let mut out = *placement;
-    for (k, row) in rows.iter().take(2).enumerate() {
-        for column in 0..3 {
-            out[3 * column + k] = (0..3).map(|i| row[i] * placement[3 * column + i]).sum();
-        }
-        out[9 + k] = (0..3).map(|i| row[i] * placement[9 + i]).sum::<f32>() + row[3];
-    }
-    out
-}
-
-/// One `shader_model` part's map pass: its base map, the map scale, and
-/// whether it is alpha-tested and two-sided; an animated caster's own copy
-/// also holds its pose ([`Self::posed`]).
-#[derive(Clone)]
-pub struct CeShadowMapMaterial {
-    vertex: ShaderStage,
-    fragment: ShaderStage,
-    layout: VertexLayoutId,
-    base: Option<Arc<Image>>,
-    uv_scale: [f32; 2],
-    alpha_tested: bool,
-    two_sided: bool,
-    /// The caster's pose, skinning the mirror at the scene's time.
-    animation: Option<Arc<CeSkyAnimation>>,
-}
-
-impl CeShadowMapMaterial {
-    pub fn new(source: &Arc<str>, base: Option<Arc<Image>>, uv_scale: [f32; 2], alpha_tested: bool, two_sided: bool) -> Self {
-        Self {
-            vertex: ShaderStage { label: "ce shadow map", source: StageSource::Wgsl(Arc::clone(source)), entry: "vs_shadow_map".to_owned() },
-            fragment: ShaderStage { label: "ce shadow map", source: StageSource::Wgsl(Arc::clone(source)), entry: "fs_shadow_map".to_owned() },
-            layout: skinned_layout().id(),
-            base,
-            uv_scale,
-            alpha_tested,
-            two_sided,
-            animation: None,
-        }
-    }
-
-    /// This part's pass for one animated caster: the same map, skinned by
-    /// `animation` at each draw's scene time.
-    pub fn posed(&self, animation: Arc<CeSkyAnimation>) -> Self {
-        Self { animation: Some(animation), ..self.clone() }
-    }
-
-    /// The block one draw at scene time `time` writes: the pose's bones
-    /// then, or the bind pose.
-    pub fn block_at(&self, time: f32) -> Vec<u8> {
-        let bones = self.animation.as_ref().map(|animation| animation.bones_at(time));
-        self.block(bones.as_deref().map(Vec::as_slice))
-    }
-
-    /// The block after the header: `uv_scale` (scale, alpha-tested),
-    /// `animated` and the bones (`bones`: none, the bind pose).
-    fn block(&self, bones: Option<&[[f32; 4]]>) -> Vec<u8> {
-        let mut values = vec![self.uv_scale[0], self.uv_scale[1], if self.alpha_tested { 1.0 } else { 0.0 }, 0.0];
-        values.extend([if bones.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
-        let mut rows = vec![[0.0f32; 4]; MIRROR_BONES * 3];
-        for (row, value) in rows.iter_mut().zip(bones.unwrap_or(&[])) {
-            *row = *value;
-        }
-        values.extend(rows.iter().flatten());
-        values.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
-    /// The map pass's state: no blend, depth off, RGB written, culled CCW
-    /// (the model meshes' `BACK`) unless two-sided.
-    pub fn state(&self) -> PassState {
-        let rgb = (wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE).bits() as u8;
-        PassState {
-            depth_write: false,
-            depth_compare: CompareKey::new(wgpu::CompareFunction::Always),
-            write_mask: [rgb; 4],
-            cull: if self.two_sided { CullKey::NONE } else { CullKey::BACK },
-            ..PassState::opaque()
-        }
-    }
-
-}
-
-impl MaterialPasses for CeShadowMapMaterial {
-    fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
-        (entry == SHADOW_MAP_ENTRY).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: self.layout, interface: None, state: self.state() })
-    }
-
-    fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
-        if entry != SHADOW_MAP_ENTRY {
-            return Vec::new();
-        }
-        // No base map (or `not alpha-tested`, where the game sets none): an
-        // opaque white map, whose alpha passes the test.
-        vec![match self.base.as_ref().filter(|_| self.alpha_tested) {
-            Some(image) => MaterialTexture { sampler: SamplerState { address: [wgpu::AddressMode::Repeat; 3], filter: Filter::Bilinear, anisotropy: 1, border: None, lod: [None; 2] }, ..image_texture(image) },
-            None => solid(InterfaceTextureKind::D2, Some([255; 4])),
-        }]
-    }
-
-    fn uniforms(&self, entry: EntryName) -> Vec<u8> {
-        if entry != SHADOW_MAP_ENTRY {
-            return Vec::new();
-        }
-        self.block(None)
-    }
-
-    fn merges_instances(&self, _entry: EntryName) -> bool {
-        self.animation.is_none()
-    }
-
-    fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
-        if entry != SHADOW_MAP_ENTRY {
-            return Vec::new();
-        }
-        self.block_at(draw.scene.constants.view.time)
-    }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.vertex, &self.fragment].into_iter().find(|stage| stage.id() == id).cloned()
+    View {
+        view: MAT4_IDENTITY,
+        projection: std::array::from_fn(|column| std::array::from_fn(|row| rows[row][column])),
+        position: matrix.position, forward: matrix.up, size: [HALO1_SHADOW_MAP_SIZE; 2],
+        ..View::default()
     }
 }
 
-/// The env pass's state (`0x85CC60`): ZERO, INVSRCCOLOR (alpha too, as D3D9
-/// blends it with the same factors), RGBA written, depth EQUAL, not
-/// written, culled CCW.
-pub fn shadow_receive_state() -> PassState {
-    let darken = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrc, operation: wgpu::BlendOperation::Add };
-    let darken_alpha = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
-    PassState {
-        blend: [BlendKey::new(Some(wgpu::BlendState { color: darken, alpha: darken_alpha })); 4],
-        depth_write: false,
-        depth_compare: CompareKey::new(wgpu::CompareFunction::Equal),
-        cull: STRUCTURE_CULL,
-        ..PassState::opaque()
-    }
+/// How many pixels drive the size fade (`0x82F700`).
+fn caster_pixels(matrix: &Halo1ShadowMatrix, view: &View) -> f32 {
+    let delta = std::array::from_fn(|axis| matrix.position[axis] - view.position[axis]);
+    halo1_level_of_detail_pixels(matrix.radius, dot(delta, view.forward), view.projection[1][1], view.size[1] as f32)
 }
 
-/// One caster's shadow on the structure triangles under it.
-pub struct CeShadowReceiverMaterial {
-    linked: Arc<CeLinkedPass>,
-    pass: PassRef,
-    textures: Vec<MaterialTexture>,
-    block: Vec<u8>,
-    pub matrix: Halo1ShadowMatrix,
-    pub shadow_color: [f32; 3],
-}
-
-impl CeShadowReceiverMaterial {
-    fn new(linked: Arc<CeLinkedPass>, matrix: Halo1ShadowMatrix, shadow_color: [f32; 3], corner_fade: Option<&Arc<Image>>) -> Self {
-        let border = SamplerState { address: [wgpu::AddressMode::ClampToBorder; 3], filter: Filter::Bilinear, anisotropy: 1, border: Some([0.0; 4]), lod: [None; 2] };
-        let units = vec![
-            MaterialTexture::frame(SHADOW_BLUR, border),
-            match corner_fade {
-                Some(image) => MaterialTexture { sampler: clamp_bilinear(), ..image_texture(image) },
-                None => solid(InterfaceTextureKind::D2, Some([0, 0, 0, 255])),
-            },
-        ];
-        let textures = by_slot(&linked.interface, &units);
-        let block = Self::matrix_block(&linked, &matrix);
-        let pass = PassRef {
-            vertex: linked.vertex.id(),
-            fragment: Some(linked.pixel.id()),
-            layout: structure_layout().id(),
-            interface: Some(linked.interface.clone()),
-            state: shadow_receive_state(),
-        };
-        Self { linked, pass, textures, block, matrix, shadow_color }
-    }
-
-    /// The pass's block with the caster's projection (c13 to c17).
-    fn matrix_block(linked: &CeLinkedPass, matrix: &Halo1ShadowMatrix) -> Vec<u8> {
-        let mut block = vec![0u8; linked.block.size as usize];
-        for (k, row) in matrix.receiver_constants().iter().enumerate() {
-            put(&mut block, &linked.block, "c", SHADOW_REGISTERS + k as u32, row);
-        }
-        block
-    }
-
-    /// The same shadow cast through `matrix`.
-    fn with_matrix(&self, matrix: Halo1ShadowMatrix) -> Self {
-        Self {
-            linked: Arc::clone(&self.linked),
-            pass: self.pass.clone(),
-            textures: self.textures.clone(),
-            block: Self::matrix_block(&self.linked, &matrix),
-            matrix,
-            shadow_color: self.shadow_color,
-        }
-    }
-
-    /// The caster's fade seen from `view` (0: no shadow this frame).
-    pub fn fade(&self, view: &View) -> f32 {
-        halo1_shadow_fade(caster_pixels(&self.matrix, view), self.shadow_color)
-    }
-
-    fn block_for(&self, view: &View) -> Vec<u8> {
-        let mut bytes = self.block.clone();
-        let block = &self.linked.block;
-        put_view(&mut bytes, block, view);
-        let sent = halo1_shadow_color_sent(self.shadow_color, self.fade(view));
-        if let Some(register) = self.linked.pixel_shader.register("c0") {
-            put_register(&mut bytes, block, register, [1.0 - sent[0], 1.0 - sent[1], 1.0 - sent[2], 1.0]);
-        }
-        bytes
-    }
-}
-
-impl MaterialPasses for CeShadowReceiverMaterial {
-    fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
-        (entry == SHADOW_RECEIVE).then(|| self.pass.clone())
-    }
-
-    fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
-        if entry == SHADOW_RECEIVE { self.textures.clone() } else { Vec::new() }
-    }
-
-    fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
-        (entry == SHADOW_RECEIVE).then(|| self.block_for(draw.view))
-    }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.linked.vertex, &self.linked.pixel].into_iter().find(|stage| stage.id() == id).cloned()
-    }
-}
-
-/// `object_get_level_of_detail_pixels` of a caster's sphere from `view`.
-pub fn caster_pixels(matrix: &Halo1ShadowMatrix, view: &View) -> f32 {
-    let d: [f32; 3] = std::array::from_fn(|k| matrix.position[k] - view.position[k]);
-    let depth = d[0] * view.forward[0] + d[1] * view.forward[1] + d[2] * view.forward[2];
-    halo1_level_of_detail_pixels(matrix.radius, depth, view.projection[1][1], view.size[1] as f32)
-}
-
-/// What a caster needs before its shadow is placed.
-pub struct CasterInput {
-    /// Its `Level::objects` index.
-    pub object: usize,
-    pub matrix: Halo1ShadowMatrix,
-    pub shadow_color: [f32; 3],
-    /// Its mirror mesh (a part per `shader_model` part) and placement.
-    pub mirror_mesh: crate::render::render_mesh::MeshId,
-    pub placement: [f32; 12],
-}
-
-/// One placed caster.
-#[derive(Clone)]
-pub struct CeShadowCaster {
-    pub object: usize,
-    /// Its object's placement.
-    placement: [f32; 12],
-    /// Its mirror instance (the map's only draw).
-    pub mirror: u32,
-    /// Its structure triangles' instances.
-    pub receivers: Vec<u32>,
-    pub(crate) receiver: ReceiverMesh,
-    pub material: Arc<CeShadowReceiverMaterial>,
-}
-
-impl CeShadowCaster {
-    pub(crate) fn volume(&self) -> ReceiverVolume {
-        shadow_volume(&self.material.matrix)
-    }
-
-    /// This caster after its object's move, its mirror and its material in
-    /// `scene` set to match. The shadow keeps falling along the light the
-    /// object has, which its own draws keep too.
-    fn moved(&self, scene: &mut Scene, by: &ObjectMove) -> Self {
-        let matrix = moved_matrix(&self.material.matrix, by);
-        let placement = by.transform(&self.placement);
-        let material = Arc::new(self.material.with_matrix(matrix));
-        // Every part of the receiver mesh draws the caster's one material.
-        let receiver = scene.instances.get(self.receiver.instance as usize).and_then(|instance| scene.meshes.get(instance.mesh.0 as usize));
-        let id = receiver.and_then(|mesh| mesh.desc.parts.first()).map(|part| part.material);
-        if let Some(entry) = id.and_then(|id| scene.materials.get_mut(id.0 as usize)) {
-            entry.passes = material.clone();
-        }
-        if let Some(mirror) = scene.instances.get_mut(self.mirror as usize) {
-            mirror.transform = shadow_projection(&matrix, &placement);
-        }
-        Self { placement, material, ..self.clone() }
-    }
-}
-
-/// The shadow camera `matrix` round the moved object: along the same light,
-/// as wide as the object is now.
-fn moved_matrix(matrix: &Halo1ShadowMatrix, by: &ObjectMove) -> Halo1ShadowMatrix {
-    let sphere = by.sphere(&BoundingSphere { center: matrix.position, radius: matrix.radius });
-    Halo1ShadowMatrix { position: sphere.center, radius: sphere.radius, ..*matrix }
+fn shadow_fade(pixels: f32, color: [f32; 3]) -> f32 {
+    let dark = 1.0 - rgb_brightness_halo1(color);
+    ((pixels - 30.0) / 15.0).clamp(0.0, 1.0) * ((dark - 0.19) / 0.11).clamp(0.0, 1.0)
 }
 
 fn shadow_volume(matrix: &Halo1ShadowMatrix) -> ReceiverVolume {
@@ -553,233 +153,110 @@ fn shadow_volume(matrix: &Halo1ShadowMatrix) -> ReceiverVolume {
     }
 }
 
-/// Every caster's shadow, placed.
-#[derive(Clone, Default)]
-pub struct CeShadows {
-    pub casters: Vec<CeShadowCaster>,
-    pub blur: Option<ShaderStage>,
-    pub notes: Vec<String>,
-}
-
-impl CeShadows {
-    /// These casters after `edits`, `scene` set to match; a gone object
-    /// casts none.
-    pub(crate) fn edited(&self, scene: &mut Scene, edits: &ObjectEdits) -> Self {
-        let casters = self
-            .casters
-            .iter()
-            .filter_map(|caster| match edits.of(u32::try_from(caster.object).ok()) {
-                Some(ObjectEdit::Moved(by)) => Some(caster.moved(scene, &by)),
-                Some(ObjectEdit::Gone) => None,
-                None => Some(caster.clone()),
-            })
-            .collect();
-        Self { casters, blur: self.blur.clone(), notes: self.notes.clone() }
+impl FrameFeature<Halo1Game> for Halo1Shadows {
+    fn view(&self, cx: &ViewContext<'_>, state: &mut Halo1ViewState, out: &mut Halo1View) {
+        out.shadows.draws = self.falling(cx, &mut state.light.shadows);
     }
 
-    /// Add the casters of objects an edit built, placed by themselves.
-    pub(crate) fn append(&mut self, added: Self) {
-        self.casters.extend(added.casters);
-        self.blur = self.blur.take().or(added.blur);
-        self.notes.extend(added.notes);
-    }
-}
-
-/// The casters' mirrors and receivers into `scene` (module doc).
-pub(crate) fn ce_place_shadows(builder: &mut CeStructureBuilder, scene: &mut Scene, geometry: Option<&SurfaceGeometry>, casters: Vec<CasterInput>) -> CeShadows {
-    let mut out = CeShadows::default();
-    let Some(geometry) = geometry else { return out };
-    if geometry.opaque_materials().next().is_none() {
-        return out;
-    }
-    let casters: Vec<CasterInput> = casters.into_iter().filter(|c| c.matrix.radius > 0.0 && dark_enough(c.shadow_color)).collect();
-    if casters.is_empty() {
-        return out;
-    }
-    let linked = match builder.shaders.pass(SHADOW_VERTEX, SHADOW_PIXEL) {
-        Ok(linked) => linked,
-        Err(why) => {
-            out.notes.push(format!("object shadows: {why}"));
-            return out;
-        }
-    };
-    let corner_fade = match crate::render::render_lights_halo1::rasterizer_data_map(&builder.reader, "linear corner fade", SamplerKind::Texture2D) {
-        Ok(image) => Some(image),
-        Err(why) => {
-            out.notes.push(format!("object shadows: {why}"));
-            None
-        }
-    };
-    out.blur = Some(shadow_blur_stage());
-    for caster in casters {
-        let m = caster.matrix;
-        let material = Arc::new(CeShadowReceiverMaterial::new(Arc::clone(&linked), m, caster.shadow_color, corner_fade.as_ref()));
-        let id = MaterialId(scene.materials.len() as u32);
-        scene.materials.push(MaterialEntry { passes: material.clone() });
-        let Some(receiver) = place(scene, geometry, geometry.opaque_materials().map(|source| (source, id)), SHADOW_RECEIVER, SHADOW_PICK_KIND) else { continue };
-        let mirror = scene.instances.len() as u32;
-        scene.instances.push(crate::render::render_instance::Instance {
-            mesh: caster.mirror_mesh,
-            transform: shadow_projection(&m, &caster.placement),
-            lighting: crate::render::render_instance::InstanceLighting::None,
-            cubemap: None,
-            fade: blam_sim::visibility::visibility_collection::FadeRange::default(),
-            cluster: None,
-            tags: SHADOW_MIRROR,
-            pick: crate::render::render_instance::PickId::new(SHADOW_PICK_KIND, mirror),
-        });
-        out.casters.push(CeShadowCaster { object: caster.object, placement: caster.placement, mirror, receivers: vec![receiver.instance], receiver, material });
-    }
-    out
-}
-
-/// A caster's three stages for `view`: its map (cleared to 0, its mirror
-/// alone), the blur, then its receivers.
-pub fn ce_shadow_stages(caster: &CeShadowCaster, view: &View, blur: &ShaderStage) -> [StageDesc; 3] {
-    let side = HALO1_SHADOW_MAP_SIZE;
-    let map_view = View { size: [side, side], ..*view };
-    let map = StageDesc {
-        name: "shadow map",
-        kind: StageKind::Draw,
-        targets: TargetSet { color: vec![SHADOW_MAP], depth: None, inputs: Vec::new() },
-        clear: Some(ClearValues { color: Some([0.0; 4]), depth: None, stencil: None }),
-        select: Select { tags: SHADOW_MIRROR, pass: PassFilter::All },
-        entry: SHADOW_MAP_ENTRY,
-        order: DrawOrder::StateSorted,
-        view: Some(Arc::new(StageView { view: map_view, visible: Some(VisibleSet { instances: vec![(caster.mirror, 1.0)], objects: Vec::new() }), viewport: None })),
-        ..StageDesc::default()
-    };
-    let blurred = StageDesc {
-        name: "shadow blur",
-        kind: StageKind::FullScreen(blur.id()),
-        targets: TargetSet { color: vec![SHADOW_BLUR], depth: None, inputs: vec![SHADOW_MAP] },
-        select: Select { tags: DrawableTags(0), pass: PassFilter::All },
-        entry: EntryName("ce shadow blur"),
-        order: DrawOrder::StateSorted,
-        ..StageDesc::default()
-    };
-    let receive = StageDesc {
-        name: "shadows",
-        kind: StageKind::Draw,
-        targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-        select: Select { tags: SHADOW_RECEIVER, pass: PassFilter::All },
-        entry: SHADOW_RECEIVE,
-        order: DrawOrder::StateSorted,
-        view: Some(Arc::new(StageView { view: *view, visible: Some(VisibleSet { instances: caster.receivers.iter().map(|&i| (i, 1.0)).collect(), objects: Vec::new() }), viewport: None })),
-        ..StageDesc::default()
-    };
-    [map, blurred, receive]
-}
-
-/// Whether a caster casts in `view`: the view rendered its object this
-/// frame (`rendered`, the walk's objects: `render_object_shadows` MCC
-/// `0x830AD0` runs `render_object` `0x82FDE0` over the list
-/// `render_objects` `0x830B60` found through the visible clusters; `None`
-/// takes every object), its sphere is not wholly outside the view, and its
-/// fade is above 0.
-pub fn casts_in(caster: &CeShadowCaster, view: &View, rendered: Option<&HashSet<u32>>) -> bool {
-    if rendered.is_some_and(|rendered| !u32::try_from(caster.object).is_ok_and(|object| rendered.contains(&object))) {
-        return false;
-    }
-    let m = &caster.material.matrix;
-    let outside = view.frustum().iter().any(|p| p[0] * m.position[0] + p[1] * m.position[1] + p[2] * m.position[2] - p[3] > m.radius);
-    !outside && caster.material.fade(view) > 0.0
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::render::render_lightmap_shadows_halo1::*;
-
-    /// The mirror's first two rows are the map's projection of the placed
-    /// point; a placement that moves the object moves the shadow with it.
-    #[test]
-    fn the_mirror_transform_projects_into_the_map() {
-        let m = Halo1ShadowMatrix::new([10.0, 5.0, 1.0], 0.5, [0.0, 0.0, -1.0]);
-        // A placement: turned a quarter about z, moved to (10, 5, 1).
-        let placement = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 10.0, 5.0, 1.0];
-        let t = shadow_projection(&m, &placement);
-        let rows = m.map_constants();
-        let local = [0.2, -0.1, 0.3];
-        let world = blam_tags::math::matrix_math::transform_point(&placement, local);
-        let mapped = blam_tags::math::matrix_math::transform_point(&t, local);
-        for k in 0..2 {
-            let want = rows[k][0] * world[0] + rows[k][1] * world[1] + rows[k][2] * world[2] + rows[k][3];
-            assert!((mapped[k] - want).abs() < 1e-5, "{k}: {} vs {want}", mapped[k]);
-        }
-        // The object's origin lands at the map's centre.
-        let origin = blam_tags::math::matrix_math::transform_point(&t, [0.0; 3]);
-        assert!(origin[0].abs() < 1e-6 && origin[1].abs() < 1e-6);
-        // The control: the placement alone is not the projection.
-        assert!((world[0] - mapped[0]).abs() > 1.0);
-    }
-
-    /// A moved object's shadow camera goes with it along the same light, and
-    /// its mirror then lands in the map where it did before the move.
-    #[test]
-    fn a_moved_casters_map_holds_it_as_before() {
-        use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, transform_point, translation};
-        let m = Halo1ShadowMatrix::new([1.0, 0.0, 0.0], 0.5, [0.0, 0.6, -0.8]);
-        let by = ObjectMove(translation([7.0, -2.0, 3.0]));
-        let moved = moved_matrix(&m, &by);
-        assert_eq!((moved.position, moved.radius, moved.up), ([8.0, -2.0, 3.0], 0.5, m.up));
-        let local = [1.2, -0.1, 0.3];
-        let before = transform_point(&shadow_projection(&m, &IDENTITY_TRANSFORM), local);
-        let after = transform_point(&shadow_projection(&moved, &by.transform(&IDENTITY_TRANSFORM)), local);
-        assert!((0..2).all(|k| (before[k] - after[k]).abs() < 1e-5), "{before:?} vs {after:?}");
-        assert_eq!(shadow_volume(&moved).sphere.center, moved.position);
-    }
-
-    /// The env pass multiplies the destination by one minus the source, on
-    /// the lightmap pass's depth.
-    #[test]
-    fn the_receive_state_darkens_on_equal_depth() {
-        let s = shadow_receive_state();
-        assert_eq!(s.depth_compare.function(), wgpu::CompareFunction::Equal);
-        assert!(!s.depth_write);
-        assert_eq!(s.cull, STRUCTURE_CULL);
-        let b = s.blend[0].state().expect("blended");
-        assert_eq!((b.color.src_factor, b.color.dst_factor), (wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrc));
-    }
-
-    #[test]
-    fn receiver_volume_tests_the_shadow_box_in_world_space() {
-        let m = Halo1ShadowMatrix::new([2.0, 1.0, 3.0], 0.5, [0.6, 0.0, -0.8]);
-        let volume = shadow_volume(&m);
-        assert_eq!(volume.sphere.center, m.position);
-        assert_eq!(volume.sphere.radius, 2.0);
-        let point = |along: f32| std::array::from_fn(|k| m.position[k] + m.up[k] * along);
-        assert!(volume.meets_box(&Aabb::from_points([point(-0.24), point(1.99)])));
-        assert!(!volume.meets_box(&Aabb::from_points([point(-0.26)])));
-        assert!(!volume.meets_box(&Aabb::from_points([point(2.01)])));
-        for across in [-m.radius, m.radius] {
-            for along in [-0.5 * m.radius, 4.0 * m.radius] {
-                let corner: [f32; 3] = std::array::from_fn(|k| point(along)[k] + across * (m.forward[k] + m.left[k]));
-                for (k, coordinate) in corner.into_iter().enumerate() {
-                    assert!(coordinate >= volume.bounds.min[k] - 1e-6 && coordinate <= volume.bounds.max[k] + 1e-6);
-                }
+    fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+        if cx.game.halo1().is_some_and(|view| !view.shadows.draws.is_empty()) {
+            for id in [TargetId::ShadowMap, TargetId::ShadowMapBlur] {
+                out.push(TargetDesc::sized(id, FORMAT, [HALO1_SHADOW_MAP_SIZE; 2]));
             }
         }
     }
 
-    /// The map and blur sources parse in naga.
-    #[test]
-    fn the_shadow_sources_parse() {
-        for source in [shadow_map_source(), SHADOW_BLUR_WGSL.to_owned()] {
-            let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
-            let mut validator = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
-            validator.validate(&module).expect("valid");
-        }
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
+        let Some(view) = cx.game.halo1() else { return };
+        let apply = |draw: &ShadowDraw| {
+            let bounds = draw.bounds;
+            let matrix = Halo1ShadowMatrix {
+                position: draw.view.position, radius: bounds.extents[1],
+                up: bounds.forward, forward: bounds.left, left: bounds.up,
+            };
+            let color = draw.object.and_then(|object| match &cx.world.objects.row(object).light {
+                ObjectLight::Halo1(light) => Some(light.lighting.shadow_color),
+                _ => None,
+            }).unwrap_or([1.0; 3]);
+            let [r, g, b] = halo1_shadow_color_sent(color, draw.alpha);
+            let material = CeReceiverMaterial { kind: CeReceiverKind::Shadow, spot: false };
+            let overrides = material.draw(matrix.receiver_constants(), [1.0 - r, 1.0 - g, 1.0 - b, 1.0], None);
+            let indices = self.walls.receivers(&shadow_volume(&matrix), view.surfaces.as_deref(), &mut ReceiverGather::default()).indices;
+            StageDesc {
+                targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+                reads: vec![(BLUR, Read::Material)],
+                depth_read_only: true,
+                ..StageDesc::draw(StageId::ShadowApply, DrawStage {
+                    entry: material.entry(),
+                    select: Select { tags: DrawableTags::STRUCTURE, pass: PassFilter::Opaque },
+                    indices: Some(indices), overrides: Some(Arc::new(overrides)), ..DrawStage::default()
+                })
+            }
+        };
+        let pass = ShadowPass {
+            map: TargetId::ShadowMap, format: FORMAT,
+            generate: ShadowGenerate {
+                entry: SHADOW_GENERATE,
+                state: PassState {
+                    depth_write: false, depth_compare: CompareKey::new(wgpu::CompareFunction::Always), cull: CullKey::NONE, ..PassState::opaque()
+                },
+                clear: ClearValues { color: Some([0.0; 4]), ..ClearValues::default() },
+            },
+            blur: &|draw| {
+                let mut blur = self.blur.draw(StageId::ShadowBlurAcross, &[MAP], BLUR, &[]);
+                blur.keep = Some(super::render_lightmap_shadows_halo2::projected_key(cx, draw));
+                vec![blur]
+            },
+            apply: &apply,
+        };
+        shadow_stages(cx, &pass, &view.shadows.draws, &ShadowKeys::default(), Halo1Slot::Shadows, out);
     }
 
-    /// The caster's size on screen follows the view's distance.
+    fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
+        self.casters.edited(cx.world.instances, edit);
+    }
+}
+
+impl LayerOutput for Halo1Shadows {
+    fn rebase(&mut self, _at: SceneBase) {}
+}
+
+const BLUR_WGSL: &str = r"
+fn texel(p: vec2<i32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(input0));
+    if (p.x < 0 || p.y < 0 || p.x >= size.x || p.y >= size.y) {
+        return 0.0;
+    }
+    return textureLoad(input0, p, 0).b;
+}
+
+fn tap(p: vec2<i32>, o: vec2<i32>) -> f32 {
+    // The block from p + min(o, 0) to p + max(o, 0).
+    let a = p + min(o, vec2<i32>(0));
+    return (texel(a) + texel(a + vec2<i32>(1, 0)) + texel(a + vec2<i32>(0, 1)) + texel(a + vec2<i32>(1, 1))) * 0.25;
+}
+
+@fragment
+fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(frag.xy);
+    let t0 = tap(p, vec2<i32>(-1, -1));
+    let t1 = tap(p, vec2<i32>(1, 1));
+    let t2 = tap(p, vec2<i32>(-1, 1));
+    let t3 = tap(p, vec2<i32>(1, -1));
+    let rgb = (t2 + t3) * 0.25 + (t0 + t1) * 0.25;
+    return vec4<f32>(rgb, rgb, rgb, (t0 + t1) * 0.5);
+}
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
     #[test]
-    fn caster_pixels_shrink_with_distance() {
-        let m = Halo1ShadowMatrix::new([0.0, 10.0, 0.0], 0.5, [0.0, 0.0, -1.0]);
-        let mut view = View { size: [1280, 720], forward: [0.0, 1.0, 0.0], ..View::default() };
-        view.projection[1][1] = 1.0;
-        let near = caster_pixels(&m, &view);
-        assert!((near - 36.0).abs() < 1e-3, "{near}");
-        view.position = [0.0, -90.0, 0.0];
-        assert!(caster_pixels(&m, &view) < 4.0, "the control: far away it is small");
+    fn shadows_fade_by_projected_size_and_baked_darkness() {
+        assert_eq!(shadow_fade(30.0, [0.0; 3]), 0.0);
+        assert_eq!(shadow_fade(37.5, [0.0; 3]), 0.5);
+        assert_eq!(shadow_fade(45.0, [0.85; 3]), 0.0);
+        assert_eq!(shadow_fade(45.0, [0.0; 3]), 1.0);
     }
 }

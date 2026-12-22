@@ -339,7 +339,7 @@ impl Mirrors {
         hide_layers(&mut visible, cx.world, cx.input.layers);
         let surfaces = geometry.visible(&SurfaceFlags::of(level, &seen), None);
         let fog = out.fog.seen_from(view.position, view.forward);
-        Some(Arc::new(MirrorView { view, far, visible, surfaces, objects, fog }))
+        Some(Arc::new(MirrorView { view, far, visible, lighting_visibility: Some(Arc::new(seen)), surfaces, objects, fog }))
     }
 
     fn contents(&self, seen: &CeVisibility, real: &VisibleSet, world: WorldRef<'_>, input: &ViewInput) -> Vec<(u32, f32)> {

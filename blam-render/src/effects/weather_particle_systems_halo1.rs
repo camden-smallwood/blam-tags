@@ -204,7 +204,7 @@ impl FrameFeature<Halo1Game> for CeWeather {
                 let Some((_, instance)) = self.instances.iter().find(|(key, _)| *key == batch.key) else { continue };
                 let start = indices.len() as u32;
                 indices.extend(quad_indices(batch.first..batch.first + batch.count));
-                draws.push(EffectStageDraw { instance: *instance, indices: start..indices.len() as u32, sort: Some(batch.sort) });
+                draws.push(EffectStageDraw::new(*instance, start..indices.len() as u32, Some(batch.sort)));
             }
             if !draws.is_empty() {
                 let effect = EffectStage::new(draws, indices, empty_storage(), Default::default(), &cx.input.view);
@@ -215,7 +215,7 @@ impl FrameFeature<Halo1Game> for CeWeather {
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
         let indices: Vec<_> = quad_indices(0..1).collect();
-        let draws = self.instances.iter().map(|&(_, instance)| EffectStageDraw { instance, indices: 0..indices.len() as u32, sort: None }).collect();
+        let draws = self.instances.iter().map(|&(_, instance)| EffectStageDraw::new(instance, 0..indices.len() as u32, None)).collect();
         let effect = EffectStage::new(draws, indices, empty_storage(), Default::default(), &cx.input.view);
         out.push(Halo1Slot::Transparents, ce_effect_stage(Arc::new(effect)));
     }

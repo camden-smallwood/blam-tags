@@ -30,7 +30,7 @@ pub(super) fn reflected_view(
         fog: mirror.fog,
         ..Halo1View::default()
     };
-    let mut state = Halo1ViewState::default();
+    let mut state = Halo1ViewState { reflected_visibility: mirror.lighting_visibility.clone(), ..Halo1ViewState::default() };
     features.view(&cx, &mut state, &mut out);
     // The reflected window tests its own receivers, but uses the primary
     // camera's fog distances and colors (0x504F1D).

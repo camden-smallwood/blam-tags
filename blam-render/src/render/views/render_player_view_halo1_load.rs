@@ -64,9 +64,10 @@ static LEVEL_LAYERS: [LayerSpec; 11] = [
     LayerSpec { name: FLARES, needs: &[], build: |cx| layer(|sink| FlareFeature::load(cx, sink)) },
 ];
 
-static OBJECT_LAYERS: [LayerSpec; 5] = [
+static OBJECT_LAYERS: [LayerSpec; 6] = [
     LayerSpec { name: OBJECTS, needs: &[], build: |cx| objects(cx, false) },
     LayerSpec { name: DETAIL, needs: &[], build: |cx| layer(|sink| CeDetailObjects::build(cx, sink)) },
+    LayerSpec { name: RIPPLES, needs: &[], build: |cx| layer(|sink| CeRipplePicture::load(cx, sink)) },
     LayerSpec { name: ANTENNAS, needs: &[], build: |cx| layer(|sink| Ok(antenna_layer(cx, sink))) },
     LayerSpec { name: EFFECTS, needs: &[], build: |cx| layer(|sink| CeEffects::load(cx, sink)) },
     LayerSpec { name: FLARES, needs: &[], build: |cx| layer(|sink| FlareFeature::load(cx, sink)) },

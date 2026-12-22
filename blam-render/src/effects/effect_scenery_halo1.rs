@@ -64,7 +64,11 @@ impl Pictures<'_, '_> {
             let tags = self.cx.tags;
             let tables = self.cx.materials().ok()?;
             let key = tags.noted(tags.key(&map.image.bitmap))?;
-            let image = tables.textures.get(tags, &BitmapUse::Tag(key), map.image.image, TextureKind::D2, SamplerState::wrap())?;
+            let mut sampler = SamplerState::wrap();
+            if map.point_sampled {
+                sampler.filter = Filter::Point;
+            }
+            let image = tables.textures.get(tags, &BitmapUse::Tag(key), map.image.image, TextureKind::D2, sampler)?;
             Some((Arc::new(map.clone()), image))
         });
         let second = map.as_ref().map(|(map, _)| map.anchor);
@@ -157,7 +161,7 @@ impl Batches {
         if let Some(last) = self.draws.last_mut().filter(|last| continues && last.instance == instance && last.sort == Some(sort)) {
             last.indices.end = end;
         } else {
-            self.draws.push(EffectStageDraw { instance, indices: start..end, sort: Some(sort) });
+            self.draws.push(EffectStageDraw::new(instance, start..end, Some(sort)));
         }
     }
 

@@ -1,301 +1,180 @@
-//! Halo CE's dynamic lights in a level: the `light` attachments of placed
-//! objects whose tag is `dynamic`, as point lights on objects and as the
-//! structure's diffuse light pass (pass 8). Package W10b.
-//!
-//! The game (MCC `haloce_mcc_tag_test.exe`):
-//!
-//! - **Where a light is** (`light_new` / `light_reconnect_to_map`, 2-ce §6.3):
-//!   at the first slot of its attachment's marker on the object
-//!   (`object_get_marker_by_name`, the origin when the name finds none),
-//!   pointing along the marker's forward with its up.
-//! - **Its value**: the object's output its attachment's `primary scale`
-//!   names (1 with none); colour `rgb_colors_interpolate_and_scale` of the
-//!   tag's bounds by the attachment's change colour; radius `radius ×
-//!   lerp(radius modifier)` (`lights_preprocess_scene` MCC `0x7FB590`).
-//! - **Objects** (`find_point_lights_for_object_in_cluster` MCC `0x7F94E0`,
-//!   2-ce §2.7): two lights reaching the object's sphere (`d < radius +
-//!   object radius`) scored `brightness(colour) × (1 − d²/r²)`, kept in two
-//!   slots in the order found (a later light replacing the lowest-scored
-//!   slot when it scores higher; no sort), skipping its own under `don't
-//!   light own object`; c15–c20 of the model
-//!   stages ([`ce_object_point_lights`](blam_sim::objects::lights_halo1::dynamic_light::ce_object_point_lights)).
-//! - **Structure** (`lights_render_diffuse` MCC `0x7FC690`): per light the
-//!   surfaces in its [sphere](blam_sim::objects::object_attachments_halo1::halo1_light_bounding_sphere) redrawn by
-//!   `environment_diffuse_light.vsh` + `fx/env_diffuse_lights.psh`
-//!   (`_rasterizer_environment_diffuse_lights_begin` `0x8484C0`, per light
-//!   `0x847FA0`, per surface `0x8486F0`): texture 0 the bump map (none
-//!   under `bump map is specular mask`), 1 the light's `primary cube map`
-//!   (the gel), 2 `rasterizer data.distance attenuation` (border 0), 3
-//!   `vector normalization`; c10–c12 the bump scale and the base map's
-//!   animation, c13–c17 the light ([`halo1_diffuse_light_constants`], the gel
-//!   turned by its yaw, pitch and roll functions); pixel c0 the light's
-//!   colour, c1 the shader's `material color`. Blend ONE, ONE on RGB, alpha
-//!   test above 0 (in the shader), depth EQUAL, not written, culled CCW.
-//!
-//! The specular pass (12) uses the same per-window admission. Each pass
-//! gathers receivers from the current sphere and the view's surface bits.
+//! Halo CE's dynamic diffuse and specular draws over the visible surfaces.
 
-pub(crate) mod admission;
-pub(crate) use admission::{CeLightAdmission, CeLightSelection, flare_only_radii};
-pub mod specular;
-pub use specular::*;
-pub mod object;
+mod admission;
+pub mod receivers;
+mod specular;
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-use blam_sim::objects::lights_halo1::dynamic_light::CeDynamicLight;
-use blam_sim::objects::object_attachments_halo1::halo1_diffuse_light_constants;
+use blam_shade::interface::TextureKind;
+use blam_sim::objects::light_definitions::{LightDefinition, LitLight};
+use blam_sim::objects::lights_halo1::point::point_light_rows;
+use blam_sim::objects::object_attachments_halo1::{
+    halo1_diffuse_light_constants, halo1_specular_light_constants, halo1_specular_spot_light_constants,
+};
+use blam_sim::render_methods::render_method_forms::DefaultImage;
+use blam_tags::math::color_math::rgb_brightness_halo1;
+use blam_tags_definitions::runtime::TagReference;
 
-use crate::render_methods::render_method_submit_halo1::materials::clamp_bilinear;
-use crate::render_methods::render_method_submit_halo1::materials::image_texture;
-use crate::render_methods::render_method_submit_halo1::materials::put;
-use crate::render_methods::render_method_submit_halo1::materials::put_register;
-use crate::render_methods::render_method_submit_halo1::materials::solid;
-use crate::render::render_structure_halo1::receivers::{ReceiverMesh, place};
-use crate::render::render_structure_halo1::surfaces::SurfaceGeometry;
-use crate::render::render_structure_halo1::CeEnvironmentLook;
-use crate::render::render_structure_halo1::CeLinkedPass;
-use crate::render::render_structure_halo1::CeStructureBuilder;
-use crate::render::render_structure_halo1::CeStructureMaterial;
-use crate::render::render_structure_halo1::STRUCTURE_CULL;
-use crate::render::render_structure_halo1::TEXSCALE;
-use crate::render::render_structure_halo1::UvAnimation;
-use crate::render::render_structure_halo1::by_slot;
-use crate::render::render_structure_halo1::normalization;
-use crate::render::render_structure_halo1::put_component;
-use crate::render::render_structure_halo1::put_view;
-use crate::render::render_structure_halo1::structure_layout;
-use crate::render::render_structure_halo1::texture_or;
-use crate::render::render_structure_halo1::wrap;
-use blam_sim::bitmaps::bitmap_images::Image;
-use blam_sim::tag_files::tag_loader::TagLoader;
-use blam_sim::bitmaps::bitmap_images::decode_game_image;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_states::BlendKey;
-use crate::rasterizer::rasterizer_states::CompareKey;
-use crate::rasterizer::Filter;
-use crate::rasterizer::PassState;
-use crate::rasterizer::SamplerState;
-use crate::rasterizer::ShaderId;
-use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render_methods::render_method_submit::DrawContext;
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::render::render_frame_ids::StageId;
+use crate::render::render_frame_slots::Halo1Slot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
 use crate::render::render_instance::DrawableTags;
-use crate::render_methods::render_method_submit::EntryName;
-use crate::render_methods::render_method_submit::MaterialEntry;
-use crate::render_methods::render_method_submit::MaterialId;
-use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render_methods::render_method_submit::PassRef;
-use crate::render::render_scene::Scene;
-use crate::render_methods::render_method_submit::VertexKind;
-use blam_shade::interface::TextureKind as InterfaceTextureKind;
-use blam_tags::bitmap::SamplerKind;
+use crate::render::render_lights_screen::ClassicLights;
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{DrawOverrides, DrawStage, OverrideValue, PassFilter, Select, StageDesc, TargetRef, TargetSet};
+use crate::render::render_structure_halo1::{ReceiverGather, ReceiverVolume};
+use crate::render::render_structure_halo1::surfaces::SurfaceGeometry;
+use crate::render::render_world::SimWorld;
+use crate::render::views::game_views::{Halo1Game, Halo1View, Halo1ViewState};
+use crate::render_methods::dx9_material::CE_POINT_ROWS;
+use crate::render_methods::render_method_submit::MaterialTexture;
 
-/// The dynamic lights' diffuse pass on structure (pass 8).
-pub const LIGHT_DIFFUSE: EntryName = EntryName("ce dynamic light diffuse");
-/// The structure triangles a light redraws: drawn only by the light stage.
-pub const LIGHT_RECEIVER: DrawableTags = DrawableTags::LIGHT_VOLUME;
-/// Their pick kind (as Halo 3's light volumes).
-pub const LIGHT_PICK_KIND: u8 = 12;
+use receivers::{CeReceiverKind, CeReceiverMaterial};
+use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
 
-pub const DIFFUSE_LIGHT_VERTEX: &str = "environment_diffuse_light.vsh";
-pub const DIFFUSE_LIGHT_PIXEL: &str = "env_diffuse_lights.psh";
-/// `FAKELIGHT_OFFSET`: c13–c17.
-const LIGHT_REGISTERS: u32 = 13;
+const GEL_SAMPLER: SamplerState = SamplerState { filter: Filter::Trilinear, ..SamplerState::LINEAR_CLAMP };
 
-/// `lights_preprocess_scene` (MCC 0x7FB590) does not submit black lights
-/// or dynamic lights with no radius.
-fn light_is_active(color: [f32; 3], radius: f32) -> bool {
-    radius.is_finite() && radius > 0.0 && color != [0.0; 3]
+pub struct Halo1Lights {
+    walls: Option<Arc<SurfaceGeometry>>,
+    gels: Vec<(TagReference, MaterialTexture)>,
+    in_level: bool,
+    lists: admission::CeLightAdmission,
 }
 
-/// The diffuse pass's state (`0x8484C0`): ONE, ONE on RGB, depth EQUAL and
-/// not written, culled CCW (D3D's winding under the y turn).
-pub fn diffuse_light_state() -> PassState {
-    let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-    let rgb = (wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE).bits() as u8;
-    PassState {
-        blend: [BlendKey::new(Some(wgpu::BlendState { color: add, alpha: add })); 4],
-        depth_write: false,
-        depth_compare: CompareKey::new(wgpu::CompareFunction::Equal),
-        write_mask: [rgb; 4],
-        cull: STRUCTURE_CULL,
-        ..PassState::opaque()
-    }
-}
-
-/// One light's diffuse pass over one environment's triangles.
-pub struct CeLightReceiverMaterial {
-    linked: Arc<CeLinkedPass>,
-    pass: PassRef,
-    textures: Vec<MaterialTexture>,
-    block: Vec<u8>,
-    animation: [UvAnimation; 2],
-    material_color: [f32; 3],
-    pub light: Arc<CeDynamicLight>,
-}
-
-impl CeLightReceiverMaterial {
-    fn new(linked: Arc<CeLinkedPass>, look: &CeEnvironmentLook, light: Arc<CeDynamicLight>, attenuation: Option<&Arc<Image>>) -> Self {
-        let border = SamplerState { address: [wgpu::AddressMode::ClampToBorder; 3], filter: Filter::Bilinear, anisotropy: 1, border: Some([0.0; 4]), lod: [None; 2] };
-        let units = vec![
-            texture_or(look.bump.as_ref(), wrap(Filter::Trilinear, 1), [128, 128, 255, 255]),
-            match &light.look.gel {
-                Some(gel) => MaterialTexture { sampler: clamp_bilinear(), ..image_texture(gel) },
-                None => solid(InterfaceTextureKind::Cube, Some([255; 4])),
-            },
-            match attenuation {
-                Some(image) => MaterialTexture { sampler: border, ..image_texture(image) },
-                None => solid(InterfaceTextureKind::D3, Some([0, 0, 0, 255])),
-            },
-            normalization(),
-        ];
-        let textures = by_slot(&linked.interface, &units);
-        let mut block = vec![0u8; linked.block.size as usize];
-        // c10 (`0x8486F0`): the bump scale, then the base rows (offsets per draw).
-        put(&mut block, &linked.block, "c", TEXSCALE, &[look.bump_scale, look.bump_scale, 1.0, 1.0]);
-        put(&mut block, &linked.block, "c", TEXSCALE + 1, &[1.0, 0.0, 0.0, 0.0]);
-        put(&mut block, &linked.block, "c", TEXSCALE + 2, &[0.0, 1.0, 0.0, 0.0]);
-        let pass = PassRef {
-            vertex: linked.vertex.id(),
-            fragment: Some(linked.pixel.id()),
-            layout: structure_layout().id(),
-            interface: Some(linked.interface.clone()),
-            state: diffuse_light_state(),
-        };
-        Self { linked, pass, textures, block, animation: look.animation, material_color: look.material_color, light }
-    }
-
-    /// The block one draw writes at scene time `time` for `view`.
-    fn block_at(&self, view: &blam_sim::render::render_view::View, time: f32) -> Vec<u8> {
-        let mut bytes = self.block.clone();
-        let block = &self.linked.block;
-        put_view(&mut bytes, block, view);
-        let [u, v] = self.animation.map(|a| a.offset(time));
-        put_component(&mut bytes, block, TEXSCALE + 1, 3, u);
-        put_component(&mut bytes, block, TEXSCALE + 2, 3, v);
-        let light = &self.light;
-        let radius = light.radius(time);
-        // A light with no radius this frame lights nothing: black, which the
-        // pass's alpha test drops.
-        let color = light.color(time);
-        let color = if light_is_active(color, radius) { color } else { [0.0; 3] };
-        let constants = halo1_diffuse_light_constants(light.place().position, radius.max(1e-4), &light.gel_basis(time));
-        for (k, row) in constants.iter().enumerate() {
-            put(&mut bytes, block, "c", LIGHT_REGISTERS + k as u32, row);
-        }
-        let shader = &self.linked.pixel_shader;
-        let [r, g, b] = color;
-        let [mr, mg, mb] = self.material_color;
-        for (name, value) in [("c0", [r, g, b, 1.0]), ("c1", [mr, mg, mb, 1.0])] {
-            if let Some(register) = shader.register(name) {
-                put_register(&mut bytes, block, register, value);
+impl Halo1Lights {
+    pub fn load(cx: &LoadCx<'_>, _sink: &mut SceneSink, walls: Option<&Arc<SurfaceGeometry>>) -> Result<Option<Self>, LoadError> {
+        let build = cx.materials()?;
+        let definitions = cx.carried.lights.iter().map(|light| &light.definition).chain(&cx.effects.runnable().lights);
+        let mut gels = Vec::new();
+        for light in definitions {
+            let LightDefinition::Halo1(light) = &**light else { continue };
+            for tag in light.gel.iter().chain(&light.secondary_gel) {
+                if !gels.iter().any(|(known, _)| known == tag) {
+                    let texture = build.textures.bitmap(cx.tags, Some(tag), DefaultImage::White, TextureKind::Cube, GEL_SAMPLER);
+                    gels.push((tag.clone(), texture));
+                }
             }
         }
-        bytes
+        let in_level = cx.level.is_some();
+        let mut lists = admission::CeLightAdmission::default();
+        lists.update(&cx.effects.lights, in_level);
+        Ok(Some(Self { walls: walls.cloned(), gels, in_level, lists }))
+    }
+
+    pub fn classic(&self, cx: &ViewContext<'_>) -> Arc<ClassicLights> {
+        Arc::new(admission::select(cx, &self.lists, None))
     }
 }
 
-impl MaterialPasses for CeLightReceiverMaterial {
-    fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
-        (entry == LIGHT_DIFFUSE).then(|| self.pass.clone())
-    }
+/// Model stages share these rows across opacity passes. Sapien `0x7F94E0`
+/// chooses from the receiver's cluster, so a light listed on the other side
+/// of an opaque portal cannot enter either of the model's two slots.
+pub fn point_overrides(cx: &FrameContext<'_>, classic: &ClassicLights) -> Arc<DrawOverrides> {
+    use blam_sim::objects::object_states::ObjectLight;
 
-    fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
-        if entry == LIGHT_DIFFUSE { self.textures.clone() } else { Vec::new() }
+    let world = &cx.sim.effects.lights;
+    let store: Vec<_> = world.iter().collect();
+    let lights = classic.drawn.iter().filter_map(|chosen| {
+        let row = store.get(chosen.light as usize)?;
+        let LitLight::Halo1(light) = row.lit.as_ref()? else { return None };
+        Some((chosen, *row, light))
+    }).collect::<Vec<_>>();
+    if lights.is_empty() {
+        return Arc::default();
     }
-
-    fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
-        (entry == LIGHT_DIFFUSE).then(|| self.block_at(draw.view, draw.scene.constants.view.time))
+    let mut rows = BTreeMap::new();
+    let mut overrides = DrawOverrides::default();
+    for &(slot, _) in &cx.visible.set.instances {
+        let row = cx.world.instance(slot);
+        let Some(object) = row.object.filter(|_| row.tags.intersects(DrawableTags::OBJECT)) else { continue };
+        let (center, radius, cluster) = {
+            let state = cx.world.objects.row(object);
+            let ObjectLight::Halo1(light) = &state.light else { continue };
+            (light.sphere.0, light.sphere.1, state.cluster)
+        };
+        let rows = rows.entry(object).or_insert_with(|| {
+            let listed = lights.iter().filter_map(|(chosen, running, light)| {
+                if let Some(clusters) = &chosen.clusters && cluster.is_none_or(|cluster| !clusters.contains(&cluster)) {
+                    return None;
+                }
+                if running.object == Some(object) && !running.made_by_effect
+                    && world.definition(running.key).is_some_and(|definition| definition.spares_own_object(false))
+                {
+                    return None;
+                }
+                Some(*light)
+            });
+            Arc::<[[f32; 4]]>::from(point_light_rows(listed, center, radius))
+        });
+        overrides.values.push((Some(slot), CE_POINT_ROWS, OverrideValue::Rows(Arc::clone(rows))));
     }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.linked.vertex, &self.linked.pixel].into_iter().find(|stage| stage.id() == id).cloned()
-    }
+    Arc::new(overrides)
 }
 
-/// `globals\globals`' `rasterizer data` texture `name`, decoded as `kind`.
-pub fn rasterizer_data_map(reader: &TagLoader, name: &str, kind: SamplerKind) -> Result<Arc<Image>, String> {
-    let globals = reader.load("globals\\globals", "globals", *b"matg").map_err(|error| error.to_string())?;
-    let data = blam_sim::tag_files::tag_fields::elements(globals.root(), "rasterizer data");
-    let first = data.first().ok_or("globals has no rasterizer data")?;
-    let path = first.read_tag_ref_path(name).filter(|path| !path.is_empty()).ok_or_else(|| format!("rasterizer data has no {name}"))?;
-    decode_game_image(reader, &path, kind, 0).ok_or_else(|| format!("{path} did not decode"))
-}
-
-/// The lights' structure receivers, placed.
-#[derive(Clone, Default)]
-pub struct CeLightReceivers {
-    /// The receiver instances, drawn by the light stage.
-    pub instances: Vec<u32>,
-    /// Per light: its receiver instances.
-    pub per_light: Vec<Vec<u32>>,
-    /// Per light: the slots to fill with surfaces gathered for the view.
-    pub(crate) receiver_meshes: Vec<Option<ReceiverMesh>>,
-    pub notes: Vec<String>,
-}
-
-impl CeLightReceivers {
-    /// Add the receivers of the lights past the first `lights`, placed by
-    /// themselves.
-    pub(crate) fn append(&mut self, lights: usize, added: Self) {
-        self.instances.extend(added.instances);
-        self.per_light.resize_with(lights, Vec::new);
-        self.per_light.extend(added.per_light);
-        self.receiver_meshes.resize_with(lights, || None);
-        self.receiver_meshes.extend(added.receiver_meshes);
-        self.notes.extend(added.notes);
+impl FrameFeature<Halo1Game> for Halo1Lights {
+    fn step(&mut self, _cx: &StepContext<'_>, sim: &mut SimWorld) {
+        self.lists.update(&sim.effects.lights, self.in_level);
     }
-}
 
-/// Register one receiver material per (light, environment).
-pub(crate) fn ce_place_light_receivers(
-    builder: &mut CeStructureBuilder,
-    part_scene: &mut Scene,
-    structure_ids: &HashMap<u32, usize>,
-    structure: &[Arc<CeStructureMaterial>],
-    geometry: Option<&SurfaceGeometry>,
-    lights: &[Arc<CeDynamicLight>],
-) -> CeLightReceivers {
-    let mut out = CeLightReceivers::default();
-    let Some(geometry) = geometry else { return out };
-    if !lights.iter().any(|light| light.definition.dynamic) {
-        return out;
+    fn view(&self, cx: &ViewContext<'_>, state: &mut Halo1ViewState, out: &mut Halo1View) {
+        out.lights.lights = match state.reflected_visibility.as_deref() {
+            Some(reflection) => Arc::new(admission::select(cx, &self.lists, Some(reflection))),
+            None => self.classic(cx),
+        };
     }
-    let linked = match builder.shaders.pass(DIFFUSE_LIGHT_VERTEX, DIFFUSE_LIGHT_PIXEL) {
-        Ok(linked) => linked,
-        Err(why) => {
-            out.notes.push(format!("dynamic lights: {why}"));
-            return out;
+
+    fn images(&self, _cx: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
+        for (_, texture) in &self.gels {
+            visit(texture.clone(), TextureKind::Cube);
         }
-    };
-    let attenuation = match rasterizer_data_map(&builder.reader, "distance attenuation", SamplerKind::Volume) {
-        Ok(image) => Some(image),
-        Err(why) => {
-            out.notes.push(format!("dynamic lights: {why}"));
-            None
-        }
-    };
-    for light in lights {
-        if !light.definition.dynamic {
-            out.per_light.push(Vec::new());
-            out.receiver_meshes.push(None);
-            continue;
-        }
-        let materials: Vec<_> = geometry.opaque_materials().filter_map(|source| {
-            let look = &structure.get(*structure_ids.get(&source.0)?)?.look;
-            let material = Arc::new(CeLightReceiverMaterial::new(Arc::clone(&linked), look, Arc::clone(light), attenuation.as_ref()));
-            let id = MaterialId(part_scene.materials.len() as u32);
-            part_scene.materials.push(MaterialEntry { passes: material });
-            Some((source, id))
-        }).collect();
-        let receiver = place(part_scene, geometry, materials, LIGHT_RECEIVER, LIGHT_PICK_KIND);
-        if let Some(mesh) = &receiver {
-            out.instances.push(mesh.instance);
-        }
-        out.per_light.push(receiver.iter().map(|mesh| mesh.instance).collect());
-        out.receiver_meshes.push(receiver);
     }
-    out
+
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
+        let (Some(view), Some(walls)) = (cx.game.halo1(), &self.walls) else { return };
+        let world = &cx.sim.effects.lights;
+        let running: Vec<_> = world.iter().collect();
+        let mut gather = ReceiverGather::default();
+        let mut push = |bounds, slot, id, material: CeReceiverMaterial, rows: [[f32; 4]; 5], color, gel: Option<&TagReference>| {
+            let receivers = walls.receivers(&ReceiverVolume::sphere(bounds), view.surfaces.as_deref(), &mut gather);
+            if receivers.indices.runs.is_empty() {
+                return;
+            }
+            let gel = gel.and_then(|gel| self.gels.iter().find(|(tag, _)| tag == gel)).map(|(_, texture)| texture.clone());
+            let overrides = material.draw(rows, color, gel);
+            out.push(slot, StageDesc {
+                targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+                depth_read_only: true,
+                ..StageDesc::draw(id, DrawStage {
+                    entry: material.entry(), select: Select { tags: DrawableTags::STRUCTURE, pass: PassFilter::Opaque },
+                    indices: Some(receivers.indices), overrides: Some(Arc::new(overrides)), ..DrawStage::default()
+                })
+            });
+        };
+        for chosen in &view.lights.lights.drawn {
+            let Some(running) = running.get(chosen.light as usize) else { continue };
+            let Some(LitLight::Halo1(light)) = &running.lit else { continue };
+            let Some(LightDefinition::Halo1(definition)) = world.definition(running.key).map(Arc::as_ref) else { continue };
+            let [r, g, b] = light.color;
+            let rows = halo1_diffuse_light_constants(light.position, light.radius, &definition.gel_basis(light));
+            push(chosen.dynamic, Halo1Slot::DynamicLights, StageId::DynamicLights,
+                CeReceiverMaterial { kind: CeReceiverKind::Diffuse, spot: false }, rows, [r, g, b, 1.0], light.gel.as_ref());
+            if let Some(bounds) = chosen.specular {
+                let spot = specular::is_spot(definition);
+                let (rows, gel) = if spot {
+                    (halo1_specular_spot_light_constants(light.position, light.forward, light.up, light.radius),
+                        light.gel.as_ref().or(definition.secondary_gel.as_ref()))
+                } else {
+                    (halo1_specular_light_constants(light.position, light.radius), None)
+                };
+                push(bounds, Halo1Slot::ReflectionMask, StageId::SpecularLights,
+                    CeReceiverMaterial { kind: CeReceiverKind::Specular, spot }, rows, [rgb_brightness_halo1(light.color); 4], gel);
+            }
+        }
+    }
 }
 
+impl LayerOutput for Halo1Lights {
+    fn rebase(&mut self, _at: SceneBase) {}
+}

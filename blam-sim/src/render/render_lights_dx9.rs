@@ -12,6 +12,14 @@ pub struct Dx9Light {
     pub radius: f32,
 }
 
+impl Dx9Light {
+    /// The vertex stage takes this coefficient with a minus sign, then centers
+    /// the texture coordinate at 0.5 (Halo 2 Sapien `0xAA5B40`).
+    pub fn falloff_scale(&self) -> f32 {
+        if self.radius.is_finite() && self.radius > 0.0 { 0.5 / self.radius } else { 0.0 }
+    }
+}
+
 pub const DEFAULT_LIGHTS: [Dx9Light; 2] = [
     Dx9Light {
         position: [2000.0, 2000.0, 2000.0],

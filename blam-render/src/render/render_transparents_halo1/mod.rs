@@ -30,10 +30,11 @@ use crate::render::render_mesh::PartKind;
 use crate::render::render_plan::posed_point;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_sort::SortKey;
-use crate::render::render_stages::{Content, DrawOrder, DrawStage, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet};
+use crate::render::render_stages::{Content, DrawOrder, DrawOverrides, DrawStage, OverrideValue, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet};
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_volume_meshes::screen_mesh;
 use crate::render::views::game_views::Halo1Game;
+use crate::render_methods::dx9_material::CE_CARRIED_MAX_LOD;
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialSort};
 use crate::render_methods::render_method_submit_halo1::{TRANSPARENT, TRANSPARENT_WATER};
 use crate::render_methods::shader_pass::ShaderPass;
@@ -45,7 +46,7 @@ pub(crate) fn ce_effect_stage(effect: Arc<EffectStage>) -> StageDesc {
 }
 
 const RIPPLE_ENTRY: EntryName = EntryName("ce ripple picture");
-const RIPPLE_TARGET: TargetRef = TargetRef::Frame(TargetId::RippleSlope);
+pub(crate) const RIPPLE_TARGET: TargetRef = TargetRef::Frame(TargetId::RippleSlope);
 const RIPPLE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MAPS: [&str; 4] = ["ripple0", "ripple1", "ripple2", "ripple3"];
 const RIPPLE_WGSL: &str = r#"
@@ -84,6 +85,7 @@ fn fs_ripple(in: ScreenOut) -> @location(0) vec4<f32> {
 pub struct CeRipplePicture {
     sources: HashMap<TagKey, RippleSource>,
     warm_slots: Vec<u32>,
+    levels: u8,
 }
 
 struct RippleSource {
@@ -96,7 +98,7 @@ impl CeRipplePicture {
         let code: Arc<str> = format!("{DRAW_WGSL}\n{SCREEN_TRIANGLE_WGSL}\n{RIPPLE_WGSL}").into();
         let vertex = ShaderStage::wgsl("ce ripple convolution", Arc::clone(&code), "vs_screen");
         let fragment = ShaderStage::wgsl("ce ripple convolution", code, "fs_ripple");
-        let mut feature = Self { sources: HashMap::new(), warm_slots: Vec::new() };
+        let mut feature = Self { sources: HashMap::new(), warm_slots: Vec::new(), levels: 1 };
         let assembly = cx.level.and_then(|level| level.assembly.halo1());
         let sky_models = assembly.into_iter().flat_map(|assembly| &assembly.skies)
             .filter_map(|sky| sky.as_ref()?.model.as_ref());
@@ -142,22 +144,43 @@ impl CeRipplePicture {
             return Ok(());
         }
         let before_fog = water.draw_before_fog;
+        self.levels = self.levels.max(water.ripple_levels);
         let textures = cx.materials()?.textures;
         let state = PassState { depth_write: false, cull: CullKey::NONE, ..PassState::opaque() };
         let mut pass = ShaderPass::wgsl(Arc::clone(vertex), Some(Arc::clone(fragment)), &[TextureKind::D2; 4])
             .entry(RIPPLE_ENTRY).layout(position_layout().id()).state(state);
-        for (at, (name, ripple)) in MAPS.into_iter().zip(water.ripples).enumerate() {
-            let mut sampler = SamplerState::wrap();
-            if at == 0 {
-                sampler.lod[1] = Some(water.ripple_levels.saturating_sub(1));
-            }
-            if let Some(image) = textures.get(cx.tags, &water.ripple_maps, ripple.image as u16 as u32, TextureKind::D2, sampler) {
+        let mut first_image = None;
+        for (name, ripple) in MAPS.into_iter().zip(water.ripples) {
+            if let Some(image) = textures.get(cx.tags, &water.ripple_maps, ripple.image as u16 as u32, TextureKind::D2, SamplerState::wrap()) {
+                if name == MAPS[0] {
+                    first_image = Some(image.clone());
+                }
                 pass = pass.texture(name, image);
             }
         }
-        let passes = pass.draw_values(&["places", "convolution"], Arc::new(move |draw, slots| {
+        let passes = pass.draw_values(&["places", "convolution", "ripple0"], Arc::new(move |draw, slots| {
             let Halo1Shader::Water(water) = &*shader else { return };
-            let ripple = RippleLevel::new(water, 0, f64::from(draw.frame.time));
+            let value = |wanted| draw.overrides.and_then(|overrides| overrides.values.iter().find_map(|(_, name, value)| {
+                if *name != wanted {
+                    return None;
+                }
+                match value {
+                    OverrideValue::Int(level) => u8::try_from(*level).ok(),
+                    OverrideValue::Float(level) => Some(*level as u8),
+                    _ => None,
+                }
+            }));
+            // 0x622740 does not set MaxLOD. The reflection setter (0x62428F)
+            // leaves it on stage 0, including for the next frame's convolution.
+            if let (Some(image), Some(cap)) = (&first_image, value(CE_CARRIED_MAX_LOD)) {
+                let mut image = image.clone();
+                image.sampler.lod[1] = Some(cap);
+                slots.texture(2, image);
+            }
+            // A mirror and the main view share the target descriptor. For
+            // water with fewer levels, keep the final fade at smaller sizes.
+            let mip = value("ce_ripple_mip").unwrap_or(0).min(water.ripple_levels - 1);
+            let ripple = RippleLevel::new(water, mip, f64::from(draw.frame.time));
             let places = ripple.places.map(|[repeat, u, v]| [repeat, u, v, 0.0]);
             let [a, b, c] = ripple.shares;
             slots.set(0, UniformValue::Rows(&places));
@@ -174,7 +197,7 @@ impl CeRipplePicture {
         Ok(())
     }
 
-    fn first_water(&self, cx: &FrameContext<'_>) -> Option<u32> {
+    fn first_water(&self, cx: &FrameContext<'_>) -> Option<&RippleSource> {
         let view = cx.game.halo1()?;
         let source = |material| self.sources.get(&cx.world.material(material).origin.as_ref()?.shader);
         let mut best: Option<(&RippleSource, SortKey)> = None;
@@ -184,7 +207,7 @@ impl CeRipplePicture {
             let part = mesh.parts.get(part)?;
             let source = source(part.material)?;
             if is_sky {
-                return Some(source.slot);
+                return Some(source);
             }
             if part.kind != PartKind::Transparent {
                 return None;
@@ -237,19 +260,29 @@ impl CeRipplePicture {
                 consider(slot, usize::from(part), false);
             }
         }
-        best.map(|(source, _)| source.slot)
+        best.map(|(source, _)| source)
     }
 
-    fn stage(&self, cx: &FrameContext<'_>, slot: u32) -> StageDesc {
+    fn stage(&self, cx: &FrameContext<'_>, slot: u32, mip: u8) -> StageDesc {
+        let draw = DrawStage {
+            entry: RIPPLE_ENTRY,
+            select: Select { tags: DrawableTags::SCREEN, ..Select::default() },
+            overrides: Some(Arc::new(DrawOverrides {
+                values: vec![(None, "ce_ripple_mip", OverrideValue::Int(i32::from(mip)))],
+                ..DrawOverrides::default()
+            })),
+            ..DrawStage::default()
+        };
         StageDesc {
             targets: TargetSet { color: vec![RIPPLE_TARGET], ..TargetSet::default() },
+            color_mip: mip,
             content: Content::Overwrite,
             view: Some(Arc::new(StageView {
-                view: blam_sim::render::render_view::View { size: [RIPPLE_SIDE; 2], ..cx.input.view },
+                view: blam_sim::render::render_view::View { size: [RIPPLE_SIDE >> mip; 2], ..cx.input.view },
                 visible: Some(VisibleSet { instances: vec![(slot, 1.0)], ..VisibleSet::default() }),
                 viewport: None,
             })),
-            ..StageDesc::draw(StageId::RippleSlope, DrawStage { entry: RIPPLE_ENTRY, select: Select { tags: DrawableTags::SCREEN, ..Select::default() }, ..DrawStage::default() })
+            ..StageDesc::draw(StageId::RippleSlope, draw)
         }
     }
 }
@@ -267,18 +300,25 @@ impl LayerOutput for CeRipplePicture {
 
 impl FrameFeature<Halo1Game> for CeRipplePicture {
     fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
-        out.push(TargetDesc::sized(TargetId::RippleSlope, RIPPLE_FORMAT, [RIPPLE_SIDE; 2]));
+        out.push(TargetDesc::mipmapped(TargetId::RippleSlope, RIPPLE_FORMAT, [RIPPLE_SIDE; 2], self.levels));
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
-        if let Some(slot) = self.first_water(cx) {
-            out.push(Halo1Slot::Sky, self.stage(cx, slot));
+        if let Some(source) = self.first_water(cx) {
+            for mip in 0..self.levels {
+                out.push(Halo1Slot::Sky, self.stage(cx, source.slot, mip));
+            }
         }
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
-        for &slot in &self.warm_slots {
-            out.push(Halo1Slot::Sky, self.stage(cx, slot));
+        for (at, &slot) in self.warm_slots.iter().enumerate() {
+            // One complete chain is enough to warm the attachment sequence;
+            // each other source only needs a stage for its bitmap bindings.
+            let levels = if at == 0 { self.levels } else { 1 };
+            for mip in 0..levels {
+                out.push(Halo1Slot::Sky, self.stage(cx, slot, mip));
+            }
         }
     }
 }

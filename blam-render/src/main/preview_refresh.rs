@@ -609,7 +609,7 @@ impl<'a> Refreshing<'a> {
         };
         let mut edit = editor.prepare(&self.base.view(self.assets.clone()), change, &self.job.tags)?;
         self.job.cancel.check()?;
-        if !Arc::ptr_eq(&change.level.objects, &before.objects) {
+        if edit.objects.is_some() || !Arc::ptr_eq(&change.level.objects, &before.objects) {
             edit.objects = Some(self.replaced_objects(before, change, &edit)?);
         }
         self.edits.push(edit);

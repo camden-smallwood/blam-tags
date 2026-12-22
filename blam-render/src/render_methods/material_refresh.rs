@@ -23,6 +23,7 @@ use blam_tags::{ChangedParts, TagChange, TagFieldPath, TagKey, TagReadList, TagR
 
 use crate::cache::texture_cache::TextureKey;
 use crate::main::load_pool::panic_detail;
+use crate::render::render_lightmap_shadows_dx9::ShadowEntries;
 use crate::render::render_world::LevelAssets;
 use crate::render_methods::dressed::Dressed;
 use crate::render_methods::dx9_material::Dx9Material;
@@ -271,6 +272,15 @@ impl<'a> Job<'a, '_> {
             surface.again(self.cx, shader).map(|(new, change)| Some(with_pictures(&**old, new, change))).map_err(Arc::from)
         } else if let Some(surface) = material.downcast_ref::<Dx9Material>() {
             surface.again(self.cx, shader).map(|(new, change)| Some(with_pictures(&**old, new, change))).map_err(Arc::from)
+        } else if let Some(shadows) = material.downcast_ref::<ShadowEntries>() {
+            self.remake(&shadows.inner, shader).map(|inner| {
+                let (inner, change) = inner?;
+                if change == MaterialChange::None {
+                    return Some((old.clone(), change));
+                }
+                let (wrapped, changed_entries) = shadows.around(inner)?;
+                Some((wrapped, if changed_entries { change.max(MaterialChange::Passes) } else { change }))
+            })
         } else if let Some(dressed) = material.downcast_ref::<Dressed>() {
             self.remake(&dressed.inner, shader).map(|inner| {
                 inner.map(|(inner, change)| match change {
@@ -305,6 +315,7 @@ fn place_uses_bitmap(material: &dyn MaterialPasses, tag: &TagKey) -> bool {
     let kind: &dyn Any = material;
     kind.downcast_ref::<Gen3Material>().is_some_and(|surface| surface.place_uses_bitmap(tag))
         || kind.downcast_ref::<Dressed>().is_some_and(|dressed| place_uses_bitmap(&*dressed.inner, tag))
+        || kind.downcast_ref::<ShadowEntries>().is_some_and(|shadows| shadows.uses_bitmap(tag) || place_uses_bitmap(&*shadows.inner, tag))
 }
 
 fn shader_of(tags: &Tags, origin: &MaterialOrigin) -> SurfaceShader {

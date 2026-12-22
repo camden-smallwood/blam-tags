@@ -352,6 +352,7 @@ mod tests {
                     | Dx9TextureSource::Normalization
                     | Dx9TextureSource::Texaccum
                     | Dx9TextureSource::FrameCopy
+                    | Dx9TextureSource::WaterRefraction
                     | Dx9TextureSource::Falloff
                     | Dx9TextureSource::Gel => None,
                 })
