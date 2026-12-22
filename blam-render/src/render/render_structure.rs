@@ -952,6 +952,16 @@ fn halo4_piece_lights(cx: &LoadCx<'_>, level: &LoadedLevel, origins: &SceneOrigi
     Halo4LightingRows { rows, bsps }
 }
 
+/// H2AMP Sapien's flying camera (0x1406A6940) starts at the origin without
+/// a prior observer or saved map pose. Use that seed for spawnless maps when
+/// it lies inside the active BSP. Vista bounds can be kilometers across.
+pub fn level_camera(level: &LoadedLevel, bounds: &Aabb) -> FlyingCamera {
+    if level.scenario.game == GameId::Halo2Amp && level.start.is_none() && level.cluster_at([0.0; 3]).is_some() {
+        return FlyingCamera { speed: 4.0, ..FlyingCamera::default() };
+    }
+    starting_camera(level.start.as_ref(), bounds)
+}
+
 /// Use the first player start, or an overview when there is none.
 pub fn starting_camera(start: Option<&PlayerStart>, bounds: &Aabb) -> FlyingCamera {
     let bounds = if bounds.is_empty() { Aabb { min: [-1.0; 3], max: [1.0; 3] } } else { *bounds };

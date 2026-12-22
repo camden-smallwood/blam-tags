@@ -42,7 +42,7 @@ use crate::render::render_layer_filter::LevelLayers;
 use crate::render::render_plan::{FramePlan, ResolvedPasses, plan};
 use crate::render::render_rules::RenderRules;
 use crate::render::render_stages::{FrameDesc, HdrFormat, TargetRef};
-use crate::render::render_structure::starting_camera;
+use crate::render::render_structure::{level_camera, starting_camera};
 use crate::render::render_studio::{Backdrop, DecoratorPage, RenderMode, ShownModel, StudioExposure, StudioInput, StudioLight, StudioSwitches};
 use crate::render::render_world::{RenderWorld, WorldKind, WorldMoment};
 use crate::render::views::render_view_frame::{FramePacket, OwnerId, ViewFrame, ViewId, ViewInput, ViewProblem, ViewState};
@@ -171,7 +171,9 @@ impl WorldShot {
     pub fn opening_camera(&self) -> FlyingCamera {
         let assets = &self.preview.world.assets;
         match assets.kind {
-            WorldKind::Level => starting_camera(self.preview.level.as_ref().and_then(|level| level.start.as_ref()), &assets.bounds),
+            WorldKind::Level => self.preview.level.as_ref().map_or_else(
+                || starting_camera(None, &assets.bounds), |level| level_camera(level, &assets.bounds),
+            ),
             WorldKind::Object => FlyingCamera::framing(&assets.bounds, GameRules::of(assets.game).camera),
         }
     }

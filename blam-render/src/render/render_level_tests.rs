@@ -383,6 +383,10 @@ fn sanctuary_imposters_and_patchy_fog_keep_their_color() {
     let game = GameId::Halo2Amp;
     let scenario = r"levels\sway\ca_sanctuary\ca_sanctuary";
     let Some(mut shot) = WorldShot::level(game, scenario, None) else { return };
+    let camera = shot.opening_camera();
+    assert_eq!(camera.position.to_array(), [0.0; 3]);
+    assert_eq!((camera.yaw, camera.pitch), (0.0, 0.0));
+    assert!(camera.speed > 0.0 && camera.speed <= 4.0);
     for note in &shot.preview.notes {
         assert!(!note.contains("imposters left out") && !note.contains("single-pass composite") && !note.starts_with("underwater:"), "{note}");
     }
