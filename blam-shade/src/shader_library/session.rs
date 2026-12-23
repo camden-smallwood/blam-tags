@@ -11,12 +11,12 @@ use super::{
     ShaderFault, ShaderFaultKind, ShaderFile, ShaderLibrary, ShaderSources, SourceError, SourceText, TechniquesResult,
     TranslatedPass, lock, source_patches,
 };
-use crate::hlsl::emit::{self, ScreenCoordinates, Stage, TranslateOptions, Translated};
+use crate::hlsl::emit::{self, LinkStage, ScreenCoordinates, Stage, TranslateOptions};
 use crate::hlsl::parse::{Program, parse};
 use crate::hlsl::pre::{DefinesRead, Lines, Preprocessor, Token};
 use crate::interface::{MAX_SAMPLERS, WgpuInterface};
 use crate::link_dx9::{Dx9LinkRules, link_dx9};
-use crate::shader_compiler::material_shader_halo4::{EmbeddedFiles, effect_stage, technique_names, technique_recipe};
+use crate::shader_compiler::material_shader_halo4::{EmbeddedFiles, H4_DEFINES, effect_stage, technique_names, technique_recipe};
 use crate::shader_compiler::shader_compile_gen3::{Method, engine_recipe, method_recipe};
 use crate::shader_compiler::shader_define_gen3::CompiledDefinition;
 use crate::shader_compiler::shader_include_gen3::include_tag;
@@ -272,7 +272,7 @@ pub(super) struct Job {
     /// template are all made from the same.
     lists: Mutex<HashSet<FileList>>,
     /// Stages by tokens, entry and options.
-    stages: Window<(ContentHash, bool), Result<Arc<Translated>, Arc<str>>>,
+    stages: Window<(ContentHash, bool), Result<Arc<LinkStage>, Arc<str>>>,
 }
 
 impl Job {
@@ -426,7 +426,7 @@ impl Job {
             let (recipe, samplers) = self.recipe(request, &mut seen)?;
             let vertex = self.stage(&recipe, Stage::Vertex, scope, &mut seen, true)?.ok_or(ShaderFaultKind::NoSuchEntry)?;
             let pixel = self.stage(&recipe, Stage::Pixel, scope, &mut seen, true)?;
-            emit::link_interface(&vertex, pixel.as_deref(), samplers).map_err(ShaderFaultKind::Link)
+            vertex.link_interface(pixel.as_deref(), samplers).map_err(ShaderFaultKind::Link)
         })();
         result.map(Arc::new).map_err(|why| Arc::new(ShaderFault { what: request.name(), why }))
     }
@@ -447,7 +447,7 @@ impl Job {
     ) -> Result<TranslatedPass, ShaderFaultKind> {
         let vertex = self.stage(recipe, Stage::Vertex, scope, seen, false)?.ok_or(ShaderFaultKind::NoSuchEntry)?;
         let pixel = self.stage(recipe, Stage::Pixel, scope, seen, false)?;
-        let linked = emit::link(&vertex, pixel.as_deref(), shared_samplers).map_err(ShaderFaultKind::Link)?;
+        let linked = vertex.link(pixel.as_deref(), shared_samplers).map_err(ShaderFaultKind::Link)?;
         let interface = Arc::new(linked.interface);
         if interface.samplers.len() > MAX_SAMPLERS as usize {
             return Err(ShaderFaultKind::TooManySamplers { interface });
@@ -478,7 +478,7 @@ impl Job {
         scope: PassScope,
         seen: &mut Vec<ShaderFile>,
         reflect: bool,
-    ) -> Result<Option<Arc<Translated>>, ShaderFaultKind> {
+    ) -> Result<Option<Arc<LinkStage>>, ShaderFaultKind> {
         let of_pixel = stage == Stage::Pixel;
         let own = if of_pixel { &recipe.pixel } else { &recipe.vertex };
         let parsed = self.program(recipe.dialect, own);
@@ -516,9 +516,15 @@ impl Job {
         let mut key = ContentHasher::default();
         key.write(&parsed.tokens.0);
         key.write(format!("{function} {stage:?} {options:?}").as_bytes());
-        let translated = self.stages.get(&(key.finish(), reflect), || {
+        let key = key.finish();
+        // A successful full translation already has this layout. A failed
+        // translation can still reflect, so only share the success.
+        if reflect && let Some(Ok(translated)) = self.stages.ready(&(key, false)) {
+            return Ok(Some(translated));
+        }
+        let translated = self.stages.get(&(key, reflect), || {
             let build = if reflect { emit::reflect } else { emit::translate };
-            build(program, function, stage, &options).map(Arc::new).map_err(Arc::from)
+            build(program, function, stage, &options).map(|stage| Arc::new(LinkStage::from(stage))).map_err(Arc::from)
         });
         translated.map(Some).map_err(|why| ShaderFaultKind::Translate(why.to_string()))
     }
@@ -570,14 +576,25 @@ impl Job {
         asked: &mut DefinesRead,
     ) -> Result<Vec<Token>, ShaderFaultKind> {
         let inside = |shader: &str, file: &str| ShaderFile::Embedded { shader: shader.to_owned(), file: file.to_owned() };
-        let (main, effect): (Arc<str>, _) = match &key.text {
-            StageText::Include(file) => (format!("#include \"{file}\"\n").into(), None),
-            StageText::Own(text) => ((*text).into(), None),
+        let (main, effect) = match &key.text {
+            StageText::Include(file) => (Arc::new(Lines::of(&format!("#include \"{file}\"\n"))), None),
+            StageText::Own(text) => {
+                let hash = ContentHash::of(text.as_bytes());
+                (self.lines.get(&hash, || Arc::new(Lines::of(text))), None)
+            }
             StageText::Effect(shader) => {
                 let list = self.open(&inside(shader, ""), seen)?;
                 let files = EmbeddedFiles::of_list(&list.text).ok_or_else(|| ShaderFaultKind::MissingFile(inside(shader, "")))?;
                 let main = self.open(&inside(shader, files.main()), seen)?;
-                (Arc::clone(&main.text), Some((shader, files)))
+                // Ordinary techniques all use the base defines and already
+                // share the parsed effect. Extra engine-case defines can
+                // require another preprocess of the same main source.
+                let lines = if defines.len() > H4_DEFINES.len() {
+                    self.lines(&main)
+                } else {
+                    Arc::new(Lines::of(&main.text))
+                };
+                (lines, Some((shader, files)))
             }
         };
         // The preprocessor only hears that there is no such include.
@@ -607,7 +624,7 @@ impl Job {
                 }
             }
         };
-        let (tokens, read) = Preprocessor::new(defines, &mut include).run_noting(&main);
+        let (tokens, read) = Preprocessor::new(defines, &mut include).run_noting_lines(&main);
         *asked = read;
         tokens.map_err(|why| fault.unwrap_or(ShaderFaultKind::Translate(why)))
     }
@@ -730,5 +747,31 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &same));
         assert_ne!(first.tokens, other.tokens);
         assert_ne!(first.tokens, now_defined.tokens);
+    }
+
+    #[test]
+    fn different_halo4_defines_reuse_the_effects_lexed_source() {
+        struct Effect;
+
+        impl ShaderSources for Effect {
+            fn file(&self, file: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
+                match file {
+                    ShaderFile::Embedded { file, .. } if file.is_empty() => Ok(Arc::new(SourceText::of("test.fx"))),
+                    ShaderFile::Embedded { file, .. } if file == "test.fx" => {
+                        Ok(Arc::new(SourceText::of("#if FEATURE\nfloat a;\n#else\nfloat b;\n#endif\n")))
+                    }
+                    _ => Err(SourceError::Missing),
+                }
+            }
+        }
+
+        let job = Job::new(Arc::new(Effect));
+        let recipe = |value: &str| effect_stage("test", StageEntry::Function(String::new()), &[("FEATURE".into(), value.into())]);
+        let a = job.program(Gen3Dialect::Halo4, &recipe("1"));
+        let b = job.program(Gen3Dialect::Halo4, &recipe("0"));
+        assert!(a.program.is_ok() && b.program.is_ok());
+        assert_ne!(a.tokens, b.tokens);
+        assert_eq!(a.files, b.files);
+        assert_eq!(lock(&job.lines.slots).slots.len(), 1);
     }
 }

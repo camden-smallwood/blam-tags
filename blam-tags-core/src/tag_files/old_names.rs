@@ -275,9 +275,16 @@ impl OldNames {
     /// others wait for it.
     pub fn for_definitions(definitions_root: &Path, game: GameId) -> Arc<OldNames> {
         type Slot = Arc<OnceLock<Arc<OldNames>>>;
-        static READ: OnceLock<Mutex<HashMap<(PathBuf, GameId), Slot>>> = OnceLock::new();
-        let key = (definitions_root.to_path_buf(), game);
-        let slot = Arc::clone(locked(READ.get_or_init(Mutex::default)).entry(key).or_default());
+        type ByGame = HashMap<GameId, HashMap<PathBuf, Slot>>;
+        static READ: OnceLock<Mutex<ByGame>> = OnceLock::new();
+        let slot = {
+            let mut cache = locked(READ.get_or_init(Mutex::default));
+            let roots = cache.entry(game).or_default();
+            match roots.get(definitions_root) {
+                Some(slot) => Arc::clone(slot),
+                None => Arc::clone(roots.entry(definitions_root.to_owned()).or_default()),
+            }
+        };
         Arc::clone(slot.get_or_init(|| Arc::new(Self::read(&definitions_root.join(game.as_str())))))
     }
 
@@ -507,8 +514,8 @@ impl Definitions {
 
 impl OldNames {
     /// The old names in one game's folder of definitions. Several files
-    /// describe the same struct or list, all alike; the first by file name
-    /// counts.
+    /// can describe the same struct or list. The first file for a struct
+    /// version counts, and the first with any aliases counts for each list.
     fn read(folder: &Path) -> Self {
         let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
             .into_iter()
@@ -552,15 +559,21 @@ impl OldNames {
             self.structs.push(StructNames { guid, fields: definitions.renamed(definition) });
         }
         for (name, list) in definitions.enums_flags.iter().flatten() {
+            let name = persisted_string(name);
+            if self.lists.contains_key(name) {
+                continue;
+            }
             let renamed: Vec<RenamedOption> = list
                 .options
                 .iter()
                 .flatten()
-                .map(|raw| RenamedOption { name: Box::from(&*clean_field_name(raw)), old: former_names(raw) })
-                .filter(|option| !option.old.is_empty())
+                .filter_map(|raw| {
+                    let old = former_names(raw);
+                    (!old.is_empty()).then(|| RenamedOption { name: Box::from(&*clean_field_name(raw)), old })
+                })
                 .collect();
             if !renamed.is_empty() {
-                self.lists.entry(Box::from(persisted_string(name))).or_insert(renamed);
+                self.lists.insert(Box::from(name), renamed);
             }
         }
     }
@@ -569,7 +582,59 @@ impl OldNames {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_kits::{definition, definitions_root};
+    use crate::test_kits::{TempDir, definition, definitions_root};
+
+    #[test]
+    fn the_first_struct_version_and_first_alias_bearing_list_win_in_file_order() {
+        let root = TempDir::new("blam-tags-old-names");
+        let folder = root.join(GameId::HaloReach.as_str());
+        std::fs::create_dir(&folder).unwrap();
+        let write = |file: &str, json: &str| std::fs::write(folder.join(file), json).unwrap();
+        write("c.json", r#"{
+            "structs": {
+                "example": {
+                    "guid": "01010101010101010101010101010101",
+                    "fields": [{"type": "real", "name": "field{losing alias}"}]
+                }
+            },
+            "enums_flags": {"example_flags": {"options": ["option{losing alias}"]}}
+        }"#);
+        write("b.json", r#"{
+            "structs": {
+                "example": {
+                    "guid": "02020202020202020202020202020202",
+                    "fields": [{"type": "real", "name": "field{older|oldest}"}]
+                }
+            },
+            "enums_flags": {"example_flags": {"options": [null, "option{older|oldest}"]}}
+        }"#);
+        write("a.json", r#"{
+            "structs": {
+                "example": {
+                    "guid": "01010101010101010101010101010101",
+                    "fields": [{"type": "real", "name": "field"}]
+                }
+            },
+            "enums_flags": {"example_flags": {"options": ["option"]}}
+        }"#);
+
+        let names = OldNames::for_definitions(&root, GameId::HaloReach);
+        let versions = &names.by_name["example"];
+        assert_eq!(versions.len(), 2);
+        assert_eq!(names.by_guid[&[1; 16]], versions[0]);
+        assert!(names.structs[versions[0]].fields.is_empty());
+        assert_eq!(names.by_guid[&[2; 16]], versions[1]);
+        let field = &names.structs[versions[1]].fields[0];
+        assert_eq!((&*field.old[0], &*field.old[1]), ("older", "oldest"));
+        let options = &names.lists["example_flags"];
+        assert_eq!(options.len(), 1);
+        assert_eq!((&*options[0].old[0], &*options[0].old[1]), ("older", "oldest"));
+
+        assert!(Arc::ptr_eq(&names, &OldNames::for_definitions(&root, GameId::HaloReach)));
+        assert!(OldNames::for_definitions(&root, GameId::Halo4).is_empty());
+        let other_root = TempDir::new("blam-tags-other-old-names");
+        assert!(OldNames::for_definitions(&other_root, GameId::HaloReach).is_empty());
+    }
 
     /// What `layout` says of its field `index`, as a definition of today.
     fn as_today(layout: &TagLayout, index: usize) -> FieldOfToday {

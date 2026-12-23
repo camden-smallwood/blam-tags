@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 use std::path::{Path, PathBuf};
 
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use crate::{format_group_tag, parse_group_tag, StringIdData, TagFieldData, TagReferenceData};
@@ -65,10 +66,82 @@ impl std::error::Error for MetaError {
     }
 }
 
+/// Keep only the top-level `tag_index`, while still validating every value as
+/// JSON. `IgnoredAny` would also skip string and number validation.
+enum MetaValue {
+    Root,
+    Discard,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum MetaKey {
+    TagIndex,
+    #[serde(other)]
+    Other,
+}
+
+impl<'de> DeserializeSeed<'de> for MetaValue {
+    type Value = Option<Value>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for MetaValue {
+    type Value = Option<Value>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut tag_index = None;
+        while let Some(key) = map.next_key::<MetaKey>()? {
+            if matches!(self, Self::Root) && matches!(key, MetaKey::TagIndex) {
+                // Like a JSON object, keep the last value of a repeated key.
+                tag_index = Some(map.next_value()?);
+            } else {
+                map.next_value_seed(Self::Discard)?;
+            }
+        }
+        Ok(tag_index)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        while sequence.next_element_seed(Self::Discard)?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
 /// Group tag ↔ group name (`bipd` ↔ `biped`), from `_meta.json`'s `tag_index`.
 ///
-/// Merging keeps the first mapping seen, so a cross-game index is the same
-/// whatever order its games were found in.
+/// Merging keeps the first mapping seen for a group tag or name.
 #[derive(Clone, Debug, Default)]
 pub struct TagNameIndex {
     name_for_group_tag: BTreeMap<u32, String>,
@@ -80,9 +153,15 @@ impl TagNameIndex {
     pub fn load_meta(meta_path: &Path) -> Result<Self, MetaError> {
         let bytes = std::fs::read(meta_path)
             .map_err(|error| MetaError::Read { path: meta_path.to_owned(), error })?;
-        let value: Value = serde_json::from_slice(&bytes)
-            .map_err(|error| MetaError::Parse { path: meta_path.to_owned(), error })?;
-        Self::from_meta_json(&value).map_err(|_| MetaError::MissingTagIndex { path: Some(meta_path.to_owned()) })
+        let parse_error = |error| MetaError::Parse { path: meta_path.to_owned(), error };
+        let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
+        let tag_index = MetaValue::Root.deserialize(&mut deserializer).map_err(parse_error)?;
+        deserializer.end().map_err(parse_error)?;
+        let map = tag_index
+            .as_ref()
+            .and_then(Value::as_object)
+            .ok_or_else(|| MetaError::MissingTagIndex { path: Some(meta_path.to_owned()) })?;
+        Ok(Self::from_tag_index(map))
     }
 
     /// One game's index: `<definitions_root>/<game_folder>/_meta.json`.
@@ -121,6 +200,10 @@ impl TagNameIndex {
             .get("tag_index")
             .and_then(Value::as_object)
             .ok_or(MetaError::MissingTagIndex { path: None })?;
+        Ok(Self::from_tag_index(map))
+    }
+
+    fn from_tag_index(map: &serde_json::Map<String, Value>) -> Self {
         let mut index = TagNameIndex::default();
         for (group_tag, name) in map {
             let (Some(name), Some(group_tag)) = (name.as_str(), parse_group_tag(group_tag)) else {
@@ -129,7 +212,7 @@ impl TagNameIndex {
             index.name_for_group_tag.insert(group_tag, name.to_owned());
             index.group_tag_for_name.insert(name.to_owned(), group_tag);
         }
-        Ok(index)
+        index
     }
 
     /// The group's name (`biped`), if the index has it.

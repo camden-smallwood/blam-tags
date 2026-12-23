@@ -120,14 +120,16 @@ impl ShaderLibrary {
 
     pub fn stats(&self) -> LibraryStats {
         let shared = &*self.0;
-        let stages: Vec<Arc<ShaderStage>> = lock(&shared.stages).values().filter_map(Weak::upgrade).collect();
+        let (texts, text_bytes) = lock(&shared.stages).values().filter_map(Weak::upgrade).fold((0, 0), |(count, bytes), stage| {
+            (count + 1, bytes + text_bytes(&stage))
+        });
         LibraryStats {
             asked: shared.asked.load(Ordering::Relaxed),
             from_memory: shared.from_memory.load(Ordering::Relaxed),
             from_disk: shared.from_disk.load(Ordering::Relaxed),
             translated: shared.translated.load(Ordering::Relaxed),
-            texts: stages.len(),
-            text_bytes: stages.iter().map(|stage| text_bytes(stage)).sum(),
+            texts,
+            text_bytes,
         }
     }
 }
@@ -920,16 +922,17 @@ impl Table<PassRequest, TranslatedPass> {
         if free <= memory_bytes {
             return;
         }
-        let mut oldest: Vec<(u64, Vec<ShaderId>)> = self
+        let mut oldest: Vec<(u64, [Option<ShaderId>; 2])> = self
             .known
             .values()
             .flatten()
             .filter_map(|known| match &known.answer {
-                Err(_) => Some((known.used, Vec::new())),
+                Err(_) => Some((known.used, [None; 2])),
                 Ok(pass) => {
-                    let frees: Vec<ShaderId> =
-                        pass.stages().map(|stage| stage.id()).filter(|id| stages.get(id).is_some_and(|held| !held.elsewhere)).collect();
-                    (!frees.is_empty()).then_some((known.used, frees))
+                    let frees = [Some(&pass.vertex), pass.fragment.as_ref()].map(|stage| {
+                        stage.map(|stage| stage.id()).filter(|id| stages.get(id).is_some_and(|held| !held.elsewhere))
+                    });
+                    frees.iter().any(Option::is_some).then_some((known.used, frees))
                 }
             })
             .collect();
@@ -939,10 +942,10 @@ impl Table<PassRequest, TranslatedPass> {
             if free <= memory_bytes {
                 break;
             }
-            if frees.is_empty() {
+            if frees == [None; 2] {
                 free = free.saturating_sub(FAULT_BYTES);
             }
-            for id in frees {
+            for id in frees.into_iter().flatten() {
                 if let Some(held) = stages.get_mut(&id) {
                     held.by -= 1;
                     if held.by == 0 {

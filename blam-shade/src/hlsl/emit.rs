@@ -24,6 +24,7 @@
 //! turned. [`ScreenCoordinates::SourceRows`] is for the few stages where that
 //! is not enough, [`TranslateOptions::turned_dfdy`] the pixel stage's side.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -32,7 +33,7 @@ use super::parse::{
     Direction, Expression, Function, Interpolation, Program, Scalar, Statement, TextureKind, Type, Variable,
 };
 use super::pre::number_value;
-use super::wgpu_layout::{BlockMember, Layout, WgpuBindings, attribute_location, replace_bindings, varying_location};
+use super::wgpu_layout::{BlockMember, Layout, WgpuBindings, attribute_location, varying_location};
 use crate::engine_constants::{ConstantFamily, ConstantRow, ConstantTable, EngineConstant, PassScope};
 use crate::interface::{self as shader_interface, Attribute, BlockLifetime, ValueType, Varying, WgpuInterface};
 
@@ -70,6 +71,83 @@ pub struct Translated {
     /// Names starting with `baboon_` are our own and never listed, and of a
     /// [`PassScope::Screen`] stage none is: its pass sets all of its values.
     pub unknown: Vec<String>,
+}
+
+/// The part of a translation the library needs for linking and diagnostics.
+/// The standalone interface's bindings and public emitter metadata are not
+/// kept alongside the bindings from which the pass layout is built.
+pub(crate) struct LinkStage {
+    source: Option<Arc<str>>,
+    bindings: WgpuBindings,
+    attributes: Vec<Attribute>,
+    varyings: Vec<Varying>,
+    pub(crate) unknown: Vec<String>,
+}
+
+impl From<Translated> for LinkStage {
+    fn from(stage: Translated) -> Self {
+        let source = (!stage.source.is_empty()).then(|| stage.source.into());
+        Self {
+            source,
+            bindings: stage.bindings,
+            attributes: stage.interface.attributes,
+            varyings: stage.interface.varyings,
+            unknown: stage.unknown,
+        }
+    }
+}
+
+impl LinkStage {
+    pub(crate) fn link(&self, pixel: Option<&Self>, shared_samplers: Option<&[u8]>) -> Result<LinkedPass, String> {
+        link_stages(self.input(), pixel.map(Self::input), shared_samplers)
+    }
+
+    pub(crate) fn link_interface(&self, pixel: Option<&Self>, shared_samplers: Option<&[u8]>) -> Result<WgpuInterface, String> {
+        link_interface(self.input(), pixel.map(Self::input), shared_samplers)
+    }
+
+    fn input(&self) -> LinkInput<'_> {
+        LinkInput {
+            source: self.source.as_deref().unwrap_or_default(),
+            shared: self.source.as_ref(),
+            bindings: &self.bindings,
+            attributes: &self.attributes,
+            varyings: &self.varyings,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LinkInput<'a> {
+    source: &'a str,
+    shared: Option<&'a Arc<str>>,
+    bindings: &'a WgpuBindings,
+    attributes: &'a [Attribute],
+    varyings: &'a [Varying],
+}
+
+impl Translated {
+    fn link_input(&self) -> LinkInput<'_> {
+        LinkInput {
+            source: &self.source,
+            shared: None,
+            bindings: &self.bindings,
+            attributes: &self.interface.attributes,
+            varyings: &self.interface.varyings,
+        }
+    }
+}
+
+impl LinkInput<'_> {
+    fn redeclare(&self, source: Cow<'_, str>, bindings: &WgpuBindings, samplers: Option<&[u8]>) -> Result<Arc<str>, String> {
+        if let Cow::Owned(linked) = bindings.redeclare(samplers, &source)? {
+            return Ok(linked.into());
+        }
+        Ok(match source {
+            Cow::Owned(modified) => modified.into(),
+            Cow::Borrowed(original) => self.shared.cloned().unwrap_or_else(|| original.into()),
+        })
+    }
 }
 
 /// Keep each family's overloads together: some call other overloads.
@@ -715,46 +793,47 @@ pub struct LinkedPass {
 /// the two disagree about a varying. The stages may declare different sizes of
 /// one block, so the pipeline layout is an explicit one.
 pub fn link(vertex: &Translated, pixel: Option<&Translated>, shared_samplers: Option<&[u8]>) -> Result<LinkedPass, String> {
-    let bare = replace_bindings(&vertex.source, "")?;
-    let vertex_source = replace_bindings(&vertex.source, &vertex.bindings.declare(shared_samplers, &bare)?)?;
+    link_stages(vertex.link_input(), pixel.map(Translated::link_input), shared_samplers)
+}
+
+fn link_stages(vertex: LinkInput<'_>, pixel: Option<LinkInput<'_>>, shared_samplers: Option<&[u8]>) -> Result<LinkedPass, String> {
+    let vertex_source = vertex.redeclare(Cow::Borrowed(vertex.source), vertex.bindings, shared_samplers)?;
     let Some(pixel) = pixel else {
         let mut interface = vertex.bindings.interface(shared_samplers)?;
-        interface.attributes.clone_from(&vertex.interface.attributes);
-        return Ok(LinkedPass { vertex: vertex_source.into(), pixel: None, interface });
+        interface.attributes = vertex.attributes.to_vec();
+        return Ok(LinkedPass { vertex: vertex_source, pixel: None, interface });
     };
-    let pass = vertex.bindings.union(&pixel.bindings)?;
-    let (fed, varyings) = fed_inputs(vertex, pixel);
-    // Structs defined outside the old bindings stay; `declare` supplies the rest.
-    let bare = replace_bindings(&fed, "")?;
-    let pixel_source = replace_bindings(&fed, &pass.for_pixel(&pixel.bindings).declare(shared_samplers, &bare)?)?;
+    let pass = vertex.bindings.union(pixel.bindings)?;
+    let (fed, varyings) = fed_inputs(&vertex, &pixel);
+    let pixel_source = pixel.redeclare(fed, &pass.for_pixel(pixel.bindings), shared_samplers)?;
     let mut interface = pass.interface(shared_samplers)?;
-    interface.attributes.clone_from(&vertex.interface.attributes);
+    interface.attributes = vertex.attributes.to_vec();
     interface.varyings = varyings;
-    Ok(LinkedPass { vertex: vertex_source.into(), pixel: Some(pixel_source.into()), interface })
+    Ok(LinkedPass { vertex: vertex_source, pixel: Some(pixel_source), interface })
 }
 
 /// Link the same binding and varying layout as [`link`] without stage text.
-pub(crate) fn link_interface(
-    vertex: &Translated,
-    pixel: Option<&Translated>,
+fn link_interface(
+    vertex: LinkInput<'_>,
+    pixel: Option<LinkInput<'_>>,
     shared_samplers: Option<&[u8]>,
 ) -> Result<WgpuInterface, String> {
     let mut interface = if let Some(pixel) = pixel {
-        let mut interface = vertex.bindings.union(&pixel.bindings)?.interface(shared_samplers)?;
-        interface.varyings = pixel.interface.varyings.iter().filter_map(|input| {
-            let output = varying_output(vertex, input)?;
+        let mut interface = vertex.bindings.union(pixel.bindings)?.interface(shared_samplers)?;
+        interface.varyings = pixel.varyings.iter().filter_map(|input| {
+            let output = varying_output(&vertex, input)?;
             Some(Varying { ty: if float_width(output.ty).zip(float_width(input.ty)).is_some() { output.ty } else { input.ty }, ..input.clone() })
         }).collect();
         interface
     } else {
         vertex.bindings.interface(shared_samplers)?
     };
-    interface.attributes.clone_from(&vertex.interface.attributes);
+    interface.attributes = vertex.attributes.to_vec();
     Ok(interface)
 }
 
-fn varying_output<'a>(vertex: &'a Translated, input: &Varying) -> Option<&'a Varying> {
-    vertex.interface.varyings.iter().find(|output| output.location == input.location && output.semantic == input.semantic)
+fn varying_output<'a>(vertex: &LinkInput<'a>, input: &Varying) -> Option<&'a Varying> {
+    vertex.varyings.iter().find(|output| output.location == input.location && output.semantic == input.semantic)
 }
 
 /// A float vector's width, for [`fed_inputs`].
@@ -790,18 +869,18 @@ fn float_glsl(width: usize) -> &'static str {
 ///   are set to 0. ODST's `cortana_fx` `static_sh` reads
 ///   `float4 COLOR1` behind a vertex shader writing `float3 COLOR1` (and uses
 ///   only `.xyz`).
-fn fed_inputs(vertex: &Translated, pixel: &Translated) -> (String, Vec<Varying>) {
-    let mut source = pixel.source.clone();
-    let mut varyings = Vec::with_capacity(pixel.interface.varyings.len());
-    for input in &pixel.interface.varyings {
+fn fed_inputs<'a>(vertex: &LinkInput<'_>, pixel: &LinkInput<'a>) -> (Cow<'a, str>, Vec<Varying>) {
+    let mut source = Cow::Borrowed(pixel.source);
+    let mut varyings = Vec::with_capacity(pixel.varyings.len());
+    for input in pixel.varyings {
         let output = varying_output(vertex, input);
         let widths = output.and_then(|output| float_width(output.ty)).zip(float_width(input.ty)).filter(|(written, read)| written != read);
-        let name = varying_name(&input.semantic);
         if output.is_some() && widths.is_none() {
             varyings.push(input.clone());
             continue;
         }
         // `layout(location = 7) in vec4 v_COLOR0;`
+        let name = varying_name(&input.semantic);
         let tail = format!(" {name};\n");
         let Some(end) = source.find(&tail) else { continue };
         let start = source[..end].rfind('\n').map_or(0, |at| at + 1);
@@ -820,7 +899,7 @@ fn fed_inputs(vertex: &Translated, pixel: &Translated) -> (String, Vec<Varying>)
             }
             _ => format!("{ty} {name} = {ty}(0);\n"),
         };
-        source.replace_range(start..end + tail.len(), &fed);
+        source.to_mut().replace_range(start..end + tail.len(), &fed);
     }
     (source, varyings)
 }
@@ -5139,7 +5218,14 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         let source = "float4 main_ps(float2 color : COLOR1) : SV_Target { return float4(color, 0, 1); }";
         let pixel = with(source, "main_ps", Stage::Pixel, &HALO3).unwrap();
         let linked = link(&vertex, Some(&pixel), None).unwrap();
-        assert_eq!(linked.interface, link_interface(&vertex, Some(&pixel), None).unwrap());
+        let vertex = LinkStage::from(vertex);
+        let pixel = LinkStage::from(pixel);
+        assert_eq!(linked.interface, vertex.link_interface(Some(&pixel), None).unwrap());
+        let compact = vertex.link(Some(&pixel), None).unwrap();
+        assert_eq!(compact.vertex, linked.vertex);
+        assert_eq!(compact.pixel, linked.pixel);
+        assert_eq!(compact.interface, linked.interface);
+        assert!(Arc::ptr_eq(&compact.vertex, vertex.source.as_ref().unwrap()));
         assert_eq!(linked.interface.varyings[0].ty, ValueType::Vec3);
         let text = linked.pixel.unwrap();
         assert!(text.contains("in vec3 hlsl_v_COLOR1;\n#define v_COLOR1 hlsl_v_COLOR1.xy\n"), "{text}");

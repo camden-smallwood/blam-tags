@@ -15,8 +15,10 @@
 //! [`Layout::Widened`] puts each element in a 16-byte slot of a 4-vector
 //! array, which every writer agrees on.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use crate::interface::{
     self as shader_interface, BlockLifetime, SamplerBinding, StorageBinding, TextureBinding, TextureKind, UniformBlock, UniformMember, ValueType,
@@ -301,9 +303,36 @@ impl WgpuBindings {
     /// stage's sampling calls name. Structs `source` already defines are not
     /// written again.
     pub fn declare(&self, shared_samplers: Option<&[u8]>, source: &str) -> Result<String, String> {
+        self.declare_structs(shared_samplers, |declaration| source.contains(declaration))
+    }
+
+    /// Redeclare without making a temporary copy of the stage with its old
+    /// bindings removed. If the declarations did not change, borrow its text.
+    pub(super) fn redeclare<'a>(&self, shared_samplers: Option<&[u8]>, source: &'a str) -> Result<Cow<'a, str>, String> {
+        let range = binding_range(source)?;
+        let before = &source[..range.start];
+        let after = &source[range.end..];
+        let bindings = self.declare_structs(shared_samplers, |declaration| {
+            before.contains(declaration) || after.contains(declaration) || {
+                // The old lookup searched the two sections concatenated.
+                let bytes = declaration.as_bytes();
+                (1..bytes.len()).any(|split| before.as_bytes().ends_with(&bytes[..split]) && after.as_bytes().starts_with(&bytes[split..]))
+            }
+        })?;
+        if &source[range] == bindings.as_str() {
+            return Ok(Cow::Borrowed(source));
+        }
+        let mut linked = String::with_capacity(before.len() + bindings.len() + after.len());
+        linked.push_str(before);
+        linked.push_str(&bindings);
+        linked.push_str(after);
+        Ok(Cow::Owned(linked))
+    }
+
+    fn declare_structs(&self, shared_samplers: Option<&[u8]>, has_definition: impl Fn(&str) -> bool) -> Result<String, String> {
         let mut text = String::from(BINDINGS_BEGIN);
         for (name, definition) in &self.structs {
-            if !source.contains(&format!("struct {name} {{")) {
+            if !has_definition(&format!("struct {name} {{")) {
                 text.push_str(definition);
             }
         }
@@ -382,9 +411,14 @@ fn sampler_slot(index: usize, name: &str, shared_samplers: Option<&[u8]>) -> Res
 /// `source` with its bindings (between [`BINDINGS_BEGIN`] and
 /// [`BINDINGS_END`]) replaced by `bindings`.
 pub fn replace_bindings(source: &str, bindings: &str) -> Result<String, String> {
+    let range = binding_range(source)?;
+    Ok(format!("{}{bindings}{}", &source[..range.start], &source[range.end..]))
+}
+
+fn binding_range(source: &str) -> Result<Range<usize>, String> {
     let begin = source.find(BINDINGS_BEGIN).ok_or("a stage without its bindings")?;
     let end = source[begin..].find(BINDINGS_END).ok_or("a stage whose bindings do not close")? + begin + BINDINGS_END.len();
-    Ok(format!("{}{bindings}{}", &source[..begin], &source[end..]))
+    Ok(begin..end)
 }
 
 /// Vertex attributes by semantic (canonical, upper case: `TEXCOORD0`): one
@@ -522,6 +556,26 @@ mod tests {
         assert!(text.contains("#define hlsl_s_t3 hlsl_sampler1\n"), "{text}");
         assert_eq!(text.matches("uniform sampler hlsl_sampler").count(), 3, "{text}");
         assert!(textures(4).declare(Some(&[0, 1]), "").is_err());
+    }
+
+    #[test]
+    fn redeclaration_borrows_unchanged_text_and_preserves_the_binding_rewrite() {
+        let mut bindings = textures(2);
+        bindings.structs.push(("T_existing".into(), "struct T_existing { float x; };\n".into()));
+        bindings.structs.push(("T_needed".into(), "struct T_needed { float y; };\n".into()));
+        let before = "#version 450 core\n";
+        let after = "struct T_existing { float x; };\nvoid main() {}\n";
+        let bare = format!("{before}{after}");
+        let standalone = bindings.declare(None, &bare).unwrap();
+        let source = format!("{before}{standalone}{after}");
+        assert!(matches!(bindings.redeclare(None, &source).unwrap(), Cow::Borrowed(_)));
+
+        let slots = Some([0, 0].as_slice());
+        let declaration = bindings.declare(slots, &bare).unwrap();
+        let expected = replace_bindings(&source, &declaration).unwrap();
+        assert_eq!(bindings.redeclare(slots, &source).unwrap().as_ref(), expected);
+        assert_eq!(expected.matches("struct T_existing").count(), 1);
+        assert_eq!(expected.matches("struct T_needed").count(), 1);
     }
 
     /// A kept row's members stand at the table's places whatever else the

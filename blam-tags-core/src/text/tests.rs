@@ -111,13 +111,15 @@ fn halo5_only_fills_gaps_in_the_shared_index() {
         std::fs::create_dir_all(root.join(game)).unwrap();
         std::fs::write(root.join(game).join("_meta.json"), json).unwrap();
     };
-    meta("zz_game", r#"{"tag_index":{"weat":"weather_system","bipd":"biped"}}"#);
+    meta("zz_game", r#"{"tag_index":{"weat":"later_weather_system","bipd":"biped"}}"#);
     meta(HALO5_DEFINITIONS, r#"{"tag_index":{"weat":"weapon_attachment","wpfz":"only_in_halo5"}}"#);
+    meta("aa_game", r#"{"tag_index":{"weat":"weather_system"}}"#);
     let index = TagNameIndex::load_from_definitions(&root);
     let halo5 = TagNameIndex::load_game_folder(&root, HALO5_DEFINITIONS).unwrap();
 
     let weat = u32::from_be_bytes(*b"weat");
     assert_eq!(index.name_for(weat), Some("weather_system"));
+    assert_eq!(index.group_tag_for("later_weather_system"), Some(weat));
     assert_eq!(index.group_tag_for("only_in_halo5"), Some(u32::from_be_bytes(*b"wpfz")));
     assert_eq!(halo5.name_for(weat), Some("weapon_attachment"));
     assert_eq!(index.group_label(u32::from_be_bytes(*b"bipd")), "bipd (biped)");
@@ -130,4 +132,49 @@ fn a_meta_without_a_tag_index_is_refused() {
         TagNameIndex::from_meta_json(&serde_json::json!({})),
         Err(MetaError::MissingTagIndex { .. })
     ));
+}
+
+#[test]
+fn loading_only_the_tag_index_preserves_json_object_order_and_skips_unusable_entries() {
+    let root = crate::test_kits::TempDir::new("blam-tags-text-meta");
+    let meta = root.join("_meta.json");
+    let json = r#"{
+        "tag_index": {"gone": "replaced"},
+        "extra": [null, false, -1, 2, 0.5, {"tag_index": {"nope": "nested"}}],
+        "tag_index": {
+            "weat": "overwritten", "rm": "short spelling", "rm  ": "with spaces",
+            "bipd": "same name", "weat": "same name", "bitm": {"name":"bitmap"}, "invalid": "bad key"
+        }
+    }"#;
+    std::fs::write(&meta, json).unwrap();
+    let loaded = TagNameIndex::load_meta(&meta).unwrap();
+    let full = TagNameIndex::from_meta_json(&serde_json::from_str(json).unwrap()).unwrap();
+    assert_eq!(loaded.name_for_group_tag, full.name_for_group_tag);
+    assert_eq!(loaded.group_tag_for_name, full.group_tag_for_name);
+    assert_eq!(loaded.name_for(u32::from_be_bytes(*b"rm  ")), Some("with spaces"));
+    // A repeated raw key replaces its value without moving within the map.
+    assert_eq!(loaded.group_tag_for("same name"), Some(u32::from_be_bytes(*b"bipd")));
+    assert_eq!(loaded.name_for(u32::from_be_bytes(*b"bitm")), None);
+    assert_eq!(loaded.group_tag_for("replaced"), None);
+}
+
+#[test]
+fn loading_metadata_distinguishes_missing_index_and_invalid_json() {
+    let root = crate::test_kits::TempDir::new("blam-tags-text-invalid-meta");
+    let meta = root.join("_meta.json");
+    assert!(matches!(TagNameIndex::load_meta(&meta), Err(MetaError::Read { path, .. }) if path == meta));
+
+    for json in ["null", r#"[{"tag_index":{}}]"#, r#"{"tag_index":{},"tag_index":null}"#] {
+        std::fs::write(&meta, json).unwrap();
+        assert!(matches!(TagNameIndex::load_meta(&meta), Err(MetaError::MissingTagIndex { path: Some(path) }) if path == meta));
+    }
+    for json in [
+        r#"{"tag_index":{},"extra":[1,]}"#,
+        r#"{"tag_index":{},"extra":"\uD800"}"#,
+        r#"{"tag_index":{},"extra":1e999}"#,
+        r#"{"tag_index":{}} false"#,
+    ] {
+        std::fs::write(&meta, json).unwrap();
+        assert!(matches!(TagNameIndex::load_meta(&meta), Err(MetaError::Parse { path, .. }) if path == meta));
+    }
 }

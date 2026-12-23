@@ -42,7 +42,7 @@ const PUNCTUATION: [&str; 39] = [
 ];
 
 /// Comments gone and continued lines joined, as logical lines.
-fn logical_lines(source: &str) -> Vec<String> {
+fn logical_lines(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut text = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -95,7 +95,7 @@ fn logical_lines(source: &str) -> Vec<String> {
         }
         at += 1;
     }
-    String::from_utf8_lossy(&text).split('\n').map(str::to_owned).collect()
+    String::from_utf8(text).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 pub fn tokenize(line: &str) -> Vec<Token> {
@@ -147,8 +147,9 @@ pub fn tokenize(line: &str) -> Vec<Token> {
 struct Macro {
     parameters: Option<Vec<Arc<str>>>,
     body: Vec<Token>,
-    /// One of the defines the run was given, not the text's own.
-    given: bool,
+    /// Original spelling of a define the run was given. Source macros
+    /// have no value here.
+    given: Option<Arc<str>>,
 }
 
 /// What a run asked the defines it was given, "not defined" included: each name
@@ -187,12 +188,13 @@ fn given<'d>(defines: &[(&str, &'d str)], name: &str) -> Option<&'d str> {
 #[derive(Clone)]
 struct Painted {
     token: Token,
-    hidden: Arc<Vec<Arc<str>>>,
+    hidden: Option<Arc<Vec<Arc<str>>>>,
 }
 
-fn painted(tokens: &[Token]) -> VecDeque<Painted> {
-    let hidden = Arc::new(Vec::new());
-    tokens.iter().map(|token| Painted { token: token.clone(), hidden: Arc::clone(&hidden) }).collect()
+impl Painted {
+    fn plain(token: Token) -> Self {
+        Self { token, hidden: None }
+    }
 }
 
 /// One conditional's state: whether this branch reads, whether one has yet,
@@ -212,21 +214,29 @@ pub struct Lines(Vec<Line>);
 #[derive(Debug)]
 enum Line {
     Text(Vec<Token>),
+    Include(Arc<str>),
     Directive { word: String, rest: String },
 }
 
 impl Lines {
     pub fn of(source: &str) -> Self {
-        let lines = logical_lines(source).into_iter().map(|line| {
+        let source = logical_lines(source);
+        let lines = source.split('\n').map(|line| {
             let trimmed = line.trim_start();
             let Some(directive) = trimmed.strip_prefix('#') else {
-                return Line::Text(tokenize(&line));
+                return Line::Text(tokenize(line));
             };
             let directive = directive.trim_start();
             let word_end = directive
                 .find(|character: char| !character.is_ascii_alphanumeric())
                 .unwrap_or(directive.len());
             let (word, rest) = directive.split_at(word_end);
+            if word == "include" {
+                // Keep the tokenization's handling of quoted and angle
+                // bracket paths, including an operand missing entirely.
+                let mut tokens = tokenize(&format!("#include {}", rest.trim()));
+                return Line::Include(tokens.pop().expect("the include directive has a token").text);
+            }
             Line::Directive { word: word.to_owned(), rest: rest.to_owned() }
         });
         Self(lines.collect())
@@ -241,11 +251,9 @@ pub type Include<'a> = dyn FnMut(&str, &str) -> Option<(Arc<str>, Arc<Lines>)> +
 pub struct Preprocessor<'a> {
     macros: HashMap<Arc<str>, Macro>,
     include: &'a mut Include<'a>,
-    output: Vec<Token>,
-    /// What the names in [`Self::asked`] had for a value at the start.
-    defines: Vec<(Arc<str>, Arc<str>)>,
-    /// The names whose answer came from the defines of the run.
-    asked: RefCell<HashSet<Arc<str>>>,
+    /// The names whose answer came from the defines of the run, with the
+    /// original value (or absence) at the time they are first read.
+    asked: RefCell<HashMap<Arc<str>, Option<Arc<str>>>>,
     /// The names the text took away with `#undef`: a "no" is its own from then
     /// on.
     removed: HashSet<Arc<str>>,
@@ -258,13 +266,11 @@ impl<'a> Preprocessor<'a> {
     ) -> Self {
         let mut macros = HashMap::new();
         for (name, value) in defines {
-            macros.insert(Arc::from(*name), Macro { parameters: None, body: tokenize(value), given: true });
+            macros.insert(Arc::from(*name), Macro { parameters: None, body: tokenize(value), given: Some(Arc::from(*value)) });
         }
         Self {
             macros,
             include,
-            output: Vec::new(),
-            defines: defines.iter().map(|(name, value)| (Arc::from(*name), Arc::from(*value))).collect(),
             asked: RefCell::default(),
             removed: HashSet::new(),
         }
@@ -275,43 +281,50 @@ impl<'a> Preprocessor<'a> {
     }
 
     /// [`Self::run`], and what it asked the defines, also where it fails.
-    pub fn run_noting(mut self, source: &str) -> (Result<Vec<Token>, String>, DefinesRead) {
-        let result = self.file(&Lines::of(source), "", 0);
-        let mut asked: Vec<_> = self
-            .asked
-            .into_inner()
-            .into_iter()
-            .map(|name| {
-                let value = self.defines.iter().rev().find(|(known, _)| *known == name).map(|(_, value)| Arc::clone(value));
-                (name, value)
-            })
-            .collect();
+    pub fn run_noting(self, source: &str) -> (Result<Vec<Token>, String>, DefinesRead) {
+        self.run_noting_lines(&Lines::of(source))
+    }
+
+    /// Preprocess already lexed main source. Like [`Self::run_noting`], the
+    /// main source starts at the empty path for include resolution and errors.
+    pub(crate) fn run_noting_lines(mut self, lines: &Lines) -> (Result<Vec<Token>, String>, DefinesRead) {
+        let mut output = Vec::new();
+        let result = self.file(lines, "", 0, &mut output);
+        let mut asked: Vec<_> = self.asked.into_inner().into_iter().collect();
         asked.sort_unstable();
-        (result.map(|()| self.output), DefinesRead(asked))
+        (result.map(|()| output), DefinesRead(asked))
     }
 
     /// The macro `name` is now, noting where the defines of the run answered.
-    fn lookup(&self, name: &str) -> Option<&Macro> {
+    fn lookup(&self, name: &str, note: impl FnOnce() -> Arc<str>) -> Option<&Macro> {
         let found = self.macros.get(name);
-        let own = found.map_or_else(|| self.removed.contains(name), |found| !found.given);
-        if !own && !self.asked.borrow().contains(name) {
-            self.asked.borrow_mut().insert(Arc::from(name));
+        let own = found.map_or_else(|| self.removed.contains(name), |found| found.given.is_none());
+        if !own && !self.asked.borrow().contains_key(name) {
+            self.asked.borrow_mut().insert(note(), found.and_then(|found| found.given.clone()));
         }
         found
     }
 
-    fn file(&mut self, lines: &Lines, path: &str, depth: usize) -> Result<(), String> {
+    fn file(&mut self, lines: &Lines, path: &str, depth: usize, output: &mut Vec<Token>) -> Result<(), String> {
         if depth > MAX_INCLUDE_DEPTH {
             return Err("includes nest too deeply".to_owned());
         }
         let mut conditionals: Vec<Conditional> = Vec::new();
-        let mut pending: Vec<Token> = Vec::new();
+        let mut pending = VecDeque::new();
         for line in &lines.0 {
             let active = conditionals.last().is_none_or(|conditional| conditional.active);
             let (word, rest) = match line {
                 Line::Text(tokens) => {
                     if active {
-                        pending.extend(tokens.iter().cloned());
+                        pending.extend(tokens.iter().cloned().map(Painted::plain));
+                    }
+                    continue;
+                }
+                Line::Include(name) => {
+                    if active {
+                        self.flush(&mut pending, output)?;
+                        let (included, lines) = (self.include)(name, path).ok_or_else(|| format!("no include {name}"))?;
+                        self.file(&lines, &included, depth + 1, output)?;
                     }
                     continue;
                 }
@@ -324,7 +337,7 @@ impl<'a> Preprocessor<'a> {
                             "if" => self.condition(rest)?,
                             _ => {
                                 let name = rest.trim();
-                                self.lookup(name).is_some() == (word == "ifdef")
+                                self.lookup(name, || Arc::from(name)).is_some() == (word == "ifdef")
                             }
                         }
                     };
@@ -348,22 +361,14 @@ impl<'a> Preprocessor<'a> {
                 }
                 _ if !active => {}
                 "define" => {
-                    self.flush(&mut pending)?;
+                    self.flush(&mut pending, output)?;
                     self.define(rest)?;
                 }
                 "undef" => {
-                    self.flush(&mut pending)?;
+                    self.flush(&mut pending, output)?;
                     let name = rest.trim();
                     self.macros.remove(name);
                     self.removed.insert(Arc::from(name));
-                }
-                "include" => {
-                    self.flush(&mut pending)?;
-                    let name = tokenize(&format!("#include {}", rest.trim()));
-                    let name = name.last().ok_or("#include names nothing")?.text.clone();
-                    let (included, lines) =
-                        (self.include)(&name, path).ok_or_else(|| format!("no include {name}"))?;
-                    self.file(&lines, &included, depth + 1)?;
                 }
                 "error" => return Err(format!("#error{rest}")),
                 _ => {}
@@ -373,14 +378,11 @@ impl<'a> Preprocessor<'a> {
         if !conditionals.is_empty() {
             return Err(format!("#if never closes in {}", if path.is_empty() { "the source" } else { path }));
         }
-        self.flush(&mut pending)
+        self.flush(&mut pending, output)
     }
 
-    fn flush(&mut self, pending: &mut Vec<Token>) -> Result<(), String> {
-        let expanded = self.expand(painted(pending))?;
-        self.output.extend(expanded);
-        pending.clear();
-        Ok(())
+    fn flush(&self, pending: &mut VecDeque<Painted>, output: &mut Vec<Token>) -> Result<(), String> {
+        self.expand_into(pending, |painted| output.push(painted.token))
     }
 
     fn define(&mut self, rest: &str) -> Result<(), String> {
@@ -406,57 +408,51 @@ impl<'a> Preprocessor<'a> {
             }
             None => (None, after),
         };
-        self.macros.insert(Arc::from(name), Macro { parameters, body: tokenize(body), given: false });
+        self.macros.insert(Arc::from(name), Macro { parameters, body: tokenize(body), given: None });
         Ok(())
     }
 
     /// Prosser's algorithm: each token remembers which macros made it.
-    fn expand(&self, input: VecDeque<Painted>) -> Result<Vec<Token>, String> {
-        Ok(self.expand_painted(input)?.into_iter().map(|painted| painted.token).collect())
-    }
-
-    /// [`Self::expand`], each token keeping the macros that made it, so an
-    /// argument expanded on its own keeps them inside the macro it is passed
-    /// to: a self-referential macro passed as an argument expands once.
-    fn expand_painted(&self, mut input: VecDeque<Painted>) -> Result<Vec<Painted>, String> {
-        let mut output = Vec::with_capacity(input.len());
+    /// Emit expanded tokens directly. Arguments keep their paint when they
+    /// are substituted, so a self-referential macro passed as an argument
+    /// expands once.
+    fn expand_into(&self, input: &mut VecDeque<Painted>, mut emit: impl FnMut(Painted)) -> Result<(), String> {
         while let Some(next) = input.pop_front() {
             let name = &next.token.text;
             let definition = (next.token.kind == TokenKind::Identifier
-                && !next.hidden.iter().any(|hidden| hidden == name))
-            .then(|| self.lookup(name))
+                && !next.hidden.as_ref().is_some_and(|hidden| hidden.contains(name)))
+            .then(|| self.lookup(name, || Arc::clone(name)))
             .flatten();
             let Some(definition) = definition else {
-                output.push(next);
+                emit(next);
                 continue;
             };
-            let mut hidden = (*next.hidden).clone();
-            hidden.push(name.clone());
-            let hidden = Arc::new(hidden);
+            if definition.parameters.is_some() && !input.front().is_some_and(|front| front.token.is("(")) {
+                emit(next);
+                continue;
+            }
+            let mut names = next.hidden.as_deref().cloned().unwrap_or_default();
+            names.push(name.clone());
+            let hidden = Arc::new(names);
             let body = match &definition.parameters {
                 None => paste(
                     definition
                         .body
                         .iter()
-                        .map(|token| Painted { token: token.clone(), hidden: Arc::clone(&hidden) })
+                        .map(|token| Painted { token: token.clone(), hidden: Some(Arc::clone(&hidden)) })
                         .collect(),
                 ),
                 Some(parameters) => {
-                    if !input.front().is_some_and(|front| front.token.is("(")) {
-                        output.push(next);
-                        continue;
-                    }
                     input.pop_front();
-                    let name = name.clone();
-                    let arguments = collect_arguments(&mut input, &name)?;
-                    self.substitute(definition, parameters, &arguments, &name, &hidden)?
+                    let arguments = collect_arguments(input, name)?;
+                    self.substitute(definition, parameters, &arguments, name, &hidden)?
                 }
             };
             for token in body.into_iter().rev() {
                 input.push_front(token);
             }
         }
-        Ok(output)
+        Ok(())
     }
 
     fn substitute(
@@ -479,7 +475,7 @@ impl<'a> Preprocessor<'a> {
                 .then(|| parameters.iter().position(|parameter| *parameter == token.text))
                 .flatten();
             let Some(position) = position else {
-                body.push(Painted { token: token.clone(), hidden: Arc::clone(hidden) });
+                body.push(Painted { token: token.clone(), hidden: Some(Arc::clone(hidden)) });
                 continue;
             };
             let argument = arguments.get(position).map_or(&[][..], Vec::as_slice);
@@ -487,20 +483,22 @@ impl<'a> Preprocessor<'a> {
             // kit relies on it: `CALC_MATERIAL(material_type)`.
             // An argument that expands to nothing still keeps its
             // neighbors apart: they must not paste together.
-            let expanded = self.expand_painted(argument.iter().cloned().collect())?;
+            let mut expanded = Vec::with_capacity(argument.len());
+            self.expand_into(&mut argument.iter().cloned().collect(), |painted| expanded.push(painted))?;
             if expanded.is_empty() {
-                body.push(Painted { token: Token::new(TokenKind::Text, ""), hidden: Arc::clone(hidden) });
+                body.push(Painted { token: Token::new(TokenKind::Text, ""), hidden: Some(Arc::clone(hidden)) });
             } else {
                 // The argument's own macros stay hidden in it beside this one.
                 body.extend(expanded.into_iter().map(|painted| {
-                    let hidden = if painted.hidden.is_empty() {
-                        Arc::clone(hidden)
-                    } else {
-                        let mut union = (**hidden).clone();
-                        union.extend(painted.hidden.iter().filter(|name| !hidden.contains(name)).cloned());
-                        Arc::new(union)
+                    let hidden = match painted.hidden {
+                        None => Arc::clone(hidden),
+                        Some(argument_hidden) => {
+                            let mut union = (**hidden).clone();
+                            union.extend(argument_hidden.iter().filter(|name| !hidden.contains(name)).cloned());
+                            Arc::new(union)
+                        }
                     };
-                    Painted { token: painted.token, hidden }
+                    Painted { token: painted.token, hidden: Some(hidden) }
                 }));
             }
         }
@@ -509,21 +507,22 @@ impl<'a> Preprocessor<'a> {
 
     fn condition(&self, text: &str) -> Result<bool, String> {
         let tokens = tokenize(text);
-        let mut resolved = Vec::with_capacity(tokens.len());
+        let mut resolved = VecDeque::with_capacity(tokens.len());
         let mut at = 0;
         while at < tokens.len() {
             if tokens[at].is("defined") {
                 let bracketed = tokens.get(at + 1).is_some_and(|token| token.is("("));
                 let name = tokens.get(at + if bracketed { 2 } else { 1 }).ok_or("defined of nothing")?;
-                let found = self.lookup(&name.text).is_some();
-                resolved.push(Token::new(TokenKind::Number, if found { "1" } else { "0" }));
+                let found = self.lookup(&name.text, || Arc::clone(&name.text)).is_some();
+                resolved.push_back(Painted::plain(Token::new(TokenKind::Number, if found { "1" } else { "0" })));
                 at += if bracketed { 4 } else { 2 };
             } else {
-                resolved.push(tokens[at].clone());
+                resolved.push_back(Painted::plain(tokens[at].clone()));
                 at += 1;
             }
         }
-        let expanded = self.expand(painted(&resolved))?;
+        let mut expanded = Vec::with_capacity(resolved.len());
+        self.flush(&mut resolved, &mut expanded)?;
         let mut reader = ConditionReader { tokens: &expanded, at: 0 };
         let value = reader.ternary()?;
         if reader.at < expanded.len() {
@@ -572,7 +571,7 @@ fn paste(tokens: Vec<Painted>) -> Vec<Painted> {
                 Some(last) => {
                     let text = format!("{}{}", last.token.text, painted.token.text);
                     output.extend(
-                        tokenize(&text).into_iter().map(|token| Painted { token, hidden: Arc::clone(&last.hidden) }),
+                        tokenize(&text).into_iter().map(|token| Painted { token, hidden: last.hidden.clone() }),
                     );
                 }
                 None => output.push(painted),
@@ -765,6 +764,28 @@ mod tests {
     #[test]
     fn includes_are_read_in_place() {
         assert_eq!(text("a\n#include \"inner.fx\"\nb\n", &[]), "a int from_inner ; b");
+    }
+
+    #[test]
+    fn cached_lines_keep_include_order_and_macro_state_per_run() {
+        let main = Lines::of(
+            "#define CALL(x) x\nCALL(\nFEATURE\n)\n#if FEATURE\n#include <inner.fx>\n#endif\nFEATURE\n",
+        );
+        let inner = Arc::new(Lines::of("#undef FEATURE\n#define FEATURE 3\nint inside;\n"));
+        for (feature, expected) in [("1", vec!["1", "int", "inside", ";", "3"]), ("0", vec!["0", "0"])] {
+            let mut includes = 0;
+            let mut include = |name: &str, path: &str| {
+                assert_eq!((name, path), ("inner.fx", ""));
+                includes += 1;
+                Some((Arc::from(name), Arc::clone(&inner)))
+            };
+            let (tokens, read) = Preprocessor::new(&[("FEATURE", feature)], &mut include).run_noting_lines(&main);
+            let tokens = tokens.unwrap();
+            assert_eq!(tokens.iter().map(|token| &*token.text).collect::<Vec<_>>(), expected);
+            assert_eq!(includes, usize::from(feature == "1"));
+            assert!(read.agrees(&[("FEATURE", feature)]));
+            assert!(!read.agrees(&[]), "the first macro value is recorded even if the include overrides it");
+        }
     }
 
     #[test]
