@@ -16,9 +16,10 @@ use std::sync::atomic::Ordering;
 
 use crate::cache::MeshCache;
 use crate::cache::TextureCache;
-use crate::rasterizer::Gpu;
+use crate::rasterizer::{CreateError, Gpu};
 use crate::rasterizer::PipelineCache;
 use crate::rasterizer::SamplerCache;
+use crate::render::render_mesh::MeshDesc;
 use crate::render::views::render_view_frame::OwnerId;
 
 const MIB: u64 = 1 << 20;
@@ -386,6 +387,10 @@ fn shares(textures: u64, meshes: u64, room: u64) -> (u64, u64) {
 trait Gives {
     fn holds(&self) -> u64;
     fn give_down_to(&mut self, bytes: u64) -> Released;
+
+    fn give_warm_down_to(&mut self, _bytes: u64) -> Released {
+        Released::default()
+    }
 }
 
 impl Gives for TextureCache {
@@ -406,13 +411,23 @@ impl Gives for MeshCache {
     fn give_down_to(&mut self, bytes: u64) -> Released {
         self.free_down_to(bytes)
     }
+
+    fn give_warm_down_to(&mut self, bytes: u64) -> Released {
+        self.free_warm_down_to(bytes)
+    }
 }
 
 /// Bring `textures` and `meshes` down to `room` bytes together, where what
 /// is in use leaves that.
 fn give_together(textures: &mut impl Gives, meshes: &mut impl Gives, room: u64) -> Released {
-    let (textures_to, meshes_to) = shares(textures.holds(), meshes.holds(), room);
-    let mut released = textures.give_down_to(textures_to);
+    let (texture_bytes, mesh_bytes) = (textures.holds(), meshes.holds());
+    let excess = texture_bytes.saturating_add(mesh_bytes).saturating_sub(room);
+    if excess == 0 {
+        return Released::default();
+    }
+    let mut released = meshes.give_warm_down_to(mesh_bytes.saturating_sub(excess));
+    let (textures_to, meshes_to) = shares(texture_bytes, mesh_bytes - released.bytes, room);
+    released += textures.give_down_to(textures_to);
     released += meshes.give_down_to(meshes_to);
     // Either can be in use to more than its share: the other gives the rest.
     released += textures.give_down_to(room.saturating_sub(meshes.holds()));
@@ -455,6 +470,13 @@ impl ResourceCaches {
     fn refresh_texture_room(&mut self) {
         let other = self.targets.saturating_add(self.buffers).saturating_add(self.meshes.held_bytes());
         self.textures.set_room(self.budget.limit_bytes.saturating_sub(other));
+    }
+
+    /// Speculation can use unclaimed room without evicting another backing.
+    pub(crate) fn warm_mesh(&mut self, mesh: &MeshDesc, vertex_only: bool) -> Result<(), CreateError> {
+        let other = self.targets.saturating_add(self.buffers).saturating_add(self.textures.held_bytes());
+        let room = self.budget.limit_bytes.saturating_sub(other);
+        self.meshes.warm(&self.gpu, mesh, vertex_only, room)
     }
 
     /// Empty caches on `gpu` under `budget`: [`Budget::of`] for one that
@@ -668,6 +690,24 @@ mod tests {
         fn give_down_to(&mut self, bytes: u64) -> Released {
             self.free_down_to(bytes)
         }
+
+        fn give_warm_down_to(&mut self, bytes: u64) -> Released {
+            self.free_observing(bytes, |_, warm| warm.then_some(0), |_, _, _| {})
+        }
+    }
+
+    #[test]
+    fn warm_geometry_can_cover_pressure_without_evicting_live_history() {
+        let (mut textures, mut meshes) = (LruStore::default(), LruStore::default());
+        textures.insert(1, (), 100);
+        meshes.insert(1, (), 100);
+        textures.begin_frame();
+        meshes.begin_frame();
+        meshes.admit(2, (), 100, Owners::default(), false);
+
+        assert_eq!(give_together(&mut textures, &mut meshes, 200), Released { entries: 1, bytes: 100 });
+        assert!(textures.contains(&1) && meshes.contains(&1));
+        assert!(!meshes.contains(&2));
     }
 
     /// Textures and meshes go down to one limit together. Where one of them

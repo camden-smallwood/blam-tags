@@ -750,7 +750,7 @@ enum State {
     Asked { generation: u64, need: Need, tries: u32, reserved: u64 },
     /// Until app frame `again`, or until the cache has let something go since
     /// `freed`.
-    NoMemory { again: u64, freed: u64, tries: u32 },
+    NoMemory { again: u64, freed: u64, tries: u32, need: Need },
     /// Until app frame `again`, unless the new key comes first.
     Changed { again: u64 },
     /// For good.
@@ -953,7 +953,7 @@ impl TextureCache {
                 return TextureLookup::Pending;
             }
         }
-        let tries = match self.due(&texture.key) {
+        let tries = match self.due(&texture.key, need) {
             Ok(tries) => tries,
             Err(until_then) => return until_then,
         };
@@ -986,12 +986,16 @@ impl TextureCache {
 
     /// Whether a texture that is not there is to be made now, and how often it
     /// found no memory; else what is answered until then.
-    fn due(&self, key: &TextureKey) -> Result<u32, TextureLookup> {
+    fn due(&self, key: &TextureKey, need: Need) -> Result<u32, TextureLookup> {
         let now = self.now();
         match self.waiting.get(key).map(|waiting| &waiting.state) {
             None => Ok(0),
             Some(State::Asked { .. }) => Err(TextureLookup::Pending),
-            Some(State::NoMemory { again, freed, tries }) if now >= *again || *freed != self.freed => Ok(*tries),
+            // A failed speculative upload must neither trigger recovery nor
+            // consume the first retry of a draw that actually needs it.
+            Some(State::NoMemory { need: Need::Warm, .. }) if need == Need::Visible => Ok(0),
+            Some(State::NoMemory { freed, .. }) if need == Need::Warm && *freed == self.freed => Err(TextureLookup::Deferred),
+            Some(State::NoMemory { again, freed, tries, .. }) if now >= *again || *freed != self.freed => Ok(*tries),
             Some(State::NoMemory { .. }) => Err(TextureLookup::OutOfMemory),
             Some(State::Changed { again }) if now >= *again => Ok(0),
             Some(State::Changed { .. } | State::Failed { .. }) => Err(TextureLookup::Failed),
@@ -1018,7 +1022,7 @@ impl TextureCache {
             return held.lookup(kind);
         }
         // Nothing is noted of a cancelled one: the next draw asks again.
-        self.due(&texture.key).err().unwrap_or(TextureLookup::Pending)
+        self.due(&texture.key, need).err().unwrap_or(TextureLookup::Pending)
     }
 
     /// Notes how a request ended.
@@ -1042,7 +1046,7 @@ impl TextureCache {
             Err(TextureFault::Changed) => State::Changed { again: self.now() + TRY_AGAIN },
             Err(TextureFault::OutOfMemory) => {
                 let wait = if tries == 0 { 1 } else { TRY_AGAIN };
-                State::NoMemory { again: self.now() + wait, freed: self.freed, tries: tries.saturating_add(1) }
+                State::NoMemory { again: self.now() + wait, freed: self.freed, tries: tries.saturating_add(1), need }
             }
         };
         self.waiting.insert(key, Waiting { state, owners });
@@ -1064,7 +1068,7 @@ impl TextureCache {
         }
         let tries = match self.waiting.get(&texture.key).map(|waiting| &waiting.state) {
             Some(State::Asked { tries, .. }) => *tries,
-            None | Some(State::NoMemory { .. } | State::Changed { .. } | State::Failed { .. }) => match self.due(&texture.key) {
+            None | Some(State::NoMemory { .. } | State::Changed { .. } | State::Failed { .. }) => match self.due(&texture.key, Need::Visible) {
                 Ok(tries) => tries,
                 Err(until_then) => {
                     if let Some(waiting) = self.waiting.get_mut(&texture.key) {
@@ -1770,6 +1774,24 @@ mod tests {
         assert_eq!(cache.failures(), [Arc::<str>::from(r"a\b.bitmap: too short")]);
         cache.release(OwnerId(1));
         assert!(cache.failures().is_empty(), "it goes with the last tab that asked");
+    }
+
+    #[test]
+    fn speculative_oom_defers_until_visible_without_delaying_that_draw() {
+        let Some(gpu) = gpu_for("speculative_oom") else { return };
+        let mut cache = TextureCache::new(gpu, 0);
+        let loads = Arc::new(AtomicU32::new(0));
+        let refused = texture(1, Fails(TextureFault::OutOfMemory, Arc::clone(&loads)));
+        for frame in [1, 2, 200] {
+            cache.begin_frame(frame);
+            assert!(matches!(cache.get(&refused, TextureKind::D2, Need::Warm), TextureLookup::Deferred));
+        }
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+        assert!(matches!(cache.get(&refused, TextureKind::D2, Need::Visible), TextureLookup::OutOfMemory));
+        assert_eq!(loads.load(Ordering::Relaxed), 2);
+        cache.begin_frame(201);
+        assert!(matches!(cache.get_now(gpu, &refused, TextureKind::D2), TextureLookup::OutOfMemory));
+        assert_eq!(loads.load(Ordering::Relaxed), 3);
     }
 
     /// No memory: tried again in the next app frame, then after 120, and at

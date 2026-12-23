@@ -2388,10 +2388,8 @@ impl Binder<'_> {
             if !meshless && !self.mesh_places.contains_key(&(id, None)) {
                 let desc = &self.work.world.mesh(id).desc;
                 let streamed = self.work.dynamic.get(id).is_some_and(|made| made.indices.is_some()) && desc.streams.is_empty();
-                if vertex_only {
-                    self.caches.meshes.vertex_only(self.gpu, &desc.vertices)?;
-                } else if !streamed && matches!(self.caches.meshes.get(self.gpu, desc), MeshLookup::OutOfMemory) {
-                    return Err(CreateError::OutOfMemory);
+                if vertex_only || !streamed {
+                    self.caches.warm_mesh(desc, vertex_only)?;
                 }
                 self.mesh_places.insert((id, None), 0);
             }

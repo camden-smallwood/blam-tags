@@ -29,7 +29,6 @@ use blam_sim::render::render_view::View;
 use blam_tags::math::floating_point_tools::half_to_f32;
 
 use crate::cache::cache_budget::{Budget, Released};
-use crate::cache::geometry_cache::MeshLookup;
 use crate::cache::texture_cache::{Need, TextureCache};
 use crate::cache::ResourceCaches;
 use crate::interface::chud::chud_rasterizer::{HudFrame, HudRenderer, HudViewReport};
@@ -107,6 +106,79 @@ const LABEL_PATIENCE: u32 = 240;
 /// drawn once more only to say what they use.
 const TRIM_STEP: u64 = 64 << 20;
 
+struct TrimPressure {
+    /// Bytes held after the last trim, or the lowest usage since.
+    trimmed: u64,
+    /// Budget at the last pressure check.
+    budget: u64,
+    /// The still views were asked to draw once so they could mark their use.
+    nudged: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrimAction {
+    Trim,
+    Nudge,
+    Wait,
+}
+
+impl TrimPressure {
+    /// Notice a cut before stationary panes decide whether to draw. The
+    /// following end-of-frame check consumes the request even if still over.
+    fn nudge_for_budget_cut(&mut self, held: u64, budget: u64) -> bool {
+        if budget >= self.budget || held <= budget {
+            return false;
+        }
+        self.budget = budget;
+        !std::mem::replace(&mut self.nudged, true)
+    }
+
+    fn action(&mut self, held: u64, budget: u64, drawn: bool) -> TrimAction {
+        let reduced = budget < std::mem::replace(&mut self.budget, budget);
+        self.trimmed = self.trimmed.min(held);
+        let over = held > budget;
+        if drawn || (over && self.nudged) {
+            self.nudged = false;
+            return TrimAction::Trim;
+        }
+        self.nudged = over && (reduced || held >= self.trimmed.saturating_add(TRIM_STEP));
+        if self.nudged { TrimAction::Nudge } else { TrimAction::Wait }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lower_budget_nudges_stationary_panes_once_even_if_they_cannot_fit() {
+        let held = TRIM_STEP * 4;
+        let mut pressure = TrimPressure { trimmed: held, budget: held, nudged: false };
+        assert_eq!(pressure.action(held, held, false), TrimAction::Wait);
+        assert!(pressure.nudge_for_budget_cut(held, held - 1));
+        assert!(!pressure.nudge_for_budget_cut(held, held - 1));
+        assert!(pressure.nudged);
+        assert_eq!(pressure.action(held, held - 1, true), TrimAction::Trim);
+        assert!(!pressure.nudged);
+        assert_eq!(pressure.action(held, held - 1, false), TrimAction::Wait);
+        assert_eq!(pressure.action(held, held - 2, false), TrimAction::Nudge);
+        assert_eq!(pressure.action(held, held - 2, false), TrimAction::Trim, "the existing fallback still trims");
+        pressure.trimmed = held;
+        assert_eq!(pressure.action(held, held - 2, false), TrimAction::Wait);
+    }
+
+    #[test]
+    fn a_budget_cut_with_headroom_does_not_wake_stationary_panes() {
+        let held = TRIM_STEP * 4;
+        let mut pressure = TrimPressure { trimmed: held, budget: held + 2, nudged: false };
+        assert!(!pressure.nudge_for_budget_cut(held, held + 1));
+        assert_eq!(pressure.action(held, held + 1, false), TrimAction::Wait);
+        assert_eq!(pressure.action(held + TRIM_STEP, held + 1, false), TrimAction::Nudge, "growth still wakes the panes");
+        assert_eq!(pressure.action(held, held + 1, false), TrimAction::Wait, "pressure went away before the trim");
+        assert!(!pressure.nudged);
+    }
+}
+
 /// All GPU state of the previews, kept by the app beside its painter.
 pub struct ViewportResources {
     gpu: Gpu,
@@ -134,10 +206,7 @@ pub struct ViewportResources {
     measure: bool,
     /// Goes up when memory may have come free.
     freed: u64,
-    /// Bytes held after the last trim.
-    trimmed: u64,
-    /// The still views were asked for a frame, for the next trim.
-    nudged: bool,
+    pressure: TrimPressure,
     snapshot_targets: u64,
     snapshot_buffers: u64,
 }
@@ -293,9 +362,10 @@ impl ViewportResources {
     /// caller). Pipeline workers keep their usual count.
     pub fn with_texture_workers(gpu: &Gpu, target_format: wgpu::TextureFormat, threads: usize) -> Self {
         let (sink, requests) = RequestSink::channel();
+        let budget = Budget::of(gpu);
         Self {
             gpu: gpu.clone(),
-            caches: ResourceCaches::with_texture_workers(gpu, Budget::of(gpu), threads),
+            caches: ResourceCaches::with_texture_workers(gpu, budget, threads),
             targets: TargetPool::new(),
             pool: LoadPool::for_app(),
             blit: create(gpu, || catch_unwind(AssertUnwindSafe(|| Blit::new(gpu, target_format))))
@@ -314,8 +384,7 @@ impl ViewportResources {
             begun: false,
             measure: false,
             freed: 0,
-            trimmed: 0,
-            nudged: false,
+            pressure: TrimPressure { trimmed: 0, budget: budget.limit_bytes, nudged: false },
             snapshot_targets: 0,
             snapshot_buffers: 0,
         }
@@ -355,6 +424,14 @@ impl ViewportResources {
             view.store.begin_app_frame(app_frame);
             view.collect(&self.gpu);
         }
+        let budget = self.caches.budget.limit_bytes;
+        if budget < self.pressure.budget {
+            let (targets, buffers) = self.frame_bytes();
+            let held = crate::cache::HeldBytes { targets, buffers, ..self.caches.held() };
+            if self.pressure.nudge_for_budget_cut(held.total(), budget) {
+                self.nudge_still_views();
+            }
+        }
     }
 
     /// Brings the caches down to the budget. What no view used in this app
@@ -376,23 +453,23 @@ impl ViewportResources {
             });
         }
         self.caches.note_frame_bytes(held.targets, buffers);
-        let held = held.total();
-        self.trimmed = self.trimmed.min(held);
-        let over = held > budget && held >= self.trimmed.saturating_add(TRIM_STEP);
-
         let drawn = self.views.iter().all(|view| view.seen != ViewUse::Visible || view.last.app_frame == now)
             && self.hud_panes.iter().all(|pane| pane.seen != ViewUse::Visible || pane.drawn == now);
-        if drawn || (over && self.nudged) {
-            self.caches.trim();
-            self.trimmed = self.caches.held().total();
-            self.nudged = false;
-        } else if over {
-            self.nudged = true;
-            for view in self.views.iter().filter(|view| view.seen == ViewUse::Visible && !view.gave_up()) {
-                view.feedback.write(|report| report.wants_frame = true);
+        match self.pressure.action(held.total(), budget, drawn) {
+            TrimAction::Trim => {
+                self.caches.trim();
+                self.pressure.trimmed = self.caches.held().total();
             }
-            self.wake();
+            TrimAction::Nudge => self.nudge_still_views(),
+            TrimAction::Wait => {}
         }
+    }
+
+    fn nudge_still_views(&self) {
+        for view in self.views.iter().filter(|view| view.seen == ViewUse::Visible && !view.gave_up()) {
+            view.feedback.write(|report| report.wants_frame = true);
+        }
+        self.wake();
     }
 
     fn frame_bytes(&self) -> (u64, u64) {
@@ -498,7 +575,7 @@ impl ViewportResources {
                 Request::Stage(stage) => self.caches.pipelines.stage_arrived(&stage),
                 Request::Mesh(mesh) => {
                     let first = started.get_or_insert_with(Instant::now);
-                    if matches!(self.caches.meshes.get(&self.gpu, &mesh), MeshLookup::OutOfMemory) {
+                    if matches!(self.caches.warm_mesh(&mesh, false), Err(CreateError::OutOfMemory)) {
                         exhausted = true;
                         break;
                     }
@@ -549,7 +626,7 @@ impl ViewportResources {
         let drawn = catch_unwind(AssertUnwindSafe(|| {
             let at = self.open(packet);
             let memory = self.memory();
-            if self.views[at].takes(packet, size, self.app_frame, memory, self.nudged) {
+            if self.views[at].takes(packet, size, self.app_frame, memory, self.pressure.nudged) {
                 let mut tried = self.try_frame(at, packet, size);
                 if matches!(tried, Tried::NoMemory(_)) {
                     self.free_memory(at);

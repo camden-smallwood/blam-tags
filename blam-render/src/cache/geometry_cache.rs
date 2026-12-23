@@ -138,7 +138,8 @@ struct HeldBuffer {
     source: BufferLifetime,
     /// Why wgpu refused it, if it did: then nobody asks for it again.
     buffer: Result<Arc<wgpu::Buffer>, Arc<str>>,
-    last_used: u64,
+    /// Last required draw, if any. Speculation never updates it.
+    last_used: Option<u64>,
     /// Which buffer it is of all that were made: of two unused since the same
     /// frame, the older one goes first.
     made: u64,
@@ -189,6 +190,9 @@ impl RequestedPage {
 #[derive(Default)]
 struct Buffers {
     held: HashMap<BufferId, HeldBuffer>,
+    /// A pressure eviction makes the backing demand-only until a live draw
+    /// takes it back. Weak lifetimes keep obsolete worlds out of this table.
+    evicted: HashMap<BufferId, BufferLifetime>,
     bytes: u64,
     made: u64,
     #[cfg(any(test, feature = "test-support"))]
@@ -199,20 +203,20 @@ struct Buffers {
 
 impl Buffers {
     /// Keeps `buffer`, unless another thread was faster.
-    fn keep(&mut self, source: &GeometryBuffer, buffer: Result<Arc<wgpu::Buffer>, Arc<str>>, frame: u64) {
+    fn keep(&mut self, source: &GeometryBuffer, buffer: Result<Arc<wgpu::Buffer>, Arc<str>>) {
         let id = source.id();
         if self.held.contains_key(&id) {
             return;
         }
         self.made += 1;
-        let held = HeldBuffer { source: source.lifetime(), buffer, last_used: frame, made: self.made, owners: Owners::default() };
+        let held = HeldBuffer { source: source.lifetime(), buffer, last_used: None, made: self.made, owners: Owners::default() };
         self.bytes += held.bytes();
         self.held.insert(id, held);
     }
 
     fn used(&mut self, id: BufferId, frame: u64, owner: Option<OwnerId>) -> Option<&HeldBuffer> {
         let held = self.held.get_mut(&id)?;
-        held.last_used = frame;
+        held.last_used = Some(frame);
         held.owners.note(owner);
         Some(held)
     }
@@ -242,10 +246,28 @@ impl Buffers {
         }
     }
 
-    fn drop_buffer(&mut self, id: BufferId) -> Released {
+    fn drop_buffer(&mut self, id: BufferId, pressure: bool) -> Released {
         let Some(gone) = self.held.remove(&id) else { return Released::default() };
-        self.bytes -= gone.bytes();
-        Released { entries: 1, bytes: gone.bytes() }
+        let bytes = gone.bytes();
+        self.bytes -= bytes;
+        if pressure {
+            self.evicted.insert(id, gone.source);
+        }
+        Released { entries: 1, bytes }
+    }
+
+    fn warm(&mut self, gpu: &Gpu, source: &GeometryBuffer, owner: Option<OwnerId>, limit: u64) -> Result<(), CreateError> {
+        let id = source.id();
+        if !self.held.contains_key(&id) && !self.evicted.contains_key(&id) {
+            let size = source.bytes().len() as u64;
+            if size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) <= limit.saturating_sub(self.bytes) {
+                self.keep(source, write_buffer(gpu, source)?);
+            }
+        }
+        if let Some(held) = self.held.get_mut(&id) {
+            held.owners.note(owner);
+        }
+        Ok(())
     }
 }
 
@@ -286,6 +308,7 @@ impl MeshCache {
     /// upload or frame packet. Submitted commands keep their own GPU handles.
     fn retire_expired(&mut self) {
         let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
+        buffers.evicted.retain(|_, source| !source.expired());
         let mut released = Released::default();
         buffers.held.retain(|_, held| {
             if held.source.expired() {
@@ -336,18 +359,26 @@ impl MeshCache {
     /// stops; what is there stays.
     pub fn preload(&self, gpu: &Gpu, meshes: &[&MeshDesc]) -> Result<(), CreateError> {
         for mesh in meshes {
-            let streams = mesh.streams.iter().filter_map(|stream| stream.data.as_ref());
-            let vertices = std::iter::once(&mesh.vertices).chain(streams).filter(|range| !range.bytes().is_empty()).map(|range| &range.buffer);
-            let indices = std::iter::once(&mesh.indices).filter(|range| fits(range)).map(|range| &range.buffer);
-            for buffer in vertices.chain(indices) {
+            for buffer in warm_buffers(mesh, false) {
                 // Two warm-up lists can name the same page. Serialize the
                 // check and upload so they cannot allocate two copies.
                 let mut buffers = self.lock();
-                if !buffers.held.contains_key(&buffer.id()) {
+                if !buffers.held.contains_key(&buffer.id()) && !buffers.evicted.contains_key(&buffer.id()) {
                     let made = write_buffer(gpu, buffer)?;
-                    buffers.keep(buffer, made, self.frame);
+                    buffers.keep(buffer, made);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Best-effort backing for a load hint or an unsubmitted frame. Do not
+    /// build mesh bindings or allocate fallback zeros until a real draw.
+    pub(super) fn warm(&mut self, gpu: &Gpu, mesh: &MeshDesc, vertex_only: bool, limit: u64) -> Result<(), CreateError> {
+        let limit = limit.saturating_sub(self.zero_bytes());
+        let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for buffer in warm_buffers(mesh, vertex_only) {
+            buffers.warm(gpu, buffer, self.owner, limit)?;
         }
         Ok(())
     }
@@ -360,19 +391,19 @@ impl MeshCache {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn residency(&self) -> (usize, u64, u64) {
         let buffers = self.lock();
-        let unused = buffers.held.values().filter(|b| b.last_used < self.frame).map(HeldBuffer::bytes).sum();
+        let unused = buffers.held.values().filter(|b| b.last_used != Some(self.frame)).map(HeldBuffer::bytes).sum();
         (buffers.held.len(), unused, buffers.made)
     }
 
     /// Bytes of source geometry: [protected this frame, untouched this frame,
     /// created over the cache lifetime, retired over the cache lifetime].
     /// Counts whole GPU buffers once per allocation, including re-uploads,
-    /// with the same frame stamp as eviction (including fresh preloads).
+    /// with the same required frame stamp as eviction.
     /// The shared zero fallback is separate and excluded from all four values.
     #[cfg(any(test, feature = "test-support"))]
     pub fn pressure(&self) -> [u64; 4] {
         let buffers = self.lock();
-        let untouched = buffers.held.values().filter(|b| b.last_used < self.frame).map(HeldBuffer::bytes).sum::<u64>();
+        let untouched = buffers.held.values().filter(|b| b.last_used != Some(self.frame)).map(HeldBuffer::bytes).sum::<u64>();
         [
             buffers.bytes - untouched,
             untouched,
@@ -408,20 +439,30 @@ impl MeshCache {
     /// Lets go of the longest unused buffers until at most `bytes` are held.
     /// Nothing the present app frame used goes: then more is held.
     pub fn free_down_to(&mut self, bytes: u64) -> Released {
+        self.free(bytes, false)
+    }
+
+    /// Let speculative backing go before either cache gives up live history.
+    pub(super) fn free_warm_down_to(&mut self, bytes: u64) -> Released {
+        self.free(bytes, true)
+    }
+
+    fn free(&mut self, bytes: u64, warm_only: bool) -> Released {
         let mut released = Released::default();
         let (frame, zeros) = (self.frame, self.zero_bytes());
         let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
         if buffers.bytes + zeros <= bytes {
             return released;
         }
-        let unused = buffers.held.iter().filter(|(_, held)| held.last_used < frame);
-        let mut unused: Vec<((u64, u64), BufferId)> = unused.map(|(id, held)| ((held.last_used, held.made), *id)).collect();
+        let unused = buffers.held.iter()
+            .filter(|(_, held)| held.last_used != Some(frame) && (!warm_only || held.last_used.is_none()));
+        let mut unused: Vec<_> = unused.map(|(id, held)| ((held.last_used, held.made), *id)).collect();
         unused.sort_unstable();
         for (_, id) in unused {
             if buffers.bytes + zeros <= bytes {
                 break;
             }
-            released += buffers.drop_buffer(id);
+            released += buffers.drop_buffer(id, true);
         }
         self.drop_meshes(released);
         released
@@ -439,7 +480,7 @@ impl MeshCache {
         let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
         let gone: Vec<BufferId> = buffers.held.iter_mut().filter_map(|(id, held)| held.owners.release(owner).then_some(*id)).collect();
         for id in gone {
-            released += buffers.drop_buffer(id);
+            released += buffers.drop_buffer(id, false);
         }
         self.drop_meshes(released);
         released
@@ -541,7 +582,8 @@ impl MeshCache {
         let (frame, owner, id) = (self.frame, self.owner, from.id());
         let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
         if !buffers.held.contains_key(&id) {
-            buffers.keep(from, write_buffer(gpu, from)?, frame);
+            buffers.keep(from, write_buffer(gpu, from)?);
+            buffers.evicted.remove(&id);
         }
         Ok(buffers.used(id, frame, owner).and_then(|held| held.buffer.as_ref().ok().cloned()))
     }
@@ -566,6 +608,13 @@ impl MeshCache {
         self.zeros = Some(Arc::clone(&buffer));
         Ok(MeshBinding { buffer, offset: 0, size })
     }
+}
+
+fn warm_buffers(mesh: &MeshDesc, vertex_only: bool) -> impl Iterator<Item = &GeometryBuffer> {
+    let streams = mesh.streams.iter().filter_map(|stream| stream.data.as_ref()).filter(move |_| !vertex_only);
+    let vertices = std::iter::once(&mesh.vertices).chain(streams).filter(|range| !range.bytes().is_empty()).map(|range| &range.buffer);
+    let indices = std::iter::once(&mesh.indices).filter(move |range| !vertex_only && fits(range)).map(|range| &range.buffer);
+    vertices.chain(indices)
 }
 
 /// Vertices and indices of one mesh may lie in one buffer.
@@ -750,6 +799,57 @@ mod tests {
         assert_eq!((cache.held_bytes(), cache.meshes.len()), (0, 0));
         ready(&mut cache, gpu, &meshes[1]);
         assert_eq!(cache.held_bytes(), one, "and it comes back when asked for");
+    }
+
+    #[test]
+    fn warm_meshes_leave_before_live_history_and_do_not_refill_until_drawn() {
+        let Some(gpu) = gpu_for("warm_meshes_leave_before_live_history") else { return };
+        let mut cache = MeshCache::default();
+        let history = neighbors(1).remove(0);
+        let hint = neighbors(1).remove(0);
+        cache.begin_frame(1);
+        let history_gpu = ready(&mut cache, gpu, &history);
+        let one = cache.held_bytes();
+
+        cache.begin_frame(2);
+        cache.warm(gpu, &history, false, one).unwrap();
+        cache.warm(gpu, &hint, false, one).unwrap();
+        assert_eq!(uploads(&cache), 2, "a hint cannot displace resident bytes");
+        cache.warm(gpu, &hint, false, 2 * one).unwrap();
+        assert_eq!(cache.pressure()[..2], [0, 2 * one]);
+        assert_eq!(cache.free_down_to(one), Released { entries: 2, bytes: one });
+
+        cache.begin_frame(3);
+        cache.warm(gpu, &hint, false, 2 * one).unwrap();
+        assert_eq!(uploads(&cache), 4, "the evicted hint cannot refill itself");
+        assert!(Arc::ptr_eq(&ready(&mut cache, gpu, &history), &history_gpu));
+        ready(&mut cache, gpu, &hint);
+        assert_eq!(uploads(&cache), 6, "the real draw can refill");
+        assert_eq!(cache.free_down_to(0), Released::default());
+    }
+
+    #[test]
+    fn a_same_frame_draw_promotes_warm_backing_without_reuploading() {
+        let Some(gpu) = gpu_for("a_same_frame_draw_promotes_warm_backing") else { return };
+        let mut cache = MeshCache::default();
+        let mesh = neighbors(1).remove(0);
+        let (one, two) = (OwnerId(1), OwnerId(2));
+        cache.begin_frame(1);
+        cache.set_owner(Some(one));
+        cache.warm(gpu, &mesh, true, u64::MAX).unwrap();
+        assert_eq!(uploads(&cache), 1, "vertex-only warm-up leaves the indices alone");
+        let vertex = cache.vertex_only(gpu, &mesh.vertices).unwrap();
+        cache.warm(gpu, &mesh, false, u64::MAX).unwrap();
+        assert_eq!(cache.pressure()[..2], [36, 8]);
+
+        let drawn = ready(&mut cache, gpu, &mesh);
+        assert_eq!(drawn.vertices.buffer, vertex.buffer);
+        assert_eq!(uploads(&cache), 2);
+        assert_eq!(cache.free_down_to(0), Released::default());
+        cache.set_owner(Some(two));
+        cache.warm(gpu, &mesh, false, u64::MAX).unwrap();
+        assert_eq!(cache.release(one), Released::default(), "the warm reference records the second owner");
+        assert_eq!(cache.release(two).entries, 2);
     }
 
     /// Closing a tab lets go of what only it drew: a buffer that another tab
