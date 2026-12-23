@@ -318,12 +318,23 @@ fn sky_transparents_draw_in_their_own_sort_first() {
             .unwrap_or_else(|| panic!("{scenario}: no {} stage", id.name()));
         let (sky, scene) = (first(StageId::SkyTransparents), first(StageId::Transparents));
         assert!(sky < scene, "{scenario}: the scene's transparents draw before the sky's");
-        let is_sky = |slot| shot.preview.world.instances.get(slot).tags.intersects(DrawableTags::SKY);
+        let is_sky = |slot| {
+            let tags = shot.preview.world.instances.get(slot).tags;
+            tags.intersects(DrawableTags::SKY) && !tags.intersects(DrawableTags::PATCHY_FOG)
+        };
         let slots = |stage: usize| plan.stages[stage].draws.iter().flat_map(|draw| {
             plan.instances[draw.instances.start as usize..draw.instances.end as usize].iter().map(|instance| instance.slot)
         });
         assert!(!plan.stages[sky].draws.is_empty() && slots(sky).all(is_sky), "{scenario}: the sky stage must draw the sky's blended parts only");
         assert!(!slots(scene).any(is_sky), "{scenario}: the scene's sort draws blended sky parts");
+        if game == GameId::Halo2Amp {
+            // Sanctuary's patchy fog sheet also carries SKY to remain visible.
+            // It must still appear in the scene after the optical depth pass.
+            assert!(slots(scene).any(|slot| {
+                let row = shot.preview.world.instances.get(slot);
+                row.tags.intersects(DrawableTags::PATCHY_FOG) && row.layer == Layer::Fog
+            }));
+        }
     }
 }
 

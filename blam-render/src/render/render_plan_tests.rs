@@ -329,6 +329,25 @@ fn a_sky_objects_parts_sort_behind_the_rest() {
 }
 
 #[test]
+fn a_sky_with_object_vertices_is_only_in_the_sky_sort_when_present() {
+    for game in [GameId::Halo3, GameId::Halo3Odst] {
+        let sky = tagged(DrawableTags::SKY.union(DrawableTags::OBJECT), 0, 8.0);
+        let object = tagged(DrawableTags::OBJECT, 0, 4.0);
+        let level = Level::new(game, [glass()], vec![mesh(0, PartKind::Transparent)], vec![sky, object]);
+        let select = |id, tags| {
+            let mut draw = stage(DrawOrder::BackToFront);
+            draw.select.tags = tags;
+            StageDesc::draw(id, draw)
+        };
+        let sky = select(StageId::SkyTransparents, DrawableTags::SKY);
+        let scene = select(StageId::Transparents, DrawableTags::OBJECT);
+        let plan = level.plan(vec![sky, scene], level.all());
+        assert_eq!(drawn_slots(&plan, 0), [0]);
+        assert_eq!(drawn_slots(&plan, 1), [1]);
+    }
+}
+
+#[test]
 fn patchy_fog_warms_only_after_its_sheets_are_available() {
     let fog = tagged(DrawableTags::SKY.union(DrawableTags::PATCHY_FOG), 0, 10.0);
     let level = Level::new(GameId::Halo2Amp, [glass()], vec![mesh(0, PartKind::Transparent)], vec![fog]);

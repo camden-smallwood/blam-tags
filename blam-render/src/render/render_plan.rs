@@ -972,7 +972,8 @@ fn plan_recipe(
             StageKind::FullScreen(_) | StageKind::Copy { .. } | StageKind::Clear | StageKind::Hook(_) => None,
         })
         .collect();
-    let planner = Planner { world, frame, warm };
+    let separate_sky = stages.iter().any(|stage| stage.desc.id == StageId::SkyTransparents);
+    let planner = Planner { world, frame, warm, separate_sky };
 
     let mut chunks = Vec::new();
     for (at, stage) in stages.iter().enumerate() {
@@ -1060,6 +1061,7 @@ struct Planner<'a> {
     world: WorldRef<'a>,
     frame: &'a ViewFrame,
     warm: bool,
+    separate_sky: bool,
 }
 
 impl<'a> Planner<'a> {
@@ -1117,6 +1119,14 @@ impl<'a> Planner<'a> {
         }
         let instance = world.instance(slot);
         if !instance.tags.intersects(stage.draw.select.tags) || left_out(self.frame.only.as_deref(), instance, slot) {
+            return None;
+        }
+        // H3 and ODST mark sky scenery as OBJECT for the opaque passes.
+        // A separate sky sort already submitted those blended parts. Fog
+        // sheets use SKY for visibility alone and belong in the scene sort.
+        if self.separate_sky && stage.desc.id == StageId::Transparents
+            && instance.tags == DrawableTags::SKY.union(DrawableTags::OBJECT)
+        {
             return None;
         }
         // It can be shown again in the next frame, so a loading one asks for it.
