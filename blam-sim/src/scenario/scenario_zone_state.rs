@@ -646,16 +646,31 @@ fn read_bsp(
     go_on(tags)?;
 
     let sets = sets.get_or_init(|| lightmap_sets(tags, scenario)).as_ref();
-    let lightmap = choose_lightmap(tags, scenario, &structure, index, sets);
-    if let Some((_, lightmap, validity)) = &lightmap
-        && validity.per_pixel_valid(scenario.game)
-    {
-        // Rays meet the drawn triangles, and those are the lightmap's.
-        remap_surfaces(&mut structure, lightmap);
-    }
-    go_on(tags)?;
-    let drawn = lightmap.as_ref().map(|(tag, _, validity)| (tag, validity));
-    let mut geometry = level_geometry(tags, &sbsp, &structure, drawn, prefabs.as_deref())?;
+    let mut assemble = |tags: &Tags| -> Result<_, LevelError> {
+        let lightmap = choose_lightmap(tags, scenario, &structure, index, sets);
+        if let Some((_, lightmap, validity)) = &lightmap
+            && validity.per_pixel_valid(scenario.game)
+        {
+            // Rays meet the drawn triangles, and those are the lightmap's.
+            remap_surfaces(&mut structure, lightmap);
+        }
+        go_on(tags)?;
+        let drawn = lightmap.as_ref().map(|(tag, _, validity)| (tag, validity));
+        let geometry = level_geometry(tags, &sbsp, &structure, drawn, prefabs.as_deref())?;
+        Ok((lightmap, geometry))
+    };
+    // Reach and Halo 4 choose one candidate by position. The lightmap form
+    // and the meshes can both use its skim; release it before the remaining
+    // BSP work. If either form was already built it still comes from its cache.
+    let rule = tags.rules().scenario.lightmap;
+    let shared = sets
+        .filter(|_| matches!(scenario.game, GameId::HaloReach | GameId::Halo4) && !rule.by_bsp_field && !rule.falls_back_to_per_vertex)
+        .and_then(|sets| sets.per_pixel.get(usize::from(index)))
+        .and_then(Option::as_ref);
+    let (lightmap, mut geometry) = match shared {
+        Some(tag) => tags.with_shared_skim(tag, assemble),
+        None => assemble(tags),
+    }?;
     drop(held);
     go_on(tags)?;
 

@@ -540,6 +540,10 @@ impl TagFilesBackend for TagSource {
         Some(TagFileName { group_tag, group_name: extension, name })
     }
 
+    fn supports_direct_ranges(&self) -> bool {
+        matches!(self, TagSource::LooseFolder { .. } | TagSource::SingleFile { .. })
+    }
+
     /// The version is the caller's to compare, before and after the read: a
     /// loose file can be replaced while it is read.
     fn read_range(

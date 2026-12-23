@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use blam_tags::tag_files::tag_files_dx9::{read_classic_tag_file, ClassicHeader};
+use blam_tags::tag_files::tag_files_dx9::{read_classic_tag_file_vec, ClassicHeader};
 use blam_tags::tag_files::tag_group_layout::TagLayout;
 use blam_tags::monolithic::MonolithicCache;
 use blam_tags::paths::{derive_tags_root, resolve_tag_path};
@@ -200,14 +200,14 @@ impl CliContext {
             let layout = TagLayout::from_json(&def_path).map_err(|e| {
                 anyhow::anyhow!("failed to load classic layout {}: {e}", def_path.display())
             })?;
-            return read_classic_tag_file(&bytes, layout).map_err(|e| {
+            return read_classic_tag_file_vec(bytes, layout).map_err(|e| {
                 anyhow::anyhow!("failed to decode classic tag {}: {e}", path.display())
             });
         }
 
         // The bytes are already read; reading the file again costs a second
         // pass over a large tag and could see a different file.
-        TagFile::read_from_bytes(&bytes).map_err(|e| anyhow::anyhow!("failed to load tag file: {e}"))
+        TagFile::read_from_vec(bytes).map_err(|e| anyhow::anyhow!("failed to load tag file: {e}"))
     }
 
     /// Split a `--cache`-mode tag path like

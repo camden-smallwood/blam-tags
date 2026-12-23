@@ -296,7 +296,7 @@ impl RuntimeTags {
         build.read_tag(name, own);
         let report = LoadReport::default();
         let made = {
-            let tags = Tags { job: Arc::clone(&tags.job), report: report.clone(), build: Some(Arc::clone(&build)) };
+            let tags = Tags { job: Arc::clone(&tags.job), report: report.clone(), build: Some(Arc::clone(&build)), shared_skim: tags.shared_skim.clone() };
             build_form::<T>(&BuildContext { tags, name, key: &key.tag }, params)
         };
         self.0.built.fetch_add(1, Ordering::Relaxed);

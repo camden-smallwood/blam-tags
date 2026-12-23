@@ -199,7 +199,7 @@ impl TagVersion {
 
     /// Whether this says anything: a version that is not the same as itself
     /// is the empty stamp of a disk that did not answer.
-    pub(in crate::tag_files) fn is_known(&self) -> bool {
+    pub fn is_known(&self) -> bool {
         self.same(self)
     }
 }

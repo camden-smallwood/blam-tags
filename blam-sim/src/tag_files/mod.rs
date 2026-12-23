@@ -139,7 +139,7 @@ impl TagKit {
             finished: AtomicBool::new(false),
             counters,
         };
-        Tags { job: Arc::new(job), report: LoadReport::default(), build: None }
+        Tags { job: Arc::new(job), report: LoadReport::default(), build: None, shared_skim: None }
     }
 
     pub fn store(&self) -> &TagStore {
@@ -203,6 +203,13 @@ pub struct Tags {
     report: LoadReport,
     /// The runtime form whose `build` asks through this.
     build: Option<Arc<Build>>,
+    shared_skim: Option<Weak<SharedSkim>>,
+}
+
+/// One file shared by successive readers inside a single assembly step.
+struct SharedSkim {
+    key: TagKey,
+    skim: Mutex<Option<TagSkim>>,
 }
 
 /// Lets a retained value participate in its originating job while that job
@@ -225,7 +232,7 @@ impl WeakTags {
             Some(build) => Some(build.upgrade()?),
             None => None,
         };
-        Some(Tags { job, report, build })
+        Some(Tags { job, report, build, shared_skim: None })
     }
 }
 
@@ -308,6 +315,15 @@ impl Tags {
     /// ([`Self::read_data`]). As stored: not for a group a load step changes.
     pub fn skim<'a>(&self, tag: impl Into<TagAddress<'a>>) -> Result<TagSkim, TagLoadError> {
         self.skim_named(&self.name(tag.into())?)
+    }
+
+    /// Let independent forms read the same file without building its skim
+    /// tree twice. Only this call owns the slot, even if a reader escapes.
+    pub(crate) fn with_shared_skim<R>(&self, tag: &TagReference, work: impl FnOnce(&Self) -> R) -> R {
+        let Ok(key) = self.key(tag) else { return work(self) };
+        let shared = Arc::new(SharedSkim { key, skim: Mutex::default() });
+        let scoped = Self { shared_skim: Some(Arc::downgrade(&shared)), ..self.clone() };
+        work(&scoped)
     }
 
     /// The bytes at `at`, if the tag is still the version they were found in.
@@ -429,7 +445,10 @@ impl Tags {
         if let Some(counters) = &self.job.counters {
             counters.skim_requests.fetch_add(1, Ordering::Relaxed);
         }
-        let skim = self.view().skim(name);
+        let skim = match self.shared_skim.as_ref().and_then(Weak::upgrade) {
+            Some(shared) if shared.key.group == name.group_tag && shared.key == TagKey::of(self.kit().store().id(), name) => shared.read(self, name),
+            _ => self.view().skim(name),
+        };
         self.record(name, skim.as_ref().map(TagSkim::version));
         skim
     }
@@ -460,6 +479,28 @@ impl Tags {
             }
             None => Arc::clone(&raw.tag),
         }
+    }
+}
+
+impl SharedSkim {
+    fn read(&self, tags: &Tags, name: &TagFileName) -> Result<TagSkim, TagLoadError> {
+        let mut slot = lock(&self.skim);
+        if tags.is_cancelled() {
+            return Err(TagLoadError::Cancelled);
+        }
+        if let Some(skim) = &*slot
+            && tags.view().version(name).same(skim.version())
+            && tags.kit().store().backend().tag_version(name).same(skim.version())
+        {
+            return if tags.is_cancelled() { Err(TagLoadError::Cancelled) } else { Ok(skim.clone()) };
+        }
+        let skim = tags.view().skim(name)?;
+        // Documents already share their whole tag. Packed or unversioned
+        // sources keep their usual reader and version checks.
+        if matches!(skim.version(), TagVersion::File(_)) && skim.version().is_known() {
+            *slot = Some(skim.clone());
+        }
+        Ok(skim)
     }
 }
 
@@ -644,8 +685,8 @@ impl LoadReport {
     }
 }
 
-/// What `mutex` holds. No form is built, compared or freed and no tag is read
-/// under a lock here, so a poisoned one is as good as any.
+/// What `mutex` holds, even after a panic. Entries are published only after
+/// they have been built.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -684,7 +725,16 @@ pub fn decode_block<T: TagStructDecode>(root: TagStruct<'_>, block: &str, game: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
+
+    use blam_tags::render_geometry::{GeometryParams, RenderGeometry};
+    use blam_tags::tag_files::tag_files_sync::TagFileStamp;
+    use blam_tags::tag_files::{TagFilesBackend, TagFilesError};
+    use blam_tags::SkimmedFile;
     use blam_tags_definitions::scenario::scenario_definitions::{ScenarioStructureBspReference, ScenarioZoneSet};
+
+    use crate::scenario::scenario_lightmap::LightmapBsp;
 
     const BITMAP: u32 = u32::from_be_bytes(*b"bitm");
 
@@ -694,6 +744,121 @@ mod tests {
 
     fn bitmap() -> TagFile {
         TagFile::new(test_kits::definitions_root().join("halo3_mcc").join("bitmap.json")).expect("the bitmap definition loads")
+    }
+
+    struct LightmapFile {
+        game: GameId,
+        tag: Arc<TagFile>,
+        stamp: TagFileStamp,
+        absent: AtomicBool,
+        skims: AtomicUsize,
+    }
+
+    impl TagFilesBackend for LightmapFile {
+        fn store_id(&self) -> StoreId {
+            StoreId::of(self.root_directory_path(), Some(self.game), None)
+        }
+
+        fn game(&self) -> Option<GameId> {
+            Some(self.game)
+        }
+
+        fn root_directory_path(&self) -> &Path {
+            Path::new("test lightmap store")
+        }
+
+        fn load_from_backend(&self, _: &TagFileName) -> Result<Arc<TagFile>, TagFilesError> {
+            panic!("lightmap inputs should use the skim reader")
+        }
+
+        fn tag_version(&self, tag: &TagFileName) -> TagVersion {
+            if tag.group_tag == u32::from_be_bytes(*b"Lbsp") && tag.name == "lightmap" && !self.absent.load(Ordering::Relaxed) {
+                TagVersion::File(self.stamp)
+            } else {
+                TagVersion::Missing
+            }
+        }
+
+        fn tag_file_read_only(&self, _: &TagFileName) -> bool {
+            true
+        }
+
+        fn tag_file_path(&self, _: &TagFileName) -> Option<PathBuf> {
+            None
+        }
+
+        fn tag_file_name_from_path(&self, _: &Path) -> Option<TagFileName> {
+            None
+        }
+
+        fn skim_from_backend(&self, _: &TagFileName) -> Result<SkimmedFile, TagFilesError> {
+            self.skims.fetch_add(1, Ordering::Relaxed);
+            Ok(SkimmedFile::whole(Arc::clone(&self.tag)))
+        }
+    }
+
+    fn lightmap_file(game: GameId, folder: &str, open: OpenTags) -> (TagKit, Arc<LightmapFile>, TagReference) {
+        let definitions = test_kits::definitions_root();
+        let layout = definitions.join(folder).join("scenario_lightmap_bsp_data.json");
+        let backend = Arc::new(LightmapFile {
+            game,
+            tag: Arc::new(TagFile::new(&layout).unwrap()),
+            stamp: TagFileStamp::of(&std::fs::metadata(&layout).unwrap(), b"lightmap fixture"),
+            absent: AtomicBool::new(false),
+            skims: AtomicUsize::new(0),
+        });
+        let instances = TagInstances::new(TagInstancesPolicy { kept_bytes: 0 });
+        let store = TagStore::new(backend.clone(), instances, open);
+        let kit = TagKit::new(store, definitions.into(), RuntimeTags::new(0));
+        let reference = TagReference { group: Some(u32::from_be_bytes(*b"Lbsp")), path: "lightmap".to_owned() };
+        (kit, backend, reference)
+    }
+
+    #[test]
+    fn lightmap_and_mesh_forms_share_a_single_backend_skim_until_assembly_returns() {
+        for (game, folder) in [(GameId::HaloReach, "haloreach_mcc"), (GameId::Halo4, "halo4_mcc")] {
+            let (kit, backend, reference) = lightmap_file(game, folder, OpenTags::default());
+            let tags = kit.tags_with_load_stats();
+            let key = tags.key(&reference).unwrap();
+            let escaped = tags.with_shared_skim(&reference, |scoped| {
+                let lightmap = scoped.runtime::<LightmapBsp>(&reference, &()).unwrap();
+                assert_eq!(lightmap.mesh_count, 0);
+                // The empty geometry still opens its source before reporting
+                // that there are no meshes. Ask by key, as the level does.
+                let geometry = scoped.runtime::<RenderGeometry>(&key, &GeometryParams::level());
+                assert!(matches!(geometry, Err(TagLoadError::NotUsable { .. })));
+                assert_eq!(scoped.load_stats().unwrap().skim_requests, 2);
+                assert_eq!(backend.skims.load(Ordering::Relaxed), 1);
+                assert!(matches!(scoped.skim((b"Lbsp", "another")), Err(TagLoadError::NotFound { .. })));
+                scoped.clone()
+            });
+            escaped.skim(&reference).unwrap();
+            assert_eq!(backend.skims.load(Ordering::Relaxed), 2, "the slot did not outlive assembly");
+            assert!(tags.finish().get(&key).is_some_and(|version| version.same(&TagVersion::File(backend.stamp))));
+        }
+    }
+
+    #[test]
+    fn a_shared_skim_respects_file_changes_cancellation_and_open_documents() {
+        let open = OpenTags::default();
+        let (kit, backend, reference) = lightmap_file(GameId::HaloReach, "haloreach_mcc", open.clone());
+        let tags = kit.tags();
+        tags.with_shared_skim(&reference, |scoped| {
+            scoped.skim(&reference).unwrap();
+            backend.absent.store(true, Ordering::Relaxed);
+            assert!(matches!(scoped.skim(&reference), Err(TagLoadError::Changed { .. })));
+            scoped.view().cancel();
+            assert!(matches!(scoped.skim(&reference), Err(TagLoadError::Cancelled)));
+        });
+        backend.absent.store(false, Ordering::Relaxed);
+        let before = backend.skims.load(Ordering::Relaxed);
+        test_kits::open_document(&kit, &open, *b"Lbsp", &reference.path, TagFile::clone(&backend.tag));
+        let draft = kit.tags();
+        draft.with_shared_skim(&reference, |scoped| {
+            assert!(matches!(scoped.skim(&reference).unwrap().version(), TagVersion::Document { .. }));
+            assert!(matches!(scoped.skim(&reference).unwrap().version(), TagVersion::Document { .. }));
+        });
+        assert_eq!(backend.skims.load(Ordering::Relaxed), before);
     }
 
     #[test]

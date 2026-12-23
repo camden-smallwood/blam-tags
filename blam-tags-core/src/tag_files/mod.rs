@@ -176,6 +176,12 @@ pub trait TagFilesBackend: Send + Sync {
     /// outside it, or a store whose tags are not files.
     fn tag_file_name_from_path(&self, path: &Path) -> Option<TagFileName>;
 
+    /// True if `read_range` always returns `Some` for skims of this
+    /// backend. Such skims need no fallback path through the tag tree.
+    fn supports_direct_ranges(&self) -> bool {
+        false
+    }
+
     /// `range` of the tag's own file or package member, which is at
     /// `version`. `None`: this store reads whole tags only, so read the tag
     /// instead.

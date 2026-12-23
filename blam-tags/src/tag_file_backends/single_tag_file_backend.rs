@@ -19,10 +19,10 @@ use walkdir::WalkDir;
 use crate::game::GameId;
 use crate::tag_files::old_names::OldNames;
 use crate::tag_files::single_tag_file::TagFileKind;
-use crate::tag_files::tag_files_dx9::{ClassicHeader, read_classic_tag_file_vec};
+use crate::tag_files::tag_files_dx9::{ClassicEngine, ClassicHeader, read_classic_tag_file_vec, skim_classic_bitmap};
 use crate::tag_files::tag_files_sync::TagFileStamp;
 use crate::tag_files::tag_key::TagVersion;
-use crate::tag_files::tag_skim::SkimmedFile;
+use crate::tag_files::tag_skim::{SkimmedFile, TagSkim};
 use crate::text::{MetaError, TagNameIndex};
 use crate::{TagFile, TagFileHeader, TagLayout, format_group_tag};
 
@@ -296,11 +296,9 @@ pub fn read_halo5_with_layout(bytes: Vec<u8>, group_tag: u32, definitions_root: 
 /// The loose tag file at `path` without its big payloads, read as
 /// [`parse_loose_tag_vec`] reads a whole one.
 ///
-/// A self-describing tag (Halo 3 and later) says where each payload ends, so
-/// the file is read around them. The body of a classic tag does not: it is read
-/// once, whole, and the payloads are left out of what is kept. An extracted
-/// Halo 5 tag has its payloads wherever its tables say, so nothing of it is
-/// passed over.
+/// Self-describing tags and supported CE/H2 bitmap layouts can be read around
+/// large payloads. Other classic tags are read whole before discarding their
+/// payloads. Extracted Halo 5 tags are kept whole.
 pub fn skim_loose_tag(
     path: &Path,
     group_tag: u32,
@@ -323,6 +321,40 @@ pub fn skim_loose_tag(
                 skimmed.use_old_names(&names);
             }
             return Ok(skimmed);
+        }
+        #[cfg(feature = "halo5")]
+        let classic_candidate = !crate::tag_files::single_tag_file_halo5::looks_like_halo5(&header);
+        #[cfg(not(feature = "halo5"))]
+        let classic_candidate = true;
+        if classic_candidate
+            && len > TagSkim::PAYLOAD as u64
+            && group_tag == u32::from_be_bytes(*b"bitm")
+            && group_name == Some("bitmap")
+            && let Some((classic, engine)) = ClassicHeader::parse(&header)
+            && classic.group_tag == *b"bitm"
+            && classic.version == 7
+            && let Some(game_id) = game
+            && matches!((game_id, engine),
+                (GameId::HaloCe, ClassicEngine::HaloCe) | (GameId::Halo2, ClassicEngine::Halo2V4))
+            && let Ok((layout, meta)) = TagLayout::from_json_shared(
+                definitions_root.join(game_id.as_str()).join("bitmap.json"),
+            )
+            && meta.tag == group_tag
+            && meta.version == u32::from(classic.version)
+        {
+            // Count reads and seeks of the attempt, even if it needs the
+            // whole-file fallback. The initial probe is shared with that path.
+            #[cfg(feature = "test-kits")]
+            let input = super::read_stats::Skim::new(&mut file);
+            #[cfg(not(feature = "test-kits"))]
+            let input = &mut file;
+            if let Ok(Some(mut skimmed)) = skim_classic_bitmap(input, &header, len, layout) {
+                if let Some(names) = old_names(game, Some(definitions_root)) {
+                    skimmed.use_old_names(&names);
+                }
+                return Ok(skimmed);
+            }
+            file.seek(SeekFrom::Start(header.len() as u64))?;
         }
         bytes.try_reserve_exact(usize::try_from(len)?)?;
         bytes.extend_from_slice(&header);
@@ -403,27 +435,26 @@ pub fn loose_tag_version(tags: &Path, name: &str, extension: &str) -> TagVersion
 /// with the definitions under `halo5_definitions_root`). A classic tag is
 /// refused: which game it is for, and so its layout, is unknown.
 pub fn read_non_classic_tag(path: &Path, halo5_definitions_root: &Path) -> Result<TagFile> {
-    if let Ok(file) = File::open(path) {
-        // Up to 64 bytes however many reads it takes: one `read` may return
-        // fewer, which would let a classic tag past the check below.
-        let mut header = Vec::with_capacity(64);
-        file.take(64).read_to_end(&mut header)?;
-        let read = header.len();
-        #[cfg(feature = "halo5")]
-        if crate::tag_files::single_tag_file_halo5::looks_like_halo5(&header) {
-            let group = halo5_group_for_path(path, halo5_definitions_root)
-                .context("Halo 5 tags are identified by their group extension")?;
-            return read_halo5_with_layout(std::fs::read(path)?, group, halo5_definitions_root);
-        }
-        #[cfg(not(feature = "halo5"))]
-        let _ = halo5_definitions_root;
-        if read >= 64 && ClassicHeader::parse(&header).is_some() {
-            anyhow::bail!(
-                "classic Halo CE / Halo 2 tags require opening an editing-kit tags folder so the game profile can be detected"
-            );
-        }
+    parse_non_classic_tag(path, std::fs::read(path)?, halo5_definitions_root)
+}
+
+/// Consume the same allocation a host has already read and stamped.
+pub fn parse_non_classic_tag(path: &Path, bytes: Vec<u8>, halo5_definitions_root: &Path) -> Result<TagFile> {
+    let header = &bytes[..bytes.len().min(64)];
+    #[cfg(feature = "halo5")]
+    if crate::tag_files::single_tag_file_halo5::looks_like_halo5(header) {
+        let group = halo5_group_for_path(path, halo5_definitions_root)
+            .context("Halo 5 tags are identified by their group extension")?;
+        return read_halo5_with_layout(bytes, group, halo5_definitions_root);
     }
-    TagFile::read(path).map_err(Into::into)
+    #[cfg(not(feature = "halo5"))]
+    let _ = (path, halo5_definitions_root);
+    if header.len() == 64 && ClassicHeader::parse(header).is_some() {
+        anyhow::bail!(
+            "classic Halo CE / Halo 2 tags require opening an editing-kit tags folder so the game profile can be detected"
+        );
+    }
+    TagFile::read_from_vec(bytes).map_err(Into::into)
 }
 
 /// Validates a selected `blob_index.dat` and returns its cache directory.
@@ -586,6 +617,149 @@ pub fn find_tag_file(tags: &Path, name: &str, extension: &str) -> Option<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bitmap_store(root: &Path, game: GameId) -> crate::TagStore {
+        use crate::{OpenTags, TagInstances, TagInstancesPolicy, TagStore};
+        TagStore::new(
+            Arc::new(crate::tag_file_backends::TagSource::LooseFolder {
+                root: root.to_owned(),
+                game: Some(game),
+                definitions_root: crate::test_kits::definitions_root(),
+            }),
+            TagInstances::new(TagInstancesPolicy { kept_bytes: 0 }),
+            OpenTags::default(),
+        )
+    }
+
+    /// Let a test fail at the read that starts or crosses into the omitted
+    /// bytes, even if the decoder would discard them and return a valid skim.
+    struct OutsideGap<R> {
+        input: R,
+        gap: Range<u64>,
+    }
+
+    impl<R: Read + Seek> Read for OutsideGap<R> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let start = self.input.stream_position()?;
+            assert!(start >= self.gap.end || start + out.len() as u64 <= self.gap.start);
+            self.input.read(out)
+        }
+    }
+
+    impl<R: Seek> Seek for OutsideGap<R> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.input.seek(pos)
+        }
+    }
+
+    #[test]
+    fn classic_bitmap_skims_seek_over_only_large_data_at_true_file_offsets() {
+        use crate::{TagFieldData, TagFileName};
+        let dir = crate::test_kits::TempDir::new("classic-bitmap-skim");
+        let name = TagFileName::new(u32::from_be_bytes(*b"bitm"), "bitmap", "sample");
+        let large = TagSkim::PAYLOAD + 1;
+        // Keep the smaller blob shared, to exercise file offsets for both
+        // the skipped field and a retained field after the gap.
+        let medium = TagSkim::PAYLOAD / 2;
+        for (game, engine, mut row_end, plate, pixels, short_root) in [
+            (GameId::HaloCe, ClassicEngine::HaloCe, 172, large, large + 6, false),
+            (GameId::Halo2, ClassicEngine::Halo2V4, 192, large, medium, false),
+            (GameId::Halo2, ClassicEngine::Halo2V4, 192, medium, large, true),
+        ] {
+            let definition = crate::test_kits::definition(&format!("{}/bitmap.json", game.as_str()));
+            let mut tag = TagFile::new_classic(&definition, engine).unwrap();
+            for (field, len, byte) in [("compressed color plate data", plate, 0x11), ("processed pixel data", pixels, 0x45)] {
+                tag.root_mut().field_path_mut(field).unwrap().set(TagFieldData::Data(vec![byte; len])).unwrap();
+            }
+            tag.root_mut().field_path_mut("bitmaps").unwrap().as_block_mut().unwrap().add_element();
+            let mut bytes = tag.write_to_bytes().unwrap();
+            if short_root {
+                // The shorter V4 root ends before the four final char fields.
+                bytes[76..80].copy_from_slice(&108u32.to_le_bytes());
+                bytes.drain(row_end - 4..row_end);
+                row_end -= 4;
+            }
+            assert_eq!(bytes[row_end], 0x11);
+            assert_eq!(bytes[row_end + plate], 0x45);
+
+            let gap_start = if plate > TagSkim::PAYLOAD { row_end } else { row_end + plate };
+            let gap_end = if pixels > TagSkim::PAYLOAD { row_end + plate + pixels } else { row_end + plate };
+            let mut input = OutsideGap { input: std::io::Cursor::new(bytes.as_slice()), gap: gap_start as u64..gap_end as u64 };
+            input.seek(SeekFrom::Start(64)).unwrap();
+            let (layout, _) = TagLayout::from_json_shared(&definition).unwrap();
+            assert!(skim_classic_bitmap(input, bytes[..64].try_into().unwrap(), bytes.len() as u64, Arc::clone(&layout)).unwrap().is_some());
+            if !short_root {
+                let whole = read_classic_tag_file_vec(bytes.clone(), Arc::clone(&layout)).unwrap();
+                assert_eq!(whole.write_to_bytes().unwrap(), bytes);
+            }
+            if engine == ClassicEngine::Halo2V4 {
+                let mut legacy: [u8; 64] = bytes[..64].try_into().unwrap();
+                legacy[60..64].copy_from_slice(b"BMAL");
+                assert!(skim_classic_bitmap(std::io::Cursor::new(&[] as &[u8]), &legacy, bytes.len() as u64, layout)
+                    .unwrap().is_none());
+            }
+
+            let path = dir.join("sample.bitmap");
+            std::fs::write(&path, &bytes).unwrap();
+            let store = bitmap_store(&dir, game);
+            let skim = store.view().skim(&name).unwrap();
+            assert_eq!(skim.root().elements("bitmaps").len(), 1);
+            for (field, len, byte) in [("compressed color plate data", plate, 0x11), ("processed pixel data", pixels, 0x45)] {
+                let root = skim.root();
+                let field = root.field(field).unwrap();
+                assert_eq!(field.data_shared().is_none(), len > TagSkim::PAYLOAD);
+                let at = field.data_at().unwrap();
+                assert_eq!(at.len(), len);
+                assert_eq!(&*store.read_data(&at.part(23..27)).unwrap(), &[byte; 4]);
+            }
+
+            // A file ending inside the declared data must fail with the same
+            // whole-parser diagnostic, rather than silently seeking past EOF.
+            bytes.truncate(gap_end - 1);
+            std::fs::write(&path, &bytes).unwrap();
+            let expected = parse_loose_tag_vec(bytes, name.group_tag, Some("bitmap"), Some(game), &crate::test_kits::definitions_root())
+                .expect_err("truncated bitmap errors");
+            let actual = skim_loose_tag(&path, name.group_tag, Some("bitmap"), Some(game), &crate::test_kits::definitions_root())
+                .err().expect("truncated bitmap skim errors");
+            assert_eq!(actual.to_string(), expected.to_string());
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only classic bitmap fixtures; set BLAM_TEST_H2EK or BLAM_TEST_HCEEK"]
+    fn classic_kit_lightmap_bitmap_skims_preserve_rows_and_pixel_ranges() {
+        use crate::TagFileName;
+        for (game, kit, path, rows, blob_bytes, gap) in [
+            (GameId::Halo2, "BLAM_TEST_H2EK",
+                "scenarios/solo/03a_oldmombasa/03a_oldmombasa_earthcity_1_lightmap_bitmaps",
+                541, 85_289_984, 192..85_290_176),
+            (GameId::HaloCe, "BLAM_TEST_HCEEK", "levels/b30/b30a", 26, 2_043_904, 172..3_074_377),
+        ] {
+            let Some(tags) = crate::test_kits::kit_tags(kit) else { continue };
+            let mut file = File::open(tags.join(format!("{path}.bitmap"))).unwrap();
+            let len = file.metadata().unwrap().len();
+            let mut header = [0; 64];
+            file.read_exact(&mut header).unwrap();
+            let schema = crate::test_kits::definition(&format!("{}/bitmap.json", game.as_str()));
+            let (layout, _) = TagLayout::from_json_shared(schema).unwrap();
+            assert!(skim_classic_bitmap(OutsideGap { input: file, gap }, &header, len, layout).unwrap().is_some());
+
+            let name = TagFileName::new(u32::from_be_bytes(*b"bitm"), "bitmap", path);
+            let store = bitmap_store(&tags, game);
+            let skim = store.view().skim(&name).unwrap();
+            let root = skim.root();
+            assert_eq!(root.elements("bitmaps").len(), rows);
+            let at = root.field("processed pixel data").unwrap().data_at().unwrap();
+            assert_eq!(at.len(), blob_bytes);
+            let spot = at.part(29..105);
+            let bytes = store.read_data(&spot).unwrap();
+            let whole = store.view().load(&name).unwrap();
+            let full = whole.tag.root();
+            let field = full.field("processed pixel data").unwrap();
+            let pixels = field.data_shared().unwrap();
+            assert_eq!(&*bytes, &pixels[29..105]);
+        }
+    }
 
     /// TAG-LOAD W2: a game's index is parsed once and served again while
     /// its `_meta.json` is unchanged; a changed file is read again (the

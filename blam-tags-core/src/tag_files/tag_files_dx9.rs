@@ -38,6 +38,7 @@
 //! every byte verbatim (fixed bytes in `raw_data`, blobs/paths/children
 //! in `sub_chunks`), so read→write is byte-exact by construction.
 
+use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -45,6 +46,7 @@ use crate::tag_files::tag_data::{
     ClassicBlockData, ClassicStructHeader, TagBlockData, TagBlockElements, TagStructData, TagSubChunkContent,
     TagSubChunkEntry,
 };
+use crate::tag_files::tag_field_names::clean_field_name;
 use crate::tag_files::tag_fields::TagFieldType;
 use crate::tag_files::single_tag_file::{file_bytes, TagContainer, TagFile, TagFileHeader};
 use crate::io::Endian;
@@ -53,6 +55,7 @@ use crate::tag_files::single_tag_file_layout::SingleTagFileLayoutIdentifier;
 use crate::tag_files::tag_group_layout::{AdjustKey, TagFieldLayout, TagLayout};
 use crate::tag_files::tag_group_stream_runtime::TagStream;
 use crate::tag_files::tag_payload::{TagBytes, TagPayload};
+use crate::tag_files::tag_skim::{SkimmedFile, TagSkim};
 
 /// Which classic engine a tag belongs to. Selects signature byte order
 /// and a family of per-field encoding quirks. The four Halo 2 variants
@@ -292,50 +295,89 @@ impl ClassicHeader {
 /// The size of the header in front of a classic tag's body.
 const HEADER_SIZE: usize = 64;
 
-/// A forward-only cursor over the classic tag body: an [`slice::Cursor`]
-/// whose short reads name what was being read. Positions are counted from the
-/// start of the body.
+/// A forward-only cursor over the classic tag body. A bitmap skim has two
+/// buffers separated by the omitted root data; only `data_payload` may advance
+/// across that gap. Positions are counted from the start of the body.
 struct Cursor<'a> {
-    /// The body.
-    data: &'a [u8],
-    inner: slice::Cursor<'a>,
-    /// The bytes the body ends, for the payloads that stay in them.
     file: &'a TagBytes,
+    tail: Option<&'a TagBytes>,
+    body_at: usize,
+    pos: usize,
 }
 
 impl<'a> Cursor<'a> {
     /// A cursor over the body that starts at `body_at` in `file`; an empty one
     /// if the file ends before that.
     fn new(file: &'a TagBytes, body_at: usize) -> Self {
-        let data = file.get(body_at..).unwrap_or_default();
-        Cursor { data, inner: slice::Cursor::new(data, 0, Endian::Le), file }
+        Cursor { file, tail: None, body_at: body_at.min(file.len()), pos: 0 }
     }
 
     /// Where the next read starts.
     fn pos(&self) -> usize {
-        self.inner.position()
+        self.pos
+    }
+
+    fn len(&self) -> usize {
+        self.tail.map_or(self.file.len(), |tail| tail.at() as usize + tail.len()) - self.body_at
+    }
+
+    /// The backing bytes of one contiguous range, and its place in them.
+    fn backing(&self, range: Range<usize>) -> (&'a TagBytes, Range<usize>) {
+        let start = self.body_at + range.start;
+        let end = self.body_at + range.end;
+        if let Some(tail) = self.tail {
+            let at = tail.at() as usize;
+            if start >= at {
+                return (tail, start - at..end - at);
+            }
+        }
+        (self.file, start..end)
+    }
+
+    fn bytes(&self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len).filter(|&end| end <= self.len())?;
+        let (buffer, range) = self.backing(self.pos..end);
+        buffer.get(range)
     }
 
     /// A range of the body, as a payload: a large one stays in the file.
     fn payload(&self, range: Range<usize>) -> TagPayload {
-        let body_at = self.file.len() - self.data.len();
-        TagPayload::of_file(self.file, body_at + range.start..body_at + range.end)
+        let (buffer, range) = self.backing(range);
+        TagPayload::of_file(buffer, range)
     }
 
     fn take(&mut self, n: usize, context: &'static str) -> Result<&'a [u8], ClassicError> {
-        self.inner.take(n).map_err(|_| ClassicError::UnexpectedEof { context, need: n, have: self.inner.remaining() })
+        let bytes = self.bytes(n).ok_or_else(|| ClassicError::UnexpectedEof {
+            context, need: n, have: self.len() - self.pos,
+        })?;
+        self.pos += n;
+        Ok(bytes)
+    }
+
+    fn data_payload(&mut self, len: usize) -> Result<TagPayload, ClassicError> {
+        let pos = self.pos;
+        let at = (self.body_at + pos) as u64;
+        if len > TagSkim::PAYLOAD
+            && at >= self.file.len() as u64
+            && self.tail.is_some_and(|tail| at + len as u64 <= tail.at())
+        {
+            self.pos += len;
+            return Ok(TagPayload::Passed { at, len: len as u32 });
+        }
+        self.take(len, "data blob")?;
+        Ok(self.payload(pos..self.pos))
     }
 
     /// The little-endian `u32` at the position, without moving it.
     fn peek_u32_le(&self) -> Option<u32> {
-        slice::u32_at(self.data, self.pos(), Endian::Le).ok()
+        slice::u32_at(self.bytes(4)?, 0, Endian::Le).ok()
     }
 
     /// Whether the next `len + 1` bytes are a tag path: `len` printable
     /// characters, then a NUL.
     fn holds_path(&self, len: usize) -> bool {
         len.checked_add(1)
-            .and_then(|size| slice::bytes(self.data, self.pos(), size).ok())
+            .and_then(|size| self.bytes(size))
             .is_some_and(|bytes| bytes.split_last().is_some_and(|(nul, path)| *nul == 0 && is_printable_path(path)))
     }
 }
@@ -682,7 +724,7 @@ pub fn classic_roundtrip(
     layout: &TagLayout,
     engine: ClassicEngine,
 ) -> Result<Vec<u8>, ClassicError> {
-    let root = read_classic_body(&TagBytes::of(body.to_vec()), 0, layout, engine)?;
+    let root = read_classic_body(Cursor::new(&TagBytes::of(body.to_vec()), 0), layout, engine)?;
     let mut out = Vec::with_capacity(body.len());
     write_classic_body(layout, &root, engine, &mut out);
     Ok(out)
@@ -693,7 +735,7 @@ pub fn classic_roundtrip(
 /// the engine it was written with.
 pub(crate) fn check_classic_tag(saved: Vec<u8>, layout: &TagLayout, engine: ClassicEngine) -> Result<(), ClassicError> {
     ClassicHeader::parse(&saved).ok_or(ClassicError::NotClassic)?;
-    read_classic_body(&classic_file_bytes(saved)?, HEADER_SIZE, layout, engine).map(drop)
+    read_classic_body(Cursor::new(&classic_file_bytes(saved)?, HEADER_SIZE), layout, engine).map(drop)
 }
 
 /// The bytes of a classic tag file as its parts are shared.
@@ -736,7 +778,133 @@ pub fn read_classic_tag_file_vec<L: Into<Arc<TagLayout>>>(
     // The layout at the widths this engine actually uses, before anything
     // reads a field through it.
     let layout = layout_for_tag(layout.into(), &header, engine, &file);
-    let root = read_classic_body(&file, HEADER_SIZE, &layout, engine)?;
+    let root = read_classic_body(Cursor::new(&file, HEADER_SIZE), &layout, engine)?;
+    classic_tag(&header, engine, header_bytes, layout, root, file.len())
+}
+
+/// Try a CE or H2V4 loose bitmap skim. `input` is the open file just after the
+/// supplied header. `None` means to retry the normal parser from that position
+/// after seeking back, including when the file or layout has an unexpected
+/// shape. No skipped bytes are allocated, synthesized or exposed as data.
+pub fn skim_classic_bitmap(
+    mut input: impl Read + Seek,
+    header_bytes: &[u8; HEADER_SIZE],
+    file_len: u64,
+    layout: Arc<TagLayout>,
+) -> io::Result<Option<SkimmedFile>> {
+    let Some((header, engine)) = ClassicHeader::parse(header_bytes) else { return Ok(None) };
+    if header.group_tag != *b"bitm" || header.version != 7
+        || !matches!(engine, ClassicEngine::HaloCe | ClassicEngine::Halo2V4)
+        || file_len > u64::from(u32::MAX)
+    {
+        return Ok(None);
+    }
+    let file_len = file_len as usize;
+    let mut prefix = header_bytes.to_vec();
+    let block = &layout.block_layouts[layout.header.tag_group_block_index as usize];
+    let struct_index = resolve_version_variant(&layout, block.struct_index, 0);
+    let root_size = classic_struct_size(&layout, struct_index, engine);
+    let (row_at, on_disk_size) = if engine.is_halo2() {
+        let mut root_header = [0; 16];
+        input.read_exact(&mut root_header)?;
+        // Only the one-row version-zero root verified for MCC H2 bitmaps.
+        if root_header[..4] != h2_classic_block_signature()
+            || root_header[4..12] != [0, 0, 0, 0, 1, 0, 0, 0]
+        {
+            return Ok(None);
+        }
+        let size = slice::u32_at(&root_header, 12, Endian::Le).unwrap_or(0) as usize;
+        prefix.extend_from_slice(&root_header);
+        (prefix.len(), size)
+    } else {
+        (HEADER_SIZE, root_size)
+    };
+    if on_disk_size == 0 || on_disk_size > root_size || on_disk_size > file_len.saturating_sub(row_at) {
+        return Ok(None);
+    }
+    let row_end = row_at + on_disk_size;
+    prefix.resize(row_end, 0);
+    input.read_exact(&mut prefix[row_at..])?;
+    let Some(gap) = bitmap_payload_gap(&layout, struct_index, engine, &prefix[row_at..], row_end, file_len) else {
+        return Ok(None);
+    };
+
+    // The bytes around the hole have separate backing buffers at their true
+    // file offsets. The ordinary decoder still checks the metadata after it.
+    prefix.resize(gap.start, 0);
+    input.read_exact(&mut prefix[row_end..])?;
+    input.seek(SeekFrom::Start(gap.end as u64))?;
+    let tail_len = file_len - gap.end;
+    let mut tail = Vec::new();
+    tail.try_reserve_exact(tail_len).map_err(io::Error::other)?;
+    tail.resize(tail_len, 0);
+    input.read_exact(&mut tail)?;
+    if input.read(&mut [0u8; 1])? != 0 {
+        return Ok(None);
+    }
+    let prefix = TagBytes::of(prefix);
+    let tail = TagBytes::placed(tail, gap.end as u64);
+    let mut cursor = Cursor::new(&prefix, HEADER_SIZE);
+    cursor.tail = Some(&tail);
+    let Ok(root) = read_classic_body(cursor, &layout, engine) else { return Ok(None) };
+    let tag = classic_tag(&header, engine, header_bytes.to_vec(), layout, root, file_len);
+    Ok(tag.ok().map(SkimmedFile::without_payloads))
+}
+
+/// Prove that the two named data fields are the first two trailing payloads
+/// and fit in the file. Pass only the large fields, which are adjacent when
+/// both are large. A small plate before large pixels stays in the prefix.
+fn bitmap_payload_gap(
+    layout: &TagLayout,
+    struct_index: u32,
+    engine: ClassicEngine,
+    row: &[u8],
+    row_end: usize,
+    file_len: usize,
+) -> Option<Range<usize>> {
+    let first = layout.struct_layouts[struct_index as usize].first_field_index as usize;
+    let mut offset = 0;
+    let mut start = row_end;
+    let mut payloads = ["compressed color plate data", "processed pixel data"].into_iter();
+    let mut gap: Option<Range<usize>> = None;
+    for field in &layout.fields[first..] {
+        match field.field_type {
+            TagFieldType::Data => {
+                let name = payloads.next()?;
+                if layout.get_string(field.name_offset).map(clean_field_name).as_deref() != Some(name) {
+                    return None;
+                }
+                let len = slice::u32_at(row, offset, engine.body_endian()).ok()? as usize;
+                let end = start.checked_add(len).filter(|&end| end <= file_len)?;
+                if len > TagSkim::PAYLOAD {
+                    let gap = gap.get_or_insert(start..start);
+                    gap.end = end;
+                }
+                if name == "processed pixel data" {
+                    return gap;
+                }
+                start = end;
+            }
+            // Only scalar/marker fields from the two verified bitmap roots
+            // can precede the blobs. In particular no inline struct headers.
+            TagFieldType::Custom | TagFieldType::Explanation | TagFieldType::ShortEnum
+            | TagFieldType::WordFlags | TagFieldType::Real | TagFieldType::RealFraction
+            | TagFieldType::ShortInteger => {}
+            _ => return None,
+        }
+        offset += classic_field_size(layout, field, engine);
+    }
+    None
+}
+
+fn classic_tag(
+    header: &ClassicHeader,
+    engine: ClassicEngine,
+    header_bytes: Vec<u8>,
+    layout: Arc<TagLayout>,
+    root: TagBlockData,
+    file_len: usize,
+) -> Result<TagFile, ClassicError> {
     // `TagFile::root()` hands out the first root element.
     if root.elements.is_empty() {
         return Err(ClassicError::EmptyRootBlock);
@@ -761,7 +929,7 @@ pub fn read_classic_tag_file_vec<L: Into<Arc<TagLayout>>>(
         engine.body_endian(),
         TagStream { layout, identifier: SingleTagFileLayoutIdentifier::default(), data: root },
     )
-    .read_from_size(file.len()))
+    .read_from_size(file_len))
 }
 
 /// Why [`TagFile::new_classic`] could not create a tag.
@@ -978,13 +1146,11 @@ fn read_h2_struct_header(
 /// Decode a classic tag body, which starts at `body_at` in `file` (behind the
 /// 64-byte header), into the root [`TagBlockData`] using `layout` for structure.
 fn read_classic_body(
-    file: &TagBytes,
-    body_at: usize,
+    mut cur: Cursor<'_>,
     layout: &TagLayout,
     engine: ClassicEngine,
 ) -> Result<TagBlockData, ClassicError> {
     let endian = engine.body_endian();
-    let mut cur = Cursor::new(file, body_at);
 
     let root_block_index = layout.header.tag_group_block_index;
     let struct_index = layout.block_layouts[root_block_index as usize].struct_index;
@@ -1014,12 +1180,14 @@ fn read_classic_body(
     // loaded by offset/cache, not via a tag field); preserve it verbatim
     // for a byte-exact round-trip. Halo CE has no such appendage, so any
     // CE trailing is a real desync and still errors.
-    let body_size = cur.data.len();
+    let body_size = cur.len();
     let trailing = if cur.pos() != body_size {
         if !engine.is_halo2() {
             return Err(ClassicError::TrailingBytes { consumed: cur.pos(), total: body_size });
         }
-        Some(cur.payload(cur.pos()..body_size))
+        let at = cur.pos();
+        cur.take(body_size - at, "trailing data")?;
+        Some(cur.payload(at..body_size))
     } else {
         None
     };
@@ -1200,11 +1368,9 @@ fn decode_struct_trailing(
             }
             TagFieldType::Data => {
                 let len = slice::u32_at(raw, *off, endian)? as usize;
-                let blob_at = cur.pos();
-                cur.take(len, "data blob")?;
                 entries.push(TagSubChunkEntry {
                     field_index: Some(fi as u32),
-                    content: TagSubChunkContent::Data(cur.payload(blob_at..cur.pos())),
+                    content: TagSubChunkContent::Data(cur.data_payload(len)?),
                 });
             }
             TagFieldType::TagReference => {

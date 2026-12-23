@@ -67,14 +67,14 @@ impl TagSkim {
     pub const PAYLOAD: usize = 64 * 1024;
 
     /// What a store read of `tag` at `version`.
-    fn of_file(tag: &TagFileName, key: TagKey, version: TagVersion, file: SkimmedFile) -> Self {
+    fn of_file(tag: &TagFileName, key: TagKey, version: TagVersion, file: SkimmedFile, direct: bool) -> Self {
         let home = Arc::new(Home { store: key.store, tag: tag.clone(), version });
-        Self(Arc::new(Skim { key, origin: TagOrigin { home, tag: file.tag, in_file: file.in_file, paths: OnceLock::new() } }))
+        Self(Arc::new(Skim { key, origin: TagOrigin { home, tag: file.tag, in_file: file.in_file, direct, paths: OnceLock::new() } }))
     }
 
     /// A tag that is read already.
     fn of_handle(tag: &TagFileName, handle: TagHandle) -> Self {
-        Self::of_file(tag, handle.key, handle.version, SkimmedFile::whole(handle.tag))
+        Self::of_file(tag, handle.key, handle.version, SkimmedFile::whole(handle.tag), false)
     }
 
     pub fn key(&self) -> &TagKey {
@@ -198,6 +198,7 @@ pub(in crate::tag_files) struct TagOrigin {
     tag: Arc<TagFile>,
     /// See [`SkimmedFile`]'s.
     in_file: bool,
+    direct: bool,
     /// The way to each payload that is too long to be noted by its bytes, by
     /// the address of the payload in `tag`, which holds it in place.
     paths: OnceLock<HashMap<usize, PayloadPath>>,
@@ -216,6 +217,17 @@ impl TagOrigin {
         if is_short(payload) || !self.home.version.is_known() {
             return self.held(payload);
         }
+        // A whole tag's buffer may predate a save; only trust offsets in
+        // a skim made from the version actually on disk.
+        let in_file = match payload {
+            _ if !self.in_file => None,
+            TagPayload::Passed { at, .. } => Some(*at),
+            TagPayload::Shared(bytes) => Some(bytes.at()),
+            TagPayload::Own(_) => None,
+        };
+        if self.direct && in_file.is_some() {
+            return Some(Place::InTag { home: Arc::clone(&self.home), path: None, in_file });
+        }
         let paths = self.paths.get_or_init(|| {
             let mut paths = HashMap::new();
             if let Some(root) = root_element(&self.tag) {
@@ -231,15 +243,7 @@ impl TagOrigin {
         let Some(path) = paths.get(&address(payload)) else {
             return self.held(payload);
         };
-        // A whole tag's payloads point into the buffer it was read from. That
-        // is not the file of its version any more once a document was saved.
-        let in_file = match payload {
-            _ if !self.in_file => None,
-            TagPayload::Passed { at, .. } => Some(*at),
-            TagPayload::Shared(bytes) => Some(bytes.at()),
-            TagPayload::Own(_) => None,
-        };
-        Some(Place::InTag { home: Arc::clone(&self.home), path: Arc::clone(path), in_file })
+        Some(Place::InTag { home: Arc::clone(&self.home), path: Some(Arc::clone(path)), in_file })
     }
 
     fn held(&self, payload: &TagPayload) -> Option<Place> {
@@ -377,7 +381,7 @@ enum Place {
     Held { home: Option<Arc<Home>>, bytes: TagBytes },
     InTag {
         home: Arc<Home>,
-        path: PayloadPath,
+        path: Option<PayloadPath>,
         /// Where in the tag's file the payload starts, if its bytes can be read
         /// from there.
         in_file: Option<u64>,
@@ -525,7 +529,7 @@ impl TagView {
         if let Some(error) = self.read_failure(&key) {
             return Err(error);
         }
-        Ok(TagSkim::of_file(tag, key, version, file))
+        Ok(TagSkim::of_file(tag, key, version, file, backend.supports_direct_ranges()))
     }
 }
 
@@ -545,7 +549,7 @@ impl TagStore {
             }
             Place::InTag { home, path, in_file } => {
                 self.check_unchanged(home)?;
-                let bytes = self.read_payload(home, path, *in_file, at.range.clone());
+                let bytes = self.read_payload(home, path.as_deref(), *in_file, at.range.clone());
                 self.check_unchanged(home)?;
                 let bytes = bytes?;
                 if bytes.len() != at.len() {
@@ -569,18 +573,18 @@ impl TagStore {
     fn read_payload(
         &self,
         home: &Home,
-        path: &[Step],
+        path: Option<&[Step]>,
         in_file: Option<u64>,
         range: Range<usize>,
     ) -> Result<TagBytes, TagLoadError> {
         let changed = || TagLoadError::changed(&home.tag);
-        let view = self.view();
         let start = match in_file {
             Some(start) => start,
             // The tag was whole when the place was noted. It is still at hand,
             // or a look around in its file says where the payload is.
             None => {
-                let skim = view.skim(&home.tag)?;
+                let path = path.ok_or_else(changed)?;
+                let skim = self.view().skim(&home.tag)?;
                 if !skim.version().same(&home.version) {
                     return Err(changed());
                 }
@@ -596,7 +600,8 @@ impl TagStore {
         if let Some(read) = self.backend().read_range(&home.tag, &home.version, wanted) {
             return read.map_err(|error| TagLoadError::of_store(&home.tag, &error));
         }
-        let handle = view.load_as(&home.tag, &home.version)?;
+        let path = path.ok_or_else(changed)?;
+        let handle = self.view().load_as(&home.tag, &home.version)?;
         root_element(&handle.tag)
             .and_then(|root| payload_at(root, path))
             .and_then(|payload| part_of(payload, range))
@@ -656,6 +661,27 @@ mod tests {
         };
         assert_eq!(passed(&skim.tag), passed(&left.tag), "read from the whole file or around the payloads");
         passed(&skim.tag)
+    }
+
+    #[test]
+    fn direct_loose_ranges_need_no_tree_of_fallback_paths() {
+        let schema = crate::test_kits::definition("halo3_mcc/bitmap.json");
+        let mut tag = TagFile::new(&schema).unwrap();
+        tag.root_mut().field_mut("processed pixel data").unwrap()
+            .set(TagFieldData::Data(vec![42; TagSkim::PAYLOAD + 1])).unwrap();
+        let name = TagFileName::new(u32::from_be_bytes(*b"bitm"), "bitmap", "example");
+        let key = TagKey::of(crate::StoreId::of(&schema, None, None), &name);
+        let bytes = tag.write_to_bytes().unwrap();
+        let version = TagVersion::File(crate::tag_files::tag_files_sync::TagFileStamp::of_file(&schema).unwrap());
+        for direct in [false, true] {
+            let file = SkimmedFile::read(std::io::Cursor::new(&bytes)).unwrap();
+            let skim = TagSkim::of_file(&name, key.clone(), version.clone(), file, direct);
+            let data = skim.root().field("processed pixel data").unwrap().data_at().unwrap();
+            let Place::InTag { path, in_file: Some(offset), .. } = data.place else { panic!("expected file range") };
+            assert_eq!(path.is_none(), direct);
+            assert_eq!(skim.0.origin.paths.get().is_none(), direct);
+            assert_eq!(bytes[offset as usize], 42);
+        }
     }
 
     #[test]
