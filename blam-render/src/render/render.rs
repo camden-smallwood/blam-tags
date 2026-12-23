@@ -95,6 +95,8 @@ pub struct FrameStats {
     pub bytes_uploaded: u64,
     /// Breakdown of `bytes_uploaded`, enabled by `BLAM_PROFILE_UPLOADS=1`.
     pub upload_bytes: Option<UploadBytes>,
+    /// Unpadded planned bytes: view runs, effect batches, merged stage runs.
+    pub index_sources: [u64; 3],
     /// CPU bytes in the draw plan's instance list.
     pub record_bytes: u64,
     /// Constant blocks written, and those that still held from an earlier frame.
@@ -403,6 +405,9 @@ impl FrameStore {
         // Also when the frame stays undrawn: what the store takes as written has
         // to be on its way.
         stats.bytes_uploaded = self.uploads.flush(cx.gpu, stats.upload_bytes.as_mut());
+        if stats.upload_bytes.is_some() {
+            stats.index_sources = plan.indices.source_bytes();
+        }
         stats.prepare_us = micros(started);
         stats.pipelines_pending = cx.caches.pipelines.pending() as u32;
         stats.missing_textures = cx.caches.textures.failures().len() as u32;
@@ -902,7 +907,7 @@ const PIECE: usize = 256;
 fn pieces_of(plan: FramePlan, stages: &[StageDesc]) -> VecDeque<(FramePlan, Vec<PipelineKey>)> {
     let FramePlan { stages: planned, instances, indices } = plan;
     let count = planned.len();
-    let empty = || FramePlan { stages: (0..count).map(|_| PlannedStage::default()).collect(), instances: Vec::new(), indices: Vec::new() };
+    let empty = || FramePlan { stages: (0..count).map(|_| PlannedStage::default()).collect(), instances: Vec::new(), indices: Default::default() };
     let mut seen = HashSet::new();
     let mut pieces = VecDeque::new();
     let mut piece = empty();
@@ -918,9 +923,7 @@ fn pieces_of(plan: FramePlan, stages: &[StageDesc]) -> VecDeque<(FramePlan, Vec<
             piece.instances.push(placed);
             draw.instances = at..at + 1;
             if let PlannedIndices::Frame(range) = &mut draw.indices {
-                let start = piece.indices.len() as u32;
-                piece.indices.extend_from_slice(&indices[range.start as usize..range.end as usize]);
-                *range = start..piece.indices.len() as u32;
+                piece.indices.append_run(&indices, range);
             }
             piece.stages[index].draws.push(draw);
             held += 1;

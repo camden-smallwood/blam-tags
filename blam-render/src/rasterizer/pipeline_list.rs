@@ -29,7 +29,7 @@ use blam_shade::stage::{ShaderId, ShaderStage};
 use serde::{Deserialize, Serialize};
 
 use crate::rasterizer::rasterizer::Gpu;
-use crate::rasterizer::rasterizer_constants::{PassBindings, PassLayouts, StageReads};
+use crate::rasterizer::rasterizer_constants::{PassBindings, PassLayout, PassLayouts, StageReads};
 use crate::rasterizer::rasterizer_errors::create;
 use crate::rasterizer::rasterizer_states::{
     BlendKey, CompareKey, CullKey, DepthBiasKey, PassState, PipelineDesc, PipelineKey, PipelineLayoutKey, PolygonKey, StandardLayoutId, StencilKey,
@@ -399,6 +399,14 @@ impl Entries {
     }
 }
 
+#[derive(Default)]
+struct ReplayLayouts {
+    layouts: PassLayouts,
+    /// Replay derives its layouts from the two stages alone. Many fixed-function
+    /// variants use the same stages and need the same binding description.
+    by_stages: HashMap<(ShaderId, Option<ShaderId>), Arc<PassLayout>>,
+}
+
 /// The pipelines of earlier runs and of this one, with the files they are kept
 /// in. Any thread.
 pub(crate) struct PipelineList {
@@ -406,7 +414,7 @@ pub(crate) struct PipelineList {
     entries: Mutex<Entries>,
     /// What each stage of the list reads.
     reads: Mutex<HashMap<ShaderId, Arc<StageReads>>>,
-    layouts: Mutex<PassLayouts>,
+    layouts: Mutex<ReplayLayouts>,
     /// Serialize writes by the pipeline workers so an older snapshot cannot
     /// replace a newer one.
     saving: Mutex<()>,
@@ -462,6 +470,7 @@ impl PipelineList {
     pub(crate) fn forget_stages(&self) {
         lock(&self.entries).stages.clear();
         lock(&self.reads).clear();
+        lock(&self.layouts).by_stages.clear();
     }
 
     /// What `start`'s pipeline is made from. `None`: this build lays it out
@@ -471,10 +480,7 @@ impl PipelineList {
         let desc = start.recorded.describe()?;
         let bind_group_layouts = match start.recorded.layout {
             RecordedLayout::Standard(id) => {
-                let vertex = self.reads(&start.vertex);
-                let fragment = start.fragment.as_ref().map(|stage| self.reads(stage));
-                let bindings = PassBindings::new(&vertex, fragment.as_deref(), None);
-                let layout = lock(&self.layouts).get(gpu, &bindings, |_| false).ok()?;
+                let layout = self.mesh_layout(gpu, start)?;
                 if layout.id != StandardLayoutId(id) { return None; }
                 layout.bind_group_layouts()
             }
@@ -489,6 +495,28 @@ impl PipelineList {
             bind_group_layouts,
             ..desc
         })
+    }
+
+    fn mesh_layout(&self, gpu: &Gpu, start: &Start) -> Option<Arc<PassLayout>> {
+        let stages = (start.vertex.id(), start.fragment.as_ref().map(|stage| stage.id()));
+        if let Some(layout) = lock(&self.layouts).by_stages.get(&stages) {
+            return Some(Arc::clone(layout));
+        }
+
+        // Reading shader text can take a while. Do it outside the layout lock,
+        // then check for a worker that filled the same pair meanwhile.
+        let vertex = self.reads(&start.vertex);
+        let fragment = start.fragment.as_ref().map(|stage| self.reads(stage));
+        let mut replay = lock(&self.layouts);
+        if let Some(layout) = replay.by_stages.get(&stages) {
+            return Some(Arc::clone(layout));
+        }
+        let bindings = PassBindings::new(&vertex, fragment.as_deref(), None);
+        let layout = replay.layouts.get(gpu, &bindings, |_| false).ok()?;
+        if replay.by_stages.len() < MOST {
+            replay.by_stages.insert(stages, Arc::clone(&layout));
+        }
+        Some(layout)
     }
 
     fn reads(&self, stage: &ShaderStage) -> Arc<StageReads> {
@@ -718,6 +746,35 @@ mod tests {
         entries.changed = true;
         assert!(entries.due(false).is_none(), "written a moment ago");
         assert!(entries.due(true).is_some());
+    }
+
+    #[test]
+    fn replay_variants_share_the_layout_but_check_each_recorded_id() {
+        let Some(gpu) = crate::harness::device::gpu_for("replay_variants_share_the_layout_but_check_each_recorded_id") else { return };
+        let folder = Folder::new("list-replay-layout");
+        let list = PipelineList::open(gpu, &folder.0);
+        let vertex = stage("@vertex fn main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }");
+        let fragment = stage("@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }");
+        let bindings = PassBindings::new(&StageReads::of(&vertex), Some(&StageReads::of(&fragment)), None);
+        let layout = PassLayouts::default().get(gpu, &bindings, |_| false).expect("a layout of nothing");
+        let (mut key, desc) = pass(&vertex, Some(&fragment));
+        let replay = |key: &PipelineKey| {
+            let recorded = Arc::new(Recorded::new(key, &desc).expect("a replayable recipe"));
+            list.describe(gpu, &Start { recorded, vertex: Arc::clone(&vertex), fragment: Some(Arc::clone(&fragment)) })
+        };
+        key.bind_layout = PipelineLayoutKey::Standard { id: layout.id };
+        assert!(replay(&key).is_some());
+        assert_eq!(lock(&list.reads).len(), 2);
+
+        lock(&list.reads).clear();
+        key.state.depth_write = !key.state.depth_write;
+        assert!(replay(&key).is_some());
+        key.bind_layout = PipelineLayoutKey::Standard { id: StandardLayoutId(layout.id.0 ^ 1) };
+        assert!(replay(&key).is_none());
+        assert!(lock(&list.reads).is_empty(), "neither variant needed to reconstruct bindings");
+
+        list.forget_stages();
+        assert!(lock(&list.layouts).by_stages.is_empty());
     }
 
     #[test]

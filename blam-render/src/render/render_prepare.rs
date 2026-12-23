@@ -2012,9 +2012,9 @@ impl DrawStore {
     ) -> Result<PreparedDraws, CreateError> {
         let Gathered { draws, written, .. } = gathered;
         let (blocks_written, blocks_kept) = (written.blocks_written, written.blocks_kept);
-        let indices = match work.plan.indices.as_slice() {
-            [] => None,
-            indices => Some(uploads.write_as(cx.gpu, RingUse::Index, UploadCategory::FrameIndices, bytemuck::cast_slice(indices))?),
+        let indices = match work.plan.indices.len() {
+            0 => None,
+            count => Some(uploads.frame_indices(cx.gpu, count, work.plan.indices.parts())?),
         };
         // What may be drawn soon waits behind what is drawn now.
         let warms = cx.packet.warm.as_ref().is_some_and(|warm| std::ptr::eq(&warm.frame, cx.frame));
@@ -2319,6 +2319,15 @@ impl Binder<'_> {
             let mut actual = true;
             let (view, filters) = match picture {
                 Picture::Nothing => {
+                    #[cfg(debug_assertions)]
+                    { actual = false; }
+                    of_cache(&self.caches.textures.zero_of(self.gpu, of.kind))
+                }
+                // In the camera-demand experiment this binder is used only
+                // to link pipelines. Warm pieces are never submitted and use
+                // their own DrawStore. Real draws still require real images.
+                #[cfg(feature = "test-support")]
+                Picture::Image(_) if self.need == Need::Warm && crate::render_methods::material_build::camera_images_only() => {
                     #[cfg(debug_assertions)]
                     { actual = false; }
                     of_cache(&self.caches.textures.zero_of(self.gpu, of.kind))

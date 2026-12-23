@@ -89,7 +89,105 @@ pub(crate) struct DrawInstance {
 pub(crate) struct FramePlan {
     pub stages: Vec<PlannedStage>,
     pub instances: Vec<DrawInstance>,
-    pub indices: Vec<u32>,
+    pub indices: FrameIndices,
+}
+
+/// Draw ranges use one address space, but do not need a second, contiguous
+/// copy on the CPU. Only the upload ring needs those bytes side by side.
+#[derive(Default)]
+pub(crate) struct FrameIndices {
+    parts: Vec<IndexPart>,
+    len: usize,
+}
+
+enum IndexPart {
+    View(Arc<ViewIndices>),
+    Effect(Arc<EffectStage>),
+    Stage(Vec<u32>),
+}
+
+impl FrameIndices {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn parts(&self) -> impl Iterator<Item = &[u32]> {
+        self.parts.iter().map(|part| match part {
+            IndexPart::View(view) => view.indices.as_slice(),
+            IndexPart::Effect(batch) => batch.indices.as_slice(),
+            IndexPart::Stage(indices) => indices.as_slice(),
+        })
+    }
+
+    fn view(&mut self, view: &Arc<ViewIndices>) -> u32 {
+        let mut start = 0;
+        for part in &self.parts {
+            match part {
+                IndexPart::View(known) if Arc::ptr_eq(known, view) => return start as u32,
+                IndexPart::View(known) => start += known.indices.len(),
+                IndexPart::Effect(batch) => start += batch.indices.len(),
+                IndexPart::Stage(indices) => start += indices.len(),
+            }
+        }
+        self.len += view.indices.len();
+        self.parts.push(IndexPart::View(Arc::clone(view)));
+        start as u32
+    }
+
+    fn append(&mut self, other: Self) {
+        self.len += other.len;
+        if self.parts.is_empty() {
+            self.parts = other.parts;
+        } else {
+            self.parts.extend(other.parts);
+        }
+    }
+
+    fn extend_from_slice(&mut self, indices: &[u32]) {
+        if !matches!(self.parts.last(), Some(IndexPart::Stage(_))) {
+            self.parts.push(IndexPart::Stage(Vec::new()));
+        }
+        let Some(IndexPart::Stage(out)) = self.parts.last_mut() else { unreachable!() };
+        out.extend_from_slice(indices);
+        self.len += indices.len();
+    }
+
+    /// Unpadded CPU index bytes by origin, before the ring write.
+    pub fn source_bytes(&self) -> [u64; 3] {
+        let mut bytes = [0; 3];
+        for part in &self.parts {
+            match part {
+                IndexPart::View(view) => bytes[0] += view.indices.len() as u64 * 4,
+                IndexPart::Effect(batch) => bytes[1] += batch.indices.len() as u64 * 4,
+                IndexPart::Stage(indices) => bytes[2] += indices.len() as u64 * 4,
+            }
+        }
+        bytes
+    }
+
+    /// Warm-up pieces keep only their selected runs, in a single vector.
+    pub fn append_run(&mut self, source: &Self, range: &mut Range<u32>) {
+        let start = self.len;
+        let mut base = 0;
+        for part in source.parts() {
+            let lo = (range.start as usize).saturating_sub(base);
+            let hi = (range.end as usize).saturating_sub(base).min(part.len());
+            if lo < hi {
+                self.extend_from_slice(&part[lo..hi]);
+            }
+            base += part.len();
+            if base >= range.end as usize {
+                break;
+            }
+        }
+        debug_assert_eq!(self.len - start, range.len());
+        *range = start as u32..self.len as u32;
+    }
+
+    #[cfg(test)]
+    pub fn flatten(&self) -> Vec<u32> {
+        self.parts().flatten().copied().collect()
+    }
 }
 
 impl FramePlan {
@@ -717,7 +815,7 @@ struct Drawn {
     instances: Vec<DrawInstance>,
     /// `PlannedIndices::Frame` counts through the stage's [`ViewIndices`] and
     /// then on through these.
-    indices: Vec<u32>,
+    indices: FrameIndices,
 }
 
 /// An object, or an instance that belongs to none.
@@ -896,30 +994,19 @@ fn join(count: usize, stages: &[Stage<'_>], drawn: Vec<Drawn>) -> FramePlan {
     let mut plan = FramePlan {
         stages: std::iter::repeat_with(PlannedStage::default).take(count).collect(),
         instances: Vec::with_capacity(instances),
-        indices: Vec::new(),
+        indices: FrameIndices::default(),
     };
-    let mut copied: Vec<(&Arc<ViewIndices>, u32)> = Vec::new();
     for (stage, mut drawn) in stages.iter().zip(drawn) {
         let first_instance = plan.instances.len() as u32;
         plan.instances.append(&mut drawn.instances);
         let own = view_indices(stage.draw).len() as u32;
         let takes_the_views = |draw: &PlannedDraw| matches!(&draw.indices, PlannedIndices::Frame(range) if range.start < own);
         let of_view = match &stage.draw.indices {
-            Some(indices) if drawn.draws.iter().any(takes_the_views) => {
-                match copied.iter().find(|(known, _)| Arc::ptr_eq(known, indices)) {
-                    Some((_, at)) => *at,
-                    None => {
-                        let at = plan.indices.len() as u32;
-                        plan.indices.extend_from_slice(&indices.indices);
-                        copied.push((indices, at));
-                        at
-                    }
-                }
-            }
+            Some(indices) if drawn.draws.iter().any(takes_the_views) => plan.indices.view(indices),
             Some(_) | None => 0,
         };
         let of_stage = plan.indices.len() as u32;
-        plan.indices.append(&mut drawn.indices);
+        plan.indices.append(drawn.indices);
         for draw in &mut drawn.draws {
             draw.instances = draw.instances.start + first_instance..draw.instances.end + first_instance;
             if let PlannedIndices::Frame(range) = &mut draw.indices {
@@ -1802,7 +1889,8 @@ impl Emitter<'_> {
         if let Some(at) = found.effect && let Some((batch, effect_draw)) = at.get(draw) {
             let first = *self.effect_indices[at.batch].get_or_insert_with(|| {
                 let first = view_indices(draw).len() + self.out.indices.len();
-                self.out.indices.extend_from_slice(&batch.indices);
+                self.out.indices.parts.push(IndexPart::Effect(Arc::clone(&draw.effects[at.batch])));
+                self.out.indices.len += batch.indices.len();
                 first as u32
             });
             return PlannedIndices::Frame(first + effect_draw.indices.start..first + effect_draw.indices.end);
@@ -1987,13 +2075,16 @@ mod tests {
             mesh: MeshId(0), part: 0, material: MaterialId(0), pass: Arc::clone(&pass),
             instances, indices: PlannedIndices::Frame(indices), stream: None, stencil: None, copy_before: 0, effect: None,
         };
-        let drawn = |slot, own| Drawn {
-            draws: vec![planned(0..2, 0..3), planned(1..2, 3..6)],
-            instances: vec![DrawInstance { slot, fade: 1.0 }, DrawInstance { slot: slot + 1, fade: 0.5 }],
-            indices: own,
-            ..Drawn::default()
+        let drawn = |slot, own: &[u32]| {
+            let mut stage = Drawn {
+                draws: vec![planned(0..2, 0..3), planned(1..2, 3..6)],
+                instances: vec![DrawInstance { slot, fade: 1.0 }, DrawInstance { slot: slot + 1, fade: 0.5 }],
+                ..Drawn::default()
+            };
+            stage.indices.extend_from_slice(own);
+            stage
         };
-        let plan = join(3, &[stage(0), stage(2)], vec![drawn(3, vec![1, 2, 3]), drawn(8, vec![4, 5, 6])]);
+        let plan = join(3, &[stage(0), stage(2)], vec![drawn(3, &[1, 2, 3]), drawn(8, &[4, 5, 6])]);
 
         let instances: Vec<_> = plan.instances.iter().map(|row| (row.slot, row.fade)).collect();
         assert_eq!(instances, [(3, 1.0), (4, 0.5), (8, 1.0), (9, 0.5)]);
@@ -2005,6 +2096,13 @@ mod tests {
             assert_eq!(draws[0].indices, PlannedIndices::Frame(0..3));
             assert_eq!(draws[1].indices, PlannedIndices::Frame(own));
         }
-        assert_eq!(plan.indices, [10, 11, 12, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(plan.indices.flatten(), [10, 11, 12, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(plan.indices.source_bytes(), [12, 0, 24]);
+        assert_eq!(plan.indices.parts().next().unwrap().as_ptr(), draw.indices.unwrap().indices.as_ptr());
+        let mut warm = FrameIndices::default();
+        let mut range = 2..7;
+        warm.append_run(&plan.indices, &mut range);
+        assert_eq!(range, 0..5);
+        assert_eq!(warm.flatten(), [12, 1, 2, 3, 4]);
     }
 }

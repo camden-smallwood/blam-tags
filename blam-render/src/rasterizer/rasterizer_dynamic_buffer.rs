@@ -313,7 +313,14 @@ impl UploadRing {
     }
 
     pub fn write_as(&mut self, gpu: &Gpu, what: RingUse, category: UploadCategory, bytes: &[u8]) -> Result<RingSlice, CreateError> {
-        let reserved = self.reserve_with(gpu, what, category, bytes.len() as u64, bytes)?;
+        let reserved = self.reserve_with(gpu, what, category, bytes.len() as u64, [bytes])?;
+        Ok(self.write_reserved(reserved))
+    }
+
+    /// Copy each source directly to its final position in the padded upload.
+    pub fn frame_indices<'a>(&mut self, gpu: &Gpu, count: usize, parts: impl Iterator<Item = &'a [u32]>) -> Result<RingSlice, CreateError> {
+        let bytes = parts.map(bytemuck::cast_slice);
+        let reserved = self.reserve_with(gpu, RingUse::Index, UploadCategory::FrameIndices, count as u64 * 4, bytes)?;
         Ok(self.write_reserved(reserved))
     }
 
@@ -324,11 +331,11 @@ impl UploadRing {
     }
 
     pub fn reserve_as(&mut self, gpu: &Gpu, what: RingUse, category: UploadCategory, size: u64) -> Result<Reserved, CreateError> {
-        self.reserve_with(gpu, what, category, size, &[])
+        self.reserve_with(gpu, what, category, size, [])
     }
 
-    fn reserve_with(
-        &mut self, gpu: &Gpu, what: RingUse, category: UploadCategory, size: u64, initial: &[u8],
+    fn reserve_with<'a>(
+        &mut self, gpu: &Gpu, what: RingUse, category: UploadCategory, size: u64, initial: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<Reserved, CreateError> {
         if let Some(failure) = self.failure.take() {
             return Err(failure);
@@ -379,17 +386,20 @@ impl UploadRing {
 
     pub fn write_kept_as(&mut self, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8], category: UploadCategory) {
         if !bytes.is_empty() {
-            let bytes = self.fill(bytes.len(), bytes);
+            let bytes = self.fill(bytes.len(), [bytes]);
             self.kept.push(Write { buffer: buffer.clone(), offset, bytes, category, turn: self.turn });
         }
     }
 
     /// Use the source bytes directly as the initial data when supplied, so a
     /// slice written in full only needs its alignment padding zeroed.
-    fn fill(&mut self, size: usize, initial: &[u8]) -> Vec<u8> {
+    fn fill<'a>(&mut self, size: usize, initial: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
         let mut bytes = self.spare.pop().unwrap_or_default();
         bytes.reserve(size);
-        bytes.extend_from_slice(initial);
+        for part in initial {
+            bytes.extend_from_slice(part);
+        }
+        debug_assert!(bytes.len() <= size);
         bytes.resize(size, 0);
         bytes
     }
@@ -678,12 +688,12 @@ mod tests {
         spare.clear();
         ring.spare.push(spare);
 
-        let mut bytes = ring.fill(16, &[1, 2, 3, 4]);
+        let mut bytes = ring.fill(16, [&[1, 2][..], &[3, 4][..]]);
         assert_eq!(&bytes[..4], &[1, 2, 3, 4]);
         assert_eq!(&bytes[4..], &[0; 12]);
         bytes.clear();
         ring.spare.push(bytes);
-        assert_eq!(ring.fill(16, &[]), [0; 16]);
+        assert_eq!(ring.fill(16, []), [0; 16]);
     }
 
     #[test]

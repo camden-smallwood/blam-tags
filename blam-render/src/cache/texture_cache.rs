@@ -131,6 +131,8 @@ pub struct TextureAllocation {
     pub mips: u32,
     /// True only if every cache entry sharing this backing can be evicted now.
     pub reclaimable: bool,
+    /// A visible request for any of these keys since tracing began.
+    pub requested: bool,
     pub sources: Vec<TextureAllocationSource>,
     pub view_kinds: Vec<TextureKind>,
 }
@@ -143,6 +145,7 @@ pub struct TextureAllocationReport {
     pub allocation_count: usize,
     pub total_bytes: u64,
     pub reclaimable_bytes: u64,
+    pub requested_bytes: u64,
     pub top: Vec<TextureAllocation>,
 }
 
@@ -631,6 +634,8 @@ enum State {
 
 /// Textures on the GPU.
 pub struct TextureCache {
+    #[cfg(any(test, feature = "test-support"))]
+    requested: Option<std::collections::HashSet<TextureKey>>,
     gpu: Gpu,
     held: LruStore<TextureKey, Arc<CachedTexture>>,
     waiting: HashMap<TextureKey, Waiting>,
@@ -651,6 +656,8 @@ impl TextureCache {
     /// each is made where it is first asked for.
     pub fn new(gpu: &Gpu, workers: usize) -> Self {
         Self {
+            #[cfg(any(test, feature = "test-support"))]
+            requested: std::env::var_os("BABOON_RESIDENCY").map(|_| Default::default()),
             gpu: gpu.clone(),
             held: LruStore::default(),
             waiting: HashMap::new(),
@@ -690,6 +697,10 @@ impl TextureCache {
     /// visible needs go before warmed ones. Never waits, unless the cache has
     /// no workers.
     pub fn get(&mut self, texture: &MaterialTexture, kind: TextureKind, need: Need) -> TextureLookup {
+        #[cfg(any(test, feature = "test-support"))]
+        if need == Need::Visible && let Some(keys) = &mut self.requested && !keys.contains(&texture.key) {
+            keys.insert(texture.key.clone());
+        }
         if let Some(held) = self.held.get(&texture.key) {
             return held.lookup(kind);
         }
@@ -788,6 +799,10 @@ impl TextureCache {
     /// worker is at it. For a HUD, whose pictures are made again as it is edited
     /// and which would blink for the frames a worker takes; for tests and shots.
     pub fn get_now(&mut self, gpu: &Gpu, texture: &MaterialTexture, kind: TextureKind) -> TextureLookup {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(keys) = &mut self.requested && !keys.contains(&texture.key) {
+            keys.insert(texture.key.clone());
+        }
         if let Some(held) = self.held.get(&texture.key) {
             return held.lookup(kind);
         }
@@ -883,10 +898,11 @@ impl TextureCache {
                 let mips = texture.mip_level_count();
                 let bytes = texture_bytes(format, [size.width, size.height, size.depth_or_array_layers], mips, dimension);
                 (made, TextureAllocation {
-                    bytes, format, dimension, size, mips, reclaimable: true, sources: Vec::new(), view_kinds: Vec::new(),
+                    bytes, format, dimension, size, mips, reclaimable: true, requested: false, sources: Vec::new(), view_kinds: Vec::new(),
                 })
             });
             allocation.reclaimable &= reclaimable;
+            allocation.requested |= self.requested.as_ref().is_some_and(|keys| keys.contains(key));
             allocation.sources.push(match &key.names {
                 Names::Bitmap { tag, pixels, image, view } => TextureAllocationSource::Bitmap {
                     tag: tag.clone(), pixels: *pixels, image: *image, view: *view,
@@ -905,6 +921,7 @@ impl TextureCache {
             allocation_count: allocations.len(),
             total_bytes: allocations.iter().map(|(_, allocation)| allocation.bytes).sum(),
             reclaimable_bytes: allocations.iter().filter(|(_, allocation)| allocation.reclaimable).map(|(_, allocation)| allocation.bytes).sum(),
+            requested_bytes: allocations.iter().filter(|(_, allocation)| allocation.requested).map(|(_, allocation)| allocation.bytes).sum(),
             top: allocations.into_iter().take(top).map(|(_, allocation)| allocation).collect(),
         }
     }
@@ -1074,6 +1091,7 @@ mod tests {
     fn allocation_report_counts_the_full_backing_once_and_does_not_touch_the_lru() {
         let Some(gpu) = gpu_for("texture_allocation_report") else { return };
         let mut cache = TextureCache::new(gpu, 0);
+        cache.requested = Some(Default::default());
         let view = TextureView { kind: TextureKind::D2Array, signed: false, layer: None };
         let store = StoreId::of(std::path::Path::new("cache-test-kit"), None, None);
         let tag = TagKey::of(store, &TagFileName::new(u32::from_be_bytes(*b"bitm"), "bitmap", "test/atlas"));
@@ -1098,6 +1116,7 @@ mod tests {
         let report = cache.texture_allocations(2);
         assert_eq!((report.allocation_count, report.total_bytes, report.reclaimable_bytes), (3, 256, 128));
         assert_eq!(report.top.len(), 2);
+        assert_eq!(report.requested_bytes, 256);
         let largest = &report.top[0];
         assert_eq!(largest.bytes, 128);
         assert_eq!(largest.format, wgpu::TextureFormat::Rgba8Unorm);

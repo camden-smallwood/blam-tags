@@ -711,10 +711,13 @@ fn two_live_effect_ranges_on_one_instance_sort_independently_of_the_mesh() {
         Arc::default(),
         &view,
     );
+    let original = effect.indices.as_ptr();
     let stage = described(DrawStage { effects: vec![Arc::new(effect)], ..stage(DrawOrder::BackToFront) });
     let plan = level.plan(vec![stage], level.all());
     assert_eq!(drawn_slots(&plan, 0), [1, 0, 1]);
-    assert_eq!(plan.indices, [10, 11, 12, 20, 21, 22]);
+    assert_eq!(plan.indices.flatten(), [10, 11, 12, 20, 21, 22]);
+    assert_eq!(plan.indices.parts().next().unwrap().as_ptr(), original);
+    assert_eq!(plan.indices.source_bytes(), [0, 24, 0]);
     assert_eq!(plan.stages[0].draws[0].indices, PlannedIndices::Frame(3..6));
     assert_eq!(plan.stages[0].draws[2].indices, PlannedIndices::Frame(0..3));
 }
@@ -751,7 +754,7 @@ fn a_views_runs_join_into_one_draw() {
         let stage = || described(DrawStage { indices: Some(Arc::clone(&indices)), ..stage(DrawOrder::StateSorted) });
         let plan = level.plan(vec![stage(), stage()], level.all());
         let ranges: Vec<Vec<_>> = plan.stages.iter().map(|stage| stage.draws.iter().map(|draw| draw.indices.clone()).collect()).collect();
-        (ranges, plan.indices)
+        (ranges, plan.indices.flatten())
     };
     let one = |range| vec![PlannedIndices::Frame(range)];
     assert_eq!(planned(vec![(0, 0, 0..3), (0, 1, 3..6)]), (vec![one(0..6), one(0..6)], (100..112).collect::<Vec<u32>>()));

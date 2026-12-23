@@ -87,10 +87,16 @@ pub(crate) fn warm_all_images() -> bool {
     #[cfg(feature = "test-support")]
     {
         static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ALL.get_or_init(|| std::env::var_os("BLAM_WARM_BOUND_ONLY").is_none())
+        *ALL.get_or_init(|| std::env::var_os("BLAM_WARM_BOUND_ONLY").is_none() && !camera_images_only())
     }
     #[cfg(not(feature = "test-support"))]
     true
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn camera_images_only() -> bool {
+    static CAMERA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAMERA.get_or_init(|| std::env::var_os("BLAM_CAMERA_IMAGES").is_some())
 }
 
 /// A shader that did not become a pass, as one line for the user.
