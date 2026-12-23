@@ -2,9 +2,9 @@
 //! and what a material writes a draw's bindings into.
 //!
 //! A `Queue::write_buffer` makes a staging buffer of its own and costs 1.3 to
-//! 1.6 µs a call; one upload of 5 MB costs 0.47 ms. So everything a view
-//! writes in a frame is gathered in memory and handed to the queue once
-//! (`UploadRing::flush`), one write for each run of neighbors.
+//! 1.6 µs a call; one upload of 5 MB costs 0.47 ms. Neighboring writes
+//! are gathered for `UploadRing::flush`. Assembled frame indices go straight
+//! into queue staging, without first making a contiguous CPU copy.
 //!
 //! A write to a buffer takes effect before the next submission, not where the
 //! commands stand. Bytes of one app frame therefore never overwrite each other,
@@ -38,8 +38,9 @@ const SMALLEST_PART: u64 = 64 * 1024;
 /// room, half of it is given back.
 const SHRINK_AFTER: u32 = 300;
 
-/// Emptied byte lists kept for the next frame.
+/// Bound both the number and the total capacity of retained CPU staging lists.
 const SPARE_LISTS: usize = 16;
+const SPARE_BYTES: usize = 2 * 1024 * 1024;
 
 /// What bytes of the ring are bound as. Each has a buffer of its own, made when
 /// it is first written.
@@ -248,6 +249,12 @@ struct Write {
     turn: u64,
 }
 
+/// A successful direct queue write, reported at the next flush.
+struct DirectWrite {
+    size: u64,
+    category: UploadCategory,
+}
+
 /// Buffers for what one app frame writes: three frames of room. One per view.
 ///
 /// When the room runs out in the middle of a frame the ring goes on in a second
@@ -264,10 +271,9 @@ pub(crate) struct UploadRing {
     writes: Vec<Write>,
     /// For buffers that are not the ring's ([`Self::write_kept_as`]).
     kept: Vec<Write>,
+    direct: Vec<DirectWrite>,
     spare: Vec<Vec<u8>>,
-    /// Large index writes should not make each small staging list grow to
-    /// the size of the scene as the order of writes changes between frames.
-    index_spare: Vec<u8>,
+    spare_bytes: usize,
     /// Why the last [`Self::flush`] lost bytes, for the next caller that can
     /// hand an error on.
     failure: Option<CreateError>,
@@ -282,8 +288,9 @@ impl UploadRing {
             lanes: std::array::from_fn(|_| Lane { cursor: Cursor::NEW, buffer: None }),
             writes: Vec::new(),
             kept: Vec::new(),
+            direct: Vec::new(),
             spare: Vec::new(),
-            index_spare: Vec::new(),
+            spare_bytes: 0,
             failure: None,
         }
     }
@@ -303,7 +310,7 @@ impl UploadRing {
         }
         out[5] = [
             self.writes.iter().chain(&self.kept).map(|w| w.bytes.capacity() as u64).sum(),
-            self.spare.iter().map(|v| v.capacity() as u64).sum::<u64>() + self.index_spare.capacity() as u64,
+            self.spare_bytes as u64,
         ];
         out
     }
@@ -316,12 +323,9 @@ impl UploadRing {
         }
         self.app_frame = Some(app_frame);
         self.turn += 1;
-        for (at, lane) in self.lanes.iter_mut().enumerate() {
+        for lane in &mut self.lanes {
             if lane.cursor.next_frame() {
                 lane.buffer = None;
-                if at == RingUse::Index as usize && self.index_spare.capacity() as u64 > lane.cursor.part {
-                    self.index_spare = Vec::new();
-                }
             }
         }
         // A frame that was never submitted leaves its writes here. Once its
@@ -358,11 +362,33 @@ impl UploadRing {
         Ok(self.write_reserved(reserved))
     }
 
-    /// Copy each source directly to its final position in the padded upload.
+    /// Copy each source directly into queue staging. The ring reserves a
+    /// disjoint range, so it is safe to queue this before the other writes.
     pub fn frame_indices<'a>(&mut self, gpu: &Gpu, count: usize, parts: impl Iterator<Item = &'a [u32]>) -> Result<RingSlice, CreateError> {
-        let bytes = parts.map(bytemuck::cast_slice);
-        let reserved = self.reserve_with(gpu, RingUse::Index, UploadCategory::FrameIndices, count as u64 * 4, bytes)?;
-        Ok(self.write_reserved(reserved))
+        let size = count.checked_mul(size_of::<u32>())
+            .ok_or_else(|| CreateError::Invalid("frame index byte count overflows".to_owned()))?;
+        let (slice, whole) = self.reserve_slice(gpu, RingUse::Index, size as u64)?;
+        if let Some(length) = NonZeroU64::new(whole) {
+            stage_write(gpu, &slice.buffer, slice.range.start, length, |view| {
+                let mut at = 0;
+                for part in parts {
+                    let bytes: &[u8] = bytemuck::cast_slice(part);
+                    if bytes.len() > size - at {
+                        // Dropping the staging view still queues the copy.
+                        // Initialize it, but do not hand out the invalid range.
+                        view.slice(at..).fill(0);
+                        return Err(CreateError::Invalid("frame index parts exceed the reserved count".to_owned()));
+                    }
+                    let end = at + bytes.len();
+                    view.slice(at..end).copy_from_slice(bytes);
+                    at = end;
+                }
+                view.slice(at..).fill(0);
+                Ok(())
+            })?;
+            self.direct.push(DirectWrite { size: whole, category: UploadCategory::FrameIndices });
+        }
+        Ok(slice)
     }
 
     /// Room that workers fill, each its own part: write into `bytes_mut` of the
@@ -378,12 +404,20 @@ impl UploadRing {
     fn reserve_with<'a>(
         &mut self, gpu: &Gpu, what: RingUse, category: UploadCategory, size: u64, initial: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<Reserved, CreateError> {
+        let (slice, whole) = self.reserve_slice(gpu, what, size)?;
+        let bytes = self.fill(whole as usize, initial);
+        let write = Write { buffer: slice.buffer, offset: slice.range.start, bytes, category, turn: self.turn };
+        Ok(Reserved { write, size: size as usize })
+    }
+
+    fn reserve_slice(&mut self, gpu: &Gpu, what: RingUse, size: u64) -> Result<(RingSlice, u64), CreateError> {
         if let Some(failure) = self.failure.take() {
             return Err(failure);
         }
         // Filled up to the next place a slice may start, so neighbors meet and
         // go to the queue as one write.
-        let whole = size.next_multiple_of(what.alignment());
+        let whole = size.checked_next_multiple_of(what.alignment())
+            .ok_or_else(|| CreateError::Invalid(format!("{} exceed the buffer size limit", what.label())))?;
         let turn = self.turn;
         let lane = &mut self.lanes[what as usize];
         let room = match &lane.buffer {
@@ -402,12 +436,7 @@ impl UploadRing {
                 (buffer, offset)
             }
         };
-        let bytes = if matches!(category, UploadCategory::FrameIndices) {
-            Self::filled(std::mem::take(&mut self.index_spare), whole as usize, initial)
-        } else {
-            self.fill(whole as usize, initial)
-        };
-        Ok(Reserved { write: Write { buffer, offset, bytes, category, turn }, size: size as usize })
+        Ok((RingSlice { buffer, range: offset..offset + size }, whole))
     }
 
     pub fn write_reserved(&mut self, reserved: Reserved) -> RingSlice {
@@ -439,14 +468,14 @@ impl UploadRing {
     /// Use the source bytes directly as the initial data when supplied, so a
     /// slice written in full only needs its alignment padding zeroed.
     fn fill<'a>(&mut self, size: usize, initial: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
-        let bytes = if size > SMALLEST_PART as usize {
-            // Reuse the smallest adequate staging list for a large write.
-            self.spare.iter().enumerate().filter(|(_, bytes)| bytes.capacity() >= size)
-                .min_by_key(|(_, bytes)| bytes.capacity()).map(|(i, _)| i)
-                .map(|i| self.spare.swap_remove(i)).or_else(|| self.spare.pop()).unwrap_or_default()
-        } else {
-            self.spare.pop().unwrap_or_default()
-        };
+        let mut bytes = Vec::new();
+        if size != 0 && let Some((at, _)) = self.spare.iter().enumerate()
+            .filter(|(_, bytes)| bytes.capacity() >= size)
+            .min_by_key(|(_, bytes)| bytes.capacity())
+        {
+            bytes = self.spare.swap_remove(at);
+            self.spare_bytes -= bytes.capacity();
+        }
         Self::filled(bytes, size, initial)
     }
 
@@ -469,9 +498,12 @@ impl UploadRing {
         &mut self, category: Option<UploadCategory>, prepare: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let Some(category) = category else { return prepare(self) };
-        let (first, first_kept) = (self.writes.len(), self.kept.len());
+        let (first, first_kept, first_direct) = (self.writes.len(), self.kept.len(), self.direct.len());
         let result = prepare(self);
         for write in self.writes[first..].iter_mut().chain(&mut self.kept[first_kept..]) {
+            write.category = category;
+        }
+        for write in &mut self.direct[first_direct..] {
             write.category = category;
         }
         result
@@ -480,6 +512,9 @@ impl UploadRing {
     /// Warm-up reserves bindings to request pipelines, but never submits a
     /// draw that reads the bytes. Its ring and draw store are separate.
     pub(crate) fn discard_warm_writes(&mut self) {
+        // Warm meshes never assemble frame indices; direct queue writes
+        // cannot be withdrawn once staged.
+        debug_assert!(self.direct.is_empty());
         let kept = std::mem::take(&mut self.kept);
         let writes = std::mem::take(&mut self.writes);
         self.recycle(kept);
@@ -502,10 +537,17 @@ impl UploadRing {
         std::mem::take(&mut self.prefix)
     }
 
-    /// Hands everything written since the last call to the queue,
-    /// before the encoders are submitted. The number of bytes, for `FrameStats`.
+    /// Queues buffered writes and reports them along with direct writes made
+    /// since the last flush, before the encoders are submitted.
     pub fn flush(&mut self, gpu: &Gpu, mut breakdown: Option<&mut UploadBytes>) -> u64 {
         let mut written = 0;
+        for write in self.direct.drain(..) {
+            written += write.size;
+            if let Some(bytes) = breakdown.as_deref_mut() {
+                bytes.queue_writes += 1;
+                bytes.add(write.category, write.size);
+            }
+        }
         let kept = std::mem::take(&mut self.kept);
         let own = std::mem::take(&mut self.writes);
         let last_kept = kept.len();
@@ -548,15 +590,16 @@ impl UploadRing {
 
     fn recycle(&mut self, run: impl IntoIterator<Item = Write>) {
         for write in run {
-            let mut bytes = write.bytes;
+            self.recycle_bytes(write.bytes);
+        }
+    }
+
+    fn recycle_bytes(&mut self, mut bytes: Vec<u8>) {
+        let capacity = bytes.capacity();
+        if capacity != 0 && self.spare.len() < SPARE_LISTS && capacity <= SPARE_BYTES - self.spare_bytes {
             bytes.clear();
-            if matches!(write.category, UploadCategory::FrameIndices) {
-                if bytes.capacity() > self.index_spare.capacity() {
-                    self.index_spare = bytes;
-                }
-            } else if self.spare.len() < SPARE_LISTS {
-                self.spare.push(bytes);
-            }
+            self.spare.push(bytes);
+            self.spare_bytes += capacity;
         }
     }
 }
@@ -580,16 +623,24 @@ fn make_buffer(gpu: &Gpu, what: RingUse, part: u64) -> Result<wgpu::Buffer, Crea
 fn write_run(gpu: &Gpu, run: &[Write], size: u64) -> Result<(), CreateError> {
     let first = &run[0];
     let length = NonZeroU64::new(size).expect("queued writes are nonempty");
-    let staged = create(gpu, || {
-        let Some(mut view) = gpu.queue.write_buffer_with(&first.buffer, first.offset, length) else { return false };
+    stage_write(gpu, &first.buffer, first.offset, length, |view| {
         let mut at = 0;
         for write in run {
             view.slice(at..at + write.bytes.len()).copy_from_slice(&write.bytes);
             at += write.bytes.len();
         }
-        true
-    })?;
-    if staged { Ok(()) } else { Err(CreateError::OutOfMemory) }
+        Ok(())
+    })
+}
+
+fn stage_write(
+    gpu: &Gpu, buffer: &wgpu::Buffer, offset: u64, length: NonZeroU64,
+    write: impl FnOnce(&mut wgpu::QueueWriteBufferView) -> Result<(), CreateError>,
+) -> Result<(), CreateError> {
+    create(gpu, || {
+        let mut view = gpu.queue.write_buffer_with(buffer, offset, length).ok_or(CreateError::OutOfMemory)?;
+        write(&mut view)
+    })?
 }
 
 /// Room in the ring that is being filled.
@@ -788,16 +839,114 @@ mod tests {
     #[test]
     fn recycled_upload_bytes_are_initialized_for_each_kind_of_write() {
         let mut ring = UploadRing::new();
-        let mut spare = vec![0xff; 16];
-        spare.clear();
-        ring.spare.push(spare);
+        ring.recycle_bytes(vec![0xff; 16]);
 
-        let mut bytes = ring.fill(16, [&[1, 2][..], &[3, 4][..]]);
+        let bytes = ring.fill(16, [&[1, 2][..], &[3, 4][..]]);
         assert_eq!(&bytes[..4], &[1, 2, 3, 4]);
         assert_eq!(&bytes[4..], &[0; 12]);
-        bytes.clear();
-        ring.spare.push(bytes);
+        ring.recycle_bytes(bytes);
         assert_eq!(ring.fill(16, []), [0; 16]);
+    }
+
+    #[test]
+    fn recycled_staging_is_limited_by_capacity_and_list_count() {
+        let mut ring = UploadRing::new();
+        ring.recycle_bytes(Vec::with_capacity(SPARE_BYTES + 1));
+        assert!(ring.spare.is_empty());
+        for _ in 0..3 {
+            ring.recycle_bytes(Vec::with_capacity(SPARE_BYTES / 2));
+        }
+        assert_eq!(ring.spare_bytes, SPARE_BYTES);
+        assert_eq!(ring.spare.len(), 2);
+
+        let large = ring.fill(SPARE_BYTES / 2, []);
+        assert_eq!(ring.spare_bytes, large.capacity());
+        for _ in 0..SPARE_LISTS {
+            ring.recycle_bytes(Vec::with_capacity(64));
+        }
+        assert_eq!(ring.spare.len(), SPARE_LISTS);
+        let small = ring.fill(16, []);
+        assert_eq!(small.capacity(), 64);
+        assert_eq!(ring.spare_bytes, ring.spare.iter().map(Vec::capacity).sum::<usize>());
+        assert!(ring.spare.iter().any(|bytes| bytes.capacity() == large.capacity()));
+    }
+
+    #[test]
+    fn frame_indices_stage_ordered_parts_and_count_them_once() {
+        let Some(gpu) = crate::harness::device::gpu_for("frame_indices_stage_ordered_parts_and_count_them_once") else { return };
+        let mut ring = UploadRing::new();
+        ring.begin_app_frame(1);
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readable frame index lane"),
+            size: FRAMES * SMALLEST_PART,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        ring.lanes[RingUse::Index as usize].buffer = Some(buffer.clone());
+        let start = SMALLEST_PART;
+        gpu.queue.write_buffer(&buffer, start, &[0xff; 48]);
+
+        let first = ring.frame_indices(gpu, 3, [&[71, 9][..], &[], &[24]].into_iter()).unwrap();
+        assert_eq!(first.range, start..start + 12);
+        assert!(ring.writes.is_empty(), "no intermediate upload vector");
+        ring.flush_prefix(gpu).unwrap();
+
+        let other = ring.write(gpu, RingUse::Index, bytemuck::bytes_of(&17u32)).unwrap();
+        assert_eq!(other.range, start + 16..start + 20);
+        let last = ring.frame_indices(gpu, 1, std::iter::once(&[93][..])).unwrap();
+        assert_eq!(last.range, start + 32..start + 36);
+        let empty = ring.frame_indices(gpu, 0, std::iter::empty()).unwrap();
+        assert_eq!(empty.range, start + 48..start + 48);
+
+        let mut bytes = ring.take_prefix();
+        assert_eq!(bytes, UploadBytes { frame_indices: 16, queue_writes: 1, ..UploadBytes::default() });
+        assert_eq!(ring.flush(gpu, Some(&mut bytes)), 32);
+        assert_eq!(bytes, UploadBytes { frame_indices: 32, indices: 16, queue_writes: 3, ..UploadBytes::default() });
+        assert_eq!(ring.flush(gpu, None), 0);
+        assert_eq!(ring.take_prefix(), UploadBytes::default());
+
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame index readback"),
+            size: 48,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_buffer_to_buffer(&buffer, start, &readback, 0, 48);
+        encoder.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., |result| result.expect("map index bytes"));
+        let submission = gpu.queue.submit([encoder.finish()]);
+        gpu.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(std::time::Duration::from_secs(30)),
+        }).unwrap();
+        let mapped = readback.slice(..).get_mapped_range().unwrap();
+        assert_eq!(&*mapped, bytemuck::cast_slice::<_, u8>(&[71u32, 9, 24, 0, 17, 0, 0, 0, 93, 0, 0, 0]));
+        drop(mapped);
+        readback.unmap();
+    }
+
+    #[test]
+    fn refused_direct_write_is_not_counted_and_can_be_retried() {
+        let Some(gpu) = crate::harness::device::gpu_for("refused_direct_write_is_not_counted_and_can_be_retried") else { return };
+        let mut ring = UploadRing::new();
+        ring.begin_app_frame(1);
+        let lane = RingUse::Index as usize;
+        ring.lanes[lane].buffer = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("index buffer without copy destination usage"),
+            size: FRAMES * SMALLEST_PART,
+            usage: wgpu::BufferUsages::INDEX,
+            mapped_at_creation: false,
+        }));
+        let failed = ring.frame_indices(gpu, 1, std::iter::once(&[1][..]));
+        assert!(matches!(failed, Err(CreateError::Invalid(_))));
+        assert_eq!(ring.flush(gpu, None), 0);
+
+        ring.lanes[lane].buffer = None;
+        let retried = ring.frame_indices(gpu, 1, std::iter::once(&[1][..])).unwrap();
+        assert_eq!(retried.range, SMALLEST_PART + 16..SMALLEST_PART + 20);
+        assert_eq!(ring.flush(gpu, None), 16);
+        assert_eq!(ring.flush(gpu, None), 0);
+        gpu.queue.submit([]);
     }
 
     #[test]

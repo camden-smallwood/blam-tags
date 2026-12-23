@@ -261,6 +261,8 @@ struct Capture {
     matte: Option<Matte>,
     rgba: Vec<u8>,
     readback: Option<TileReadback>,
+    idle_readback: Option<ReadbackBuffer>,
+    reuse_readback_bytes: Option<u64>,
     done: usize,
     app_frame: Option<u64>,
     accounted: Option<u64>,
@@ -271,6 +273,7 @@ struct TilePlan {
     tiles: Vec<SnapshotTile>,
     frames: BTreeMap<[u32; 2], Vec<Recipe>>,
     whole: Option<Vec<Recipe>>,
+    reuse_readback_bytes: Option<u64>,
 }
 
 struct Recipe {
@@ -304,7 +307,8 @@ impl Snapshot {
                 capture.accounted = Some(lent.app_frame);
                 *lent.snapshot_targets += capture.bloom.iter().flatten()
                     .map(|bloom| texture_bytes(bloom.format, [bloom.size[0], bloom.size[1]])).sum::<u64>();
-                *lent.snapshot_buffers += capture.readback.as_ref().map_or(0, |copy| copy.buffer.size());
+                *lent.snapshot_buffers += capture.readback.as_ref().map(|copy| &copy.buffer)
+                    .or(capture.idle_readback.as_ref()).map_or(0, |buffer| buffer.0.size());
             }
             Ok(progress)
         })).unwrap_or_else(|panic| Err(format!("drawing the snapshot crashed: {}", panic_detail(&*panic))));
@@ -334,13 +338,14 @@ impl Capture {
             .and_then(|pixels| pixels.checked_mul(4)).ok_or("the snapshot is too large to store")?;
         let mut rgba = Vec::new();
         rgba.try_reserve_exact(bytes).map_err(|err| format!("allocating the snapshot: {err}"))?;
-        let TilePlan { tiles, frames, whole } = plan_tiles(world, state, input, &request, caps)?;
+        let TilePlan { tiles, frames, whole, reuse_readback_bytes } = plan_tiles(world, state, input, &request, caps)?;
         if tiles.len() > 1 {
             rgba.resize(bytes, 0);
         }
         Ok(Self {
             size, tiles, frames, whole, bloom: Vec::new(), matte: None, rgba,
-            readback: None, done: 0, app_frame: None, accounted: None, device: caps.device,
+            readback: None, idle_readback: None, reuse_readback_bytes,
+            done: 0, app_frame: None, accounted: None, device: caps.device,
         })
     }
 
@@ -348,12 +353,15 @@ impl Capture {
         if self.device != lent.gpu.id {
             return Err("the graphics device changed while drawing the snapshot".into());
         }
-        if let Some(copy) = &self.readback {
+        if let Some(copy) = self.readback.take() {
             if !copy.collect(lent.gpu, &mut self.rgba, self.size, &self.tiles[self.done])? {
+                self.readback = Some(copy);
                 return Ok(self.progress());
             }
-            self.readback = None;
             self.done += 1;
+            if self.reuse_readback_bytes.is_some() && self.done < self.tiles.len() {
+                self.idle_readback = Some(copy.buffer);
+            }
         }
         let Some(tile) = self.tiles.get(self.done).copied() else {
             return Ok(SnapshotProgress::Done { size: self.size.map(|side| side as u32), rgba: std::mem::take(&mut self.rgba) });
@@ -363,7 +371,7 @@ impl Capture {
         }
         self.app_frame = Some(lent.app_frame);
         // The whole frame and tiles use private pools. Only the reduced bloom
-        // and an outstanding map can survive to the next app frame.
+        // and the readback buffer can survive to the next app frame.
         if let Some(whole) = &mut self.whole {
             let [width, height] = whole[0].packet.frame.view.size.map(|side| side as i32);
             let rect = [0, 0, width, height];
@@ -378,7 +386,9 @@ impl Capture {
         }
         let frames = self.frames.get_mut(&drawn_size(&tile)).ok_or("no frame for the snapshot tile")?;
         if let Some(layers) = render_layers(lent, frames, self.size, &tile, &self.bloom, false)? {
-            self.readback = Some(TileReadback::record(lent.gpu, &layers, &tile, &mut self.matte)?);
+            self.readback = Some(TileReadback::record(
+                lent.gpu, &layers, &tile, &mut self.matte, self.idle_readback.take(), self.reuse_readback_bytes,
+            )?);
         }
         Ok(self.progress())
     }
@@ -420,14 +430,14 @@ fn plan_at_limit(
         let size = drawn_size(tile);
         if let std::collections::btree_map::Entry::Vacant(entry) = frames.entry(size) {
             let programs = recipes(world, state, input, request, size, tiled, &caps.graph)?;
-            peak = peak.max(tile_bytes(&programs, &caps.graph, request.background));
+            peak = peak.max(tile_bytes(&programs, &caps.graph, request.background, 0));
             if peak > caps.tile_bytes {
                 return Ok(None);
             }
             entry.insert(programs);
         }
     }
-    let whole = if tiled && frames.values().flatten().any(|recipe| recipe.held_bloom.is_some()) {
+    let (whole, retained_bloom) = if tiled && frames.values().flatten().any(|recipe| recipe.held_bloom.is_some()) {
         let longest = u64::from(request.size[0].max(request.size[1]));
         let reduced_side = u64::from(limit.min(1024));
         let small = request.size.map(|side| ((u64::from(side) * reduced_side / longest) as u32).max(1));
@@ -435,15 +445,23 @@ fn plan_at_limit(
         let retained_bloom = programs.iter().filter_map(|recipe| {
             recipe.packet.frame.stages.targets.iter().find(|target| target.id == TargetId::BloomSmall)
         }).map(|target| texture_bytes(target.format, target.size.at(small))).sum::<u64>();
-        let whole_peak = tile_bytes(&programs, &caps.graph, request.background);
+        let whole_peak = tile_bytes(&programs, &caps.graph, request.background, 0);
         if peak.max(whole_peak).saturating_add(retained_bloom) > caps.tile_bytes {
             return Ok(None);
         }
-        Some(programs)
+        (Some(programs), retained_bloom)
     } else {
-        None
+        (None, 0)
     };
-    Ok(Some(TilePlan { tiles, frames, whole }))
+    // Keeping one buffer for the largest kept rectangle avoids growth and
+    // lets edge tiles reuse it. If it cannot coexist with tile drawing, keep
+    // the selected tile plan and allocate only while reading back.
+    let reuse_readback_bytes = tiled.then(|| tiles.iter().map(tile_readback_bytes).max().unwrap()).filter(|&bytes| {
+        frames.values().all(|programs| {
+            tile_bytes(programs, &caps.graph, request.background, bytes).saturating_add(retained_bloom) <= caps.tile_bytes
+        })
+    });
+    Ok(Some(TilePlan { tiles, frames, whole, reuse_readback_bytes }))
 }
 
 fn tile_margin(limit: u32) -> u32 {
@@ -455,14 +473,14 @@ fn tile_margin(limit: u32) -> u32 {
 /// drawing surfaces, a row-aligned readback and, for a matte, three LDRs.
 /// Budget the drawn extent even though only the kept rectangle is copied so
 /// planning still chooses the same tiles.
-fn tile_bytes(recipes: &[Recipe], caps: &GraphCaps, background: SnapshotBackground) -> u64 {
+fn tile_bytes(recipes: &[Recipe], caps: &GraphCaps, background: SnapshotBackground, retained_readback: u64) -> u64 {
     recipes.iter().map(|recipe| {
         let frame = &recipe.packet.frame;
-        recipe_bytes(&frame.stages, frame.view.size, caps, background)
+        recipe_bytes(&frame.stages, frame.view.size, caps, background, retained_readback)
     }).max().unwrap_or(0)
 }
 
-fn recipe_bytes(frame: &FrameDesc, size: [u32; 2], caps: &GraphCaps, background: SnapshotBackground) -> u64 {
+fn recipe_bytes(frame: &FrameDesc, size: [u32; 2], caps: &GraphCaps, background: SnapshotBackground, retained_readback: u64) -> u64 {
     let ldr = texture_bytes(LDR_FORMAT, size);
     let sides = match background {
         SnapshotBackground::Scene => 1,
@@ -473,11 +491,11 @@ fn recipe_bytes(frame: &FrameDesc, size: [u32; 2], caps: &GraphCaps, background:
         drawing += texture_bytes(caps.hdr, size);
     }
     drawing += frame.targets.iter().map(|target| texture_bytes(target.format, target.size.at(size))).sum::<u64>();
-    let readback = readback_bytes(size) + match background {
+    let readback = readback_bytes(size).max(retained_readback) + match background {
         SnapshotBackground::Scene => ldr,
         SnapshotBackground::Transparent => 3 * ldr,
     };
-    drawing.max(readback)
+    (drawing + retained_readback).max(readback)
 }
 
 fn readback_stride(width: u32) -> u32 {
@@ -486,6 +504,10 @@ fn readback_stride(width: u32) -> u32 {
 
 fn readback_bytes([width, height]: [u32; 2]) -> u64 {
     u64::from(readback_stride(width)) * u64::from(height)
+}
+
+fn tile_readback_bytes(tile: &SnapshotTile) -> u64 {
+    readback_bytes([tile.kept[2] as u32, tile.kept[3] as u32])
 }
 
 fn drawn_size(tile: &SnapshotTile) -> [u32; 2] {
@@ -806,15 +828,29 @@ fn fs_bloom(in: ScreenOut) -> @location(0) vec4<f32> {
 }
 ";
 
+struct ReadbackBuffer(wgpu::Buffer);
+
+impl Drop for ReadbackBuffer {
+    fn drop(&mut self) {
+        // Destroy also cancels an outstanding map. Its callback owns only
+        // the status flag, so it can safely run after the capture is dropped.
+        self.0.destroy();
+    }
+}
+
 struct TileReadback {
-    buffer: wgpu::Buffer,
+    buffer: ReadbackBuffer,
     mapped: Arc<AtomicU8>,
     stride: u32,
+    bytes: u64,
     bottom_first: bool,
 }
 
 impl TileReadback {
-    fn record(gpu: &Gpu, layers: &[Option<GpuTexture>; 2], tile: &SnapshotTile, matte: &mut Option<Matte>) -> Result<Self, String> {
+    fn record(
+        gpu: &Gpu, layers: &[Option<GpuTexture>; 2], tile: &SnapshotTile, matte: &mut Option<Matte>,
+        idle: Option<ReadbackBuffer>, capacity: Option<u64>,
+    ) -> Result<Self, String> {
         let recorded = create(gpu, || catch_unwind(AssertUnwindSafe(|| {
             let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("snapshot read-back") });
             let (picture, bottom_first) = match layers {
@@ -836,20 +872,21 @@ impl TileReadback {
             let y = (if bottom_first { bottom } else { drawn_h - bottom - kept_h }) as u32;
             let (width, height) = (kept_w as u32, kept_h as u32);
             let stride = readback_stride(width);
-            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("snapshot read-back"), size: readback_bytes([width, height]),
+            let bytes = tile_readback_bytes(tile);
+            let buffer = idle.unwrap_or_else(|| ReadbackBuffer(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("snapshot read-back"), size: capacity.unwrap_or(bytes),
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
-            });
+            })));
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo { texture: &picture.texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-                wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None } },
+                wgpu::TexelCopyBufferInfo { buffer: &buffer.0, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None } },
                 wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             );
             let mapped = Arc::new(AtomicU8::new(0));
             let notify = Arc::clone(&mapped);
-            encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Read, .., move |result| notify.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release));
+            encoder.map_buffer_on_submit(&buffer.0, wgpu::MapMode::Read, 0..bytes, move |result| notify.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release));
             gpu.queue.submit([encoder.finish()]);
-            Ok(Self { buffer, mapped, stride, bottom_first })
+            Ok(Self { buffer, mapped, stride, bytes, bottom_first })
         })));
         match recorded {
             Ok(result) => result.map_err(|panic| format!("setting up the tile's read-back crashed: {}", panic_detail(&*panic)))?
@@ -863,10 +900,10 @@ impl TileReadback {
         match self.mapped.load(Ordering::Acquire) {
             0 => Ok(false),
             1 => {
-                let mapped = self.buffer.slice(..).get_mapped_range().map_err(|err| err.to_string())?;
+                let mapped = self.buffer.0.slice(0..self.bytes).get_mapped_range().map_err(|err| err.to_string())?;
                 place_tile(rgba, size, tile, &mapped, self.stride as usize, self.bottom_first);
                 drop(mapped);
-                self.buffer.unmap();
+                self.buffer.0.unmap();
                 Ok(true)
             }
             _ => Err("the snapshot read-back did not map".into()),
@@ -921,9 +958,11 @@ mod tests {
     }
 
     #[test]
-    fn cropped_readback_keeps_the_same_pixels_in_scene_and_matte() {
-        let Some(gpu) = crate::harness::device::gpu_for("cropped_readback_keeps_the_same_pixels_in_scene_and_matte") else { return };
+    fn cropped_scene_and_matte_reuse_readback_for_a_smaller_tile() {
+        let Some(gpu) = crate::harness::device::own_gpu_for("cropped_scene_and_matte_reuse_readback_for_a_smaller_tile") else { return };
+        let gpu = &gpu;
         let tile = SnapshotTile { drawn: [10, 20, 70, 6], kept: [13, 21, 4, 2] };
+        let wide = SnapshotTile { kept: [12, 21, 65, 3], ..tile };
         let mut pixels = Vec::new();
         for y in 0..6 {
             for x in 0..70 {
@@ -946,12 +985,27 @@ mod tests {
         pixels[clear_at..clear_at + 4].fill(255);
         let white = texture(&pixels);
         for (layers, clear) in [([Some(black.clone()), None], [0, 0, 0, 255]), ([Some(black), Some(white)], [0; 4])] {
-            let readback = TileReadback::record(gpu, &layers, &tile, &mut None).unwrap();
-            assert_eq!(readback.buffer.size(), 256 * 2);
+            let capacity = tile_readback_bytes(&wide);
+            let mut matte = None;
+            let first = TileReadback::record(gpu, &layers, &wide, &mut matte, None, Some(capacity)).unwrap();
+            let original = first.buffer.0.clone();
+            assert_eq!(original.size(), 512 * 3);
             gpu.device.poll(wgpu::PollType::Wait {
                 submission_index: None, timeout: Some(std::time::Duration::from_secs(5)),
             }).unwrap();
             let mut rgba = vec![0xFE; 80 * 26 * 4];
+            assert!(first.collect(gpu, &mut rgba, [80, 26], &wide).unwrap());
+            let top_left = (2 * 80 + 12) * 4;
+            assert_eq!(&rgba[top_left..top_left + 4], &[2, 3, 0, 255]);
+            let readback = TileReadback::record(gpu, &layers, &tile, &mut matte, Some(first.buffer), Some(capacity)).unwrap();
+            assert_eq!(readback.buffer.0, original);
+            assert_eq!(readback.stride, 256);
+            assert_eq!(readback.bytes, 256 * 2);
+            gpu.device.poll(wgpu::PollType::Wait {
+                submission_index: None, timeout: Some(std::time::Duration::from_secs(5)),
+            }).unwrap();
+            assert!(original.slice(..).get_mapped_range().is_err(), "only the smaller tile's bytes are mapped");
+            rgba.fill(0xFE);
             assert!(readback.collect(gpu, &mut rgba, [80, 26], &tile).unwrap());
             let mut expected = vec![0xFE; rgba.len()];
             for (row, y) in [(3, 2), (4, 1)] {
@@ -962,6 +1016,29 @@ mod tests {
                 }
             }
             assert_eq!(rgba, expected);
+        }
+    }
+
+    #[test]
+    fn dropping_an_uncollected_readback_releases_its_mapping() {
+        let Some(gpu) = crate::harness::device::gpu_for("dropping_an_uncollected_readback_releases_its_mapping") else { return };
+        let picture = make_target(gpu, "test snapshot", LDR_FORMAT, [1, 1], PICTURE_USAGE).unwrap();
+        let rect = [0, 0, 1, 1];
+        let tile = SnapshotTile { drawn: rect, kept: rect };
+        let wait = || gpu.device.poll(wgpu::PollType::Wait {
+            submission_index: None, timeout: Some(std::time::Duration::from_secs(5)),
+        }).unwrap();
+        let layers = [Some(picture), None];
+        for wait_before_drop in [false, true] {
+            let copy = TileReadback::record(gpu, &layers, &tile, &mut None, None, None).unwrap();
+            let buffer = copy.buffer.0.clone();
+            if wait_before_drop {
+                wait();
+                assert!(buffer.slice(..).get_mapped_range().is_ok());
+            }
+            drop(copy);
+            wait();
+            assert!(buffer.slice(..).get_mapped_range().is_err());
         }
     }
 
@@ -982,13 +1059,19 @@ mod tests {
         let wide = GraphCaps { hdr: wgpu::TextureFormat::Rgba16Float, packed_hdr: false, ..packed };
         let recipe = FrameDesc { hdr: HdrFormat::Packed, ..FrameDesc::default() };
         assert_eq!(
-            recipe_bytes(&recipe, size, &wide, SnapshotBackground::Scene)
-                - recipe_bytes(&recipe, size, &packed, SnapshotBackground::Scene),
+            recipe_bytes(&recipe, size, &wide, SnapshotBackground::Scene, 0)
+                - recipe_bytes(&recipe, size, &packed, SnapshotBackground::Scene, 0),
             4 * 256 * 256,
         );
         assert!(
-            recipe_bytes(&recipe, size, &packed, SnapshotBackground::Transparent)
-                > recipe_bytes(&recipe, size, &packed, SnapshotBackground::Scene),
+            recipe_bytes(&recipe, size, &packed, SnapshotBackground::Transparent, 0)
+                > recipe_bytes(&recipe, size, &packed, SnapshotBackground::Scene, 0),
+        );
+        let retained = readback_bytes([192, 192]);
+        assert_eq!(
+            recipe_bytes(&recipe, size, &packed, SnapshotBackground::Scene, retained),
+            recipe_bytes(&recipe, size, &packed, SnapshotBackground::Scene, 0) + retained,
+            "a readback held between tiles also uses memory during drawing",
         );
     }
 
