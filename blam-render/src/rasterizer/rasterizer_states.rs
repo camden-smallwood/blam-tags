@@ -1191,6 +1191,15 @@ impl PipelineCache {
         }
     }
 
+    pub(crate) fn take_ready_modules(&self) -> Vec<wgpu::ShaderModule> {
+        self.shared.modules.take_ready()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn module_stats(&self) -> (usize, usize) {
+        self.shared.modules.stats()
+    }
+
     /// Whether `key` is held, noting no use (a test's look).
     #[cfg(test)]
     fn has(&self, key: &PipelineKey) -> bool {

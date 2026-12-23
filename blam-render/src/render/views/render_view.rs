@@ -166,6 +166,8 @@ struct Memory {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct Residency {
+    pub modules: usize,
+    pub module_source_bytes: usize,
     pub held: crate::cache::HeldBytes,
     pub budget: u64,
     pub pooled_targets: u64,
@@ -193,10 +195,12 @@ impl ViewportResources {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn residency(&self) -> Residency {
+        let (modules, module_source_bytes) = self.caches.pipelines.module_stats();
         let (targets, buffers) = self.frame_bytes();
         let (textures, textures_reclaimable, textures_evicted_bytes, textures_inserted) = self.caches.textures.residency();
         let (geometry_buffers, geometry_reclaimable, geometry_created) = self.caches.meshes.residency();
         Residency {
+            modules, module_source_bytes,
             held: crate::cache::HeldBytes { targets, buffers, ..self.caches.held() },
             budget: self.caches.budget.limit_bytes,
             pooled_targets: self.targets.held_bytes(),
@@ -207,6 +211,24 @@ impl ViewportResources {
             pipelines: self.caches.pipelines.len(),
             pipelines_pending: self.caches.pipelines.pending(),
             views: self.views.len(),
+        }
+    }
+
+    /// Separate the cost of reusable compiler objects from linked pipelines.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trim_modules(&self) {
+        drop(self.caches.pipelines.take_ready_modules());
+    }
+
+    /// The last preview has closed. Compiled modules can hold considerably
+    /// more than the source text; keep the translations and pipeline recipes
+    /// for reopening, but release the intermediate compiler objects.
+    pub fn retire_idle_modules(&self) {
+        if self.views.is_empty() && self.hud_panes.is_empty() {
+            let modules = self.caches.pipelines.take_ready_modules();
+            if !modules.is_empty() {
+                drop_off_thread(modules);
+            }
         }
     }
 
@@ -558,6 +580,10 @@ impl ViewportResources {
     /// has used in this app frame.
     fn free_memory(&mut self, at: usize) {
         let view = &mut self.views[at];
+        // The next attempt must try the real picture. Starting a new
+        // all-world warm pass here would re-request what we just reclaimed.
+        view.skip_warm = true;
+        drop(self.caches.pipelines.take_ready_modules());
         self.targets.release_view(view.id);
         drop(view.start_store(self.measure));
         view.spare = None;
@@ -1010,6 +1036,7 @@ struct HostedView {
     feedback: Arc<ViewFeedback>,
     store: FrameStore,
     gate: PresentGate,
+    skip_warm: bool,
     /// Where frames are drawn.
     picture: Option<Picture>,
     /// The next frame draws into a different picture until its submission
@@ -1051,6 +1078,7 @@ impl HostedView {
             feedback: Arc::clone(&packet.feedback),
             store: FrameStore::new(),
             gate: PresentGate::default(),
+            skip_warm: false,
             picture: None,
             spare: None,
             held: None,
@@ -1080,6 +1108,7 @@ impl HostedView {
         self.world = Some(packet.frame.world);
         self.feedback = Arc::clone(&packet.feedback);
         self.gate.begin();
+        self.skip_warm = false;
         self.gate.count_shaders_from(held, pending);
         self.last = LastFrame { frame: Weak::new(), app_frame: 0, whole: false };
         self.stopped = None;
@@ -1187,7 +1216,7 @@ impl HostedView {
     fn record(
         &mut self, cx: &mut DrawCx<'_>, blit: &Blit, packet: &FramePacket, size: [u32; 2], encoders: &mut Vec<wgpu::CommandEncoder>,
     ) -> Tried {
-        if !self.gate.shown()
+        if !self.skip_warm && !self.gate.shown()
             && let Some(warm) = &packet.warm
         {
             let ready = self.store.warm(cx, packet, warm, WARM_TIME);

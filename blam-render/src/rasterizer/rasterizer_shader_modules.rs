@@ -126,6 +126,25 @@ impl<M: Clone> ShaderModules<M> {
         matches!(self.slots().by_key.get(&key), Some(Slot::Busy))
     }
 
+    /// Forget completed modules independently of the pipelines made from
+    /// them. Keep work in progress so no second worker starts the same job.
+    pub(crate) fn take_ready(&self) -> Vec<M> {
+        let mut slots = self.slots();
+        let Slots { by_key, text, .. } = &mut *slots;
+        by_key.extract_if(|_, slot| matches!(slot, Slot::Done { made: Ok(_), .. }))
+            .filter_map(|(_, slot)| {
+                let Slot::Done { text: size, made, .. } = slot else { return None };
+                *text -= size;
+                made.ok()
+            }).collect()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn stats(&self) -> (usize, usize) {
+        let slots = self.slots();
+        (slots.by_key.len(), slots.text)
+    }
+
     /// The caller of a [`Begin::Mine`] is through. A module that found no
     /// memory is forgotten, so the next one who needs it tries again.
     pub(crate) fn finish(&self, key: ModuleKey, text: usize, made: &Result<M, CreateError>) {
@@ -179,6 +198,19 @@ mod tests {
 
     /// One worker compiles a stage. Another that needs it meanwhile is told so
     /// instead of compiling it too, and later both have the one module.
+    #[test]
+    fn retiring_modules_keeps_busy_slots_and_refusals() {
+        let modules = ShaderModules::default();
+        compiled(&modules, 1, 25, &Ok(10));
+        compiled(&modules, 2, 39, &Err(CreateError::Invalid("invalid".into())));
+        assert!(matches!(modules.begin(key(3)), Begin::Mine));
+        assert_eq!(modules.take_ready(), [10]);
+        assert_eq!(modules.stats(), (2, 39));
+        assert!(matches!(modules.begin(key(1)), Begin::Mine));
+        assert!(matches!(modules.begin(key(2)), Begin::Done(Err(_))));
+        assert!(modules.is_busy(key(3)));
+    }
+
     #[test]
     fn a_stage_is_compiled_once() {
         let modules = ShaderModules::<u32>::default();

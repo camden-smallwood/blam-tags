@@ -1596,7 +1596,9 @@ impl DrawStore {
         let mut problems = Problems::default();
         let numbers = self.pass_numbers(work, cx);
         let mut gathered = self.gather(work, cx.gpu, &numbers, carry, &mut problems);
-        self.write(work, cx, &mut gathered, uploads)?;
+        if !cx.pipeline_only {
+            self.write(work, cx, &mut gathered, uploads)?;
+        }
         self.bind(work, cx, gathered, uploads, caches, problems)
     }
 
@@ -2079,7 +2081,11 @@ impl DrawStore {
     ) -> Result<PreparedDraws, CreateError> {
         let Gathered { draws, written, .. } = gathered;
         let (blocks_written, blocks_kept) = (written.blocks_written, written.blocks_kept);
-        let indices = IndexBindings::upload(cx.gpu, uploads, &work.plan.indices, &mut self.index_cache)?;
+        let indices = if cx.pipeline_only {
+            IndexBindings::default()
+        } else {
+            IndexBindings::upload(cx.gpu, uploads, &work.plan.indices, &mut self.index_cache)?
+        };
         // What may be drawn soon waits behind what is drawn now.
         let warms = cx.packet.warm.as_ref().is_some_and(|warm| std::ptr::eq(&warm.frame, cx.frame));
         let mut binder = Binder {
@@ -2089,7 +2095,7 @@ impl DrawStore {
             recipe: cx.recipe,
             targets: cx.targets,
             need: if warms { Need::Warm } else { Need::Visible },
-            pipeline_only: warms && cx.pipeline_only,
+            pipeline_only: cx.pipeline_only,
             uploads,
             caches,
             passes: &mut self.passes,
@@ -2202,6 +2208,16 @@ struct Binder<'a> {
 impl Binder<'_> {
     /// `None`: something is still on its way, or the draw shows nothing.
     fn draw(&mut self, drawn: &Drawn<'_>) -> Result<Option<PreparedDraw>, CreateError> {
+        if self.pipeline_only {
+            // The descriptor, including vertex layouts, needs no resident
+            // geometry. As with a pending texture, request the filterable
+            // variant now. Actual draws recheck their textures and layouts.
+            debug_assert_eq!(self.need, Need::Warm);
+            let bindings = &self.passes.get(drawn.pass).shape.bindings;
+            let layout = self.layouts.get(self.gpu, bindings, |_| false)?;
+            self.pipeline(drawn, &layout)?;
+            return Ok(None);
+        }
         // All three are asked for before one of them may end the draw, so that
         // whatever is missing is on its way at once.
         let meshless = drawn.planned.effect.is_some()
@@ -2389,13 +2405,6 @@ impl Binder<'_> {
                     #[cfg(debug_assertions)]
                     { actual = false; }
                     of_cache(&self.caches.textures.zero_of(self.gpu, of.kind))
-                }
-                // An unsubmitted warm piece can finish linking without
-                // reloading an image the budget just evicted. A real draw
-                // resolves its own layout, including actual filterability.
-                Picture::Image(_) if self.pipeline_only => {
-                    waits = true;
-                    continue;
                 }
                 // In the camera-demand experiment this binder is used only
                 // to link pipelines. Warm pieces are never submitted and use

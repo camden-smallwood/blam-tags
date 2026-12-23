@@ -897,12 +897,61 @@ impl WarmWork {
             own && stage.targets.inputs.iter().all(named)
         };
         let screens = (0u16..).zip(stages).filter(|(_, stage)| bindable(stage)).map(|(index, _)| index).collect();
+        let images = warm.images.clone();
+        #[cfg(feature = "test-support")]
+        let images = predicted_images(packet, images);
         Some(Self {
             initial_trims: cx.caches.textures.trims(),
-            pieces: pieces_of(plan, stages), screens, images: warm.images.clone(), sets, compiled, targets, recipe,
+            pieces: pieces_of(plan, stages), screens, images, sets, compiled, targets, recipe,
             draws: DrawStore::new(), uploads: UploadRing::new(),
         })
     }
+}
+
+/// Measure the value of looking beyond the eye's current heading. The real
+/// draw still resolves its complete list. Cluster membership here is only a
+/// prefetch hint; it never changes the visibility or material of a draw.
+#[cfg(feature = "test-support")]
+fn predicted_images(packet: &FramePacket, mut images: Vec<(MaterialTexture, TextureKind)>) -> Vec<(MaterialTexture, TextureKind)> {
+    if !crate::render_methods::material_build::camera_images_only() {
+        return images;
+    }
+    let Some(mut room) = std::env::var("BLAM_NEAR_MIB").ok().and_then(|s| s.parse::<usize>().ok()).and_then(|n| n.checked_mul(1 << 20)) else {
+        return images;
+    };
+    let visible = &packet.frame.visible;
+    let mut materials = HashSet::new();
+    let mut known: HashSet<_> = images.iter().map(|(texture, _)| texture.key.clone()).collect();
+    let here = visible.set.instances.iter().map(|&(slot, _)| slot);
+    let clusters = visible.start.into_iter().chain(visible.clusters.iter().copied().filter(|cluster| Some(*cluster) != visible.start));
+    let nearby = clusters.flat_map(|cluster| packet.assets.clusters.of(cluster).iter().copied());
+    for slot in here.chain(nearby).take(32768) {
+        if room == 0 {
+            break;
+        }
+        if slot as usize >= packet.instances.len() || packet.instances.resolve(packet.instances.handle(slot)).is_none() {
+            continue;
+        }
+        let mesh = packet.instances.get(slot).mesh;
+        let Some(entry) = packet.assets.meshes.get(mesh.0 as usize) else { continue };
+        for part in &entry.desc.parts {
+            if !materials.insert(part.material) {
+                continue;
+            }
+            let Some(material) = packet.assets.materials.get(part.material.0 as usize) else { continue };
+            material.passes.images(&mut |texture, kind| {
+                if texture.frame_target().is_some() || !known.insert(texture.key.clone()) {
+                    return;
+                }
+                let charge = texture.source.bytes().max(1);
+                if charge <= room {
+                    room -= charge;
+                    images.push((texture.clone(), kind));
+                }
+            });
+        }
+    }
+    images
 }
 
 /// Draws one piece asks for.
