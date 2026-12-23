@@ -306,7 +306,7 @@ impl<K: PartialEq> Memo<K> {
 /// Runs `work` over `items` on the pool, `chunk` of them at a time. Each item is
 /// all that its call may change, so the outcome is that of a plain loop.
 fn in_chunks<T: Send>(pool: &LoadPool, chunk: usize, items: &mut [T], work: impl Fn(&mut T) + Sync) {
-    if items.len() <= chunk {
+    if items.len() <= chunk || pool.threads() == 1 {
         items.iter_mut().for_each(work);
         return;
     }
@@ -316,6 +316,19 @@ fn in_chunks<T: Send>(pool: &LoadPool, chunk: usize, items: &mut [T], work: impl
         let taken = chunk.lock().unwrap_or_else(PoisonError::into_inner).take();
         taken.into_iter().flatten().for_each(&work);
     });
+}
+
+/// Live inline preparation consumes the slices as they are split. Only
+/// parallel work needs a list of disjoint borrows to hand to the workers.
+fn write_jobs<T: Send>(pool: &LoadPool, chunk: usize, jobs: impl Iterator<Item = T>, write: impl Fn(&mut T) + Sync) {
+    if pool.threads() == 1 {
+        for mut job in jobs {
+            write(&mut job);
+        }
+    } else {
+        let mut jobs: Vec<_> = jobs.collect();
+        in_chunks(pool, chunk, &mut jobs, write);
+    }
 }
 
 /// Take the next block from a reservation while building worker jobs.
@@ -2185,16 +2198,16 @@ impl DrawStore {
 
         gathered.objects.sort_unstable_by_key(|job| job.place.at);
         let places = gathered.objects.iter().map(|job| job.place);
-        let mut objects: Vec<_> = gathered.objects.iter().zip(self.placed.open(places)).collect();
-        in_chunks(cx.pool, OBJECTS, &mut objects, |(job, block)| job.write(work, laid(job.laid), block));
+        let objects = gathered.objects.iter().zip(self.placed.open(places));
+        write_jobs(cx.pool, OBJECTS, objects, |(job, block)| job.write(work, laid(job.laid), block));
 
         let mut rest = views.bytes_mut();
-        let mut rows: Vec<_> = gathered.views.iter().map(|job| (job, take_piece(&mut rest, job.place.size))).collect();
-        in_chunks(cx.pool, VIEWS, &mut rows, |(job, block)| job.write(work, laid(job.key.laid), block));
+        let rows = gathered.views.iter().map(|job| (job, take_piece(&mut rest, job.place.size)));
+        write_jobs(cx.pool, VIEWS, rows, |(job, block)| job.write(work, laid(job.key.laid), block));
 
         let mut rest = draws.bytes_mut();
         let mut own = gathered.views.len();
-        let mut blocks: Vec<_> = gathered.draws.iter_mut().filter_map(|drawn| {
+        let blocks = gathered.draws.iter_mut().filter_map(|drawn| {
             let pass = passes.get(drawn.pass);
             if !pass.draw_callback {
                 return None;
@@ -2202,8 +2215,8 @@ impl DrawStore {
             let size = drawn.block.map_or(0, |block| block.size);
             own += usize::from(size > 0);
             Some((drawn, pass, take_piece(&mut rest, size)))
-        }).collect();
-        in_chunks(cx.pool, DRAWS, &mut blocks, |(drawn, pass, block)| {
+        });
+        write_jobs(cx.pool, DRAWS, blocks, |(drawn, pass, block)| {
             drawn.ask(work, pass, laid(drawn.laid), block);
         });
 
@@ -3160,6 +3173,9 @@ mod tests {
             let mut items: Vec<u32> = (0..1000).collect();
             in_chunks(&LoadPool::with_threads(workers), 256, &mut items, |item| *item = *item * 3 + 1);
             assert_eq!(items, expected, "{workers} workers");
+            let mut target = vec![0; items.len()];
+            write_jobs(&LoadPool::with_threads(workers), 256, items.iter().zip(&mut target), |(src, dst)| **dst = **src);
+            assert_eq!(target, expected, "{workers} workers");
         }
     }
 

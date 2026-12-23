@@ -272,6 +272,8 @@ pub(crate) struct UploadRing {
     /// For buffers that are not the ring's ([`Self::write_kept_as`]).
     kept: Vec<Write>,
     direct: Vec<DirectWrite>,
+    #[cfg(feature = "test-support")]
+    buffered_indices: bool,
     spare: Vec<Vec<u8>>,
     spare_bytes: usize,
     /// Why the last [`Self::flush`] lost bytes, for the next caller that can
@@ -289,6 +291,8 @@ impl UploadRing {
             writes: Vec::new(),
             kept: Vec::new(),
             direct: Vec::new(),
+            #[cfg(feature = "test-support")]
+            buffered_indices: std::env::var_os("BLAM_BUFFER_FRAME_INDICES").is_some(),
             spare: Vec::new(),
             spare_bytes: 0,
             failure: None,
@@ -367,6 +371,14 @@ impl UploadRing {
     pub fn frame_indices<'a>(&mut self, gpu: &Gpu, count: usize, parts: impl Iterator<Item = &'a [u32]>) -> Result<RingSlice, CreateError> {
         let size = count.checked_mul(size_of::<u32>())
             .ok_or_else(|| CreateError::Invalid("frame index byte count overflows".to_owned()))?;
+        // Isolate the extra CPU copy without changing the spare-storage
+        // limit, material preparation, or the timing of GPU submission.
+        #[cfg(feature = "test-support")]
+        if self.buffered_indices {
+            let bytes = parts.map(bytemuck::cast_slice);
+            let reserved = self.reserve_with(gpu, RingUse::Index, UploadCategory::FrameIndices, size as u64, bytes)?;
+            return Ok(self.write_reserved(reserved));
+        }
         let (slice, whole) = self.reserve_slice(gpu, RingUse::Index, size as u64)?;
         if let Some(length) = NonZeroU64::new(whole) {
             stage_write(gpu, &slice.buffer, slice.range.start, length, |view| {

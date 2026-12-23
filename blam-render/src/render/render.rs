@@ -111,6 +111,10 @@ pub struct FrameStats {
     /// writing what the draws bind, and for recording.
     pub plan_us: u32,
     pub prepare_us: u32,
+    /// Elapsed through target setup and through stage preparation, both
+    /// measured from the start of prepare. The remainder includes flush.
+    #[cfg(feature = "test-support")]
+    pub prepare_progress_us: [u32; 2],
     pub record_us: u32,
     /// Distinct failures.
     pub errors: Vec<String>,
@@ -415,11 +419,26 @@ impl FrameStore {
             }
         }
 
-        let prepare = PrepareCx { gpu: cx.gpu, packet, frame, recipe, sets: &sets, compiled: &compiled, targets: &targets, pool: cx.pool, warm: false, pipeline_only: false };
+        // The load pool starts scoped threads for each group of jobs. On
+        // Metal these short live batches cost more to dispatch than to run
+        // inline. Keep the regular pool for warm-up, planning and recording.
+        let inline = cx.gpu.info.backend == wgpu::Backend::Metal;
+        #[cfg(feature = "test-support")]
+        let inline = {
+            static PARALLEL: OnceLock<bool> = OnceLock::new();
+            inline && !*PARALLEL.get_or_init(|| std::env::var_os("BLAM_PARALLEL_PREPARE").is_some())
+        };
+        static INLINE: OnceLock<LoadPool> = OnceLock::new();
+        let pool = if inline { INLINE.get_or_init(LoadPool::single) } else { cx.pool };
+        let prepare = PrepareCx { gpu: cx.gpu, packet, frame, recipe, sets: &sets, compiled: &compiled, targets: &targets, pool, warm: false, pipeline_only: false };
+        #[cfg(feature = "test-support")]
+        { stats.prepare_progress_us[0] = micros(started); }
         let ready = prepare_stages(
             &mut self.draws, &mut self.screens, &mut self.uploads, cx.caches, &prepare, &plan, &runs, &mut stats,
             ce_seed.map(|seed| seed.state),
         );
+        #[cfg(feature = "test-support")]
+        { stats.prepare_progress_us[1] = micros(started); }
         // Also when the frame stays undrawn: what the store takes as written has
         // to be on its way.
         let prefix = self.uploads.take_prefix();
