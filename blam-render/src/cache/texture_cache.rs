@@ -717,6 +717,9 @@ pub struct TextureCache {
     requested: Option<std::collections::HashSet<TextureKey>>,
     gpu: Gpu,
     held: LruStore<TextureKey, Arc<CachedTexture>>,
+    /// Only weak references, local to the device. Material groups can
+    /// outlive an LRU entry; avoid duplicating their GPU allocation.
+    bound: HashMap<TextureKey, std::sync::Weak<CachedTexture>>,
     waiting: HashMap<TextureKey, Waiting>,
     /// `None`: a texture is made where it is first asked for.
     workers: Option<Workers>,
@@ -749,6 +752,7 @@ impl TextureCache {
             requested: std::env::var_os("BABOON_RESIDENCY").map(|_| Default::default()),
             gpu: gpu.clone(),
             held: LruStore::default(),
+            bound: HashMap::new(),
             waiting: HashMap::new(),
             workers: Workers::new(gpu, workers),
             generation: 0,
@@ -776,6 +780,9 @@ impl TextureCache {
         // the first one uses.
         if self.app_frame.replace(app_frame) != Some(app_frame) {
             self.held.begin_frame();
+            if app_frame.is_multiple_of(32) && !self.bound.is_empty() {
+                self.bound.retain(|_, weak| weak.strong_count() != 0);
+            }
             #[cfg(feature = "test-support")]
             self.frame_uses.clear();
         }
@@ -798,18 +805,35 @@ impl TextureCache {
     /// visible needs go before warmed ones. Never waits, unless the cache has
     /// no workers.
     pub fn get(&mut self, texture: &MaterialTexture, kind: TextureKind, need: Need) -> TextureLookup {
-        #[cfg(feature = "test-support")]
-        if *TRACE_IMAGES && need == Need::Visible && self.frame_uses.insert(texture.key.hash) {
-            image_event(self.now(), "use", &texture.key, 0);
-        }
         #[cfg(any(test, feature = "test-support"))]
         if need == Need::Visible && let Some(keys) = &mut self.requested && !keys.contains(&texture.key) {
             keys.insert(texture.key.clone());
         }
-        if let Some(held) = self.held.lookup(&texture.key, need == Need::Visible) {
-            return held.lookup(kind);
+        let result = if let Some(held) = self.held.lookup(&texture.key, need == Need::Visible) {
+            held.lookup(kind)
+        } else if let Some(reused) = self.restore(&texture.key, kind, need) {
+            reused
+        } else {
+            self.ask(texture, kind, need)
+        };
+        #[cfg(feature = "test-support")]
+        if *TRACE_IMAGES && need == Need::Visible && self.frame_uses.insert(texture.key.hash) {
+            image_event(self.now(), "use", &texture.key, 0);
         }
-        self.ask(texture, kind, need)
+        result
+    }
+
+    fn restore(&mut self, key: &TextureKey, kind: TextureKind, need: Need) -> Option<TextureLookup> {
+        let texture = self.bound.remove(key)?.upgrade()?;
+        let bytes = gpu_bytes(&texture.texture);
+        if need == Need::Warm && !self.fits(bytes) {
+            self.bound.insert(key.clone(), Arc::downgrade(&texture));
+            return Some(TextureLookup::Deferred);
+        }
+        let mut owners = Owners::default();
+        owners.note(self.owner);
+        image_event(self.now(), "restore", key, bytes);
+        Some(self.held.admit(key.clone(), texture, bytes, owners, need == Need::Visible).lookup(kind))
     }
 
     #[cold]
@@ -931,6 +955,9 @@ impl TextureCache {
         }
         if let Some(held) = self.held.get(&texture.key) {
             return held.lookup(kind);
+        }
+        if let Some(reused) = self.restore(&texture.key, kind, Need::Visible) {
+            return reused;
         }
         let tries = match self.waiting.get(&texture.key).map(|waiting| &waiting.state) {
             Some(State::Asked { tries, .. }) => *tries,
@@ -1128,7 +1155,12 @@ impl TextureCache {
     /// allows, and [`Self::held_bytes`] says so.
     pub fn free_down_to(&mut self, bytes: u64) -> Released {
         let now = self.now();
-        let released = self.held.free_observing(bytes, |key, size| image_event(now, "evict", key, size));
+        let released = self.held.free_observing(bytes, |key, value, size| {
+            image_event(now, "evict", &key, size);
+            if Arc::strong_count(value) > 1 && self.bound.len() < JOBS_AT_WORK {
+                self.bound.insert(key, Arc::downgrade(value));
+            }
+        });
         self.trims += u64::from(released.entries != 0);
         self.note_freed(released)
     }
@@ -1166,6 +1198,7 @@ impl TextureCache {
     /// Lets go of what only `owner` used, a closed tab: its textures, its
     /// failures, and its requests, those not begun never read.
     pub fn release(&mut self, owner: OwnerId) -> Released {
+        self.bound.retain(|_, weak| weak.strong_count() > 0);
         let mut cancelled = Vec::new();
         self.waiting.retain(|_, waiting| {
             let gone = waiting.owners.release(owner);
@@ -1763,6 +1796,33 @@ mod tests {
         assert!(cache.upload_finished(gpu));
         assert_eq!(color(gpu, &cache.get(&old, TextureKind::D2, Need::Visible)), RED);
         assert_eq!(cache.release(OwnerId(20)), Released { entries: 1, bytes: 64 });
+    }
+
+    #[test]
+    fn a_live_binding_can_restore_its_backing_without_reloading_or_pinning_it() {
+        let Some(gpu) = gpu_for("restore_bound_image") else { return };
+        let mut cache = TextureCache::new(gpu, 0);
+        let texture = flat(1, RED);
+        cache.begin_frame(1);
+        cache.set_owner(Some(OwnerId(1)));
+        let TextureLookup::Ready(bound) = cache.get(&texture, TextureKind::D2, Need::Visible) else { panic!("missing") };
+        cache.begin_frame(2);
+        assert_eq!(cache.free_down_to(0).bytes, 64);
+        cache.set_room(0);
+        assert!(matches!(cache.get(&texture, TextureKind::D2, Need::Warm), TextureLookup::Deferred));
+        cache.set_owner(Some(OwnerId(2)));
+        let TextureLookup::Ready(again) = cache.get(&texture, TextureKind::D2, Need::Visible) else { panic!("missing") };
+        assert!(Arc::ptr_eq(&bound, &again));
+        assert_eq!(cache.held_bytes(), 64);
+        assert_eq!(cache.release(OwnerId(1)).bytes, 0);
+        assert_eq!(cache.free_down_to(0).bytes, 0);
+        cache.begin_frame(3);
+        assert_eq!(cache.free_down_to(0).bytes, 64);
+        assert_eq!(color(gpu, &cache.get(&flat(2, BLUE), TextureKind::D2, Need::Visible)), BLUE);
+        let weak = Arc::downgrade(&bound);
+        drop((bound, again));
+        assert!(weak.upgrade().is_none());
+        assert!(cache.restore(&texture.key, TextureKind::D2, Need::Visible).is_none());
     }
 
     #[test]

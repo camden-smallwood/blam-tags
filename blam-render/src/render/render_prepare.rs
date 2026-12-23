@@ -1307,12 +1307,45 @@ struct Written {
 
 // ---------------------------------------------------------------- bind groups
 
+/// Keep the cache handle in place of a cloned raw view for images. The
+/// cache can then find this exact backing again while a group still uses it.
+#[derive(Clone)]
+enum BoundView {
+    Image(Arc<CachedTexture>),
+    Graph(wgpu::TextureView),
+}
+
+impl std::ops::Deref for BoundView {
+    type Target = wgpu::TextureView;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Image(image) => &image.texture.view,
+            Self::Graph(view) => view,
+        }
+    }
+}
+
+impl PartialEq for BoundView {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for BoundView {}
+
+impl Hash for BoundView {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+
 /// What stands at one binding.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Part {
     /// The first byte and the size; `None`: all of it.
     Buffer(wgpu::Buffer, u64, Option<NonZeroU64>),
-    View(wgpu::TextureView),
+    View(BoundView),
     Sampler(wgpu::Sampler),
 }
 
@@ -2465,14 +2498,17 @@ impl Binder<'_> {
             .filter(|(fragment, _)| matches!(fragment.source(), blam_shade::stage::StageSource::Glsl { fragment: true, .. }))
             .filter(|_| self.work.stage(drawn.stage).content == crate::render::render_stages::Content::Overwrite);
         for (of, picture) in bindings.textures.iter().zip(pictures) {
-            let of_cache = |held: &CachedTexture| (held.texture.view.clone(), held.filterable);
+            let of_cache = |held: Arc<CachedTexture>| {
+                let filters = held.filterable;
+                (BoundView::Image(held), filters)
+            };
             #[cfg(debug_assertions)]
             let mut actual = true;
             let (view, filters) = match picture {
                 Picture::Nothing => {
                     #[cfg(debug_assertions)]
                     { actual = false; }
-                    of_cache(&self.caches.textures.zero_of(self.gpu, of.kind))
+                    of_cache(self.caches.textures.zero_of(self.gpu, of.kind))
                 }
                 // In the camera-demand experiment this binder is used only
                 // to link pipelines. Warm pieces are never submitted and use
@@ -2481,22 +2517,22 @@ impl Binder<'_> {
                 Picture::Image(_) if self.need == Need::Warm && crate::render_methods::material_build::camera_images_only() => {
                     #[cfg(debug_assertions)]
                     { actual = false; }
-                    of_cache(&self.caches.textures.zero_of(self.gpu, of.kind))
+                    of_cache(self.caches.textures.zero_of(self.gpu, of.kind))
                 }
                 Picture::Image(texture) => match self.caches.textures.get(texture, of.kind, self.need) {
-                    TextureLookup::Ready(held) => of_cache(&held),
+                    TextureLookup::Ready(held) => of_cache(held),
                     // The cache says once why; the draw reads zeros.
                     TextureLookup::Deferred => {
                         // Only unsubmitted warm pieces may omit a binding.
                         assert_eq!(self.need, Need::Warm);
                         #[cfg(debug_assertions)]
                         { actual = false; }
-                        of_cache(&self.caches.textures.zero_of(self.gpu, of.kind))
+                        of_cache(self.caches.textures.zero_of(self.gpu, of.kind))
                     }
                     TextureLookup::Failed => {
                         #[cfg(debug_assertions)]
                         { actual = false; }
-                        of_cache(&self.caches.textures.zero_of(self.gpu, of.kind))
+                        of_cache(self.caches.textures.zero_of(self.gpu, of.kind))
                     }
                     TextureLookup::Pending => {
                         waits = true;
@@ -2518,7 +2554,8 @@ impl Binder<'_> {
                     } else {
                         *target
                     };
-                    self.target(drawn.stage, target, of)?
+                    let (view, filters) = self.target(drawn.stage, target, of)?;
+                    (BoundView::Graph(view), filters)
                 }
             };
             #[cfg(debug_assertions)]

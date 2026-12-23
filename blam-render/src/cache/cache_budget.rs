@@ -286,20 +286,24 @@ impl<K: Eq + Hash + Clone, V> LruStore<K, V> {
 
     /// Drop `key`, counting an eviction.
     pub fn evict(&mut self, key: &K) -> bool {
-        let Some(entry) = self.entries.remove(key) else { return false };
+        self.remove(key).is_some()
+    }
+
+    fn remove(&mut self, key: &K) -> Option<LruEntry<V>> {
+        let entry = self.entries.remove(key)?;
         self.bytes -= entry.bytes;
         self.stats.evictions += 1;
         self.stats.evicted_bytes += entry.bytes;
-        true
+        Some(entry)
     }
 
     /// Evict least recently used unreferenced entries until at most `bytes`
     /// are held or none is left to evict.
     pub fn free_down_to(&mut self, bytes: u64) -> Released {
-        self.free_observing(bytes, |_, _| {})
+        self.free_observing(bytes, |_, _, _| {})
     }
 
-    pub(super) fn free_observing(&mut self, bytes: u64, mut observe: impl FnMut(&K, u64)) -> Released {
+    pub(super) fn free_observing(&mut self, bytes: u64, mut observe: impl FnMut(K, &V, u64)) -> Released {
         let mut released = Released::default();
         if self.bytes <= bytes {
             return released;
@@ -315,10 +319,9 @@ impl<K: Eq + Hash + Clone, V> LruStore<K, V> {
             if self.bytes <= bytes {
                 break;
             }
-            let before = self.bytes;
-            self.evict(&key);
-            observe(&key, before - self.bytes);
-            released += Released { entries: 1, bytes: before - self.bytes };
+            let Some(entry) = self.remove(&key) else { continue };
+            observe(key, &entry.value, entry.bytes);
+            released += Released { entries: 1, bytes: entry.bytes };
         }
         released
     }
