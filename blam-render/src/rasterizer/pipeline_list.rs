@@ -593,13 +593,13 @@ fn driver_path(list: &Path) -> PathBuf {
 /// Read from a single handle so concurrent atomic replacement cannot
 /// change the file between the length check and the read.
 fn read_list(path: &Path) -> Vec<Recorded> {
-    let Ok(file) = fs::File::open(path) else { return Vec::new() };
+    let Ok(mut file) = fs::File::open(path) else { return Vec::new() };
     let Ok(meta) = file.metadata() else { return Vec::new() };
     if !meta.is_file() || meta.len() > LIST_BYTES {
         return Vec::new();
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    if file.take(LIST_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > LIST_BYTES {
+    let mut bytes = vec![0; meta.len() as usize];
+    if file.read_exact(&mut bytes).is_err() || !matches!(file.read(&mut [0]), Ok(0)) {
         return Vec::new();
     }
     // Do not unlink a file another process may already have replaced.
