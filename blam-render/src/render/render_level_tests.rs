@@ -17,6 +17,9 @@ use crate::render::render_layer_filter::Layer;
 use crate::render::render_picking::Picked;
 use crate::render::views::render_view_frame::{ViewFrame, ViewInput};
 
+#[path = "render_level_guardian_edit_tests.rs"]
+mod guardian_live_edit;
+
 const SIZE: [u32; 2] = [640, 360];
 const LSB: f32 = 1.0 / 255.0;
 const RIVERWORLD: &str = r"levels\multi\riverworld\riverworld";
