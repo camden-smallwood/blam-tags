@@ -18,7 +18,7 @@
 //! Everything a device holds is in here. Worlds, view states and packets hold
 //! nothing of it, so after a lost device a new host goes on with them.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -47,7 +47,6 @@ use crate::render::render_debug_label_occlusion::LabelProbe;
 use crate::render::render_frame_graph::{GraphCaps, GraphError, texture_bytes};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_layer_filter::LevelLayers;
-use crate::render::render_mesh::MeshDesc;
 use crate::render::render_record::make_target;
 use crate::render::render_stages::{FrameHook, HdrFormat, HookContext, TargetRef};
 use crate::render::render_target_pool::TargetPool;
@@ -129,8 +128,6 @@ pub struct ViewportResources {
     asleep: HashSet<OwnerId>,
     sink: RequestSink,
     requests: RequestQueue,
-    /// Meshes sent ahead that no app frame has had the time for.
-    meshes: VecDeque<(OwnerId, MeshDesc)>,
     hook: Option<DoneHook>,
     app_frame: u64,
     begun: bool,
@@ -207,7 +204,7 @@ impl ViewportResources {
             textures, textures_reclaimable, textures_evicted_bytes, textures_inserted,
             textures_pending: self.caches.textures.pending(),
             geometry_buffers, geometry_reclaimable, geometry_created,
-            meshes_queued: self.meshes.len(),
+            meshes_queued: self.requests.pending_meshes(),
             pipelines: self.caches.pipelines.len(),
             pipelines_pending: self.caches.pipelines.pending(),
             views: self.views.len(),
@@ -267,7 +264,6 @@ impl ViewportResources {
             asleep: HashSet::new(),
             sink,
             requests,
-            meshes: VecDeque::new(),
             hook: None,
             app_frame: 0,
             begun: false,
@@ -424,7 +420,7 @@ impl ViewportResources {
                 self.asleep.remove(&owner);
             } else if self.asleep.insert(owner) {
                 self.caches.release(owner);
-                self.meshes.retain(|(of, _)| *of != owner);
+                self.requests.discard_meshes(Some(owner));
                 self.freed += 1;
             }
         }
@@ -432,6 +428,8 @@ impl ViewportResources {
 
     /// Asks the caches for what running loads have sent.
     fn take_requests(&mut self) {
+        let mut started = None;
+        let mut exhausted = false;
         for (owner, request) in self.requests.take() {
             if self.gone.contains(&owner) || self.asleep.contains(&owner) {
                 continue;
@@ -442,22 +440,23 @@ impl ViewportResources {
                     self.caches.textures.get(&texture, kind, Need::Warm);
                 }
                 Request::Stage(stage) => self.caches.pipelines.stage_arrived(&stage),
-                Request::Mesh(mesh) => self.meshes.push_back((owner, mesh)),
-            }
-        }
-        let started = Instant::now();
-        while let Some((owner, mesh)) = self.meshes.pop_front() {
-            self.caches.set_owner(Some(owner));
-            if matches!(self.caches.meshes.get(&self.gpu, &mesh), MeshLookup::OutOfMemory) {
-                // The frames ask for what they show.
-                self.meshes.clear();
-            }
-            if started.elapsed() >= MESH_TIME {
-                break;
+                Request::Mesh(mesh) => {
+                    let first = started.get_or_insert_with(Instant::now);
+                    if matches!(self.caches.meshes.get(&self.gpu, &mesh), MeshLookup::OutOfMemory) {
+                        exhausted = true;
+                        break;
+                    }
+                    if first.elapsed() >= MESH_TIME {
+                        break;
+                    }
+                }
             }
         }
         self.caches.set_owner(None);
-        if !self.meshes.is_empty() {
+        if exhausted {
+            self.requests.discard_meshes(None);
+        }
+        if self.requests.pending_meshes() > 0 {
             self.wake();
         }
     }
@@ -756,7 +755,7 @@ impl ViewportResources {
             hud.release(owner);
         }
         self.hud_panes.retain(|pane| pane.owner != Some(owner));
-        self.meshes.retain(|(of, _)| *of != owner);
+        self.requests.discard_meshes(Some(owner));
         self.asleep.remove(&owner);
         self.gone.insert(owner);
         self.freed += 1;

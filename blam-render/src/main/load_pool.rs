@@ -3,18 +3,21 @@
 //! stages take to the GPU while it still runs ([`RequestSink`]).
 
 use std::any::Any;
+use std::collections::VecDeque;
+use std::mem::{size_of, size_of_val};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::Scope;
 
 use blam_shade::interface::TextureKind;
 use blam_shade::stage::ShaderStage;
 use blam_tags::TagView;
+use blam_tags::render_geometry::{IndexRange, VertexRange};
 
 use crate::main::preview_load::LoadError;
-use crate::render::render_mesh::MeshDesc;
+use crate::render::render_mesh::{MeshDesc, StreamDesc};
 use crate::render::views::render_view_frame::OwnerId;
 use crate::render_methods::render_method_submit::MaterialTexture;
 
@@ -308,15 +311,124 @@ pub(crate) enum Request {
     Stage(Arc<ShaderStage>),
 }
 
-/// Where the caches' owner takes requests from, in the order they were sent by
-/// each thread.
-pub(crate) struct RequestQueue(Mutex<Receiver<(OwnerId, Request)>>);
+/// Shared limit across producers and the viewport's pending uploads.
+const MESH_HINTS: usize = 128;
+const MESH_HINT_BYTES: usize = 64 << 20;
+
+#[derive(Default)]
+struct MeshHints {
+    pending: VecDeque<(OwnerId, MeshDesc, usize)>,
+    bytes: usize,
+}
+
+impl MeshHints {
+    fn push(&mut self, owner: OwnerId, mesh: &MeshDesc) {
+        if self.pending.len() >= MESH_HINTS {
+            return;
+        }
+        // A slice keeps the entire source buffer alive. Charge its logical
+        // length, conservatively counting shared backing once per reference.
+        let bytes = size_of::<(OwnerId, MeshDesc, usize)>()
+            .saturating_add(size_of_val(mesh.layout.attributes.as_slice()))
+            .saturating_add(size_of_val(mesh.streams.as_slice()))
+            .saturating_add(mesh.vertices.buffer.bytes().len())
+            .saturating_add(mesh.indices.buffer.bytes().len());
+        let bytes = mesh.streams.iter().fold(bytes, |bytes, stream| {
+            let data = stream.data.as_ref().map_or(0, |range| range.buffer.bytes().len());
+            bytes.saturating_add(size_of_val(stream.layout.attributes.as_slice())).saturating_add(data)
+        });
+        if bytes > MESH_HINT_BYTES - self.bytes
+            || self.pending.iter().any(|(of, pending, _)| *of == owner && same_mesh_upload(pending, mesh))
+        {
+            return;
+        }
+        // These are the layout and ranges MeshCache reads. The scene owns the
+        // actual draw descriptor, including all CPU-only metadata.
+        let upload = MeshDesc {
+            layout: mesh.layout.clone(),
+            vertices: mesh.vertices.clone(),
+            indices: IndexRange {
+                buffer: mesh.indices.buffer.clone(),
+                format: mesh.indices.format,
+                first: mesh.indices.first,
+                count: mesh.indices.count,
+                halo2_part_lod: None,
+            },
+            streams: mesh.streams.iter().map(|stream| StreamDesc {
+                kind: stream.kind,
+                layout: stream.layout.clone(),
+                data: stream.data.clone(),
+                step: stream.step,
+                decorator: None,
+            }).collect(),
+            bounds: mesh.bounds,
+            parts: Vec::new(),
+            nodes: Arc::default(),
+            facial: None,
+        };
+        self.pending.push_back((owner, upload, bytes));
+        self.bytes += bytes;
+    }
+
+    fn pop(&mut self) -> Option<(OwnerId, Request)> {
+        let (owner, mesh, bytes) = self.pending.pop_front()?;
+        self.bytes -= bytes;
+        Some((owner, Request::Mesh(mesh)))
+    }
+}
+
+/// Match the layout and ranges MeshCache compares, including the index type
+/// and the order and step of extra streams. No payload bytes are compared.
+fn same_mesh_upload(left: &MeshDesc, right: &MeshDesc) -> bool {
+    let place = |range: &VertexRange| (range.buffer.id(), range.offset, range.len);
+    place(&left.vertices) == place(&right.vertices)
+        && left.indices.buffer.id() == right.indices.buffer.id()
+        && left.indices.format == right.indices.format
+        && left.indices.first == right.indices.first
+        && left.indices.count == right.indices.count
+        && left.layout == right.layout
+        && left.streams.len() == right.streams.len()
+        && left.streams.iter().zip(&right.streams).all(|(left, right)| {
+            left.layout == right.layout && left.step == right.step && left.data.as_ref().map(place) == right.data.as_ref().map(place)
+        })
+}
+
+/// Where the caches' owner takes requests from. Stages and textures retain
+/// their send order and take precedence over speculative mesh uploads.
+pub(crate) struct RequestQueue {
+    from: Mutex<Receiver<(OwnerId, Request)>>,
+    meshes: Arc<Mutex<MeshHints>>,
+}
 
 impl RequestQueue {
-    /// Drain directly into the caches. A load can send thousands of meshes;
-    /// collecting the entire burst first duplicates the queue's storage.
+    pub(crate) fn pending_meshes(&self) -> usize {
+        // A producer holding the lock also warrants another frame.
+        self.meshes.try_lock().map_or(MESH_HINTS, |hints| hints.pending.len())
+    }
+
+    pub(crate) fn discard_meshes(&self, owner: Option<OwnerId>) {
+        let mut hints = self.meshes.lock().unwrap_or_else(PoisonError::into_inner);
+        hints.pending.retain(|(of, _, _)| owner.is_some_and(|id| id != *of));
+        hints.bytes = hints.pending.iter().map(|(_, _, bytes)| bytes).sum();
+    }
+
+    /// Drain directly, without collecting a second queue. Limit the mesh
+    /// handoff even if producers refill it during the drain.
     pub(crate) fn take(&mut self) -> impl Iterator<Item = (OwnerId, Request)> + '_ {
-        self.0.get_mut().unwrap_or_else(PoisonError::into_inner).try_iter()
+        let from = self.from.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let meshes = &self.meshes;
+        let mut remaining = MESH_HINTS;
+        std::iter::from_fn(move || {
+            if let Ok(request) = from.try_recv() {
+                return Some(request);
+            }
+            if remaining == 0 {
+                return None;
+            }
+            let request = meshes.try_lock().ok()?.pop()?;
+            remaining -= 1;
+            Some(request)
+        })
     }
 }
 
@@ -326,6 +438,7 @@ impl RequestQueue {
 #[derive(Clone)]
 pub struct RequestSink {
     to: Option<Sender<(OwnerId, Request)>>,
+    meshes: Weak<Mutex<MeshHints>>,
     owner: OwnerId,
 }
 
@@ -334,36 +447,33 @@ impl RequestSink {
     /// sink of one tab from the first.
     pub(crate) fn channel() -> (Self, RequestQueue) {
         let (to, from) = channel();
-        (Self { to: Some(to), owner: OwnerId(0) }, RequestQueue(Mutex::new(from)))
+        let meshes = Arc::new(Mutex::new(MeshHints::default()));
+        let sink = Self { to: Some(to), meshes: Arc::downgrade(&meshes), owner: OwnerId(0) };
+        (sink, RequestQueue { from: Mutex::new(from), meshes })
     }
 
     /// The same way, for `owner`.
     pub(crate) fn owned_by(&self, owner: OwnerId) -> Self {
-        Self { to: self.to.clone(), owner }
+        Self { to: self.to.clone(), meshes: self.meshes.clone(), owner }
     }
 
     /// Swallows everything.
     pub(crate) fn none() -> Self {
-        Self { to: None, owner: OwnerId(0) }
+        Self { to: None, meshes: Weak::new(), owner: OwnerId(0) }
     }
 
     pub fn texture(&self, texture: &MaterialTexture, kind: TextureKind) {
         self.send(|| Request::Texture { texture: texture.clone(), kind });
     }
 
+    /// Best-effort load-ahead. A frame that needs the mesh uses the scene's
+    /// descriptor directly, even if this offer was skipped.
     pub fn mesh(&self, mesh: &MeshDesc) {
-        // The cache keys and uploads only the layout and buffer ranges. Keep
-        // draw parts, skeleton and facial source data with the scene.
-        self.send(|| Request::Mesh(MeshDesc {
-            layout: mesh.layout.clone(),
-            vertices: mesh.vertices.clone(),
-            indices: mesh.indices.clone(),
-            streams: mesh.streams.clone(),
-            bounds: mesh.bounds,
-            parts: Vec::new(),
-            nodes: Arc::default(),
-            facial: None,
-        }));
+        if let Some(meshes) = self.meshes.upgrade()
+            && let Ok(mut hints) = meshes.try_lock()
+        {
+            hints.push(self.owner, mesh);
+        }
     }
 
     /// Pipelines this stage was drawn with before (the recorded list on disk)
@@ -441,18 +551,123 @@ mod tests {
 
     #[test]
     fn preloading_keeps_buffers_without_copying_parts_or_holding_bones() {
+        use crate::rasterizer::rasterizer_vertex_definitions::StreamStep;
         use crate::render::render_mesh::MeshPart;
         use crate::render_methods::render_method_submit::MaterialId;
         let (sink, mut queue) = RequestSink::channel();
         let mut mesh = MeshDesc::new(Default::default(), vec![0u8; 24], vec![0u32, 1, 2],
             vec![MeshPart::new(0, 3, MaterialId(1))], Default::default());
         mesh.nodes = Arc::from([1, 3]);
+        mesh.indices.halo2_part_lod = Some(Arc::from([(0, 3, 1.0)]));
+        mesh.streams.push(StreamDesc::own(Default::default(), Some(vec![0u8; 4].into()), StreamStep::Vertex));
         sink.mesh(&mesh);
         let (_, Request::Mesh(sent)) = queue.take().next().unwrap() else { panic!("expected a mesh") };
         assert!(sent.nodes.is_empty() && sent.parts.is_empty());
+        assert!(sent.indices.halo2_part_lod.is_none());
         assert_eq!(sent.vertices.buffer.id(), mesh.vertices.buffer.id());
         assert_eq!(sent.indices.buffer.id(), mesh.indices.buffer.id());
+        assert!(same_mesh_upload(&sent, &mesh));
         assert_eq!(sent.layout_id(), mesh.layout_id());
+    }
+
+    #[test]
+    fn discarded_meshes_release_their_charge_without_losing_other_tabs() {
+        let (sink, queue) = RequestSink::channel();
+        let mesh = MeshDesc::new(Default::default(), vec![0u8; 24], vec![0u32, 1, 2], vec![], Default::default());
+        sink.owned_by(OwnerId(1)).mesh(&mesh);
+        let charge = queue.meshes.lock().unwrap().bytes;
+        sink.owned_by(OwnerId(2)).mesh(&mesh);
+        queue.discard_meshes(Some(OwnerId(1)));
+        assert_eq!(queue.pending_meshes(), 1);
+        assert_eq!(queue.meshes.lock().unwrap().bytes, charge);
+        assert_eq!(queue.meshes.lock().unwrap().pending[0].0, OwnerId(2));
+        queue.discard_meshes(None);
+        assert_eq!(queue.meshes.lock().unwrap().bytes, 0);
+        assert_eq!(queue.pending_meshes(), 0);
+    }
+
+    #[test]
+    fn duplicate_meshes_share_one_hint_per_owner_and_upload_shape() {
+        use crate::rasterizer::rasterizer_vertex_definitions::StreamStep;
+        let (sink, mut queue) = RequestSink::channel();
+        let mut mesh = MeshDesc::new(Default::default(), vec![0u8; 24], vec![0u32, 1, 2], Vec::new(), Default::default());
+        mesh.streams.push(StreamDesc::own(Default::default(), None, StreamStep::Vertex));
+        sink.mesh(&mesh);
+        sink.mesh(&mesh);
+        sink.owned_by(OwnerId(7)).mesh(&mesh);
+        mesh.streams[0].step = StreamStep::Instance;
+        sink.mesh(&mesh);
+        sink.mesh(&mesh);
+
+        let mut requests = queue.take();
+        assert!(matches!(requests.next(), Some((OwnerId(0), Request::Mesh(mesh))) if mesh.streams[0].step == StreamStep::Vertex));
+        assert!(matches!(requests.next(), Some((OwnerId(7), Request::Mesh(mesh))) if mesh.streams[0].step == StreamStep::Vertex));
+        assert!(matches!(requests.next(), Some((OwnerId(0), Request::Mesh(mesh))) if mesh.streams[0].step == StreamStep::Instance));
+        assert!(requests.next().is_none());
+    }
+
+    #[test]
+    fn full_mesh_ingress_leaves_stage_and_texture_work_first_and_makes_room_again() {
+        use crate::cache::texture_table::TextureTable;
+        use crate::rasterizer::SamplerState;
+        let (sink, mut queue) = RequestSink::channel();
+        let mesh = MeshDesc::new(Default::default(), vec![0u8; 24], vec![0u32, 1, 2], Vec::new(), Default::default());
+        for owner in 0..=MESH_HINTS {
+            sink.owned_by(OwnerId(owner as u64)).mesh(&mesh);
+        }
+        let stage = ShaderStage::wgsl("test", "@vertex fn vs() {}", "vs");
+        let texture = TextureTable::constant(TextureKind::D2, [0; 4], SamplerState::wrap());
+        sink.owned_by(OwnerId(7)).stage(&stage);
+        sink.owned_by(OwnerId(8)).texture(&texture, TextureKind::D2);
+        {
+            let mut requests = queue.take();
+            assert!(matches!(requests.next(), Some((OwnerId(7), Request::Stage(sent))) if Arc::ptr_eq(&sent, &stage)));
+            assert!(matches!(requests.next(), Some((OwnerId(8), Request::Texture { texture: sent, kind: TextureKind::D2 })) if sent.key == texture.key));
+            for owner in 0..MESH_HINTS {
+                assert!(matches!(requests.next(), Some((OwnerId(sent), Request::Mesh(_))) if sent == owner as u64));
+                sink.owned_by(OwnerId((MESH_HINTS + owner) as u64)).mesh(&mesh);
+            }
+            assert!(requests.next().is_none(), "refilling does not extend this drain");
+        }
+        assert_eq!(queue.take().count(), MESH_HINTS, "the freed slots were reusable");
+        assert_eq!(lock(&queue.meshes).bytes, 0);
+    }
+
+    #[test]
+    fn mesh_hints_charge_the_source_backing_and_restore_room_on_drain() {
+        let (sink, mut queue) = RequestSink::channel();
+        let mut mesh = MeshDesc::new(Default::default(), vec![0u8; MESH_HINT_BYTES / 2], vec![0u32, 1, 2], Vec::new(), Default::default());
+        mesh.vertices.len = 4;
+        sink.mesh(&mesh);
+        sink.owned_by(OwnerId(7)).mesh(&mesh);
+        let mut requests = queue.take();
+        assert!(matches!(requests.next(), Some((OwnerId(0), Request::Mesh(_)))));
+        assert!(requests.next().is_none(), "even a small view keeps its whole backing");
+        drop(requests);
+
+        sink.owned_by(OwnerId(7)).mesh(&mesh);
+        assert!(matches!(queue.take().next(), Some((OwnerId(7), Request::Mesh(_)))));
+        assert_eq!(lock(&queue.meshes).bytes, 0);
+    }
+
+    #[test]
+    fn busy_or_disconnected_mesh_ingress_never_waits_or_keeps_the_source() {
+        let (sink, mut queue) = RequestSink::channel();
+        let mesh = MeshDesc::new(Default::default(), vec![0u8; 24], vec![0u32, 1, 2], Vec::new(), Default::default());
+        let backing = mesh.vertices.buffer.lifetime();
+        {
+            let hints = lock(&queue.meshes);
+            sink.mesh(&mesh);
+            assert!(hints.pending.is_empty());
+        }
+        sink.mesh(&mesh);
+        assert!(queue.take().next().is_some());
+        sink.mesh(&mesh);
+        drop(queue);
+        sink.mesh(&mesh);
+        RequestSink::none().mesh(&mesh);
+        drop(mesh);
+        assert!(backing.expired());
     }
 
     #[test]
