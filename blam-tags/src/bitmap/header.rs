@@ -156,10 +156,16 @@ pub enum PixelEncoding {
     Plain,
     /// Xbox 360: a level is found in its buffer and untiled.
     Tiled(XenonTiling),
-    /// Halo 2's 16-bit pictures made again from the color plate: the largest
-    /// level is `rect` (x, y, width, height) cut out of the `sheet` (width,
-    /// height), smaller ones are averaged from it.
-    Plate { sheet: [u32; 2], rect: [u32; 4] },
+    /// Halo 2's images rebuilt from the color plate, `sheet` (width, height).
+    Plate { sheet: [u32; 2], layout: PlateLayout },
+}
+
+#[derive(Clone, Debug, Hash)]
+pub enum PlateLayout {
+    /// A single rectangle (x, y, width, height), with mips averaged from it.
+    Rect([u32; 4]),
+    /// A packed Halo 2 sprite page.
+    Sprites(super::SpritePlate),
 }
 
 /// Why an image has no pixels to read.
@@ -249,7 +255,7 @@ impl BitmapHeader {
         let has_side = |name: &str| root.read_int_any(name).unwrap_or(0) > 0;
         Ok(Self {
             usage: root.enum_value("Usage").and_then(EnumRead::known),
-            flags: root.flags_named("Flags").unwrap_or_default(),
+            flags: root.flags_named("Flags").or_else(|| root.flags_named("flags")).unwrap_or_default(),
             sprite_spacing: root.read_int_any("sprite spacing").unwrap_or(0) as i16,
             bump_height: root.read_real("bump map height").unwrap_or(0.0),
             detail_fade_factor: root.read_real("fade factor").unwrap_or(0.0),

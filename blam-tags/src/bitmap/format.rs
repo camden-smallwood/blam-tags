@@ -573,6 +573,7 @@ pub enum BitmapGroupFlags {
     #[strum(serialize = "using tag_interop and tag_resource")] UsingInteropResource = 4,
     #[strum(serialize = "alpha channel stores TRANSPARENCY")] AlphaIsTransparency = 5,
     #[strum(serialize = "can be sampled")] CanBeSampled = 6,
+    #[strum(serialize = "og xbox mipmap selection")] OgXboxMipmapSelection = 13,
 }
 
 /// `bitmap_data` flags used by the runtime. The classic tags also store the

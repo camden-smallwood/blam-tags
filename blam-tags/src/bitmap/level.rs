@@ -3,7 +3,7 @@
 //! that decoding asks about its bytes.
 
 use super::decode::{checked_bytes, decode_buffer, decode_into, rgba_bytes};
-use super::{BitmapError, BitmapFormat, P8Palette, PixelEncoding, StoredLevel, color_plate_rgba};
+use super::{BitmapError, BitmapFormat, P8Palette, PixelEncoding, PlateLayout, StoredLevel, color_plate_rgba};
 use crate::io::slice;
 
 /// One level to RGBA8 from its bytes, which are those of `level.at`.
@@ -23,7 +23,10 @@ pub fn decode_level(level: &StoredLevel, bytes: &[u8]) -> Result<ThumbnailImage,
             }
             decode_parts(level.format, width, height, parts, &linear, level.palette)?
         }
-        PixelEncoding::Plate { sheet, rect } => return cut_from_plate(level.format, bytes, *sheet, *rect, level.level),
+        PixelEncoding::Plate { sheet, layout } => return match layout {
+            PlateLayout::Rect(rect) => cut_from_plate(level.format, bytes, *sheet, *rect, level.level),
+            PlateLayout::Sprites(page) => page.decode(bytes, *sheet, level.level),
+        },
     };
     Ok(ThumbnailImage { rgba, width: width as usize, height: height as usize * parts })
 }

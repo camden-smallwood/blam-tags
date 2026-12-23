@@ -1,6 +1,6 @@
 //! The `bitmap` tag as views keep it: its header, finished as the game
-//! finishes it at load, without a pixel. Pixels are read a level at a time from
-//! where the header says they are.
+//! finishes it at load, without retaining pixels. Pixels are read a level at
+//! a time from where the header says they are.
 
 use std::fmt::Display;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use blam_tags::bitmap::level::{ThumbnailImage, decode_level, downscale_rgba};
 use blam_tags::bitmap::{
     BitmapDataFlags, BitmapFault, BitmapFormat, BitmapHeader, BitmapImageDef, BitmapSequence, BitmapSprite, BitmapType, BitmapUsageOverride, PixelEncoding,
-    PixelId, StoredLevel, StoredPixels,
+    PixelId, PlateLayout, SpritePlate, StoredLevel, StoredPixels,
 };
 use blam_tags::game::GameId;
-use blam_tags::{TagStruct, TagVersion};
+use blam_tags::{TagDataAt, TagStruct, TagVersion};
 
 use crate::bitmaps::bitmap_rules::PastEnd;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
@@ -29,7 +29,7 @@ impl RuntimeTag for BitmapHeader {
             file: format!("{}.bitmap", cx.key().name),
             why: error.to_string().into(),
         })?;
-        bitmap_postprocess(&mut header, cx.game(), &root);
+        bitmap_postprocess(&mut header, cx, &root);
         header.pixel_id = pixel_id(skim.version(), &root, &header);
         Ok(header)
     }
@@ -40,10 +40,15 @@ impl RuntimeTag for BitmapHeader {
                 list.iter().map(|sequence| sequence.name.capacity() + sequence.sprites.capacity() * size_of::<BitmapSprite>()).sum();
             list.capacity() * size_of::<BitmapSequence>() + inside
         };
+        let plate_bytes: usize = self.images.iter().filter_map(|image| match &image.pixels {
+            Ok(StoredPixels { encoding: PixelEncoding::Plate { layout: PlateLayout::Sprites(page), .. }, .. }) => Some(page.heap_bytes()),
+            _ => None,
+        }).sum();
         self.images.capacity() * size_of::<BitmapImageDef>()
             + self.usage_overrides.capacity() * size_of::<BitmapUsageOverride>()
             + sequences(&self.sequences)
             + sequences(&self.manual_sequences)
+            + plate_bytes
     }
 }
 
@@ -79,9 +84,9 @@ fn pixel_id(version: &TagVersion, root: &TagStruct<'_>, header: &BitmapHeader) -
                         tiled = true;
                         1u8.hash(&mut hasher);
                     }
-                    Ok(StoredPixels { encoding: PixelEncoding::Plate { sheet, rect }, .. }) => {
+                    Ok(StoredPixels { encoding: PixelEncoding::Plate { sheet, layout }, .. }) => {
                         plate = true;
-                        (2u8, sheet, rect).hash(&mut hasher);
+                        (2u8, sheet, layout).hash(&mut hasher);
                     }
                     Err(_) => 3u8.hash(&mut hasher),
                 }
@@ -123,8 +128,8 @@ impl GroupType {
 /// What the game's own step changes in a bitmap at load: Halo CE 0x57C040,
 /// Halo 2 0x61C770. From Halo 3 on the step only checks, and works out runtime
 /// pointers and sizes.
-fn bitmap_postprocess(header: &mut BitmapHeader, game: Option<GameId>, root: &TagStruct<'_>) {
-    match game {
+fn bitmap_postprocess(header: &mut BitmapHeader, tags: &Tags, root: &TagStruct<'_>) {
+    match tags.game() {
         Some(GameId::HaloCe) => {
             let group = GroupType::read(root);
             finish_sequences(&mut header.sequences, group);
@@ -138,7 +143,7 @@ fn bitmap_postprocess(header: &mut BitmapHeader, game: Option<GameId>, root: &Ta
                 header.sequences.clear();
             }
             finish_sequences(&mut header.sequences, group);
-            read_from_color_plate(header, group, root);
+            read_from_color_plate(header, group, tags, root);
             finish_halo2_images(&mut header.images, group);
         }
         Some(
@@ -207,12 +212,9 @@ fn finish_halo2_images(images: &mut [BitmapImageDef], group: GroupType) {
 /// from the artist's picture in the tag, at 32 bits (0x61D620, 0x5F4630), so
 /// none of them shows the steps of 4, 5 or 6 bits.
 ///
-/// Taken from the plate here: a single flat picture as large as the plate and
-/// of the plain usage, whose pixels are the plate's own but for the storage
-/// format. The rest of the kit's 53 such bitmaps are `a8y8`, which loses
-/// nothing to its format, and one sheet of sprites that tool packs anew,
-/// `effects\bitmaps\energy\spark_c_flak`: those keep their stored pixels.
-fn read_from_color_plate(header: &mut BitmapHeader, group: GroupType, root: &TagStruct<'_>) {
+/// Handle default-usage flat images and an ordinary single-page sprite pack
+/// whose stored geometry matches the color plate's extraction.
+fn read_from_color_plate(header: &mut BitmapHeader, group: GroupType, tags: &Tags, root: &TagStruct<'_>) {
     if !header.has_color_plate {
         return;
     }
@@ -225,18 +227,63 @@ fn read_from_color_plate(header: &mut BitmapHeader, group: GroupType, root: &Tag
         image.format,
         Some(BitmapFormat::Ay8 | BitmapFormat::A8y8 | BitmapFormat::R5g6b5 | BitmapFormat::A1r5g5b5 | BitmapFormat::A4r4g4b4)
     );
-    let whole_plate = group != GroupType::Sprites
-        && image.bitmap_type.get() == BitmapType::TwoDimensional
-        && [u32::from(image.width), u32::from(image.height)] == [width, height];
     // The other usages, a blur, a sharpening and an alpha bias change the
     // picture on its way from the plate.
     let unchanged = root.read_enum_option("usage").as_deref() == Some("default")
         && ["sharpen amount", "blur filter size", "alpha bias"].iter().all(|name| root.read_real(name).unwrap_or(0.0) == 0.0);
-    if !(made_again && whole_plate && unchanged) {
+    if !made_again || !unchanged || image.bitmap_type.get() != BitmapType::TwoDimensional {
         return;
     }
 
-    image.pixels = Ok(StoredPixels { at: plate, encoding: PixelEncoding::Plate { sheet: [width, height], rect: [0, 0, width, height] } });
+    let sheet = [width, height];
+    let image_size = [u32::from(image.width), u32::from(image.height)];
+    let layout = if group == GroupType::Sprites {
+        let Some(page) = rebuild_sprite_page(header.sprite_spacing, &header.sequences, image_size, tags, root, &plate, sheet) else { return };
+        PlateLayout::Sprites(page)
+    } else if image_size == sheet {
+        PlateLayout::Rect([0, 0, width, height])
+    } else {
+        return;
+    };
+    image.pixels = Ok(StoredPixels { at: plate, encoding: PixelEncoding::Plate { sheet, layout } });
+}
+
+fn rebuild_sprite_page(
+    spacing: i16,
+    sequences: &[BitmapSequence],
+    size: [u32; 2],
+    tags: &Tags,
+    root: &TagStruct<'_>,
+    plate: &TagDataAt,
+    sheet: [u32; 2],
+) -> Option<SpritePlate> {
+    let flags = root.field("flags")?.flag_bits()?;
+    // 0x5F86D0 rejects uniform sequences and uses different bounds with the
+    // legacy sprite bug fix. 0x5F6BD0 can dither, flip signed components or
+    // import mips.
+    if flags & (0x1 | 0x4 | 0x8 | 0x200 | 0x400 | 0x800) != 0
+        || root.read_enum_option("format").as_deref() != Some("16-bit color")
+        || root.read_enum_option("force format").as_deref() != Some("default")
+    {
+        return None;
+    }
+    let requested_mips = root.read_int_any("mipmap count")?;
+    if requested_mips < 0 {
+        return None;
+    }
+    let spacing = match (usize::try_from(spacing).ok()?, requested_mips) {
+        (0, 1) => 1,
+        (0, _) => 4,
+        (spacing, _) => spacing,
+    };
+    let background = match root.read_enum_option("sprite usage").as_deref()? {
+        "blend/add/subtract/max" => [0; 4],
+        "multiply/min" => [255; 4],
+        "double multiply" => [127; 4],
+        _ => return None,
+    };
+    let blob = tags.read_data(plate).ok()?;
+    SpritePlate::read(&blob, sheet, size, sequences, spacing, background)
 }
 
 /// One image small enough for a cell of `edge` points: its smallest stored
@@ -361,6 +408,34 @@ mod tests {
         assert_eq!(images.each_ref().map(|image| image.mipmap_count_excluding_highest), [5, 3, 0, 0, 0, 4, 0, 3]);
         finish_halo2_images(&mut images, GroupType::Interface);
         assert!(images.iter().all(|image| image.flags.contains(BitmapDataFlags::Linear) && image.mipmap_count_excluding_highest == 0));
+    }
+
+    #[test]
+    #[ignore = "reads the Halo 2 editing kit (BLAM_TEST_H2EK)"]
+    fn halo2_rebuilds_spark_flak_at_the_original_sprite_positions() {
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let name = (b"bitm", r"effects\bitmaps\energy\spark_c_flak");
+        let original = BitmapHeader::read(&tags.skim(name).unwrap().root(), PixelId(0)).unwrap();
+        let rebuilt = tags.runtime::<BitmapHeader>(name, &()).unwrap();
+        assert!(matches!(
+            &rebuilt.images[0].pixels,
+            Ok(StoredPixels { encoding: PixelEncoding::Plate { layout: PlateLayout::Sprites(_), .. }, .. })
+        ));
+        assert_eq!(rebuilt.sequences[0].sprites, original.sequences[0].sprites);
+
+        let stored = tags.read_data(&original.levels(0)[0].at).unwrap();
+        let rgba = read_level(&tags, &rebuilt.levels(0)[0]).unwrap();
+        assert_eq!(rgba.len(), 128 * 128 * 4);
+        assert_eq!(stored.len(), rgba.len() / 2);
+        let mut has_unquantized_color = false;
+        for (&[r, g, b, a], &packed) in rgba.as_chunks::<4>().0.iter().zip(stored.as_chunks::<2>().0) {
+            let [r5, g5, b5] = [r, g, b].map(|component| u16::from(component >> 3));
+            assert_eq!(u16::from_le_bytes(packed), (u16::from(a != 0) << 15) | (r5 << 10) | (g5 << 5) | b5);
+            has_unquantized_color |= [r, g, b].into_iter().any(|component| component & 7 != component >> 5);
+        }
+        assert!(has_unquantized_color);
+        assert_eq!(rebuilt.levels(0).iter().map(|mip| mip.width).collect::<Vec<_>>(), [128, 64, 32]);
     }
 
     #[test]
