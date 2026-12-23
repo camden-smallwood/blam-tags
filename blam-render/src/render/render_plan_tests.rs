@@ -516,6 +516,20 @@ fn shadow_policy_queues_keep_the_submission_order() {
     assert_eq!(queue(&[0, 1, 2, 3, 4, 5, 6]), [2, 3, 4], "the structure fills it");
     assert_eq!(queue(&[6, 0, 1, 2, 3]), [2, 3, 0], "the object takes the last place");
     assert_eq!(queue(&[6, 0, 3, 2]), [3, 2, 0, 6]);
+    let select = Select { tags: DrawableTags::ALL, pass: PassFilter::Only(kind) };
+    let draw = DrawStage { select, ..stage(DrawOrder::ShadowedTransparents { capacity: 4 }) };
+    let frame = level.frame(vec![described(draw)], level.all());
+    let warm = level.plan_of(&frame, true, &mut ResolvedPasses::new(), 1);
+    assert_eq!(drawn_slots(&warm, 0), [0, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn a_shorter_vertex_binding_cannot_cover_another_mesh_at_the_same_offset() {
+    let full = mesh(0, PartKind::Opaque).desc;
+    let mut first = full.clone();
+    assert!(super::render_plan::same_vertices(&first, &full));
+    first.vertices.len /= 2;
+    assert!(!super::render_plan::same_vertices(&first, &full));
 }
 
 /// Batches keep the order in which the list first needs their pipelines; inside

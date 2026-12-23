@@ -1241,7 +1241,9 @@ impl<'a> Planner<'a> {
             planner: self, stage, out: Drawn::default(), group: None, copied_once: false, copy_masks,
             effect_indices: vec![None; stage.draw.effects.len()],
         };
-        if stage.draw.order == DrawOrder::AsListed {
+        // Warming sees all clusters at once. A part beyond a live queue's
+        // capacity here can be the first visible part on a later turn.
+        if self.warm || stage.draw.order == DrawOrder::AsListed {
             for (at, &found) in found.iter().enumerate() {
                 if let Some(item) = self.item(passes, stage, found, at) {
                     emitter.draw(&item);
@@ -1266,9 +1268,7 @@ impl<'a> Planner<'a> {
             }
             _ => (0..found.len()).filter_map(item).collect(),
         };
-        if self.warm {
-            items.iter().for_each(|item| emitter.draw(item));
-        } else if stage.draw.order == DrawOrder::Halo2Transparents {
+        if stage.draw.order == DrawOrder::Halo2Transparents {
             for node in self.halo2_order(stage, &items) {
                 match node {
                     Halo2Node::Parts(parts) => items[parts].iter().for_each(|item| emitter.draw(item)),
@@ -2094,9 +2094,10 @@ fn reads_no_instance(pass: &ResolvedPass) -> bool {
 }
 
 /// Whether the indices of one mesh mean the same in the other.
-fn same_vertices(a: &MeshDesc, b: &MeshDesc) -> bool {
+pub(super) fn same_vertices(a: &MeshDesc, b: &MeshDesc) -> bool {
     std::ptr::eq(a, b)
-        || (a.streams.is_empty() && b.streams.is_empty() && a.vertices.buffer.id() == b.vertices.buffer.id() && a.vertices.offset == b.vertices.offset)
+        || (a.streams.is_empty() && b.streams.is_empty() && a.vertices.buffer.id() == b.vertices.buffer.id()
+            && a.vertices.offset == b.vertices.offset && a.vertices.len == b.vertices.len)
 }
 
 /// Two index ranges can be drawn as one only as a list of points, lines or
