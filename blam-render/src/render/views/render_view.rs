@@ -41,6 +41,7 @@ use crate::rasterizer::rasterizer_render_targets::{LDR_FORMAT, hdr_target_format
 use crate::rasterizer::rasterizer_states::DoneHook;
 use crate::rasterizer::rasterizer_wgsl::SCREEN_TRIANGLE_WGSL;
 use crate::rasterizer::{Gpu, GpuTexture};
+use crate::rasterizer::PipelineCache;
 use crate::render::render::{DrawCx, FrameState, FrameStats, FrameStore, ViewOutput};
 use crate::render::render_debug_label_occlusion::LabelProbe;
 use crate::render::render_frame_graph::{GraphCaps, GraphError, texture_bytes};
@@ -54,6 +55,9 @@ use crate::render::render_visibility::VisibleLevel;
 use crate::render::render_world::{LevelAssets, WorldId, WorldKind};
 use crate::render::views::render_view_frame::{ExposureValue, FramePacket, OwnerId, ViewFeedback, ViewFrame, ViewId, ViewProblem, ViewReport};
 use crate::render::views::render_view_present::PresentGate;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::cache::texture_cache::{TextureAllocation, TextureAllocationReport, TextureAllocationSource};
 
 /// What a pane is to the app in one app frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,13 +210,28 @@ impl ViewportResources {
         }
     }
 
+    /// Report up to `top` settled texture allocations in descending logical
+    /// byte order. Shared backing counts once across keys, views and panes.
+    /// Does not inspect render targets, built-in zeros, worker results awaiting
+    /// insertion, or driver staging. Takes a read-only snapshot on demand.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn texture_allocations(&self, top: usize) -> TextureAllocationReport {
+        self.caches.textures.texture_allocations(top)
+    }
+
     /// `target_format`: that of the pass [`Self::paint`] draws into. Never
     /// panics: what wgpu refuses is in [`Self::failure`].
     pub fn new(gpu: &Gpu, target_format: wgpu::TextureFormat) -> Self {
+        Self::with_texture_workers(gpu, target_format, PipelineCache::threads())
+    }
+
+    /// Use `threads` texture decoders from construction (`0` decodes on the
+    /// caller). Pipeline workers keep their usual count.
+    pub fn with_texture_workers(gpu: &Gpu, target_format: wgpu::TextureFormat, threads: usize) -> Self {
         let (sink, requests) = RequestSink::channel();
         Self {
             gpu: gpu.clone(),
-            caches: ResourceCaches::new(gpu, Budget::of(gpu)),
+            caches: ResourceCaches::with_texture_workers(gpu, Budget::of(gpu), threads),
             targets: TargetPool::new(),
             pool: LoadPool::for_app(),
             blit: create(gpu, || catch_unwind(AssertUnwindSafe(|| Blit::new(gpu, target_format))))

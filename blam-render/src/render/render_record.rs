@@ -215,7 +215,7 @@ impl<'p> Bound<'p> {
         }
     }
 
-    fn draw(&mut self, pass: &mut wgpu::RenderPass<'_>, draw: &'p PreparedDraw, stats: &mut FrameStats) {
+    fn draw(&mut self, pass: &mut wgpu::RenderPass<'_>, draw: &'p PreparedDraw, vertices: &'p [(wgpu::Buffer, Range<u64>)], stats: &mut FrameStats) {
         if self.pipeline != Some(&*draw.pipeline) {
             pass.set_pipeline(&draw.pipeline);
             self.pipeline = Some(&*draw.pipeline);
@@ -235,7 +235,7 @@ impl<'p> Bound<'p> {
                 }
             }
         }
-        for (slot, bound) in draw.vertices.iter().enumerate() {
+        for (slot, bound) in vertices.iter().enumerate() {
             if self.vertices.get(slot) != Some(bound) {
                 let (buffer, range) = bound;
                 pass.set_vertex_buffer(slot as u32, buffer.slice(range.clone()));
@@ -244,7 +244,7 @@ impl<'p> Bound<'p> {
         // A draw with fewer streams leaves the later slots bound to what an
         // earlier one set, which `vertices` then no longer names: they are set
         // again when needed.
-        self.vertices = &draw.vertices;
+        self.vertices = vertices;
         if self.indices != Some(&draw.indices) {
             let (buffer, format, range) = &draw.indices;
             pass.set_index_buffer(buffer.slice(range.clone()), *format);
@@ -500,7 +500,7 @@ impl Recording<'_> {
                 reads.check(desc.id.name(), size);
             }
             bound.state(pass, scissor, draw.stencil.unwrap_or(desc.stencil_reference), draw.blend.unwrap_or(blend));
-            bound.draw(pass, draw, stats);
+            bound.draw(pass, draw, &self.draws.vertices[draw.vertices.clone()], stats);
         }
     }
 

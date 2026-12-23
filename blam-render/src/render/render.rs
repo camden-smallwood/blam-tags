@@ -12,7 +12,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use blam_shade::interface::TextureKind;
@@ -21,7 +21,8 @@ use blam_tags::game::GameId;
 use crate::cache::ResourceCaches;
 use crate::cache::texture_cache::{Need, TextureLookup};
 use crate::main::load_pool::{LoadPool, panic_detail};
-use crate::rasterizer::rasterizer_dynamic_buffer::UploadRing;
+pub use crate::rasterizer::rasterizer_dynamic_buffer::UploadBytes;
+use crate::rasterizer::rasterizer_dynamic_buffer::{UploadCategory, UploadRing};
 use crate::rasterizer::rasterizer_errors::{CreateError, create};
 use crate::rasterizer::rasterizer_render_targets::hdr_target_format;
 use crate::rasterizer::rasterizer_states::{PipelineLayoutKey, PipelineState};
@@ -90,9 +91,11 @@ pub struct FrameStats {
     pub frame_textures: u32,
     /// Pipelines set, full-screen stages included.
     pub pipeline_switches: u32,
-    /// Bytes written to the GPU for this frame.
+    /// Bytes handed to the queue by this frame's upload-ring flush.
     pub bytes_uploaded: u64,
-    /// Of `bytes_uploaded`: the instance list.
+    /// Breakdown of `bytes_uploaded`, enabled by `BLAM_PROFILE_UPLOADS=1`.
+    pub upload_bytes: Option<UploadBytes>,
+    /// CPU bytes in the draw plan's instance list.
     pub record_bytes: u64,
     /// Constant blocks written, and those that still held from an earlier frame.
     pub blocks_written: u32,
@@ -114,6 +117,11 @@ impl FrameStats {
             self.errors.push(why);
         }
     }
+}
+
+fn profile_uploads() -> bool {
+    static PROFILE: OnceLock<bool> = OnceLock::new();
+    *PROFILE.get_or_init(|| std::env::var_os("BLAM_PROFILE_UPLOADS").is_some_and(|value| value == "1"))
 }
 
 /// `state` drawn against a read-only depth-stencil attachment
@@ -333,7 +341,7 @@ impl FrameStore {
         if self.submission.take().is_some() {
             self.kept.forget_content();
         }
-        let mut stats = FrameStats::default();
+        let mut stats = FrameStats { upload_bytes: profile_uploads().then(UploadBytes::default), ..FrameStats::default() };
         self.follow_times(cx.gpu);
         stats.stages.clone_from(&self.times);
 
@@ -394,7 +402,7 @@ impl FrameStore {
         );
         // Also when the frame stays undrawn: what the store takes as written has
         // to be on its way.
-        stats.bytes_uploaded = self.uploads.flush(cx.gpu);
+        stats.bytes_uploaded = self.uploads.flush(cx.gpu, stats.upload_bytes.as_mut());
         stats.prepare_us = micros(started);
         stats.pipelines_pending = cx.caches.pipelines.pending() as u32;
         stats.missing_textures = cx.caches.textures.failures().len() as u32;
@@ -761,7 +769,8 @@ fn prepare_stages(
             ready.push(None);
             continue;
         }
-        let screen = match screens.prepare(prepare, index as u16, uploads, caches, &mut pending) {
+        let category = stats.upload_bytes.as_ref().map(|_| UploadCategory::Screen);
+        let screen = match uploads.attribute(category, |uploads| screens.prepare(prepare, index as u16, uploads, caches, &mut pending)) {
             Ok(screen) => {
                 stats.waiting_screens += u32::from(screen.is_none());
                 if screen.is_none() {

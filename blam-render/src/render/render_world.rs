@@ -471,8 +471,10 @@ impl RenderWorld {
         let stages = self.game.warm(&FrameContext { world, sim: &self.sim, input, visible: &visible, game: &game, exposure, time, caps }, &mut visit);
         // A draw binds one image of an animated slot, and the pictures that
         // come later would be missing for a moment.
-        for material in &self.assets.materials {
-            material.passes.images(&mut |texture, kind| visit(texture.clone(), kind));
+        if crate::render_methods::material_build::warm_all_images() {
+            for material in &self.assets.materials {
+                material.passes.images(&mut |texture, kind| visit(texture.clone(), kind));
+            }
         }
         WarmFrame {
             frame: ViewFrame {

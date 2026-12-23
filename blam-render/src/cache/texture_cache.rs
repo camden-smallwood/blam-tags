@@ -111,6 +111,41 @@ pub struct TextureView {
     pub layer: Option<u16>,
 }
 
+/// The cache key of a source that names a reported allocation.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextureAllocationSource {
+    Bitmap { tag: TagKey, pixels: PixelId, image: u32, view: TextureView },
+    Made { name: Arc<str>, number: u64 },
+}
+
+/// One distinct GPU texture in the settled texture cache. Extent and format
+/// describe the backing texture, including when a binding sees one layer.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+pub struct TextureAllocation {
+    pub bytes: u64,
+    pub format: wgpu::TextureFormat,
+    pub dimension: wgpu::TextureDimension,
+    pub size: wgpu::Extent3d,
+    pub mips: u32,
+    /// True only if every cache entry sharing this backing can be evicted now.
+    pub reclaimable: bool,
+    pub sources: Vec<TextureAllocationSource>,
+    pub view_kinds: Vec<TextureKind>,
+}
+
+/// Logical bytes of distinct cached textures, without driver overhead.
+/// Totals cover the whole cache even when `top` is truncated.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default)]
+pub struct TextureAllocationReport {
+    pub allocation_count: usize,
+    pub total_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub top: Vec<TextureAllocation>,
+}
+
 /// How to get the pixels. Asked on the worker threads, each time the texture
 /// is not on the GPU.
 pub trait TextureSource: Send + Sync + std::fmt::Debug {
@@ -287,12 +322,16 @@ impl CachedTexture {
 
 /// A texture's bytes on the GPU: every level of every layer.
 fn gpu_bytes(texture: &GpuTexture) -> u64 {
-    let (block_width, block_height) = texture.format.block_dimensions();
-    let block = u64::from(texture.format.block_copy_size(None).unwrap_or(4));
-    let volume = texture.texture.dimension() == wgpu::TextureDimension::D3;
-    let [width, height, layers] = texture.size;
+    let dimension = texture.texture.dimension();
+    texture_bytes(texture.format, texture.size, texture.mips, dimension)
+}
+
+fn texture_bytes(format: wgpu::TextureFormat, [width, height, layers]: [u32; 3], mips: u32, dimension: wgpu::TextureDimension) -> u64 {
+    let (block_width, block_height) = format.block_dimensions();
+    let block = u64::from(format.block_copy_size(None).unwrap_or(4));
+    let volume = dimension == wgpu::TextureDimension::D3;
     let at = |side: u32, level: u32| side.checked_shr(level).unwrap_or(0).max(1);
-    (0..texture.mips.max(1))
+    (0..mips.max(1))
         .map(|level| {
             let blocks = u64::from(at(width, level).div_ceil(block_width)) * u64::from(at(height, level).div_ceil(block_height));
             let layers = if volume { at(layers, level) } else { layers.max(1) };
@@ -827,6 +866,49 @@ impl TextureCache {
         (self.held.len(), self.held.reclaimable_bytes(), self.held.stats.evicted_bytes, self.held.stats.inserts)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn texture_allocations(&self, top: usize) -> TextureAllocationReport {
+        let mut entries: Vec<_> = self.held.inventory().collect();
+        entries.sort_unstable_by_key(|&(_, _, made, _)| made);
+        #[expect(clippy::mutable_key_type, reason = "wgpu Texture hashes the stable resource identity, independent of its mutable contents")]
+        let mut allocations = HashMap::new();
+        for (key, cached, made, reclaimable) in entries {
+            // `wgpu::Texture` compares and hashes its underlying handle,
+            // including across cloned handles wrapped in different views.
+            let texture = &cached.texture.texture;
+            let (_, allocation) = allocations.entry(texture).or_insert_with(|| {
+                let size = texture.size();
+                let format = texture.format();
+                let dimension = texture.dimension();
+                let mips = texture.mip_level_count();
+                let bytes = texture_bytes(format, [size.width, size.height, size.depth_or_array_layers], mips, dimension);
+                (made, TextureAllocation {
+                    bytes, format, dimension, size, mips, reclaimable: true, sources: Vec::new(), view_kinds: Vec::new(),
+                })
+            });
+            allocation.reclaimable &= reclaimable;
+            allocation.sources.push(match &key.names {
+                Names::Bitmap { tag, pixels, image, view } => TextureAllocationSource::Bitmap {
+                    tag: tag.clone(), pixels: *pixels, image: *image, view: *view,
+                },
+                Names::Made { name, number } => TextureAllocationSource::Made { name: Arc::clone(name), number: *number },
+            });
+            for kind in [Some(cached.kind), cached.other.get().map(|view| view.kind)].into_iter().flatten() {
+                if !allocation.view_kinds.contains(&kind) {
+                    allocation.view_kinds.push(kind);
+                }
+            }
+        }
+        let mut allocations: Vec<_> = allocations.into_values().collect();
+        allocations.sort_unstable_by_key(|(made, allocation)| (std::cmp::Reverse(allocation.bytes), *made));
+        TextureAllocationReport {
+            allocation_count: allocations.len(),
+            total_bytes: allocations.iter().map(|(_, allocation)| allocation.bytes).sum(),
+            reclaimable_bytes: allocations.iter().filter(|(_, allocation)| allocation.reclaimable).map(|(_, allocation)| allocation.bytes).sum(),
+            top: allocations.into_iter().take(top).map(|(_, allocation)| allocation).collect(),
+        }
+    }
+
     /// Lets go of textures until at most `bytes` are held: the longest unused
     /// first, none that was used in this app frame, no more than needed. What
     /// two visible views use never goes: then more is held than the budget
@@ -977,6 +1059,82 @@ mod tests {
     fn job(generation: u64, bytes: u64) -> Job {
         let MaterialTexture { key, source, .. } = flat(generation, RED);
         Job { key, generation, bytes, source }
+    }
+
+    #[test]
+    fn texture_bytes_rounds_bc_blocks_and_only_shrinks_depth_for_volumes() {
+        use wgpu::{TextureDimension as D, TextureFormat as F};
+
+        assert_eq!(texture_bytes(F::Bc1RgbaUnorm, [8, 8, 6], 4, D::D2), (32 + 8 + 8 + 8) * 6);
+        assert_eq!(texture_bytes(F::R8Unorm, [4, 4, 4], 3, D::D2), 64 + 16 + 4);
+        assert_eq!(texture_bytes(F::R8Unorm, [4, 4, 4], 3, D::D3), 64 + 8 + 1);
+    }
+
+    #[test]
+    fn allocation_report_counts_the_full_backing_once_and_does_not_touch_the_lru() {
+        let Some(gpu) = gpu_for("texture_allocation_report") else { return };
+        let mut cache = TextureCache::new(gpu, 0);
+        let view = TextureView { kind: TextureKind::D2Array, signed: false, layer: None };
+        let store = StoreId::of(std::path::Path::new("cache-test-kit"), None, None);
+        let tag = TagKey::of(store, &TagFileName::new(u32::from_be_bytes(*b"bitm"), "bitmap", "test/atlas"));
+        let key = TextureKey::of_bitmap(&tag, PixelId(7), 3, view);
+        let array = MaterialTexture {
+            key,
+            sampler: SamplerState::wrap(),
+            source: Arc::new(Layers { shape: TextureShape::D2Array, colors: vec![RED, BLUE] }),
+        };
+        // Even through the flat binding, this allocation contains both layers.
+        let TextureLookup::Ready(first_layer) = cache.get(&array, TextureKind::D2, Need::Visible) else { panic!("array missing") };
+        assert_eq!(first_layer.texture.size, [4, 4, 1]);
+        let alias = TextureKey::of_made("first layer alias", 0);
+        cache.held.insert(alias.clone(), first_layer, 64);
+        for number in [1, 2] {
+            assert!(matches!(cache.get(&flat(number, RED), TextureKind::D2, Need::Visible), TextureLookup::Ready(_)));
+        }
+        cache.begin_frame(1);
+        cache.held.pin(&alias);
+        let stats = cache.held.stats;
+
+        let report = cache.texture_allocations(2);
+        assert_eq!((report.allocation_count, report.total_bytes, report.reclaimable_bytes), (3, 256, 128));
+        assert_eq!(report.top.len(), 2);
+        let largest = &report.top[0];
+        assert_eq!(largest.bytes, 128);
+        assert_eq!(largest.format, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(largest.dimension, wgpu::TextureDimension::D2);
+        assert_eq!(largest.size, wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 2 });
+        assert_eq!(largest.mips, 1);
+        assert!(!largest.reclaimable);
+        assert_eq!(largest.view_kinds, [TextureKind::D2Array, TextureKind::D2]);
+        assert_eq!(largest.sources, [
+            TextureAllocationSource::Bitmap { tag, pixels: PixelId(7), image: 3, view },
+            TextureAllocationSource::Made { name: "first layer alias".into(), number: 0 },
+        ]);
+        assert_eq!(report.top[1].sources, [TextureAllocationSource::Made { name: "test".into(), number: 1 }]);
+        assert_eq!(cache.held.stats, stats);
+        let totals_only = cache.texture_allocations(0);
+        assert!(totals_only.top.is_empty());
+        assert_eq!(totals_only.total_bytes, 256);
+
+        cache.held.unpin(&alias);
+        assert_eq!(cache.texture_allocations(usize::MAX).reclaimable_bytes, 256);
+        assert_eq!(cache.free_down_to(0).entries, 4);
+        assert_eq!(cache.texture_allocations(1).allocation_count, 0);
+    }
+
+    #[test]
+    fn initial_decoder_count_can_be_selected_independently() {
+        use crate::cache::{Budget, ResourceCaches};
+        use crate::render::views::render_view::ViewportResources;
+
+        let Some(gpu) = gpu_for("initial_texture_worker_count") else { return };
+        let mut caches = ResourceCaches::with_texture_workers(gpu, Budget::default(), 0);
+        assert!(caches.textures.workers.is_none());
+        assert!(matches!(caches.textures.get(&flat(1, RED), TextureKind::D2, Need::Visible), TextureLookup::Ready(_)));
+        let caches = ResourceCaches::with_texture_workers(gpu, Budget::default(), 1);
+        assert_eq!(caches.textures.workers.as_ref().map(|workers| workers.threads.len()), Some(1));
+        let viewport = ViewportResources::with_texture_workers(gpu, wgpu::TextureFormat::Rgba8Unorm, 0);
+        assert_eq!(viewport.texture_allocations(10).allocation_count, 0);
     }
 
     #[test]

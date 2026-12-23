@@ -603,7 +603,7 @@ impl<P: DecoratorPass> SetBuilder<P> {
         let Some(prepared) = prepared else { return out };
         let encoding = self.pass.encoding();
         let (bytes, ranges) = placement_ranges(encoding, baked);
-        let stream = StreamDesc::own(instance_layout(encoding), Some(VertexRange::from(bytes)), StreamStep::Instance);
+        let stream = StreamDesc::own(instance_layout(encoding), Some(bytes), StreamStep::Instance);
         let layout = mesh_layout(encoding);
         let pick = PickId::new(pick_kind::DECORATOR, u32::from(bsp) << 16 | u32::from(baked.set));
         out.definition = Some(prepared.definition.clone());

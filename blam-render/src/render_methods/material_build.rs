@@ -70,11 +70,27 @@ pub(crate) fn request_ahead(sink: &RequestSink, material: &dyn MaterialPasses) {
             sink.stage(fragment);
         }
     });
+    if !warm_all_images() {
+        return;
+    }
     material.images(&mut |texture, kind| {
         if texture.frame_target().is_none() {
             sink.texture(texture, kind);
         }
     });
+}
+
+/// Diagnostic control: let the warm draw bindings request their textures
+/// without first requesting every image of every material. Animated frames
+/// can then arrive late; keep the full sweep in normal editor builds.
+pub(crate) fn warm_all_images() -> bool {
+    #[cfg(feature = "test-support")]
+    {
+        static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ALL.get_or_init(|| std::env::var_os("BLAM_WARM_BOUND_ONLY").is_none())
+    }
+    #[cfg(not(feature = "test-support"))]
+    true
 }
 
 /// A shader that did not become a pass, as one line for the user.

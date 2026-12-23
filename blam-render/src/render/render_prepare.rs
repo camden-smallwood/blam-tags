@@ -43,7 +43,7 @@ use crate::cache::texture_cache::{CachedTexture, Need, TextureKey, TextureLookup
 use crate::main::load_pool::LoadPool;
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_constants::{GroupLayout, PassBindings, PassLayout, PassLayouts, StageReads, TextureUse};
-use crate::rasterizer::rasterizer_dynamic_buffer::{BindingWriter, Bindings, RingSlice, RingUse, UNIFORM_ALIGNMENT, UploadRing};
+use crate::rasterizer::rasterizer_dynamic_buffer::{BindingWriter, Bindings, RingSlice, RingUse, UNIFORM_ALIGNMENT, UploadCategory, UploadRing};
 use crate::rasterizer::rasterizer_errors::{CreateError, create};
 use crate::rasterizer::rasterizer_render_targets::HDR_FORMAT;
 use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
@@ -126,6 +126,8 @@ pub(crate) struct Pending {
 }
 
 pub(crate) struct PreparedDraws {
+    /// Packed once per resolved mesh, shared by all draws in this frame.
+    pub vertices: Vec<(wgpu::Buffer, Range<u64>)>,
     /// By stage index, in the plan's order. One draw for each planned one, but
     /// for those that are left out.
     pub stages: Vec<Vec<PreparedDraw>>,
@@ -148,7 +150,7 @@ pub(crate) struct PreparedDraw {
     pub offsets: [u32; 4],
     pub offset_count: u8,
     /// Slot 0 the vertices, then the mesh's further streams.
-    pub vertices: Vec<(wgpu::Buffer, Range<u64>)>,
+    pub vertices: Range<usize>,
     pub indices: (wgpu::Buffer, wgpu::IndexFormat, Range<u64>),
     pub index_range: Range<u32>,
     /// The rows of the instances, which the shaders read by `instance_index`;
@@ -305,30 +307,26 @@ fn in_chunks<T: Send>(pool: &LoadPool, chunk: usize, items: &mut [T], work: impl
     });
 }
 
-/// `bytes` cut into pieces of `sizes`, from the front.
-fn pieces(bytes: &mut [u8], sizes: impl Iterator<Item = u32>) -> Vec<&mut [u8]> {
-    let mut rest = bytes;
-    sizes
-        .map(|size| {
-            let (piece, after) = std::mem::take(&mut rest).split_at_mut(size as usize);
-            rest = after;
-            piece
-        })
-        .collect()
+/// Take the next block from a reservation while building worker jobs.
+fn take_piece<'a>(rest: &mut &'a mut [u8], size: u32) -> &'a mut [u8] {
+    let (piece, after) = std::mem::take(rest).split_at_mut(size as usize);
+    *rest = after;
+    piece
 }
 
 /// Joins ranges that touch or lie at most `gap` apart. Takes them in any order,
 /// gives them back in theirs.
-fn joined(mut ranges: Vec<Range<u32>>, gap: u32) -> Vec<Range<u32>> {
+fn joined(ranges: &mut Vec<Range<u32>>, gap: u32) -> std::vec::Drain<'_, Range<u32>> {
     ranges.sort_unstable_by_key(|range| range.start);
-    let mut out: Vec<Range<u32>> = Vec::new();
-    for range in ranges {
-        match out.last_mut() {
-            Some(last) if range.start <= last.end.saturating_add(gap) => last.end = last.end.max(range.end),
-            _ => out.push(range),
+    ranges.dedup_by(|range, last| {
+        if range.start <= last.end.saturating_add(gap) {
+            last.end = last.end.max(range.end);
+            true
+        } else {
+            false
         }
-    }
-    out
+    });
+    ranges.drain(..)
 }
 
 fn within(range: &Range<u32>) -> Range<usize> {
@@ -406,25 +404,24 @@ impl Blocks {
     }
 
     /// The bytes of `places`, which are in the order they lie in, to be written.
-    fn open(&mut self, places: &[Place]) -> Vec<&mut [u8]> {
-        self.dirty.extend(places.iter().map(|place| place.at..place.at + place.size));
+    fn open(&mut self, places: impl Iterator<Item = Place>) -> impl Iterator<Item = &mut [u8]> {
         let mut rest = self.bytes.as_mut_slice();
+        let dirty = &mut self.dirty;
         let mut passed = 0;
         places
-            .iter()
-            .map(|place| {
+            .map(move |place| {
+                dirty.push(place.at..place.at + place.size);
                 let (_, from) = std::mem::take(&mut rest).split_at_mut((place.at - passed) as usize);
                 let (own, after) = from.split_at_mut(place.size as usize);
                 rest = after;
                 passed = place.at + place.size;
                 own
             })
-            .collect()
     }
 
     /// Hands what changed to `uploads`: the buffer, `None` before the first
     /// block.
-    fn upload(&mut self, gpu: &Gpu, uploads: &mut UploadRing) -> Result<Option<wgpu::Buffer>, CreateError> {
+    fn upload(&mut self, gpu: &Gpu, uploads: &mut UploadRing, category: UploadCategory) -> Result<Option<wgpu::Buffer>, CreateError> {
         if self.bytes.is_empty() {
             return Ok(None);
         }
@@ -438,8 +435,8 @@ impl Blocks {
                 self.buffer.insert(buffer).clone()
             }
         };
-        for range in joined(std::mem::take(&mut self.dirty), GAP) {
-            uploads.write_kept(&buffer, u64::from(range.start), &self.bytes[within(&range)]);
+        for range in joined(&mut self.dirty, GAP) {
+            uploads.write_kept_as(&buffer, u64::from(range.start), &self.bytes[within(&range)], category);
         }
         Ok(Some(buffer))
     }
@@ -589,8 +586,8 @@ impl Rows {
                 self.buffer.insert(buffer).clone()
             }
         };
-        for range in joined(std::mem::take(&mut self.dirty), GAP / ROW) {
-            uploads.write_kept(&buffer, u64::from(range.start) * u64::from(ROW), bytemuck::cast_slice(&self.held[within(&range)]));
+        for range in joined(&mut self.dirty, GAP / ROW) {
+            uploads.write_kept_as(&buffer, u64::from(range.start) * u64::from(ROW), bytemuck::cast_slice(&self.held[within(&range)]), UploadCategory::InstanceRows);
         }
         Ok(buffer)
     }
@@ -1912,8 +1909,8 @@ impl DrawStore {
     /// workers.
     fn write(&mut self, work: Work<'_>, cx: &PrepareCx<'_>, gathered: &mut Gathered<'_>, uploads: &mut UploadRing) -> Result<(), CreateError> {
         let gpu = cx.gpu;
-        let mut views = uploads.reserve(gpu, RingUse::Uniform, u64::from(gathered.view_bytes))?;
-        let mut draws = uploads.reserve(gpu, RingUse::Uniform, u64::from(gathered.draw_bytes))?;
+        let mut views = uploads.reserve_as(gpu, RingUse::Uniform, UploadCategory::ViewUniforms, u64::from(gathered.view_bytes))?;
+        let mut draws = uploads.reserve_as(gpu, RingUse::Uniform, UploadCategory::DrawUniforms, u64::from(gathered.draw_bytes))?;
         let (passes, lists) = (&self.passes, &self.laid);
         let laid = |at: Option<u32>| at.map(|at| lists.get(at));
 
@@ -1923,17 +1920,21 @@ impl DrawStore {
         });
 
         gathered.objects.sort_unstable_by_key(|job| job.place.at);
-        let places: Vec<Place> = gathered.objects.iter().map(|job| job.place).collect();
-        let mut objects: Vec<(&ObjectJob, &mut [u8])> = gathered.objects.iter().zip(self.placed.open(&places)).collect();
+        let places = gathered.objects.iter().map(|job| job.place);
+        let mut objects: Vec<_> = gathered.objects.iter().zip(self.placed.open(places)).collect();
         in_chunks(cx.pool, OBJECTS, &mut objects, |(job, block)| job.write(work, laid(job.laid), block));
 
-        let sizes = gathered.views.iter().map(|job| job.place.size);
-        let mut rows: Vec<(&ViewJob<'_>, &mut [u8])> = gathered.views.iter().zip(pieces(views.bytes_mut(), sizes)).collect();
+        let mut rest = views.bytes_mut();
+        let mut rows: Vec<_> = gathered.views.iter().map(|job| (job, take_piece(&mut rest, job.place.size))).collect();
         in_chunks(cx.pool, VIEWS, &mut rows, |(job, block)| job.write(work, laid(job.key.laid), block));
 
-        let sizes: Vec<u32> = gathered.draws.iter().map(|drawn| drawn.block.map_or(0, |block| block.size)).collect();
-        let blocks = pieces(draws.bytes_mut(), sizes.iter().copied());
-        let mut blocks: Vec<(&mut Drawn<'_>, &mut [u8])> = gathered.draws.iter_mut().zip(blocks).collect();
+        let mut rest = draws.bytes_mut();
+        let mut own = gathered.views.len();
+        let mut blocks: Vec<_> = gathered.draws.iter_mut().map(|drawn| {
+            let size = drawn.block.map_or(0, |block| block.size);
+            own += usize::from(size > 0);
+            (drawn, take_piece(&mut rest, size))
+        }).collect();
         in_chunks(cx.pool, DRAWS, &mut blocks, |(drawn, block)| {
             let (pass, over) = (passes.get(drawn.pass), laid(drawn.laid));
             drawn.ask(work, pass, over, block);
@@ -1949,14 +1950,13 @@ impl DrawStore {
         for job in std::mem::take(&mut gathered.binds) {
             changed += u32::from(self.keep(job, gpu));
         }
-        let own = gathered.views.len() + sizes.iter().filter(|size| **size > 0).count();
         let first = |slice: RingSlice| (slice.buffer, slice.range.start as u32);
         gathered.written = Written {
             views: Some(first(uploads.write_reserved(views))),
             draws: Some(first(uploads.write_reserved(draws))),
-            still: self.still.upload(gpu, uploads)?.map(|buffer| (buffer, 0)),
-            moving: self.moving.upload(gpu, uploads)?.map(|buffer| (buffer, 0)),
-            objects: self.placed.upload(gpu, uploads)?.map(|buffer| (buffer, 0)),
+            still: self.still.upload(gpu, uploads, UploadCategory::MaterialUniforms)?.map(|buffer| (buffer, 0)),
+            moving: self.moving.upload(gpu, uploads, UploadCategory::MaterialUniforms)?.map(|buffer| (buffer, 0)),
+            objects: self.placed.upload(gpu, uploads, UploadCategory::ObjectUniforms)?.map(|buffer| (buffer, 0)),
             rows: if gathered.rows { Some(self.rows.upload(gpu, uploads)?) } else { None },
             blocks_written: changed + own as u32,
             blocks_kept: gathered.blocks.saturating_sub(changed),
@@ -2014,7 +2014,7 @@ impl DrawStore {
         let (blocks_written, blocks_kept) = (written.blocks_written, written.blocks_kept);
         let indices = match work.plan.indices.as_slice() {
             [] => None,
-            indices => Some(uploads.write(cx.gpu, RingUse::Index, bytemuck::cast_slice(indices))?),
+            indices => Some(uploads.write_as(cx.gpu, RingUse::Index, UploadCategory::FrameIndices, bytemuck::cast_slice(indices))?),
         };
         // What may be drawn soon waits behind what is drawn now.
         let warms = cx.packet.warm.as_ref().is_some_and(|warm| std::ptr::eq(&warm.frame, cx.frame));
@@ -2035,6 +2035,7 @@ impl DrawStore {
             written,
             indices,
             meshes: Vec::new(),
+            vertices: Vec::new(),
             mesh_places: HashMap::default(),
             answers: Vec::new(),
             row_group: None,
@@ -2064,7 +2065,7 @@ impl DrawStore {
         } else {
             Vec::new()
         };
-        Ok(PreparedDraws { stages, pending, waiting_links, waiting_stage, blocks_written, blocks_kept, problems: problems.0 })
+        Ok(PreparedDraws { stages, vertices: binder.vertices, pending, waiting_links, waiting_stage, blocks_written, blocks_kept, problems: problems.0 })
     }
 }
 
@@ -2073,7 +2074,7 @@ impl DrawStore {
 /// What a mesh is drawn from.
 struct MeshBuffers {
     /// Empty: the mesh has no vertices now.
-    vertices: Vec<(wgpu::Buffer, Range<u64>)>,
+    vertices: Range<usize>,
     indices: (wgpu::Buffer, wgpu::IndexFormat, Range<u64>),
     /// Added to the indices of a draw.
     first: u32,
@@ -2116,6 +2117,7 @@ struct Binder<'a> {
     /// [`FramePlan::indices`].
     indices: Option<RingSlice>,
     meshes: Vec<MeshBuffers>,
+    vertices: Vec<(wgpu::Buffer, Range<u64>)>,
     mesh_places: HashMap<(MeshId, Option<u32>), usize, Quick>,
     /// By [`Bound::answer`]; an error is a text about the draws.
     answers: Vec<Result<Answer, String>>,
@@ -2180,7 +2182,7 @@ impl Binder<'_> {
                 return Err(CreateError::Invalid(format!("it draws the indices {range:?} of the frame's {}", self.work.plan.indices.len())));
             }
         };
-        let vertices = mesh.map_or_else(Vec::new, |mesh| mesh.vertices.clone());
+        let vertices = mesh.map_or(0..0, |mesh| mesh.vertices.clone());
 
         let rows = self.rows(&layout)?;
         let (blocks, offsets, offset_count) = self.blocks(drawn, &layout)?;
@@ -2255,10 +2257,12 @@ impl Binder<'_> {
             (None, None) => return Err(CreateError::Invalid("its mesh has no indices".to_owned())),
         };
         let first_stream = own_vertices.map(|slice| (slice.buffer, slice.range)).or_else(|| held.as_ref().map(|mesh| part(&mesh.vertices)));
-        let mut vertices: Vec<_> = first_stream.into_iter().chain(held.iter().flat_map(|mesh| mesh.streams.iter().map(part))).collect();
-        if vertices.iter().any(|(_, range)| range.is_empty()) {
-            vertices.clear();
+        let start = self.vertices.len();
+        self.vertices.extend(first_stream.into_iter().chain(held.iter().flat_map(|mesh| mesh.streams.iter().map(part))));
+        if self.vertices[start..].iter().any(|(_, range)| range.is_empty()) {
+            self.vertices.truncate(start);
         }
+        let vertices = start..self.vertices.len();
         let at = self.meshes.len();
         self.meshes.push(MeshBuffers { vertices, indices, first, count });
         self.mesh_places.insert(key, at);
@@ -2673,8 +2677,12 @@ mod tests {
 
     #[test]
     fn ranges_join_across_small_gaps_only() {
-        assert_eq!(joined(vec![40..48, 0..8, 8..12, 20..30, 21..22], 8), [0..30, 40..48]);
-        assert!(joined(Vec::new(), 8).is_empty());
+        let mut ranges = vec![40..48, 0..8, 8..12, 20..30, 21..22];
+        let allocation = ranges.as_ptr();
+        assert!(joined(&mut ranges, 8).eq([0..30, 40..48]));
+        assert!(ranges.is_empty());
+        assert_eq!(allocation, ranges.as_ptr());
+        assert_eq!(joined(&mut ranges, 8).count(), 0);
     }
 
     /// Few sizes, each a multiple of the offsets' alignment and none above what
@@ -2698,7 +2706,7 @@ mod tests {
         assert!(!blocks.write(b, &[1; 20]));
         assert_eq!((blocks.dirty.len(), blocks.dirty[0].clone()), (1, 256..276));
 
-        let mut opened = blocks.open(&[a, c]);
+        let mut opened: Vec<_> = blocks.open([a, c].into_iter()).collect();
         assert_eq!(opened.iter().map(|bytes| bytes.len()).collect::<Vec<_>>(), [256, 256]);
         opened[1][0] = 9;
         assert_eq!((blocks.bytes[768], blocks.bytes[256]), (9, 1));

@@ -252,6 +252,12 @@ impl<K: Eq + Hash + Clone, V> LruStore<K, V> {
         self.entries.values().filter(|e| e.pinned == 0 && e.last_used < self.frame).map(|e| e.bytes).sum()
     }
 
+    /// Read-only inventory: key, value, insertion order, and eviction eligibility.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn inventory(&self) -> impl Iterator<Item = (&K, &V, u64, bool)> {
+        self.entries.iter().map(|(key, entry)| (key, &entry.value, entry.made, entry.pinned == 0 && entry.last_used < self.frame))
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -419,11 +425,15 @@ impl ResourceCaches {
     /// Empty caches on `gpu` under `budget`: [`Budget::of`] for one that
     /// follows the driver, any other for one that stays.
     pub fn new(gpu: &Gpu, budget: Budget) -> Self {
-        let threads = PipelineCache::threads();
+        Self::with_texture_workers(gpu, budget, PipelineCache::threads())
+    }
+
+    /// The decoder count is independent of the pipeline worker count.
+    pub(crate) fn with_texture_workers(gpu: &Gpu, budget: Budget, threads: usize) -> Self {
         Self {
             textures: TextureCache::new(gpu, threads),
             meshes: MeshCache::default(),
-            pipelines: PipelineCache::new(gpu, threads),
+            pipelines: PipelineCache::new(gpu, PipelineCache::threads()),
             samplers: SamplerCache::default(),
             budget,
             gpu: gpu.clone(),

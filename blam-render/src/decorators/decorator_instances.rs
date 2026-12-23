@@ -1,12 +1,11 @@
 //! The game's 16-byte placement stream, and the separate plant vertices.
 
 use std::ops::Range;
-use std::sync::Arc;
 
 use blam_shade::hlsl::wgpu_layout::attribute_location;
 use blam_sim::decorators::decorator_bake::{BspDecoratorSet, instance_transform};
 use blam_sim::decorators::decorator_rules::InstanceEncoding;
-use blam_tags::render_geometry::RenderMeshView;
+use blam_tags::render_geometry::{RenderMeshView, VertexRange};
 
 use crate::rasterizer::rasterizer_vertex_definitions::{VertexAttribute, VertexFormat, VertexLayout};
 
@@ -72,8 +71,8 @@ type BlockRanges = Vec<(u8, Range<u32>)>;
 
 /// The bake sorts H3 and ODST by their mesh number already. Reach and Halo 4
 /// need stable runs of each type for their indexed instanced draws. Reorder
-/// those records once on load and release the temporary copy after upload.
-pub(super) fn placement_ranges(encoding: InstanceEncoding, baked: &BspDecoratorSet) -> (Arc<[u8]>, Vec<BlockRanges>) {
+/// those records once and move the packed allocation into the shared stream.
+pub(super) fn placement_ranges(encoding: InstanceEncoding, baked: &BspDecoratorSet) -> (VertexRange, Vec<BlockRanges>) {
     let sorted = matches!(encoding, InstanceEncoding::Halo3 | InstanceEncoding::Odst);
     let rows = baked.instances.as_chunks::<INSTANCE_BYTES>().0;
     let mut packed = if sorted { Vec::new() } else { Vec::with_capacity(baked.instances.len()) };
@@ -109,12 +108,13 @@ pub(super) fn placement_ranges(encoding: InstanceEncoding, baked: &BspDecoratorS
         }
         ranges
     }).collect();
-    (if sorted { baked.instances.clone() } else { packed.into() }, ranges)
+    (if sorted { baked.instances.clone().into() } else { packed.into() }, ranges)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use blam_sim::decorators::decorator_bake::DecoratorBlock;
 
     #[test]
@@ -133,7 +133,9 @@ mod tests {
         };
         let (bytes, ranges) = placement_ranges(InstanceEncoding::Reach, &set);
         assert_eq!(ranges, [vec![(1, 0..1), (3, 1..3)]]);
-        assert_eq!(&*bytes, [plants[1], plants[0], plants[2]].as_flattened());
+        assert_eq!(bytes.bytes(), [plants[1], plants[0], plants[2]].as_flattened());
+        let (sorted, _) = placement_ranges(InstanceEncoding::Halo3, &set);
+        assert_eq!(sorted.bytes().as_ptr(), set.instances.as_ptr());
         for encoding in [InstanceEncoding::Halo3, InstanceEncoding::Odst, InstanceEncoding::Reach, InstanceEncoding::Halo4] {
             assert_eq!(instance_layout(encoding).stride, 16);
         }
