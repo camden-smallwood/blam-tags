@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -42,6 +43,10 @@ const PREFIX: &str = "pipelines-";
 /// Pipelines kept at most; the ones longest known go first. A pipeline that
 /// went and is drawn with again comes back as a new one.
 const MOST: usize = 8192;
+
+/// A malformed list must not cause an unbounded read on viewport creation.
+/// Allow 2 KiB per entry on average, including vertex descriptions.
+const LIST_BYTES: u64 = MOST as u64 * 2048;
 
 /// Between two writes while the app runs.
 const SAVE_EVERY: Duration = Duration::from_secs(10);
@@ -188,6 +193,11 @@ impl Recorded {
 
     /// Skip layouts we cannot reconstruct and formats without a number.
     fn new(key: &PipelineKey, desc: &PipelineDesc) -> Option<Self> {
+        // PipelineKey does not distinguish sample counts. Only the normal
+        // single-sample path can safely use a recipe. Zero defaults to one.
+        if desc.sample_count > 1 {
+            return None;
+        }
         let layout = match key.bind_layout {
             PipelineLayoutKey::Standard { id } => RecordedLayout::Standard(id.0),
             PipelineLayoutKey::FullScreen { inputs, constants } => RecordedLayout::Screen {
@@ -280,6 +290,9 @@ impl Recorded {
     /// The description but for its stages and its layout. `None`: a number
     /// that no table has.
     fn describe(&self) -> Option<PipelineDesc> {
+        if self.samples > 1 {
+            return None;
+        }
         let buffer = |buffer: &RecordedBuffer| {
             let attribute = |&(format, offset, shader_location): &(u8, u64, u32)| {
                 Some(wgpu::VertexAttribute { format: *VERTEX_FORMATS.get(usize::from(format))?, offset, shader_location })
@@ -561,7 +574,7 @@ impl PipelineList {
         let Some(list) = lock(&self.entries).due(last) else { return };
         write_list(&self.path, &list);
         if let Some(data) = self.driver.as_ref().and_then(wgpu::PipelineCache::get_data) {
-            write_whole(&driver_path(&self.path), &data);
+            write_whole(&driver_path(&self.path), |file| file.write_all(&data));
         }
     }
 }
@@ -577,30 +590,49 @@ fn driver_path(list: &Path) -> PathBuf {
     list.with_extension("driver")
 }
 
-/// The list at `path`; empty if there is none. One that does not parse is
-/// deleted.
+/// Read from a single handle so concurrent atomic replacement cannot
+/// change the file between the length check and the read.
 fn read_list(path: &Path) -> Vec<Recorded> {
-    let Ok(bytes) = fs::read(path) else { return Vec::new() };
-    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-        let _ = fs::remove_file(path);
-        Vec::new()
-    })
+    let Ok(file) = fs::File::open(path) else { return Vec::new() };
+    let Ok(meta) = file.metadata() else { return Vec::new() };
+    if !meta.is_file() || meta.len() > LIST_BYTES {
+        return Vec::new();
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    if file.take(LIST_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > LIST_BYTES {
+        return Vec::new();
+    }
+    // Do not unlink a file another process may already have replaced.
+    serde_json::from_slice::<Vec<Recorded>>(&bytes).ok().filter(|rows| rows.len() <= MOST).unwrap_or_default()
 }
 
 fn write_list(path: &Path, list: &[Arc<Recorded>]) {
-    let rows: Vec<&Recorded> = list.iter().map(|recorded| &**recorded).collect();
-    if let Ok(bytes) = serde_json::to_vec(&rows) {
-        write_whole(path, &bytes);
+    if list.len() > MOST {
+        return;
     }
+    write_whole(path, |file| {
+        let mut out = io::BufWriter::new(&mut *file);
+        let mut serializer = serde_json::Serializer::new(&mut out);
+        serde::Serializer::collect_seq(&mut serializer, list.iter().map(Arc::as_ref))?;
+        out.flush()?;
+        drop(out);
+        if file.metadata()?.len() > LIST_BYTES {
+            return Err(io::Error::other("pipeline list exceeds cache limit"));
+        }
+        Ok(())
+    });
 }
 
 /// Write `path` in one step: another run of the app finds the old file or the
 /// new one, never a part.
-fn write_whole(path: &Path, bytes: &[u8]) {
+fn write_whole(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) {
     static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
-    let write = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
-    let part = path.with_extension(format!("{}.{write}.part", std::process::id()));
-    let written = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&part, bytes)).and_then(|()| fs::rename(&part, path));
+    let number = NEXT_WRITE.fetch_add(1, Ordering::Relaxed);
+    let part = path.with_extension(format!("{}.{number}.part", std::process::id()));
+    let Ok(mut file) = path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::File::create_new(&part)) else { return };
+    let result = write(&mut file);
+    drop(file);
+    let written = result.and_then(|()| fs::rename(&part, path));
     if written.is_err() {
         let _ = fs::remove_file(&part);
     }
@@ -716,13 +748,32 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_list_is_deleted() {
+    fn a_broken_or_oversized_list_is_a_miss_and_can_be_replaced() {
         let folder = Folder::new("list-broken");
         let path = folder.0.join("pipelines-test.json");
         assert!(read_list(&path).is_empty(), "none yet");
         fs::write(&path, b"[{\"vertex\": 1").expect("the test's own file");
         assert!(read_list(&path).is_empty());
-        assert!(!path.exists());
+        fs::File::create(&path).unwrap().set_len(LIST_BYTES + 1).unwrap();
+        assert!(read_list(&path).is_empty());
+        write_list(&path, &[]);
+        assert_eq!(fs::read(&path).unwrap(), b"[]");
+        write_whole(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("out of space"))
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"[]");
+        assert_eq!(folder.files(), [path]);
+    }
+
+    #[test]
+    fn a_multisample_recipe_cannot_claim_a_single_sample_key() {
+        let (key, mut desc) = pass(&stage("a"), None);
+        let mut old = Recorded::new(&key, &desc).unwrap();
+        old.samples = 4;
+        assert!(old.describe().is_none());
+        desc.sample_count = 4;
+        assert!(Recorded::new(&key, &desc).is_none());
     }
 
     /// A pipeline starts with the last of its stages, once, and again after a
