@@ -63,7 +63,9 @@ use crate::scenario::scenario_pvs::ZoneSetPvs;
 use crate::scenario::scenario_rules::{LayerRule, ScaleEdit, ScenarioRules};
 use crate::scenario::scenario_settings::ScenarioSettings;
 use crate::scenario::scenario_sky::{ScenarioSky, read_skies};
-use crate::scenario::scenario_structure_objects_halo2::{read_environment_objects_halo2, scenario_structure_objects_sync_halo2};
+use crate::scenario::scenario_structure_objects_halo2::{
+    Halo2EnvironmentObject, read_environment_objects_halo2, scenario_structure_objects_sync_halo2,
+};
 use crate::scenario::scenario_subjects::{NameField, SubjectBlock, SubjectBlockId, SubjectOrientation, SubjectTable, rows_for};
 use crate::scenario::structure_meta_halo4::{StructureMetaMerge, structure_meta_merge_halo4};
 use crate::sound::structure_sound::{ScenarioAcoustics, SoundPlacement};
@@ -2305,9 +2307,17 @@ fn read_halo2_decorators(layers: &ScenarioLayers) -> Option<Arc<Halo2Decorators>
     Halo2Decorators::read(&layer.tag.root(), block, "decorator palette", layer.tag.key().name.as_str()).map(Arc::new)
 }
 
+type Halo2EnvironmentObjects = HashMap<BspIndex, Vec<Halo2EnvironmentObject>>;
+
 /// `scenario cluster data` with the palettes it numbers, and what of it is
-/// for each BSP.
-fn read_cluster_data(layers: &ScenarioLayers, bsps: &[ScenarioBsp], tags: &Tags) -> (Vec<ScenarioClusterData>, ScenarioPalettes) {
+/// for each BSP. A full scenario load also takes the environment objects from
+/// each successful Halo 2 skim: classic BSP skims read the whole file.
+fn read_cluster_data(
+    layers: &ScenarioLayers,
+    bsps: &[ScenarioBsp],
+    tags: &Tags,
+    mut environment_objects: Option<&mut Halo2EnvironmentObjects>,
+) -> (Vec<ScenarioClusterData>, ScenarioPalettes) {
     let (mut rows, mut palettes) = (Vec::new(), ScenarioPalettes::default());
     let mut sounds = [0_u16; 3];
     for layer in layers.sources(Category::ClusterData) {
@@ -2349,6 +2359,11 @@ fn read_cluster_data(layers: &ScenarioLayers, bsps: &[ScenarioBsp], tags: &Tags)
             let measured = bsps.get(index).and_then(|bsp| bsp.structure.as_ref()).and_then(|tag| tags.noted(tags.skim(tag)));
             row.halo2_stale = Some(measured.is_some_and(|tag| {
                 let root = tag.root();
+                if let Some(objects) = environment_objects.as_deref_mut()
+                    && let Ok(index) = BspIndex::try_from(index)
+                {
+                    objects.insert(index, read_environment_objects_halo2(&root));
+                }
                 let clusters = root.field("clusters").and_then(|field| field.as_block()).map_or(0, |block| block.len());
                 row.bsp_checksum != halo2_structure_checksum(&root) || row.centroids.len() != clusters
             }));
@@ -2495,7 +2510,8 @@ impl ScenarioModel {
         let (placements, palettes) = read_placements(&layers, &lists.maps, &bsps, &mut notes);
         still_wanted(tags)?;
         let (decals, decal_palette) = read_decals(&layers, &lists.maps, &bsps);
-        let (cluster_data, cluster_palettes) = read_cluster_data(&layers, &bsps, tags);
+        let mut environment_objects = Halo2EnvironmentObjects::new();
+        let (cluster_data, cluster_palettes) = read_cluster_data(&layers, &bsps, tags, Some(&mut environment_objects));
         let mut model = ScenarioModel {
             game,
             family,
@@ -2532,7 +2548,7 @@ impl ScenarioModel {
 
         // What the games copy into the scenario from the BSPs' own tags.
         match family {
-            GameFamily::Halo2 => model.sync_environment_objects(tags),
+            GameFamily::Halo2 => model.sync_environment_objects(tags, environment_objects),
             GameFamily::Halo4 => model.structure_meta = Some(Arc::new(structure_meta_merge_halo4(tags, &mut model))),
             GameFamily::Halo1 | GameFamily::Halo3 | GameFamily::Reach => {}
         }
@@ -2543,12 +2559,20 @@ impl ScenarioModel {
 
     /// Halo 2: what each BSP's environment objects make of the scenario's
     /// placements. Again over a model that has it, it changes nothing.
-    fn sync_environment_objects(&mut self, tags: &Tags) {
+    fn sync_environment_objects(&mut self, tags: &Tags, mut environment_objects: Halo2EnvironmentObjects) {
         let bsps = Arc::clone(&self.bsps);
         for (index, bsp) in bsps.iter().enumerate() {
             let Ok(index) = BspIndex::try_from(index) else { break };
-            let Some(structure) = bsp.structure.as_ref().and_then(|structure| tags.noted(tags.skim(structure))) else { continue };
-            scenario_structure_objects_sync_halo2(self, index, &read_environment_objects_halo2(&structure.root()));
+            let objects = match environment_objects.remove(&index) {
+                Some(objects) => objects,
+                // No cluster row, or its skim failed. Keep the usual read and
+                // error handling for the environment-object pass.
+                None => {
+                    let Some(structure) = bsp.structure.as_ref().and_then(|structure| tags.noted(tags.skim(structure))) else { continue };
+                    read_environment_objects_halo2(&structure.root())
+                }
+            };
+            scenario_structure_objects_sync_halo2(self, index, &objects);
         }
     }
 
@@ -2885,7 +2909,7 @@ impl ScenarioModel {
         }
 
         if edits.any(&CLUSTER_DATA_BLOCKS) || edits.any(CLUSTER_SOUND_BLOCKS) {
-            let (cluster_data, _) = read_cluster_data(&layers, &after.bsps, tags);
+            let (cluster_data, _) = read_cluster_data(&layers, &after.bsps, tags, None);
             if !same_text(&cluster_data, &*self.cluster_data) {
                 after.cluster_data = Arc::new(cluster_data);
                 parts = parts.or(ScenarioParts::CLUSTER_DATA);
@@ -2914,7 +2938,7 @@ impl ScenarioModel {
         parts = parts.or(found.parts);
         let made_again = found.structure_rows || (!same_names && self.placements.living().any(|(_, row)| row.id_source == Some(ObjectIdSource::Structure)));
         if self.game == GameId::Halo2 && made_again {
-            after.sync_environment_objects(tags);
+            after.sync_environment_objects(tags, Halo2EnvironmentObjects::new());
         }
         after.find_named_placements();
         let placements = self.changed_placements(&after, rules.scale, same_names && same_groups);
@@ -3467,5 +3491,51 @@ mod tests {
         let ordered = order_cluster_data(vec![data("gone"), data("a")], &[bsp("a"), bsp("b")], GameId::Halo3);
         let found: Vec<_> = ordered.iter().map(|row| (row.bsp.clone(), row.centroids.len())).collect();
         assert_eq!(found, [(tag("a"), 1), (tag("b"), 0)]);
+    }
+
+    #[test]
+    fn halo2_shares_the_cluster_skim_with_environment_objects() {
+        use blam_tags::TagFile;
+        use blam_tags::test_kits::definition;
+        use crate::tag_files::test_kits::documents;
+
+        let tag = |name| TagFile::new(definition(&format!("halo2_mcc/{name}.json"))).expect("tag layout");
+        let add = |tag: &mut TagFile, path: &str| {
+            tag.root_mut().field_path_mut(path).expect(path).as_block_mut().expect("block").add_element()
+        };
+        let set = |tag: &mut TagFile, path: &str, value| {
+            tag.root_mut().field_path_mut(path).expect(path).set(value).expect("field value");
+        };
+        let mut scenario = tag("scenario");
+        for path in ["measured", "missing_bsp", "without_cluster_row"] {
+            let index = add(&mut scenario, "structure bsps");
+            let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"sbsp"), path.to_owned())) };
+            set(&mut scenario, &format!("structure bsps[{index}]/structure bsp"), TagFieldData::TagReference(reference));
+        }
+        add(&mut scenario, "scenario cluster data");
+        add(&mut scenario, "scenario cluster data");
+
+        let structure = |id| {
+            let mut bsp = tag("scenario_structure_bsp");
+            add(&mut bsp, "clusters");
+            add(&mut bsp, "environment objects");
+            set(&mut bsp, "environment objects[0]/unique id", TagFieldData::LongInteger(id));
+            set(&mut bsp, "environment objects[0]/exported object type", TagFieldData::Tag(u32::from_be_bytes(*b"scen")));
+            bsp
+        };
+        let kit = documents(GameId::Halo2, vec![
+            (b"scnr", "map", scenario),
+            (b"sbsp", "measured", structure(10)),
+            (b"sbsp", "without_cluster_row", structure(20)),
+        ]);
+        let tags = kit.tags_with_load_stats();
+        let model = ScenarioModel::load(&tags, "map").expect("scenario loads even with a missing BSP");
+
+        let stale: Vec<_> = model.cluster_data.iter().map(|row| row.halo2_stale).collect();
+        assert_eq!(stale, [Some(true), Some(false)]);
+        let objects: Vec<_> = model.placements.living().map(|(_, row)| (row.origin_bsp, row.unique_id)).collect();
+        assert_eq!(objects, [(Some(0), 10), (Some(2), 20)]);
+        assert!(tags.report().notes().iter().any(|note| note.contains("missing_bsp")));
+        assert_eq!(tags.load_stats().unwrap().skim_requests, 4, "one shared skim, two failed requests, and one environment-only skim");
     }
 }
