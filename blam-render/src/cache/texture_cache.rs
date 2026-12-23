@@ -723,6 +723,27 @@ impl Workers {
         }
         taken
     }
+
+    /// At binding time use only spare publication capacity. Do not wait
+    /// for the work lock, overtake other visible results or consume warm ones.
+    fn take_visible(&self, mut remaining: u64) -> Vec<Finished> {
+        let Ok(mut work) = self.shared.work.try_lock() else { return Vec::new() };
+        let mut taken = Vec::new();
+        while let Some(next) = work.finished_visible.front() {
+            if next.bytes > remaining {
+                break;
+            }
+            remaining -= next.bytes;
+            let done = work.finished_visible.pop_front().expect("the front result fits");
+            work.held -= charge(done.bytes);
+            taken.push(done);
+        }
+        drop(work);
+        if !taken.is_empty() {
+            self.shared.wake.notify_all();
+        }
+        taken
+    }
 }
 
 impl Drop for Workers {
@@ -764,6 +785,9 @@ pub struct TextureCache {
     room: u64,
     reserved: u128,
     reservations: usize,
+    /// Unspent part of the normal publication allowance, shared by all
+    /// views in this app frame. Only the regular drain can admit oversize.
+    late_room: u64,
     #[cfg(feature = "test-support")]
     frame_uses: std::collections::HashSet<u64>,
     #[cfg(feature = "test-support")]
@@ -801,6 +825,7 @@ impl TextureCache {
             room: u64::MAX,
             reserved: 0,
             reservations: 0,
+            late_room: 0,
             #[cfg(feature = "test-support")]
             frame_uses: Default::default(),
             #[cfg(feature = "test-support")]
@@ -838,6 +863,7 @@ impl TextureCache {
         // Said again by a second view of the frame, it must not give free what
         // the first one uses.
         if self.app_frame.replace(app_frame) != Some(app_frame) {
+            self.late_room = TAKEN_PER_FRAME;
             self.held.begin_frame();
             if app_frame.is_multiple_of(32) && !self.bound.is_empty() {
                 self.bound.retain(|_, backing| backing.live());
@@ -1089,9 +1115,38 @@ impl TextureCache {
         self.take_finished(TAKEN_PER_FRAME)
     }
 
+    /// Only overlap requests with draw preparation after a real trim.
+    /// On a device without workers an early lookup would block the caller.
+    pub(crate) fn overlap_refills(&self) -> bool {
+        self.trims != 0 && self.workers.is_some() && self.late_room != 0
+    }
+
+    /// Called once the real material bindings and their overrides are known.
+    /// A hit is still touched by the normal lookup. Do not replace a live
+    /// weak backing with another upload.
+    pub(crate) fn start_refill(&mut self, texture: &MaterialTexture, kind: TextureKind) -> bool {
+        if self.held.contains(&texture.key) {
+            return false;
+        }
+        if self.restore(&texture.key, kind, Need::Visible).is_some() {
+            return false;
+        }
+        matches!(self.ask(texture, kind, Need::Visible), TextureLookup::Pending)
+    }
+
+    pub(crate) fn publish_refills(&mut self) {
+        if let Some(workers) = &self.workers && self.late_room > 0 {
+            let ready = workers.take_visible(self.late_room);
+            #[cfg(feature = "test-support")]
+            if *TRACE_IMAGES && !ready.is_empty() {
+                println!("image_refill frame={} published={} bytes={}", self.now(), ready.len(), ready.iter().map(|done| done.bytes).sum::<u64>());
+            }
+            self.publish(ready);
+        }
+    }
+
     fn take_finished(&mut self, most: u64) -> bool {
         let Some(workers) = &self.workers else { return false };
-        let mut new = false;
         let finished = workers.take(most);
         if !finished.is_empty() && !self.opening.is_empty() {
             // Geometry and frame targets can grow while workers decode.
@@ -1102,7 +1157,13 @@ impl TextureCache {
                 self.trim_images(self.room.saturating_sub(incoming), true);
             }
         }
-        for Finished { key, generation, made, .. } in finished {
+        self.publish(finished)
+    }
+
+    fn publish(&mut self, finished: Vec<Finished>) -> bool {
+        let mut new = false;
+        for Finished { key, generation, made, bytes } in finished {
+            self.late_room = self.late_room.saturating_sub(bytes);
             // Its tab may have closed, and the same key been asked for again,
             // while the worker was at it: a request takes its own answer only.
             let Entry::Occupied(waiting) = self.waiting.entry(key) else { continue };
@@ -1647,9 +1708,16 @@ mod tests {
             assert!(lock(&workers.shared.work).finish(started.key, started.generation, made));
         }
         assert_eq!(lock(&workers.shared.work).held, 128);
+        {
+            let _busy = lock(&workers.shared.work);
+            assert!(workers.take_visible(128).is_empty(), "late publication cannot wait on the workers");
+        }
+        assert!(workers.take_visible(63).is_empty(), "the late drain has no oversized allowance");
+        assert_eq!(lock(&workers.shared.work).held, 128);
         let first: Vec<_> = workers.take(1).into_iter().map(|done| done.generation).collect();
         assert_eq!(first, [2], "only the over-budget visible texture goes through");
         assert_eq!(lock(&workers.shared.work).held, 64);
+        assert!(workers.take_visible(64).is_empty(), "speculation stays behind the regular gate");
         let next: Vec<_> = workers.take(64).into_iter().map(|done| done.generation).collect();
         assert_eq!(next, [1]);
         assert_eq!(lock(&workers.shared.work).held, 0);
@@ -1873,6 +1941,30 @@ mod tests {
         }
         let zero = cache.zero_of(gpu, D2);
         assert_eq!(read_back_rgba8(gpu, &zero.texture), [0; 4]);
+    }
+
+    #[test]
+    fn an_evicted_binding_can_return_in_the_requesting_frame() {
+        let Some(gpu) = gpu_for("an_evicted_binding_can_return_in_the_requesting_frame") else { return };
+        let (mut cache, heard) = on_workers(gpu, 1);
+        let texture = flat(42, RED);
+        cache.begin_frame(1);
+        assert!(!cache.overlap_refills());
+        assert!(matches!(cache.get_now(gpu, &texture, TextureKind::D2), TextureLookup::Ready(_)));
+        cache.begin_frame(2);
+        assert_eq!(cache.free_down_to(0).entries, 1);
+        assert!(cache.overlap_refills());
+        assert!(cache.start_refill(&texture, TextureKind::D2));
+        assert!(cache.start_refill(&texture, TextureKind::D2));
+        assert_eq!(cache.pending(), 1);
+        hear(&heard);
+        cache.publish_refills();
+        assert_eq!(cache.pending(), 0);
+        assert_eq!(cache.reserved, 0);
+        assert_eq!(cache.late_room, TAKEN_PER_FRAME - cache.held_bytes());
+        assert!(!cache.start_refill(&texture, TextureKind::D2));
+        assert!(matches!(cache.get(&texture, TextureKind::D2, Need::Visible), TextureLookup::Ready(_)));
+        assert_eq!(cache.free_down_to(0).entries, 0);
     }
 
     /// Two workers make the texel for texel same textures as this thread does.

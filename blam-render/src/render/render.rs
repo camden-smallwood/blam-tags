@@ -413,7 +413,11 @@ impl FrameStore {
         );
         // Also when the frame stays undrawn: what the store takes as written has
         // to be on its way.
-        stats.bytes_uploaded = self.uploads.flush(cx.gpu, stats.upload_bytes.as_mut());
+        let prefix = self.uploads.take_prefix();
+        if let Some(profile) = &mut stats.upload_bytes {
+            *profile = prefix;
+        }
+        stats.bytes_uploaded = prefix.total() + self.uploads.flush(cx.gpu, stats.upload_bytes.as_mut());
         if !self.uploads.writes_succeeded() {
             self.draws.forget_indices();
         }

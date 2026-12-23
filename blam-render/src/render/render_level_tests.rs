@@ -77,6 +77,11 @@ fn level_golden(case: &LevelCase) {
     assert!(picture.stats.draws > 0 && picture.depth.iter().any(|&depth| depth > 0.0), "{}: opening view sees no geometry", case.key);
     let again = draw(&mut shot, &input, case.key);
     assert_close(&picture.ldr, &again.ldr, LSB, 0);
+    assert!(shot.evict_images() > 0);
+    let refilled = draw(&mut shot, &input, case.key);
+    assert_eq!(picture.stats.draws, refilled.stats.draws);
+    assert_eq!(picture.stats.triangles, refilled.stats.triangles);
+    assert_close(&picture.ldr, &refilled.ldr, LSB, 0);
     golden(&shot, case.game, case.key, &picture);
     eprintln!("{}: {} draws, {} instances, {} triangles in one frame", case.key, picture.stats.draws, picture.stats.instances, picture.stats.triangles);
 }
@@ -450,6 +455,10 @@ fn sanctuary_imposters_and_patchy_fog_keep_their_color() {
     assert!(picture.frame.stages.stages.iter().any(|s| s.id == StageId::SinglePassComposite));
     let white = picture.ldr.as_chunks::<4>().0.iter().filter(|p| p[0] > 235 && p[1] > 235).count();
     assert!(white < 3000, "Sanctuary has {white} blown-out pixels on distant geometry");
+    assert!(shot.evict_images() > 0);
+    let refilled = draw(&mut shot, &ruins, scenario);
+    assert_eq!(picture.stats.draws, refilled.stats.draws);
+    assert_close(&picture.ldr, &refilled.ldr, LSB, 0);
 
     // Below the distant sky mesh the lit clear is visible. Passing the raw
     // zone color to HDR makes this whole corner bloom white.

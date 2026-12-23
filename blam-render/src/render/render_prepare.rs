@@ -39,10 +39,10 @@ use blam_sim::render::render_view::View;
 
 use crate::cache::ResourceCaches;
 use crate::cache::geometry_cache::{MeshBinding, MeshLookup};
-use crate::cache::texture_cache::{CachedTexture, Need, TextureKey, TextureLookup};
+use crate::cache::texture_cache::{CachedTexture, Need, TextureCache, TextureKey, TextureLookup};
 use crate::main::load_pool::LoadPool;
 use crate::rasterizer::rasterizer::Gpu;
-use crate::rasterizer::rasterizer_constants::{GroupLayout, PassBindings, PassLayout, PassLayouts, StageReads, TextureUse};
+use crate::rasterizer::rasterizer_constants::{GroupLayout, PassBindings, PassLayout, PassLayouts, Sampled, StageReads, TextureUse};
 use crate::rasterizer::rasterizer_dynamic_buffer::{BindingWriter, Bindings, RingSlice, RingUse, UNIFORM_ALIGNMENT, UploadCategory, UploadRing};
 use crate::rasterizer::rasterizer_errors::{CreateError, create};
 use crate::rasterizer::rasterizer_render_targets::HDR_FORMAT;
@@ -1005,6 +1005,8 @@ impl Picture {
 struct Bound {
     /// The call that asked last.
     call: u64,
+    /// This call requested a worker refill. Bind it after the ready draws.
+    refill: bool,
     /// The values lie among those that change.
     moves: bool,
     place: Option<Place>,
@@ -1040,6 +1042,7 @@ impl Bound {
     fn new(moves: bool) -> Self {
         Self {
             call: 0,
+            refill: false,
             moves,
             place: None,
             stamp: None,
@@ -1277,6 +1280,7 @@ fn put_float(block: &mut [u8], at: u32, value: f32) {
 /// Everything a call has to write, and for whom.
 #[derive(Default)]
 struct Gathered<'a> {
+    refills: bool,
     draws: Vec<Drawn<'a>>,
     binds: Vec<BindJob<'a>>,
     objects: Vec<ObjectJob>,
@@ -1714,7 +1718,7 @@ impl DrawStore {
         let numbers = self.pass_numbers(work, cx);
         let warm = cx.warm;
         let mut gathered = self.gather(work, cx.gpu, &numbers, carry, &mut problems, warm);
-        if warm && !cx.pipeline_only {
+        if warm {
             // Only the resolved images and their filterability affect
             // warm-up. The live frame owns a separate DrawStore, so no
             // object, draw or uniform bytes written here would survive.
@@ -1726,8 +1730,8 @@ impl DrawStore {
                 bound.of_targets = job.said.pictures.iter().any(|picture| matches!(picture, Picture::Target(..)));
                 bound.pictures = job.said.pictures;
             }
-        } else if !warm {
-            self.write(work, cx, &mut gathered, uploads)?;
+        } else {
+            self.write(work, cx, &mut gathered, uploads, &mut caches.textures)?;
         }
         self.bind(work, cx, gathered, uploads, caches, problems)
     }
@@ -2113,7 +2117,7 @@ impl DrawStore {
 impl DrawStore {
     /// Asks the materials and writes the rows and blocks of `gathered`, on the
     /// workers.
-    fn write(&mut self, work: Work<'_>, cx: &PrepareCx<'_>, gathered: &mut Gathered<'_>, uploads: &mut UploadRing) -> Result<(), CreateError> {
+    fn write(&mut self, work: Work<'_>, cx: &PrepareCx<'_>, gathered: &mut Gathered<'_>, uploads: &mut UploadRing, textures: &mut TextureCache) -> Result<(), CreateError> {
         let gpu = cx.gpu;
         let mut views = uploads.reserve_as(gpu, RingUse::Uniform, UploadCategory::ViewUniforms, u64::from(gathered.view_bytes))?;
         let mut draws = uploads.reserve_as(gpu, RingUse::Uniform, UploadCategory::DrawUniforms, u64::from(gathered.draw_bytes))?;
@@ -2124,6 +2128,22 @@ impl DrawStore {
             let (pass, over) = (passes.get(job.pass), laid(job.laid));
             job.ask(work, pass, over);
         });
+
+        // Use the actual resolved pictures. Issuing requests here overlaps
+        // worker reads and uploads with the object, view and draw block writes.
+        if textures.overlap_refills() {
+            for job in &gathered.binds {
+                let mut refill = false;
+                let bindings = &passes.get(job.pass).shape.bindings;
+                for (picture, slot) in job.said.pictures.iter().zip(&bindings.textures) {
+                    if let Picture::Image(texture) = picture {
+                        refill |= textures.start_refill(texture, slot.kind);
+                    }
+                }
+                self.bounds.get_mut(job.bound).refill = refill;
+                gathered.refills |= refill;
+            }
+        }
 
         gathered.objects.sort_unstable_by_key(|job| job.place.at);
         let places = gathered.objects.iter().map(|job| job.place);
@@ -2216,7 +2236,7 @@ impl DrawStore {
         caches: &mut ResourceCaches,
         mut problems: Problems,
     ) -> Result<PreparedDraws, CreateError> {
-        let Gathered { draws, written, .. } = gathered;
+        let Gathered { draws, written, refills, .. } = gathered;
         let (blocks_written, blocks_kept) = (written.blocks_written, written.blocks_kept);
         let warms = cx.warm;
         if !warms {
@@ -2263,12 +2283,30 @@ impl DrawStore {
         } else {
             work.plan.stages.iter().map(|stage| Vec::with_capacity(stage.draws.len())).collect()
         };
+        let mut delayed = Vec::new();
         for drawn in &draws {
-            match binder.draw(drawn) {
-                Ok(Some(draw)) => stages[usize::from(drawn.stage)].push(draw),
-                Ok(None) => {}
-                Err(CreateError::Invalid(why)) => problems.add(work, drawn.stage, drawn.planned, &why),
-                Err(CreateError::OutOfMemory) => return Err(CreateError::OutOfMemory),
+            if refills && binder.bounds.get(drawn.bound).refill {
+                delayed.push(drawn);
+            } else {
+                binder.append(drawn, &mut stages, &mut problems)?;
+            }
+        }
+        if !delayed.is_empty() {
+            // These rows and indices must be written even if the picture is
+            // held. Give the workers that time before checking their results.
+            binder.uploads.flush_prefix(cx.gpu)?;
+            // One nonblocking publication opportunity. Each draw binds once.
+            // A still-missing texture goes through the ordinary picture gate.
+            binder.caches.textures.publish_refills();
+            for drawn in delayed {
+                binder.append(drawn, &mut stages, &mut problems)?;
+            }
+            // Only preparation order changed. Restore the plan's exact order
+            // before recording, including transparent draws and frame copies.
+            for stage in &mut stages {
+                if !stage.is_sorted_by_key(|draw| draw.ordinal) {
+                    stage.sort_unstable_by_key(|draw| draw.ordinal);
+                }
             }
         }
         let pending = binder.pending;
@@ -2283,6 +2321,19 @@ impl DrawStore {
 }
 
 // ---------------------------------------------------------------- binding
+
+fn resolved_target(target: TargetRef, draw: &PlannedDraw) -> TargetRef {
+    if target == TargetRef::Frame(crate::render::render_frame_ids::TargetId::Behind) {
+        draw.pass.frame_copy.unwrap_or(target)
+    } else {
+        target
+    }
+}
+
+fn target_filters(gpu: &Gpu, held: &GpuTexture) -> bool {
+    held.format.sample_type(Some(wgpu::TextureAspect::DepthOnly), Some(gpu.features))
+        == Some(wgpu::TextureSampleType::Float { filterable: true })
+}
 
 /// What a mesh is drawn from.
 struct MeshBuffers {
@@ -2349,6 +2400,16 @@ struct Binder<'a> {
 }
 
 impl Binder<'_> {
+    fn append(&mut self, drawn: &Drawn<'_>, stages: &mut [Vec<PreparedDraw>], problems: &mut Problems) -> Result<(), CreateError> {
+        match self.draw(drawn) {
+            Ok(Some(draw)) => stages[usize::from(drawn.stage)].push(draw),
+            Ok(None) => {}
+            Err(CreateError::Invalid(why)) => problems.add(self.work, drawn.stage, drawn.planned, &why),
+            Err(CreateError::OutOfMemory) => return Err(CreateError::OutOfMemory),
+        }
+        Ok(())
+    }
+
     fn note_wait(&mut self, drawn: &Drawn<'_>) {
         self.waiting_stage.get_or_insert_with(|| (self.work.stage(drawn.stage).id, drawn.planned.pass.pass.vertex.label()));
     }
@@ -2356,12 +2417,28 @@ impl Binder<'_> {
     /// `None`: something is still on its way, or the draw shows nothing.
     fn draw(&mut self, drawn: &Drawn<'_>) -> Result<Option<PreparedDraw>, CreateError> {
         if self.pipeline_only {
-            // The descriptor, including vertex layouts, needs no resident
-            // geometry. As with a pending texture, request the filterable
-            // variant now. Actual draws recheck their textures and layouts.
+            // Resolve the same sampler layout as the live frame without
+            // re-requesting evicted images. In particular, a translated
+            // float binding may actually sample unfilterable frame depth.
             debug_assert_eq!(self.need, Need::Warm);
             let bindings = &self.passes.get(drawn.pass).shape.bindings;
-            let layout = self.layouts.get(self.gpu, bindings, |_| false)?;
+            let pictures = &self.bounds.get(drawn.bound).pictures;
+            let mut unfilterable = 0u128;
+            for (slot, picture) in bindings.textures.iter().zip(pictures) {
+                let filters = match picture {
+                    Picture::Target(target, _) => {
+                        let target = resolved_target(*target, drawn.planned);
+                        self.compiled.target_at(drawn.stage, target)
+                            .and_then(|at| self.targets.get(at))
+                            .map_or(slot.sampled != Sampled::Depth, |held| target_filters(self.gpu, held))
+                    }
+                    Picture::Image(_) | Picture::Nothing => slot.sampled != Sampled::Depth,
+                };
+                if !filters {
+                    unfilterable |= 1u128 << slot.index;
+                }
+            }
+            let layout = self.layouts.get(self.gpu, bindings, |index| unfilterable & (1u128 << index) != 0)?;
             if self.pipeline(drawn, &layout)?.is_none() {
                 self.note_wait(drawn);
             }
@@ -2646,11 +2723,7 @@ impl Binder<'_> {
                     TextureLookup::OutOfMemory => return Err(CreateError::OutOfMemory),
                 },
                 Picture::Target(target, _) => {
-                    let target = if *target == TargetRef::Frame(crate::render::render_frame_ids::TargetId::Behind) {
-                        drawn.planned.pass.frame_copy.unwrap_or(*target)
-                    } else {
-                        *target
-                    };
+                    let target = resolved_target(*target, drawn.planned);
                     let (view, filters) = self.target(drawn.stage, target, of)?;
                     (BoundView::Graph(view), filters)
                 }
@@ -2738,8 +2811,7 @@ impl Binder<'_> {
             return refuse("which the frame does not have");
         };
         let view = if held.format.has_depth_aspect() { self.groups.depth_of(held, self.work.now) } else { held.view.clone() };
-        let sampled = held.format.sample_type(Some(wgpu::TextureAspect::DepthOnly), Some(self.gpu.features));
-        Ok((view, sampled == Some(wgpu::TextureSampleType::Float { filterable: true })))
+        Ok((view, target_filters(self.gpu, held)))
     }
 
     fn texture_group(&mut self, bound: u32, layout: &GroupLayout, places: &[u32], parts: Vec<Part>) -> Result<wgpu::BindGroup, CreateError> {
@@ -2834,6 +2906,12 @@ impl Binder<'_> {
                 };
                 if matches!(state, PipelineState::Pending) && self.waiting_pipelines.insert(key) {
                     self.pending.pipelines += 1;
+                    #[cfg(feature = "test-support")]
+                    if *TRACE_WAITING_IMAGES && self.need == Need::Visible {
+                        println!("waiting pipeline: frame {} {} {:?} {:?} {:?} {:?}",
+                            self.work.now, self.work.stage(drawn.stage).id.name(), pass.entry, pass.resolved.pass.vertex.id(),
+                            pass.resolved.pass.fragment.as_ref().map(|shader| shader.id()), layout.id);
+                    }
                 }
                 let asked = (layout.id, call, state);
                 match known {

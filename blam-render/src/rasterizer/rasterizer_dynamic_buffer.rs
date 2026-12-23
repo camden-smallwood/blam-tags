@@ -252,6 +252,8 @@ struct Write {
 /// buffer. What was handed out before stays valid: every [`RingSlice`] holds
 /// the buffer it lies in.
 pub(crate) struct UploadRing {
+    /// Already handed to the queue while awaiting visible texture results.
+    prefix: UploadBytes,
     app_frame: Option<u64>,
     /// Counts the app frames the ring has seen.
     turn: u64,
@@ -272,6 +274,7 @@ pub(crate) struct UploadRing {
 impl UploadRing {
     pub fn new() -> Self {
         Self {
+            prefix: UploadBytes::default(),
             app_frame: None,
             turn: 0,
             lanes: std::array::from_fn(|_| Lane { cursor: Cursor::NEW, buffer: None }),
@@ -481,7 +484,23 @@ impl UploadRing {
         self.recycle(writes);
     }
 
-    /// Hands everything written since the last call to the queue; once per view,
+    /// Flush the ready draws without ending the turn. The remaining bindings
+    /// can append more writes; retain accounting until the end of the view.
+    pub(crate) fn flush_prefix(&mut self, gpu: &Gpu) -> Result<(), CreateError> {
+        let mut prefix = std::mem::take(&mut self.prefix);
+        self.flush(gpu, Some(&mut prefix));
+        self.prefix = prefix;
+        match &self.failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn take_prefix(&mut self) -> UploadBytes {
+        std::mem::take(&mut self.prefix)
+    }
+
+    /// Hands everything written since the last call to the queue,
     /// before the encoders are submitted. The number of bytes, for `FrameStats`.
     pub fn flush(&mut self, gpu: &Gpu, mut breakdown: Option<&mut UploadBytes>) -> u64 {
         let mut written = 0;
@@ -797,6 +816,25 @@ mod tests {
 
         ring.write(gpu, RingUse::Storage, &[6; 4]).unwrap();
         assert_eq!(ring.flush(gpu, None), uniform);
+        assert_eq!(ring.flush(gpu, None), 0);
+        gpu.queue.submit([]);
+    }
+
+    #[test]
+    fn early_and_final_uploads_count_each_write_once() {
+        let Some(gpu) = crate::harness::device::gpu_for("early_and_final_uploads") else { return };
+        let mut ring = UploadRing::new();
+        ring.begin_app_frame(1);
+        ring.write(gpu, RingUse::Index, &[5; 4]).unwrap();
+        ring.flush_prefix(gpu).unwrap();
+        ring.write(gpu, RingUse::Storage, &[6; 4]).unwrap();
+        let mut bytes = ring.take_prefix();
+        let written = bytes.total() + ring.flush(gpu, Some(&mut bytes));
+        assert_eq!(written, bytes.total());
+        assert_eq!(bytes.indices, 16);
+        assert_eq!(bytes.storage, u64::from(UNIFORM_ALIGNMENT));
+        assert_eq!(bytes.queue_writes, 2);
+        assert_eq!(ring.take_prefix(), UploadBytes::default());
         assert_eq!(ring.flush(gpu, None), 0);
         gpu.queue.submit([]);
     }

@@ -222,6 +222,14 @@ impl WorldShot {
         self.draw_changed(input, |_| {})
     }
 
+    /// Between completed stills all textures are eligible for eviction.
+    #[cfg(test)]
+    pub(crate) fn evict_images(&mut self) -> u64 {
+        let caches = self.caches.as_mut().expect("draw the first picture before eviction");
+        caches.textures.begin_frame(0);
+        caches.textures.free_down_to(0).bytes
+    }
+
     /// [`Self::draw`] of a frame that `change` had its way with: what a stage
     /// adds to the picture shows by leaving it out.
     pub fn draw_changed(&mut self, input: &ViewInput, change: impl FnOnce(&mut ViewFrame)) -> Picture {
