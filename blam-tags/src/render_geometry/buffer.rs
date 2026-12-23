@@ -26,6 +26,16 @@ impl BufferId {
 #[derive(Clone)]
 pub struct GeometryBuffer(Arc<BufferData>);
 
+/// Monitors the lifetime of a buffer ID without keeping any bytes alive.
+/// Once the last range is gone the ID can never be requested again.
+pub struct BufferLifetime(std::sync::Weak<BufferData>);
+
+impl BufferLifetime {
+    pub fn expired(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
+
 struct BufferData {
     id: BufferId,
     bytes: Bytes,
@@ -48,6 +58,10 @@ impl GeometryBuffer {
 
     pub fn id(&self) -> BufferId {
         self.0.id
+    }
+
+    pub fn lifetime(&self) -> BufferLifetime {
+        BufferLifetime(Arc::downgrade(&self.0))
     }
 
     pub fn bytes(&self) -> &[u8] {

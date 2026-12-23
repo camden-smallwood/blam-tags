@@ -13,6 +13,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use blam_tags::render_geometry::{BufferId, GeometryBuffer, IndexFormat, IndexRange, VertexRange};
+use blam_tags::render_geometry::buffer::BufferLifetime;
 
 use crate::cache::cache_budget::{Owners, Released};
 use crate::rasterizer::rasterizer_vertex_definitions::{StreamStep, VertexLayout};
@@ -130,6 +131,7 @@ struct HeldMesh {
 }
 
 struct HeldBuffer {
+    source: BufferLifetime,
     /// Why wgpu refused it, if it did: then nobody asks for it again.
     buffer: Result<Arc<wgpu::Buffer>, Arc<str>>,
     last_used: u64,
@@ -154,12 +156,13 @@ struct Buffers {
 
 impl Buffers {
     /// Keeps `buffer`, unless another thread was faster.
-    fn keep(&mut self, id: BufferId, buffer: Result<Arc<wgpu::Buffer>, Arc<str>>, frame: u64) {
+    fn keep(&mut self, source: &GeometryBuffer, buffer: Result<Arc<wgpu::Buffer>, Arc<str>>, frame: u64) {
+        let id = source.id();
         if self.held.contains_key(&id) {
             return;
         }
         self.made += 1;
-        let held = HeldBuffer { buffer, last_used: frame, made: self.made, owners: Owners::default() };
+        let held = HeldBuffer { source: source.lifetime(), buffer, last_used: frame, made: self.made, owners: Owners::default() };
         self.bytes += held.bytes();
         self.held.insert(id, held);
     }
@@ -200,7 +203,28 @@ impl MeshCache {
     pub fn begin_frame(&mut self, app_frame: u64) {
         if self.app_frame.replace(app_frame) != Some(app_frame) {
             self.frame += 1;
+            if self.frame.is_multiple_of(16) {
+                self.retire_expired();
+            }
         }
+    }
+
+    /// Zone changes replace the world while keeping the same tab owner.
+    /// Remove only IDs that have no surviving range in any world, pending
+    /// upload or frame packet. Submitted commands keep their own GPU handles.
+    fn retire_expired(&mut self) {
+        let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let mut released = Released::default();
+        buffers.held.retain(|_, held| {
+            if held.source.expired() {
+                released += Released { entries: 1, bytes: held.bytes() };
+                false
+            } else {
+                true
+            }
+        });
+        buffers.bytes -= released.bytes;
+        self.drop_meshes(released);
     }
 
     /// `mesh` on the GPU, writing the buffers that are not there. Meshes that
@@ -240,7 +264,7 @@ impl MeshCache {
                 let mut buffers = self.lock();
                 if !buffers.held.contains_key(&buffer.id()) {
                     let made = write_buffer(gpu, buffer)?;
-                    buffers.keep(buffer.id(), made, self.frame);
+                    buffers.keep(buffer, made, self.frame);
                 }
             }
         }
@@ -380,7 +404,7 @@ impl MeshCache {
         let (frame, owner, id) = (self.frame, self.owner, from.id());
         let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
         if !buffers.held.contains_key(&id) {
-            buffers.keep(id, write_buffer(gpu, from)?, frame);
+            buffers.keep(from, write_buffer(gpu, from)?, frame);
         }
         Ok(buffers.used(id, frame, owner).and_then(|held| held.buffer.as_ref().ok().cloned()))
     }
@@ -499,6 +523,34 @@ mod tests {
         let other = &neighbors(1)[0];
         assert_ne!(ready(&mut cache, gpu, other).vertices.buffer, on_gpu[0].vertices.buffer, "equal bytes, another buffer");
         assert_eq!(uploads(&cache), 4);
+    }
+
+    #[test]
+    fn replacing_worlds_under_one_tab_retires_only_unreachable_buffer_ids() {
+        let Some(gpu) = gpu_for("zone_geometry_retirement") else { return };
+        let mut cache = MeshCache::default();
+        cache.set_owner(Some(OwnerId(1)));
+        let shared = neighbors(1).remove(0);
+        let shared_gpu = ready(&mut cache, gpu, &shared);
+        let stable = cache.held_bytes();
+        for switch in 0..10 {
+            let next = neighbors(2);
+            cache.preload(gpu, &[&next[0]]).unwrap();
+            let submitted = ready(&mut cache, gpu, &next[1]);
+            assert!(cache.held_bytes() > stable);
+            drop(next);
+            for tick in 0..16 {
+                cache.begin_frame(switch * 16 + tick);
+            }
+            assert_eq!(cache.held_bytes(), stable);
+            assert_eq!(cache.meshes.len(), 1);
+            assert!(Arc::ptr_eq(&ready(&mut cache, gpu, &shared), &shared_gpu));
+            assert!(submitted.vertices.buffer.size() > 0);
+        }
+        drop(shared);
+        cache.retire_expired();
+        assert_eq!(cache.held_bytes(), 0);
+        assert!(cache.meshes.is_empty());
     }
 
     /// A placement with light of its own adds its stream and nothing else. A

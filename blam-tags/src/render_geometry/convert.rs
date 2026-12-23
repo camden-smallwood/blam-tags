@@ -473,23 +473,23 @@ fn assemble(
     plans: Vec<Option<MeshPlan>>,
     places: &[Option<MeshPlace>],
     direct: &[GeometryBuffer],
-    written: Vec<Option<WrittenMesh>>,
+    mut written: Vec<Option<WrittenMesh>>,
 ) -> RenderGeometry {
     // What had no size before the threads were done: indices, and the
     // vertices of meshes with bones.
     let late = {
-        let mut runs: Vec<(PageKind, &[u8])> = Vec::new();
-        for (plan, mesh) in plans.iter().zip(&written) {
+        let mut runs = Vec::new();
+        for (plan, mesh) in plans.iter().zip(&mut written) {
             let (Some(plan), Some(mesh)) = (plan, mesh) else { continue };
-            for piece in &mesh.pieces {
-                if let Some(packed) = &piece.packed {
-                    runs.push((PageKind::Vertices(plan.layout), &packed.vertices[..]));
-                    runs.extend(packed.streams.iter().map(|(stream, bytes)| (PageKind::Stream(*stream), &bytes[..])));
+            for piece in &mut mesh.pieces {
+                if let Some(packed) = &mut piece.packed {
+                    runs.push((PageKind::Vertices(plan.layout), PageRun::Packed(std::mem::take(&mut packed.vertices))));
+                    runs.extend(packed.streams.iter_mut().map(|(stream, bytes)| (PageKind::Stream(*stream), PageRun::Packed(std::mem::take(bytes)))));
                 }
-                runs.push((PageKind::Indices(piece.indices.format), piece.indices.buffer.bytes()));
+                runs.push((PageKind::Indices(piece.indices.format), PageRun::Indices(&piece.indices.buffer)));
             }
         }
-        join(&runs)
+        join(runs)
     };
     let mut late = late.into_iter();
     let mut next = || late.next().unwrap_or_else(|| VertexRange::from(Vec::new()));
@@ -560,15 +560,45 @@ fn assemble(
     RenderGeometry { meshes: meshes.collect() }
 }
 
-/// Runs of bytes in as few buffers as their kinds allow, in their order.
-fn join(runs: &[(PageKind, &[u8])]) -> Vec<VertexRange> {
-    let mut pages = Pages::default();
-    let places: Vec<Place> = runs.iter().map(|(kind, bytes)| pages.place(*kind, bytes.len())).collect();
-    let mut buffers: Vec<Vec<u8>> = pages.sizes.iter().map(|size| Vec::with_capacity(*size)).collect();
-    for ((_, bytes), place) in runs.iter().zip(&places) {
-        buffers[place.page].extend_from_slice(bytes);
+enum PageRun<'a> {
+    Packed(Vec<u8>),
+    Indices(&'a GeometryBuffer),
+}
+
+impl PageRun<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Packed(bytes) => bytes,
+            Self::Indices(buffer) => buffer.bytes(),
+        }
     }
-    let buffers: Vec<GeometryBuffer> = buffers.into_iter().map(GeometryBuffer::new).collect();
+}
+
+/// Keep a run that occupies its entire page in its original allocation.
+/// Only pages with multiple nonempty runs need a joining buffer.
+fn join(runs: Vec<(PageKind, PageRun<'_>)>) -> Vec<VertexRange> {
+    let mut pages = Pages::default();
+    let places: Vec<Place> = runs.iter().map(|(kind, run)| pages.place(*kind, run.bytes().len())).collect();
+    let mut buffers: Vec<_> = pages.sizes.iter().map(|_| (None, Vec::new())).collect();
+    for ((_, run), place) in runs.into_iter().zip(&places) {
+        if place.len == 0 {
+            continue;
+        }
+        let (whole, joined) = &mut buffers[place.page];
+        let size = pages.sizes[place.page];
+        if place.len == size {
+            *whole = Some(match run {
+                PageRun::Packed(bytes) => GeometryBuffer::new(bytes),
+                PageRun::Indices(buffer) => buffer.clone(),
+            });
+        } else {
+            if joined.is_empty() {
+                joined.reserve_exact(size);
+            }
+            joined.extend_from_slice(run.bytes());
+        }
+    }
+    let buffers: Vec<_> = buffers.into_iter().map(|(whole, bytes)| whole.unwrap_or_else(|| GeometryBuffer::new(bytes))).collect();
     places.into_iter().map(|place| range_in(&buffers, place)).collect()
 }
 
@@ -2353,6 +2383,26 @@ mod tests {
             assert_eq!(piece.vertices.bytes(), bytes.repeat(3), "{layout:?}");
             assert_eq!(piece.nodes[..], if layout.is_skinned() { vec![9, 4] } else { Vec::new() }, "{layout:?}");
         }
+    }
+
+    #[test]
+    fn whole_pages_reuse_the_original_index_and_packed_allocations() {
+        let indices = GeometryBuffer::new(vec![1, 2, 3, 4]);
+        let packed = vec![5, 6, 7, 8];
+        let original = packed.as_ptr();
+        let kind = PageKind::Indices(IndexFormat::U16);
+        let runs = join(vec![
+            (kind, PageRun::Packed(Vec::new())),
+            (kind, PageRun::Indices(&indices)),
+            (PageKind::Indices(IndexFormat::U32), PageRun::Packed(packed)),
+        ]);
+        assert!(runs[0].bytes().is_empty());
+        assert_eq!(runs[1].buffer.id(), indices.id());
+        assert_eq!(runs[2].bytes().as_ptr(), original);
+        let runs = join(vec![(kind, PageRun::Indices(&indices)), (kind, PageRun::Packed(vec![9; 4]))]);
+        assert_eq!(runs[0].buffer.id(), runs[1].buffer.id());
+        assert_eq!(runs[0].bytes(), indices.bytes());
+        assert_eq!(runs[1].bytes(), [9; 4]);
     }
 
     #[test]
