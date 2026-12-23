@@ -1951,6 +1951,16 @@ impl Emitter<'_> {
                 PlannedIndices::Frame(view.runs[run as usize].2.clone())
             };
         }
+        if let Some(indices) = &draw.mesh_indices
+            && let Ok(at) = indices.0.binary_search_by_key(&(found.slot, found.part), |(slot, part, _)| (*slot, *part))
+        {
+            // A resident run has already selected its triangles, just like a view run.
+            return if live().is_some_and(|range| range.is_empty()) {
+                PlannedIndices::Mesh(0..0)
+            } else {
+                PlannedIndices::Mesh(indices.0[at].2.clone())
+            };
+        }
         PlannedIndices::Mesh(thinned.or_else(live).unwrap_or_else(|| {
             let part = &self.planner.mesh(found).parts[usize::from(found.part)];
             part.index_start..part.index_start.saturating_add(part.index_count)

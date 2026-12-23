@@ -240,6 +240,8 @@ pub struct DrawStage {
     /// Index ranges made for this view (Halo CE's visible surfaces), in place
     /// of the mesh's own index buffer.
     pub indices: Option<Arc<ViewIndices>>,
+    /// Selected parts that draw a span of their existing mesh index backing.
+    pub mesh_indices: Option<Arc<StageMeshIndices>>,
     /// Values, textures and index ranges over what the material and the part
     /// say. They belong to the stage, never to the material: two views may
     /// share a material, and preparing one must not change what the other's
@@ -272,6 +274,7 @@ impl Default for DrawStage {
             parts: None,
             stipple: None,
             indices: None,
+            mesh_indices: None,
             overrides: None,
             copy_before: Vec::new(),
             halo2_groups: Arc::default(),
@@ -284,6 +287,12 @@ impl Default for DrawStage {
 /// instance.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StageParts(pub Vec<(u32, Arc<[u16]>)>);
+
+/// Mesh-backed ranges by `(instance slot, part)`, sorted. The offsets are
+/// relative to the mesh's first index and may span adjacent parts of the
+/// same index backing, as for a run of structure imposters.
+#[derive(Debug, Clone)]
+pub struct StageMeshIndices(pub Vec<(u32, u16, Range<u32>)>);
 
 /// Index ranges made for one view.
 #[derive(Debug, Clone, Default)]

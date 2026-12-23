@@ -37,13 +37,14 @@
 //!
 //! All imposters of a BSP share one vertex buffer with positions in the world,
 //! so neighbors with the same material and stencil reference are one draw: the
-//! first of them leads and draws the triangles of all ([`ViewIndices`]). The
-//! order is the game's: polygons, then cards.
+//! first of them leads and draws the triangles of all. Reach uses the BSP's
+//! index buffer for contiguous runs; other runs use [`ViewIndices`]. The order
+//! is the game's: polygons, then cards.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use blam_shade::interface::TextureKind;
 use blam_shade::shader_library::engine_shaders::EngineShaderId;
@@ -64,7 +65,7 @@ use blam_sim::visibility::visibility_collection::{FadeRange, VisibilityRegion, i
 use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::{Aabb, BoundingSphere, Plane, SphereTest, sphere_test};
-use blam_tags::render_geometry::{GeometryBuffer, IndexRange};
+use blam_tags::render_geometry::{GeometryBuffer, IndexFormat, IndexRange};
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
@@ -77,7 +78,8 @@ use crate::render::render_layer_filter::Layer;
 use crate::render::render_mesh::{MeshDesc, MeshPart};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{
-    DrawOrder, DrawOverrides, DrawStage, PassFilter, Select, StageDesc, StageView, StippleDraw, StippleMode, TargetRef, TargetSet, ViewIndices,
+    DrawOrder, DrawOverrides, DrawStage, PassFilter, Select, StageDesc, StageMeshIndices, StageView, StippleDraw, StippleMode, TargetRef, TargetSet,
+    ViewIndices,
 };
 use crate::render::render_structure::{InstanceOrigin, StructureCluster, StructureLayer};
 use crate::render::render_visibility::{VisibleLevel, VisibleSet};
@@ -567,13 +569,21 @@ impl InstanceImposters {
         picks.sort_unstable_by_key(|pick| (pick.card, pick.material, pick.reference, pick.at));
         let runs: Vec<&[Pick]> = picks.chunk_by(|a, b| a.draws_with(b)).collect();
 
+        // Keep the same leaders for resident and copied runs. Different runs
+        // of one Reach material have different stipple references, so the
+        // planner would not have joined their draws.
         let leaders: Vec<(u32, f32)> = runs.iter().map(|run| (self.entries[run[0].at].slot, run[0].alpha)).collect();
         let mut bytes: Vec<(u32, u8)> =
             runs.iter().filter(|run| run[0].reference.is_some()).map(|run| (self.entries[run[0].at].slot, run[0].byte)).collect();
         bytes.sort_unstable();
         let stipple = (!bytes.is_empty()).then(|| StippleDraw { mode: form.stipple(), bytes: bytes.into() });
         let indices = self.runs.kept(self.run_revision(&runs), |revision| self.run_indices(&runs, revision));
-        Some(stage_of(view, leaders, DrawStage { stipple, indices: Some(indices), overrides, ..DrawStage::default() }))
+        if form == ImposterForm::Reach && profile_spans() {
+            indices.report(self.id);
+        }
+        Some(stage_of(view, leaders, DrawStage {
+            stipple, indices: indices.view, mesh_indices: indices.mesh, overrides, ..DrawStage::default()
+        }))
     }
 
     /// Every material once, whole and faded: what a level's first picture has
@@ -601,17 +611,48 @@ impl InstanceImposters {
         hasher.finish()
     }
 
-    fn run_indices(&self, runs: &[&[Pick]], revision: u64) -> ViewIndices {
-        let mut out = ViewIndices { revision, ..ViewIndices::default() };
+    fn run_indices(&self, runs: &[&[Pick]], revision: u64) -> ImposterRuns {
+        let mut view = ViewIndices { revision, ..ViewIndices::default() };
+        let mut mesh = Vec::new();
         for run in runs {
-            let first = out.indices.len() as u32;
-            for pick in *run {
-                out.indices.extend(self.entries[pick.at].indices.iter());
+            let slot = self.entries[run[0].at].slot;
+            if self.form == Some(ImposterForm::Reach) && let Some(count) = self.contiguous_count(run) {
+                mesh.push((slot, 0, 0..count));
+                continue;
             }
-            out.runs.push((self.entries[run[0].at].slot, 0, first..out.indices.len() as u32));
+            let first = view.indices.len() as u32;
+            for pick in *run {
+                view.indices.extend(self.entries[pick.at].indices.iter());
+            }
+            view.runs.push((slot, 0, first..view.indices.len() as u32));
         }
-        out.runs.sort_unstable_by_key(|(slot, part, _)| (*slot, *part));
-        out
+        view.runs.sort_unstable_by_key(|(slot, part, _)| (*slot, *part));
+        mesh.sort_unstable_by_key(|(slot, part, _)| (*slot, *part));
+        ImposterRuns {
+            revision,
+            view: (!view.runs.is_empty()).then(|| Arc::new(view)),
+            mesh: (!mesh.is_empty()).then(|| Arc::new(StageMeshIndices(mesh))),
+        }
+    }
+
+    /// A run can use the leader's backing only when every entry follows it
+    /// in the same order without a gap. The shared indices already address
+    /// the BSP's vertex buffer; the binder adds the leader's first index.
+    fn contiguous_count(&self, run: &[Pick]) -> Option<u32> {
+        let leader = &self.entries[run[0].at].indices;
+        let mut end = leader.first;
+        for pick in run {
+            let span = &self.entries[pick.at].indices;
+            if span.first != end || span.count == 0 || span.format != leader.format || span.buffer.id() != leader.buffer.id() {
+                return None;
+            }
+            end = end.checked_add(span.count)?;
+        }
+        let stride = match leader.format {
+            IndexFormat::U16 => 2,
+            IndexFormat::U32 => 4,
+        };
+        (u64::from(end) * stride <= leader.buffer.bytes().len() as u64).then_some(end - leader.first)
     }
 }
 
@@ -698,22 +739,48 @@ fn stage_of(view: &View, shown: Vec<(u32, f32)>, draw: DrawStage) -> StageDesc {
 /// How many lists made for a view are kept: those of a few views.
 pub(super) const KEPT_LISTS: usize = 8;
 
+#[derive(Clone)]
+struct ImposterRuns {
+    revision: u64,
+    view: Option<Arc<ViewIndices>>,
+    mesh: Option<Arc<StageMeshIndices>>,
+}
+
+impl ImposterRuns {
+    fn report(&self, layer: u64) {
+        let (resident_runs, resident_indices) = self.mesh.as_ref().map_or((0, 0), |mesh| {
+            (mesh.0.len(), mesh.0.iter().map(|(_, _, range)| range.len() as u64).sum::<u64>())
+        });
+        let (streamed_runs, streamed_indices) = self.view.as_ref().map_or((0, 0), |view| (view.runs.len(), view.indices.len() as u64));
+        // Compare both paths in the old frame list's u32 units, before padding.
+        eprintln!(
+            "imposter_spans layer={layer} resident_runs={resident_runs} streamed_runs={streamed_runs} avoided_planned_index_bytes={} planned_streamed_index_bytes={}",
+            resident_indices * 4, streamed_indices * 4,
+        );
+    }
+}
+
+fn profile_spans() -> bool {
+    static PROFILE: OnceLock<bool> = OnceLock::new();
+    *PROFILE.get_or_init(|| std::env::var_os("BLAM_PROFILE_IMPOSTER_SPANS").is_some_and(|value| value == "1"))
+}
+
 /// The index lists of the last views, so that a view which still shows the same
 /// imposters draws them again without copying a triangle.
 #[derive(Default)]
-struct RunStore(Mutex<Vec<Arc<ViewIndices>>>);
+struct RunStore(Mutex<Vec<ImposterRuns>>);
 
 impl RunStore {
-    fn kept(&self, revision: u64, make: impl FnOnce(u64) -> ViewIndices) -> Arc<ViewIndices> {
+    fn kept(&self, revision: u64, make: impl FnOnce(u64) -> ImposterRuns) -> ImposterRuns {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let runs = match kept.iter().position(|runs| runs.revision == revision) {
             Some(at) => kept.remove(at),
-            None => Arc::new(make(revision)),
+            None => make(revision),
         };
         if kept.len() == KEPT_LISTS {
             kept.remove(0);
         }
-        kept.push(Arc::clone(&runs));
+        kept.push(runs.clone());
         runs
     }
 }
@@ -1108,11 +1175,25 @@ mod tests {
         assert_eq!(leaders, [(0, 1.0), (1, 1.0)]);
         assert!(draw.stipple.is_none(), "whole ones need no pattern");
         let indices = draw.indices.expect("runs");
-        assert_eq!(indices.runs, [(0, 0, 0..6), (1, 0, 6..9)]);
-        assert_eq!(indices.indices, [0, 1, 2, 6, 7, 8, 3, 4, 5], "numbers of the BSP's one buffer");
+        assert_eq!(indices.runs, [(0, 0, 0..6)]);
+        assert_eq!(indices.indices, [0, 1, 2, 6, 7, 8], "the polygon run skips the card in the BSP buffer");
+        let mesh = draw.mesh_indices.expect("resident runs");
+        assert_eq!(mesh.0, [(1, 0, 0..3)], "the card is already a contiguous span");
 
         let (_, again) = stage_draw(&[(0, 1.0), (1, 1.0), (2, 1.0)]);
         assert!(Arc::ptr_eq(&indices, &again.indices.expect("runs")), "the same picture copies nothing");
+        assert!(Arc::ptr_eq(&mesh, &again.mesh_indices.expect("resident runs")));
+
+        // A run spanning two adjacent entries keeps the original leader and
+        // extends its mesh range rather than adding a draw.
+        let adjacent = [(imposter(0, 0, CARD), 1), (imposter(1, 0, POLYGON), 0), (imposter(2, 0, POLYGON), 0)];
+        let adjacent_layer = self::layer(GameId::HaloReach, &adjacent, &[]);
+        let stage = adjacent_layer.stage(&view_at(0.0), &[(1, 1.0), (2, 1.0)], None).unwrap();
+        let visible = stage.view.as_ref().and_then(|view| view.visible.as_ref()).unwrap();
+        assert_eq!(visible.instances, [(1, 1.0)]);
+        let StageKind::Draw(draw) = stage.kind else { panic!("a draw") };
+        assert!(draw.indices.is_none());
+        assert_eq!(draw.mesh_indices.expect("resident runs").0, [(1, 0, 0..6)]);
 
         // One that fades leaves the run.
         let (leaders, draw) = stage_draw(&[(0, 1.0), (1, 1.0), (2, alpha_beside(200))]);
