@@ -419,17 +419,14 @@ impl FrameStore {
             }
         }
 
-        // The load pool starts scoped threads for each group of jobs. On
-        // Metal these short live batches cost more to dispatch than to run
-        // inline. Keep the regular pool for warm-up, planning and recording.
-        let inline = cx.gpu.info.backend == wgpu::Backend::Metal;
+        let pool = cx.pool;
+        // Diagnostic only: suppress scoped worker creation during live
+        // preparation without changing warm-up, planning or recording.
         #[cfg(feature = "test-support")]
-        let inline = {
-            static PARALLEL: OnceLock<bool> = OnceLock::new();
-            inline && !*PARALLEL.get_or_init(|| std::env::var_os("BLAM_PARALLEL_PREPARE").is_some())
+        let pool = {
+            static SERIAL: OnceLock<Option<LoadPool>> = OnceLock::new();
+            SERIAL.get_or_init(|| std::env::var_os("BLAM_SERIAL_PREPARE").map(|_| LoadPool::single())).as_ref().unwrap_or(pool)
         };
-        static INLINE: OnceLock<LoadPool> = OnceLock::new();
-        let pool = if inline { INLINE.get_or_init(LoadPool::single) } else { cx.pool };
         let prepare = PrepareCx { gpu: cx.gpu, packet, frame, recipe, sets: &sets, compiled: &compiled, targets: &targets, pool, warm: false, pipeline_only: false };
         #[cfg(feature = "test-support")]
         { stats.prepare_progress_us[0] = micros(started); }

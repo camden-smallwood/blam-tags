@@ -321,7 +321,7 @@ fn in_chunks<T: Send>(pool: &LoadPool, chunk: usize, items: &mut [T], work: impl
 /// Live inline preparation consumes the slices as they are split. Only
 /// parallel work needs a list of disjoint borrows to hand to the workers.
 fn write_jobs<T: Send>(pool: &LoadPool, chunk: usize, jobs: impl Iterator<Item = T>, write: impl Fn(&mut T) + Sync) {
-    if pool.threads() == 1 {
+    if pool.threads() == 1 || jobs.size_hint().1.is_some_and(|count| count <= chunk) {
         for mut job in jobs {
             write(&mut job);
         }
