@@ -19,7 +19,7 @@ use blam_tags::game::GameId;
 use blam_tags::math::real_math::length;
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::cache::texture_cache::{TextureKey, TextureLevels, TextureShape};
+use crate::cache::texture_cache::{CachedTexture, TextureKey, TextureLevels, TextureShape};
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
@@ -295,6 +295,7 @@ struct RainImages {
 #[derive(Clone)]
 struct RainImage {
     key: TextureKey,
+    kind: TextureKind,
     pixels: Arc<TextureLevels>,
 }
 
@@ -312,7 +313,13 @@ fn read_image(cx: &LoadCx<'_>, reference: Option<&TagReference>) -> Result<Optio
 
 fn read_pixels(cx: &LoadCx<'_>, reference: &TagReference, texture: MaterialTexture, kind: TextureKind) -> Option<RainImage> {
     match texture.source.load() {
-        Ok(pixels) if pixels.shape == TextureShape::of(kind) => Some(RainImage { key: texture.key, pixels: Arc::new(pixels) }),
+        // TextureTable shares the flat backing of a one-slice array.
+        // Keep the binding dimension separate from the uploaded shape.
+        Ok(pixels) if pixels.shape == TextureShape::of(kind)
+            || (kind == TextureKind::D2Array && pixels.shape == TextureShape::D2 && pixels.layers == 1) =>
+        {
+            Some(RainImage { key: texture.key, kind, pixels: Arc::new(pixels) })
+        }
         Ok(_) => {
             cx.note(format!("{}: rain needs a {kind:?} texture view", reference.path));
             None
@@ -572,7 +579,7 @@ struct DropPass {
 
 #[derive(Default)]
 struct RainGpu {
-    images: HashMap<TextureKey, GpuTexture>,
+    images: HashMap<TextureKey, Arc<CachedTexture>>,
     shelter: Option<wgpu::RenderPipeline>,
     shelter_blit: Option<wgpu::RenderPipeline>,
     covered: Option<CachedShelter>,
@@ -597,12 +604,19 @@ struct DropLife {
 }
 
 impl RainGpu {
-    fn image(&mut self, gpu: &Gpu, source: &RainImage) -> Result<GpuTexture, String> {
+    fn image(&mut self, gpu: &Gpu, source: &RainImage) -> Result<Arc<GpuTexture>, String> {
         use std::collections::hash_map::Entry;
-        Ok(match self.images.entry(source.key.clone()) {
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => entry.insert(create_texture(gpu, &source.pixels).map_err(|error| format!("{error:?}"))?).clone(),
-        })
+        let backing = match self.images.entry(source.key.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let image = create_texture(gpu, &source.pixels)
+                    .and_then(|texture| CachedTexture::uploaded(gpu, texture, source.pixels.shape))
+                    .map_err(|error| format!("{error:?}"))?;
+                entry.insert(Arc::new(image))
+            }
+        };
+        backing.bound_as(source.kind).map(|image| Arc::clone(&image.texture))
+            .ok_or_else(|| format!("rain image cannot bind as {:?}", source.kind))
     }
 }
 

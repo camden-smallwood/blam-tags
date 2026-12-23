@@ -346,6 +346,15 @@ impl BoundBacking {
 }
 
 impl CachedTexture {
+    pub(crate) fn uploaded(gpu: &Gpu, texture: GpuTexture, shape: TextureShape) -> Result<Self, TextureFault> {
+        match texture.format.sample_type(None, Some(gpu.features)) {
+            Some(wgpu::TextureSampleType::Float { filterable }) => {
+                Ok(Self { texture: Arc::new(texture), kind: shape.kind(), filterable, other: OnceLock::new(), original: None })
+            }
+            other => Err(TextureFault::Unreadable(format!("{:?} samples as {other:?}, and shaders read floats", texture.format))),
+        }
+    }
+
     /// `self` for a binding of `kind`; `None` where it holds no such thing, and
     /// the binding reads zeros.
     ///
@@ -355,7 +364,7 @@ impl CachedTexture {
     /// 0x1408D2B30), and Valhalla's launch pad streams read the four layers of
     /// `light_streaks_02` through a `texture2D`. A cube is six slices to the
     /// card, +X the first. A flat picture is an array of one.
-    fn bound_as(self: &Arc<Self>, kind: TextureKind) -> Option<Arc<Self>> {
+    pub(crate) fn bound_as(self: &Arc<Self>, kind: TextureKind) -> Option<Arc<Self>> {
         if self.kind == kind {
             return Some(Arc::clone(self));
         }
@@ -441,12 +450,7 @@ fn make(gpu: &Gpu, key: &TextureKey, source: &dyn TextureSource, wanted: impl Fn
                 key.hash, gpu_bytes(&texture), texture.format, levels.format, levels.shape, texture.mips, layers * texture.mips, content.finish(),
             );
         }
-        match texture.format.sample_type(None, Some(gpu.features)) {
-            Some(wgpu::TextureSampleType::Float { filterable }) => {
-                Ok(CachedTexture { texture: Arc::new(texture), kind: levels.shape.kind(), filterable, other: OnceLock::new(), original: None })
-            }
-            other => Err(TextureFault::Unreadable(format!("{:?} samples as {other:?}, and shaders read floats", texture.format))),
-        }
+        CachedTexture::uploaded(gpu, texture, levels.shape)
     }));
     let made = made.unwrap_or_else(|panic| Err(TextureFault::Unreadable(format!("its decode panicked: {}", panic_detail(panic.as_ref())))));
     made.map_err(|fault| match fault {
