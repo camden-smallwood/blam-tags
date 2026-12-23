@@ -52,7 +52,7 @@ const JOBS_AT_WORK: usize = 1024;
 const TRY_AGAIN: u64 = 120;
 
 #[cfg(feature = "test-support")]
-static TRACE_IMAGES: std::sync::LazyLock<bool> =
+pub(super) static TRACE_IMAGES: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("BLAM_TRACE_WAITING_IMAGES").is_some_and(|value| value == "1"));
 
 #[cfg(feature = "test-support")]
@@ -83,13 +83,18 @@ pub struct TextureKey {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Names {
-    Bitmap { tag: TagKey, pixels: PixelId, image: u32, view: TextureView },
+    Bitmap { tag: TagKey, pixels: PixelId, image: u32, view: TextureView, packed: bool },
     Made { name: Arc<str>, number: u64 },
 }
 
 impl TextureKey {
     pub fn of_bitmap(tag: &TagKey, pixels: PixelId, image: u32, view: TextureView) -> Self {
-        Self::of(Names::Bitmap { tag: tag.clone(), pixels, image, view })
+        Self::of(Names::Bitmap { tag: tag.clone(), pixels, image, view, packed: false })
+    }
+
+    pub(super) fn packed_vertex_light(&self) -> Option<Self> {
+        let Names::Bitmap { tag, pixels, image, view, packed: false } = &self.names else { return None };
+        Some(Self::of(Names::Bitmap { tag: tag.clone(), pixels: *pixels, image: *image, view: *view, packed: true }))
     }
 
     /// A picture of ours: `name` must differ when the picture does.
@@ -1329,7 +1334,7 @@ impl TextureCache {
             allocation.reclaimable &= reclaimable;
             allocation.requested |= self.requested.as_ref().is_some_and(|keys| keys.contains(key));
             allocation.sources.push(match &key.names {
-                Names::Bitmap { tag, pixels, image, view } => TextureAllocationSource::Bitmap {
+                Names::Bitmap { tag, pixels, image, view, .. } => TextureAllocationSource::Bitmap {
                     tag: tag.clone(), pixels: *pixels, image: *image, view: *view,
                 },
                 Names::Made { name, number } => TextureAllocationSource::Made { name: Arc::clone(name), number: *number },
@@ -1357,6 +1362,13 @@ impl TextureCache {
     /// allows, and [`Self::held_bytes`] says so.
     pub fn free_down_to(&mut self, bytes: u64) -> Released {
         self.trim_images(bytes, false)
+    }
+
+    pub(super) fn free_unranked_down_to(&mut self, bytes: u64) -> Released {
+        if self.opening.is_empty() {
+            return Released::default();
+        }
+        self.trim_images(bytes, true)
     }
 
     pub(crate) fn opening_shown(&mut self) {
@@ -1839,7 +1851,12 @@ mod tests {
         let same = TextureKey::of_bitmap(&tag("kit-a", "shaders/test"), PixelId(1), 0, view);
         assert_eq!((&key, key.hash), (&same, same.hash));
         assert_eq!(key.tag(), Some(&tag("kit-a", r"shaders\test")));
+        let packed = key.packed_vertex_light().unwrap();
+        assert_eq!(same.packed_vertex_light().as_ref(), Some(&packed));
+        assert_eq!(packed.tag(), key.tag());
+        assert!(packed.packed_vertex_light().is_none());
         let others = [
+            packed,
             TextureKey::of_bitmap(&tag("kit-b", r"shaders\test"), PixelId(1), 0, view),
             TextureKey::of_bitmap(&tag("kit-a", r"shaders\test"), PixelId(2), 0, view),
             TextureKey::of_bitmap(&tag("kit-a", r"shaders\test"), PixelId(1), 1, view),

@@ -23,7 +23,8 @@ use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
 use blam_sim::tag_files::{TagKit, TagLoadError, Tags};
 use blam_tags::bitmap::xbox360::{TextureType, XenonTiling, interleaved_level_data, level_data};
 use blam_tags::bitmap::{
-    BitmapCurve, BitmapFault, BitmapFormat, BitmapHeader, BitmapType, PixelEncoding, StoredLevel, decode_level, decode_linear_layer_into,
+    BitmapCurve, BitmapFault, BitmapFormat, BitmapHeader, BitmapImageDef, BitmapType, PixelEncoding, StoredLevel,
+    decode_level, decode_linear_layer_into,
 };
 use blam_tags::game::GameId;
 use blam_tags::{TagBytes, TagDataAt, TagKey};
@@ -72,6 +73,15 @@ struct Known {
 }
 
 impl Known {
+    fn stored(&mut self, key: &TextureKey, make: impl FnOnce() -> StoredBitmap) -> Arc<StoredBitmap> {
+        self.bitmaps.get(key).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let source = Arc::new(make());
+            self.sweep();
+            self.bitmaps.insert(key.clone(), Arc::downgrade(&source));
+            source
+        })
+    }
+
     /// Drops what nobody holds any more, each time the entries have doubled.
     fn sweep(&mut self) {
         if self.bitmaps.len() + self.made.len() < self.sweep_at.max(SWEEP_FROM) {
@@ -121,6 +131,30 @@ impl TextureTable {
             BitmapUse::Missing(tag) => Some(self.of_tag(tags, tag, true, slot)),
             BitmapUse::Extern(_) => None,
         }
+    }
+
+    /// The stored RGB565 words for the H4/H2A VertexLight shader, one byte
+    /// per RG channel. Callers keep the ordinary picture if this returns None.
+    pub fn packed_vertex_light(&self, original: &MaterialTexture) -> Option<MaterialTexture> {
+        if !matches!(self.0.kit.game(), Some(GameId::Halo4 | GameId::Halo2Amp)) || original.sampler != SamplerState::point_clamp() {
+            return None;
+        }
+        let mut known = self.known();
+        let bitmap = known.bitmaps.get(&original.key)?.upgrade()?;
+        let source: Arc<dyn TextureSource> = bitmap.clone();
+        let whole_array = TextureView { kind: TextureKind::D2Array, signed: false, layer: None };
+        if !Arc::ptr_eq(&original.source, &source)
+            || bitmap.view != whole_array
+            || !is_vertex_light_image(bitmap.header.images.get(bitmap.image as usize)?)
+        {
+            return None;
+        }
+        let key = original.key.packed_vertex_light()?;
+        let source = known.stored(&key, || StoredBitmap {
+            kit: bitmap.kit.clone(), tag: bitmap.tag.clone(), header: Arc::clone(&bitmap.header),
+            image: bitmap.image, view: bitmap.view, packed: true, backing: Default::default(),
+        });
+        Some(MaterialTexture { key, sampler: original.sampler, source })
     }
 
     /// The first image of a bitmap that no material holds: a light's gel, a
@@ -273,14 +307,8 @@ impl TextureTable {
 
     fn stored(&self, tag: &TagKey, header: &Arc<BitmapHeader>, image: u32, view: TextureView, sampler: SamplerState) -> MaterialTexture {
         let key = TextureKey::of_bitmap(tag, header.pixel_id, image, view);
-        let mut known = self.known();
-        let source = known.bitmaps.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let source = Arc::new(StoredBitmap {
-                kit: self.0.kit.clone(), tag: tag.clone(), header: Arc::clone(header), image, view, backing: Default::default(),
-            });
-            known.sweep();
-            known.bitmaps.insert(key.clone(), Arc::downgrade(&source));
-            source
+        let source = self.known().stored(&key, || StoredBitmap {
+            kit: self.0.kit.clone(), tag: tag.clone(), header: Arc::clone(header), image, view, packed: false, backing: Default::default(),
         });
         MaterialTexture { key, sampler, source }
     }
@@ -378,6 +406,19 @@ fn fault_text(fault: BitmapFault) -> &'static str {
 // ---------------------------------------------------------------------------
 // Stored bitmaps
 
+fn is_vertex_light_image(image: &BitmapImageDef) -> bool {
+    let Ok(pixels) = &image.pixels else { return false };
+    image.bitmap_type.get() == BitmapType::Array
+        && image.format == Some(BitmapFormat::R5g6b5)
+        && image.curve.get() == BitmapCurve::Linear
+        && image.depth == 5
+        && image.mipmap_count_excluding_highest == 0
+        && image.width > 0
+        && image.height > 0
+        && matches!(pixels.encoding, PixelEncoding::Plain)
+        && pixels.at.len() as u64 == u64::from(image.width) * u64::from(image.height) * 5 * 2
+}
+
 /// One image of a kit's bitmap, or one layer of it.
 struct StoredBitmap {
     backing: std::sync::OnceLock<u64>,
@@ -386,11 +427,13 @@ struct StoredBitmap {
     header: Arc<BitmapHeader>,
     image: u32,
     view: TextureView,
+    packed: bool,
 }
 
 impl std::fmt::Debug for StoredBitmap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoredBitmap").field("tag", &self.tag.name).field("image", &self.image).field("view", &self.view).finish_non_exhaustive()
+        f.debug_struct("StoredBitmap").field("tag", &self.tag.name).field("image", &self.image).field("view", &self.view)
+            .field("packed", &self.packed).finish_non_exhaustive()
     }
 }
 
@@ -463,6 +506,9 @@ impl TextureSource for StoredBitmap {
 impl StoredBitmap {
     /// What the image goes up as.
     fn upload(&self, encoding: &PixelEncoding, format: BitmapFormat, curve: BitmapCurve) -> UploadAs {
+        if self.packed {
+            return UploadAs::Stored(wgpu::TextureFormat::Rg8Unorm);
+        }
         let rules = self.kit.rules().bitmaps;
         let texels = if self.view.signed { ImageTexels::Signed } else { rules.texels(format, curve) };
         match encoding {
@@ -479,6 +525,12 @@ impl StoredBitmap {
     /// The image's pixels where `header` says they are.
     fn read(&self, header: &BitmapHeader) -> Result<TextureLevels, TextureFault> {
         let image = header.images.get(self.image as usize).ok_or_else(|| unreadable("it is not in the tag"))?;
+        if self.packed {
+            let original = &self.header.images[self.image as usize];
+            if !is_vertex_light_image(image) || (image.width, image.height) != (original.width, original.height) {
+                return Err(TextureFault::Changed);
+            }
+        }
         let pixels = image.pixels.as_ref().map_err(|fault| unreadable(fault_text(*fault)))?;
         let mut levels = header.levels(self.image);
         let Some(largest) = levels.first().cloned() else { return Err(unreadable(fault_text(BitmapFault::TooShort))) };
@@ -517,12 +569,20 @@ impl StoredBitmap {
             }
         };
         let shape = TextureShape::of(self.view.kind);
+        let layers = if shape == TextureShape::D3 { largest.depth } else { layers.len() as u32 };
+        #[cfg(feature = "test-support")]
+        if *super::texture_cache::TRACE_IMAGES {
+            println!(
+                "image_source tag={:?} image={} level=0 source_format={:?} packed={} source_bytes={} format={format:?} layers={layers}",
+                self.tag.name, self.image, largest.format, self.packed, largest.at.len(),
+            );
+        }
         Ok(TextureLevels {
             format,
             shape,
             width: largest.width,
             height: largest.height,
-            layers: if shape == TextureShape::D3 { largest.depth } else { layers.len() as u32 },
+            layers,
             mips: levels.len() as u32,
             bytes,
             parts,
@@ -940,6 +1000,30 @@ mod tests {
             layers: 1,
             palette: P8Palette::Halo2,
         }
+    }
+
+    #[test]
+    fn packed_vertex_light_requires_a_complete_linear_565_array() {
+        use blam_tags::bitmap::StoredPixels;
+        use blam_tags::tag_files::{single_tag_file::TagFile, tag_fields::TagFieldData};
+
+        let mut tag = TagFile::new(blam_tags::test_kits::definitions_root().join("halo4_mcc/bitmap.json")).unwrap();
+        tag.root_mut().field_mut("processed pixel data").unwrap().set(TagFieldData::Data(vec![0; 20])).unwrap();
+        let at = tag.root().field("processed pixel data").unwrap().data_at().unwrap();
+        let mut image = BitmapImageDef {
+            width: 2, height: 1, depth: 5, format: Some(BitmapFormat::R5g6b5),
+            pixels: Ok(StoredPixels { at, encoding: PixelEncoding::Plain }),
+            ..BitmapImageDef::default()
+        };
+        image.bitmap_type.set(BitmapType::Array);
+        image.curve.set(BitmapCurve::Linear);
+        assert!(is_vertex_light_image(&image));
+        assert!(!is_vertex_light_image(&BitmapImageDef { depth: 4, ..image.clone() }));
+        assert!(!is_vertex_light_image(&BitmapImageDef { mipmap_count_excluding_highest: 1, ..image.clone() }));
+        assert!(!is_vertex_light_image(&BitmapImageDef { format: Some(BitmapFormat::A8r8g8b8), ..image.clone() }));
+        assert!(!is_vertex_light_image(&BitmapImageDef { width: 3, ..image.clone() }));
+        image.curve.set(BitmapCurve::Srgb);
+        assert!(!is_vertex_light_image(&image));
     }
 
     /// Where a level of a layer lies, for the three ways tags store them:

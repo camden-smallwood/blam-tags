@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::rows_product;
-use blam_tags::render_geometry::{GeometryMesh, GeometryMeshFlags, GeometryParams, MeshLighting, RenderGeometry};
+use blam_tags::render_geometry::{GeometryMesh, GeometryMeshFlags, GeometryMeshes, GeometryParams, MeshLighting, RenderGeometry};
 use blam_tags::render_model::MeshVertexType;
 use blam_tags::{TagKey, TagLoadError};
 
@@ -102,6 +102,71 @@ fn mesh_owners(structure: &StructureBspModel) -> Box<[MeshOwner]> {
     owners.into()
 }
 
+/// Group 0 is shared by meshes with no single cluster. Keep at most 31
+/// locality groups; when there are more clusters, group consecutive rows.
+fn cluster_vertex_groups(structure: &StructureBspModel) -> Arc<[u16]> {
+    #[derive(Clone, Copy)]
+    enum Use {
+        Unowned,
+        Cluster(usize),
+        Shared,
+    }
+
+    let mut uses = vec![Use::Unowned; structure.meshes.len()];
+    let mut instances: Vec<_> = structure.instances.iter().map(|info| {
+        let mesh = info.definition.and_then(|definition| structure.definitions.get(usize::from(definition)))
+            .and_then(|definition| definition.mesh).or(info.mesh);
+        (mesh, false)
+    }).collect();
+
+    let mut claim = |mesh: Option<u16>, cluster| {
+        if let Some(entry) = mesh.and_then(|mesh| uses.get_mut(usize::from(mesh))) {
+            *entry = match *entry {
+                Use::Unowned => Use::Cluster(cluster),
+                Use::Cluster(first) if first == cluster => Use::Cluster(first),
+                Use::Cluster(_) | Use::Shared => Use::Shared,
+            };
+        }
+    };
+    for (index, cluster) in structure.clusters.iter().enumerate() {
+        claim(cluster.mesh, index);
+        for &instance in cluster.instance_buckets.iter().flat_map(|bucket| &bucket.instances) {
+            if let Some((mesh, listed)) = instances.get_mut(usize::from(instance)) {
+                claim(*mesh, index);
+                *listed = true;
+            }
+        }
+    }
+    // An instance missing from the buckets may still draw outside any
+    // cluster that otherwise claims its mesh.
+    for (mesh, listed) in instances {
+        if !listed && let Some(entry) = mesh.and_then(|mesh| uses.get_mut(usize::from(mesh))) {
+            *entry = Use::Shared;
+        }
+    }
+
+    let clusters = structure.clusters.len();
+    let groups = clusters.min(31);
+    uses.into_iter().map(|usage| match usage {
+        Use::Cluster(cluster) => (1 + cluster * groups / clusters) as u16,
+        Use::Unowned | Use::Shared => 0,
+    }).collect()
+}
+
+fn level_geometry_params(structure: &StructureBspModel, source: GeometrySource) -> GeometryParams {
+    let mut params = GeometryParams::level();
+    if source != GeometrySource::Structure
+        && matches!(structure.game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
+    {
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("BLAM_DISTINCT_VERTEX_GROUPS").as_deref() == Some(std::ffi::OsStr::new("0")) {
+            return params;
+        }
+        params.meshes = GeometryMeshes::Grouped(cluster_vertex_groups(structure));
+    }
+    params
+}
+
 /// The meshes that the level draws, of the BSP `sbsp` or of its lightmap.
 /// `structure`: the form of `sbsp`, for Halo 4 and Halo 2 Anniversary with its
 /// prefabs merged, and `prefabs` what that merge did. `lightmap`: the lightmap
@@ -129,7 +194,7 @@ pub fn level_geometry(
         Some(_) | None => sbsp,
     };
     let own_meshes = prefabs.map_or(structure.meshes.len(), |merge| merge.own.meshes);
-    let drawn = match tags.runtime::<RenderGeometry>(tag, &GeometryParams::level()) {
+    let drawn = match tags.runtime::<RenderGeometry>(tag, &level_geometry_params(structure, source)) {
         Ok(drawn) => drawn,
         Err(TagLoadError::NotUsable { .. }) if source == GeometrySource::Structure && !structure.has_render_geometry => {
             Arc::new(RenderGeometry { meshes: vec![undrawn(); own_meshes].into() })
@@ -263,7 +328,7 @@ pub fn second_order_rotation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::structures::structures::{InstanceDefinitionInfo, MeshInfo, StructureClusterInfo};
+    use crate::structures::structures::{InstanceBucket, InstanceDefinitionInfo, InstanceInfo, MeshInfo, StructureClusterInfo};
 
     fn evaluate(coefficients: [f32; 5], n: [f32; 3]) -> f32 {
         let term = |m: &[[f32; 3]; 3]| -> f32 {
@@ -326,6 +391,52 @@ mod tests {
     fn the_first_cluster_owns_a_mesh_and_a_definition_only_what_no_cluster_has() {
         let owners = mesh_owners(&structure(&[Some(1), None, Some(1)], &[1, 2, 9], 4));
         assert_eq!(*owners, [UNOWNED, MeshOwner::Cluster(0), MeshOwner::InstanceDefinition(1), UNOWNED]);
+    }
+
+    #[test]
+    fn vertex_groups_follow_cluster_meshes_and_the_meshes_of_listed_instances() {
+        let mut structure = structure(&[Some(0), Some(1), Some(99)], &[2, 3, 4], 8);
+        let instance = |definition, mesh| InstanceInfo { definition, mesh, ..InstanceInfo::default() };
+        structure.instances = vec![
+            instance(Some(0), Some(7)),
+            instance(None, Some(5)),
+            instance(Some(1), None),
+            instance(Some(1), None),
+            instance(Some(2), None),
+            instance(Some(2), None), // This placement is not in any bucket.
+            instance(Some(99), Some(6)),
+        ];
+        structure.clusters[0].instance_buckets = vec![InstanceBucket {
+            instances: vec![0, 0, 1, 2, 4, 99],
+            ..InstanceBucket::default()
+        }];
+        structure.clusters[1].instance_buckets = vec![InstanceBucket {
+            instances: vec![3, 6],
+            ..InstanceBucket::default()
+        }];
+        assert_eq!(&*cluster_vertex_groups(&structure), [1, 2, 1, 0, 0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn larger_bsps_coalesce_consecutive_clusters_but_keep_shared_meshes_separate() {
+        let clusters: Vec<_> = (0..64).map(Some).collect();
+        let mut structure = structure(&clusters, &[], 65);
+        // These clusters land in the same locality group, but their shared
+        // mesh still goes in group 0.
+        structure.clusters[1].mesh = Some(0);
+        let groups = cluster_vertex_groups(&structure);
+        assert_eq!(&groups[..4], [0, 0, 1, 2]);
+        assert_eq!(groups[63], 31);
+        assert_eq!(groups[64], 0);
+        assert!(groups.iter().all(|&group| group <= 31));
+    }
+
+    #[test]
+    fn structure_geometry_and_classic_lightmaps_do_not_request_vertex_groups() {
+        let mut structure = structure(&[Some(0)], &[], 1);
+        assert_eq!(level_geometry_params(&structure, GeometrySource::Structure), GeometryParams::level());
+        structure.game = GameId::Halo2;
+        assert_eq!(level_geometry_params(&structure, GeometrySource::LightmapCopy), GeometryParams::level());
     }
 
     /// Two own meshes, a prefab of one and a prefab of three: numbers run

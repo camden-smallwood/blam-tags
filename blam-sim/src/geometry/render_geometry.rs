@@ -193,7 +193,7 @@ fn conversion_is_large(reader: &dyn MeshReader, meshes: &GeometryMeshes) -> bool
         remaining == 0
     };
     match meshes {
-        GeometryMeshes::All => (0..reader.mesh_count()).any(enough),
+        GeometryMeshes::All | GeometryMeshes::Grouped(_) => (0..reader.mesh_count()).any(enough),
         GeometryMeshes::Of(meshes) => meshes.iter().copied().map(usize::from).any(enough),
     }
 }

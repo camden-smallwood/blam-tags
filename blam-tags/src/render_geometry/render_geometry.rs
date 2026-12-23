@@ -392,6 +392,9 @@ pub enum GeometryMeshes {
     All,
     /// Ascending.
     Of(Arc<[u16]>),
+    /// All meshes. Above 16 MiB of direct base vertices, pack those vertices
+    /// into separate pages by this group per mesh. Missing entries use group 0.
+    Grouped(Arc<[u16]>),
 }
 
 impl GeometryParams {

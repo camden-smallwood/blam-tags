@@ -286,7 +286,7 @@ struct PackedVertices {
 /// element of it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PageKind {
-    Vertices(LevelVertexLayout),
+    Vertices(LevelVertexLayout, u16),
     Stream(VertexStream),
     Indices(IndexFormat),
 }
@@ -363,20 +363,23 @@ pub fn build_render_geometry(
     note: &(dyn Fn(String) + Sync),
 ) -> Result<RenderGeometry, TagLoadError> {
     let wanted = |mesh: usize| match &params.meshes {
-        GeometryMeshes::All => true,
+        GeometryMeshes::All | GeometryMeshes::Grouped(_) => true,
         GeometryMeshes::Of(meshes) => u16::try_from(mesh).is_ok_and(|mesh| meshes.binary_search(&mesh).is_ok()),
     };
     let plans: Vec<Option<MeshPlan>> =
         (0..reader.mesh_count()).map(|mesh| if wanted(mesh) { reader.plan(mesh) } else { None }).collect();
 
+    let groups = direct_vertex_groups(&plans, params);
     let mut pages = Pages::default();
     let places: Vec<Option<MeshPlace>> = plans
         .iter()
-        .map(|plan| {
+        .enumerate()
+        .map(|(mesh, plan)| {
             let plan = plan.as_ref().filter(|plan| plan.vertices > 0 && !needs_slots(plan, params))?;
+            let group = groups.get(mesh).copied().unwrap_or(0);
             let mut place = |kind, stride: u32| pages.place(kind, plan.vertices as usize * stride as usize);
             Some(MeshPlace {
-                vertices: place(PageKind::Vertices(plan.layout), plan.layout.stride()),
+                vertices: place(PageKind::Vertices(plan.layout, group), plan.layout.stride()),
                 streams: varying(&plan.streams)
                     .map(|stream| (stream, place(PageKind::Stream(stream), stream.table().stride)))
                     .collect(),
@@ -415,6 +418,19 @@ pub fn build_render_geometry(
     }
     let direct: Vec<GeometryBuffer> = bytes.into_iter().map(GeometryBuffer::new).collect();
     Ok(assemble(plans, &places, &direct, pieces))
+}
+
+/// Avoid fragmenting a BSP that fits in one dense page. For a larger BSP,
+/// cluster ownership chooses which base vertices share a page.
+fn direct_vertex_groups<'a>(plans: &[Option<MeshPlan>], params: &'a GeometryParams) -> &'a [u16] {
+    let GeometryMeshes::Grouped(groups) = &params.meshes else { return &[] };
+    let mut remaining = Pages::MOST as u64;
+    for plan in plans.iter().flatten().filter(|plan| !needs_slots(plan, params)) {
+        let bytes = u64::from(plan.vertices) * u64::from(plan.layout.stride());
+        let Some(left) = remaining.checked_sub(bytes) else { return groups };
+        remaining = left;
+    }
+    &[]
 }
 
 /// Whether the vertices of a mesh hold places in its pieces' node lists.
@@ -494,7 +510,7 @@ fn assemble(
             let (Some(plan), Some(mesh)) = (plan, mesh) else { continue };
             for piece in &mut mesh.pieces {
                 if let Some(packed) = &mut piece.packed {
-                    runs.push((PageKind::Vertices(plan.layout), PageRun::Packed(std::mem::take(&mut packed.vertices))));
+                    runs.push((PageKind::Vertices(plan.layout, 0), PageRun::Packed(std::mem::take(&mut packed.vertices))));
                     runs.extend(packed.streams.iter_mut().map(|(stream, bytes)| (PageKind::Stream(*stream), PageRun::Packed(std::mem::take(bytes)))));
                 }
                 runs.push((PageKind::Indices(piece.indices.format), PageRun::Indices(&piece.indices.buffer)));
@@ -2399,7 +2415,7 @@ mod tests {
     #[test]
     fn sparse_uvs_split_without_fragmenting_the_vertex_page() {
         let mut pages = Pages::default();
-        let kind = PageKind::Vertices(LevelVertexLayout::Halo4World);
+        let kind = PageKind::Vertices(LevelVertexLayout::Halo4World, 0);
         let a = pages.place(kind, 2 << 20);
         let b = pages.place(kind, 2 << 20);
         assert_eq!(a.page, b.page);
@@ -2466,6 +2482,56 @@ mod tests {
         assert_eq!(second.view().position(3), [3.0, 1.0, 0.0]);
         assert_eq!(second.view().lightmap_texcoord(3), [0.25, 0.75]);
         assert!(second.nodes.is_empty());
+    }
+
+    #[test]
+    fn vertex_groups_change_only_the_base_pages_of_large_geometry() {
+        let layout = LevelVertexLayout::Plain;
+        let mut meshes = Meshes((1..=3).map(|triangles| mesh(layout, triangles, |_| 0)).collect());
+        meshes.0.push(mesh(LevelVertexLayout::World, 1, |_| 0));
+        let params = GeometryParams { meshes: GeometryMeshes::Grouped(Arc::from([1, 2, 1, 1])), ..GeometryParams::level() };
+        let (small, _) = build(&meshes, &params, 1);
+        let small_piece = |index: usize| &small.meshes[index].pieces[0];
+        assert_eq!(small_piece(0).vertices.buffer.id(), small_piece(1).vertices.buffer.id());
+
+        // Make the planned base geometry exceed a single page without generating
+        // extra triangle or lightmap UV data.
+        let mut padding = mesh(layout, 1, |_| 0);
+        padding.plan.vertices = Pages::MOST as u32 / layout.stride();
+        padding.plan.streams.clear();
+        meshes.0.push(padding);
+        let (large, _) = build(&meshes, &params, 3);
+        let large_piece = |index: usize| &large.meshes[index].pieces[0];
+        let [first, second, third, other_layout, shared] = [0, 1, 2, 3, 4].map(large_piece);
+        assert_eq!(first.vertices.buffer.id(), third.vertices.buffer.id());
+        assert_ne!(first.vertices.buffer.id(), second.vertices.buffer.id());
+        assert_ne!(first.vertices.buffer.id(), other_layout.vertices.buffer.id());
+        assert_ne!(first.vertices.buffer.id(), shared.vertices.buffer.id());
+        assert_eq!(second.vertices.offset, 0);
+        assert_eq!(third.vertices.offset, first.vertices.len);
+        assert_eq!(first.indices.buffer.id(), second.indices.buffer.id());
+        assert_eq!(
+            first.stream(VertexStream::LightmapUv).unwrap().buffer.id(),
+            second.stream(VertexStream::LightmapUv).unwrap().buffer.id(),
+        );
+        for index in 0..4 {
+            let (small, large) = (small_piece(index), large_piece(index));
+            assert_eq!(small.vertices.bytes(), large.vertices.bytes());
+            assert_eq!(small.indices.first, large.indices.first);
+            assert!(small.indices.iter().eq(large.indices.iter()));
+            assert_eq!(small.parts[0].index_start, large.parts[0].index_start);
+            assert_eq!(small.parts[0].index_count, large.parts[0].index_count);
+        }
+    }
+
+    #[test]
+    fn one_full_page_of_base_vertices_still_shares_backing() {
+        let mut plan = mesh(LevelVertexLayout::Plain, 1, |_| 0).plan;
+        plan.vertices = Pages::MOST as u32 / plan.layout.stride();
+        let params = GeometryParams { meshes: GeometryMeshes::Grouped(Arc::from([1])), ..GeometryParams::level() };
+        assert!(direct_vertex_groups(&[Some(plan.clone())], &params).is_empty());
+        plan.vertices += 1;
+        assert_eq!(direct_vertex_groups(&[Some(plan)], &params), [1]);
     }
 
     #[test]

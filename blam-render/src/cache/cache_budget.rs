@@ -401,6 +401,10 @@ impl Gives for TextureCache {
     fn give_down_to(&mut self, bytes: u64) -> Released {
         self.free_down_to(bytes)
     }
+
+    fn give_warm_down_to(&mut self, bytes: u64) -> Released {
+        self.free_unranked_down_to(bytes)
+    }
 }
 
 impl Gives for MeshCache {
@@ -425,8 +429,15 @@ fn give_together(textures: &mut impl Gives, meshes: &mut impl Gives, room: u64) 
     if excess == 0 {
         return Released::default();
     }
-    let mut released = meshes.give_warm_down_to(mesh_bytes.saturating_sub(excess));
-    let (textures_to, meshes_to) = shares(texture_bytes, mesh_bytes - released.bytes, room);
+    // An unranked speculative picture can be refilled on a worker. Uploading
+    // an evicted vertex page again runs on the drawing thread.
+    let mut released = textures.give_warm_down_to(texture_bytes.saturating_sub(excess));
+    let left = excess.saturating_sub(released.bytes);
+    if left == 0 {
+        return released;
+    }
+    released += meshes.give_warm_down_to(mesh_bytes.saturating_sub(left));
+    let (textures_to, meshes_to) = shares(textures.holds(), meshes.holds(), room);
     released += textures.give_down_to(textures_to);
     released += meshes.give_down_to(meshes_to);
     // Either can be in use to more than its share: the other gives the rest.
@@ -694,6 +705,17 @@ mod tests {
         fn give_warm_down_to(&mut self, bytes: u64) -> Released {
             self.free_observing(bytes, |_, warm| warm.then_some(0), |_, _, _| {})
         }
+    }
+
+    #[test]
+    fn unranked_warm_images_go_before_synchronous_mesh_refills() {
+        let (mut textures, mut meshes) = (LruStore::default(), LruStore::default());
+        textures.admit(1, (), 64, Owners::default(), false);
+        textures.insert(2, (), 64);
+        meshes.admit(3, (), 512, Owners::default(), false);
+        assert_eq!(give_together(&mut textures, &mut meshes, 600), Released { entries: 1, bytes: 64 });
+        assert!(textures.contains(&2) && meshes.contains(&3));
+        assert!(!textures.contains(&1));
     }
 
     #[test]
