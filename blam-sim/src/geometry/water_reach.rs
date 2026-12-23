@@ -18,7 +18,7 @@
 
 use blam_tags::render_geometry::{VertexFormat, VertexTable};
 
-use super::water::{ListedParts, MissingCorner, RawVertexValue, WaterPart, WaterRecords, WaterRules, element, push_floats, push_mesh_corner, records};
+use super::water::{ListedParts, MissingCorner, RawVertexValue, WaterCorner, WaterPart, WaterRecords, WaterRules, batch_records, element, push_floats, push_mesh_corner};
 
 pub(super) const REACH: WaterRules = WaterRules {
     listed: ListedParts::Started,
@@ -55,7 +55,12 @@ static RECORD: VertexTable = VertexTable {
 /// binormal, lightmap texcoord and the number of its vertex (42 floats), then
 /// each corner's `base texcoord` (6 floats).
 pub fn water_records_reach(part: &WaterPart) -> WaterRecords {
-    records(part, &RECORD, |triangle, out| {
+    water_batch_reach(&part.triangles)
+}
+
+/// Pack a borrowed draw batch directly from the assembled water surface.
+pub fn water_batch_reach(triangles: &[[WaterCorner; 3]]) -> WaterRecords {
+    batch_records(triangles, &RECORD, |triangle, out| {
         for corner in triangle {
             push_mesh_corner(out, corner);
             push_floats(out, &[corner.vertex_index as f32]);

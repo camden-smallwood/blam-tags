@@ -24,16 +24,18 @@ use blam_tags::game::GameId;
 use blam_tags::render_geometry::{GeometryBuffer, GeometryMesh, GeometryPiece, RenderMeshView, VertexElement, VertexFormat, VertexIn, VertexRepair, VertexTable};
 use blam_tags::render_model::RenderMeshPart;
 use blam_tags::{Column, Reads, TagBlock, TagSkim, TagStruct, Want};
+use blam_tags_definitions::runtime::TagReference;
 
-use super::geometry_definitions::{GeometrySource, MeshOwner};
+use super::geometry_definitions::{GeometrySource, LevelGeometry, MeshOwner};
 use super::water_halo4::{self, halo4_material_is_water};
 use super::water_reach;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp, lightmap_for_bsp};
+use crate::structures::structures::StructureBspModel;
 use crate::tag_files::Tags;
 
 pub use super::water_halo4::{water_corners_halo4, water_records_halo4};
-pub use super::water_reach::{reach_water_vertex_position, water_records_reach};
+pub use super::water_reach::{reach_water_vertex_position, water_batch_reach, water_records_reach};
 
 /// One corner of a water triangle: the drawn mesh's vertex, and what
 /// `raw water vertices` adds. A field the game's tags do not have is 0.
@@ -159,11 +161,40 @@ pub fn water_parts(level: &Level, tags: &Tags) -> Vec<WaterPart> {
     let mut parts = Vec::new();
     let Some(rules) = water_rules(level.scenario.game) else { return parts };
     for bsp in &level.bsps {
-        if has_water(rules, bsp) {
-            read_bsp(rules, level, bsp, tags, &mut parts);
-        }
+        read_bsp(rules, level, bsp, tags, &mut parts);
     }
     parts
+}
+
+pub(crate) fn reach_water_parts(level: &Level, bsp: &LoadedBsp, tags: &Tags) -> Vec<WaterPart> {
+    if let Some(water) = bsp.reach_water(&level.scenario, tags) {
+        return water.to_vec();
+    }
+    let mut parts = Vec::new();
+    read_bsp(water_reach::REACH, level, bsp, tags, &mut parts);
+    parts
+}
+
+/// Reach water from the lightmap already selected for the drawn meshes.
+/// A read with diagnostics is left to the normal water pass.
+pub(crate) fn reach_lightmap_water(
+    tags: &Tags,
+    lightmap: &TagReference,
+    index: BspIndex,
+    structure: &StructureBspModel,
+    geometry: &LevelGeometry,
+) -> Option<Box<[WaterPart]>> {
+    let rules = water_reach::REACH;
+    let mut parts = Vec::new();
+    if has_water(rules, structure, geometry) {
+        let tags = tags.with_local_report();
+        let tag = tags.skim(lightmap).ok()?;
+        read_parts(rules, index, structure, geometry, &tags, (tag.root(), "imported geometry"), &mut parts);
+        if !tags.report().notes().is_empty() {
+            return None;
+        }
+    }
+    Some(parts.into_boxed_slice())
 }
 
 /// Twice the largest `|local_info.x|`: how far the waves of Halo 3 and ODST
@@ -177,10 +208,10 @@ pub fn displacement_reach(part: &WaterPart) -> f32 {
 
 // ------------------------------------------------------------------ reading
 
-fn has_water(rules: WaterRules, bsp: &LoadedBsp) -> bool {
+fn has_water(rules: WaterRules, structure: &StructureBspModel, geometry: &LevelGeometry) -> bool {
     match rules.listed {
-        ListedParts::Flagged => !bsp.structure.water.is_empty(),
-        ListedParts::Started => (0..bsp.geometry.len()).any(|mesh| bsp.geometry.mesh(mesh).is_some_and(|mesh| flagged_parts(mesh).next().is_some())),
+        ListedParts::Flagged => !structure.water.is_empty(),
+        ListedParts::Started => (0..geometry.len()).any(|mesh| geometry.mesh(mesh).is_some_and(|mesh| flagged_parts(mesh).next().is_some())),
     }
 }
 
@@ -216,17 +247,31 @@ fn water_tag(rules: WaterRules, level: &Level, bsp: &LoadedBsp, tags: &Tags) -> 
 }
 
 fn read_bsp(rules: WaterRules, level: &Level, bsp: &LoadedBsp, tags: &Tags, out: &mut Vec<WaterPart>) {
+    if !has_water(rules, &bsp.structure, &bsp.geometry) {
+        return;
+    }
     let Some((tag, name)) = water_tag(rules, level, bsp, tags) else { return };
-    let root = tag.root();
+    read_parts(rules, bsp.index, &bsp.structure, &bsp.geometry, tags, (tag.root(), name), out);
+}
+
+fn read_parts(
+    rules: WaterRules,
+    index: BspIndex,
+    structure: &StructureBspModel,
+    drawn_geometry: &LevelGeometry,
+    tags: &Tags,
+    (root, name): (TagStruct<'_>, &str),
+    out: &mut Vec<WaterPart>,
+) {
     let geometry = root.field(name).and_then(|field| field.as_struct());
     let blocks = geometry.and_then(|geometry| Some((block(&geometry, "meshes")?, block(&geometry, "per mesh temporary")?)));
     let Some((meshes, raw_meshes)) = blocks else {
-        tags.note(format!("water of BSP {}: the tag has no raw {name}", bsp.index));
+        tags.note(format!("water of BSP {index}: the tag has no raw {name}"));
         return;
     };
     let mut flagged_by_mesh: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
     if rules.listed == ListedParts::Flagged {
-        for water in &bsp.structure.water {
+        for water in &structure.water {
             flagged_by_mesh.entry(water.mesh).or_default().push(water.part);
         }
     }
@@ -237,8 +282,8 @@ fn read_bsp(rules: WaterRules, level: &Level, bsp: &LoadedBsp, tags: &Tags, out:
         if rules.listed == ListedParts::Flagged && flagged.is_none() {
             continue;
         }
-        let Some(mesh) = bsp.geometry.mesh(mesh_index) else { continue };
-        let at = format!("water of BSP {}, mesh {number}", bsp.index);
+        let Some(mesh) = drawn_geometry.mesh(mesh_index) else { continue };
+        let at = format!("water of BSP {index}, mesh {number}");
         let starts = meshes.element(mesh_index).map(|element| words(tags, block(&element, "water indices start"))).unwrap_or_default();
         let mut listed = flagged.unwrap_or_else(|| started_parts(mesh, &starts, tags, &at));
         listed.sort_unstable();
@@ -246,7 +291,7 @@ fn read_bsp(rules: WaterRules, level: &Level, bsp: &LoadedBsp, tags: &Tags, out:
         if listed.is_empty() {
             continue;
         }
-        let cluster = match bsp.geometry.owners.get(mesh_index) {
+        let cluster = match drawn_geometry.owners.get(mesh_index) {
             Some(&MeshOwner::Cluster(cluster)) if cluster != u16::MAX => Some(cluster),
             Some(MeshOwner::Cluster(_) | MeshOwner::InstanceDefinition(_)) | None => None,
         };
@@ -278,7 +323,7 @@ fn read_bsp(rules: WaterRules, level: &Level, bsp: &LoadedBsp, tags: &Tags, out:
             };
             if rules.material_decides {
                 let is_water = *water_materials.entry(drawn.material_index).or_insert_with(|| {
-                    bsp.structure.materials.get(usize::from(drawn.material_index)).is_some_and(|material| halo4_material_is_water(tags, material))
+                    structure.materials.get(usize::from(drawn.material_index)).is_some_and(|material| halo4_material_is_water(tags, material))
                 });
                 if !is_water {
                     continue;
@@ -298,7 +343,7 @@ fn read_bsp(rules: WaterRules, level: &Level, bsp: &LoadedBsp, tags: &Tags, out:
                 continue;
             }
             out.push(WaterPart {
-                bsp: bsp.index,
+                bsp: index,
                 mesh: number,
                 part,
                 cluster,
@@ -555,11 +600,15 @@ pub fn water_records_halo3(part: &WaterPart) -> WaterRecords {
 
 /// `write`'s bytes for every triangle, `table.stride` each.
 pub(super) fn records(part: &WaterPart, table: &'static VertexTable, write: impl Fn(&[WaterCorner; 3], &mut Vec<u8>)) -> WaterRecords {
-    let mut bytes = Vec::with_capacity(part.triangles.len() * table.stride as usize);
-    for triangle in part.triangles.iter() {
+    batch_records(&part.triangles, table, write)
+}
+
+pub(super) fn batch_records(triangles: &[[WaterCorner; 3]], table: &'static VertexTable, write: impl Fn(&[WaterCorner; 3], &mut Vec<u8>)) -> WaterRecords {
+    let mut bytes = Vec::with_capacity(triangles.len() * table.stride as usize);
+    for triangle in triangles {
         write(triangle, &mut bytes);
     }
-    WaterRecords { data: GeometryBuffer::new(bytes), table, triangles: part.triangles.len() as u32 }
+    WaterRecords { data: GeometryBuffer::new(bytes), table, triangles: triangles.len() as u32 }
 }
 
 /// The 13 floats that open a corner in the records of Halo 3, ODST and Reach.

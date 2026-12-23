@@ -393,6 +393,11 @@ impl Tags {
         &self.report
     }
 
+    /// Collect notes for a tentative read without reporting them to the job.
+    pub(crate) fn with_local_report(&self) -> Self {
+        Self { report: LoadReport::default(), ..self.clone() }
+    }
+
     /// Everything the job asked for, with the versions it saw, and lets go of
     /// the open documents. The job stays usable.
     pub fn finish(&self) -> TagReadList {

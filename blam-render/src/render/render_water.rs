@@ -106,8 +106,11 @@ pub struct WaterFeature {
 impl WaterFeature {
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         let (Some(level), Some(game)) = (cx.level, cx.game.and_then(WaterGame::of)) else { return Ok(None) };
-        let parts = blam_sim::geometry::water::water_parts(level, cx.tags);
-        if parts.is_empty() && level.water.instances.is_empty() {
+        let assembled = level.assembly.reach().filter(|_| game == WaterGame::Reach);
+        let fallback = assembled.is_none().then(|| blam_sim::geometry::water::water_parts(level, cx.tags));
+        let mut parts = assembled.into_iter().flat_map(|reach| &reach.bsps).flat_map(|bsp| bsp.water.iter())
+            .map(std::borrow::Cow::Borrowed).chain(fallback.into_iter().flatten().map(std::borrow::Cow::Owned)).peekable();
+        if parts.peek().is_none() && level.water.instances.is_empty() {
             return Ok(None);
         }
         let build = cx.materials()?;
@@ -115,18 +118,22 @@ impl WaterFeature {
         let mut surfaces = Vec::new();
         let mut materials = HashMap::new();
         for part in parts {
+            let part = part.as_ref();
             let Some(bsp) = level.bsp(part.bsp) else { continue };
             let Some(reference) = bsp.structure.materials.get(usize::from(part.material)) else { continue };
             let Some(group) = reference.group else { continue };
             let slot = TagReferenceAt { group, name: &reference.path };
             let shader = surface_shader(cx.tags, Some(slot));
             let origin = cx.tags.key(slot).ok().map(|shader| MaterialOrigin { shader, place: MethodPlace::Tag });
-            let (light, lighting, mut inputs) = reach::lighting(build, level, &part);
-            let cube = if game == WaterGame::Reach { reach::cube(build, level, &part, &mut inputs) } else { None };
-            let parts = if game == WaterGame::Reach { reach::batches(&part) } else { vec![part] };
-            for part in parts {
-                if part.triangles.is_empty() { continue; }
-                let mut bounds = Aabb { min: part.bounds[0], max: part.bounds[1] };
+            let (light, lighting, mut inputs) = reach::lighting(build, level, part);
+            let cube = if game == WaterGame::Reach { reach::cube(build, level, part, &mut inputs) } else { None };
+            let batch = if game == WaterGame::Reach { reach::TRIANGLES_PER_BATCH } else { usize::MAX };
+            for triangles in part.triangles.chunks(batch) {
+                let mut bounds = if game == WaterGame::Reach {
+                    Aabb::from_points(triangles.iter().flatten().map(|corner| corner.position))
+                } else {
+                    Aabb { min: part.bounds[0], max: part.bounds[1] }
+                };
                 let (mesh, material, tessellated, halo4) = match game {
                     WaterGame::Halo3 | WaterGame::Reach => {
                         let light = if game == WaterGame::Reach && light != LightKind::PerVertex { LightKind::PerPixel } else { light };
@@ -144,18 +151,18 @@ impl WaterFeature {
                         });
                         let Some((id, displaces)) = *built else { continue };
                         let tessellated = displaces && (game != WaterGame::Reach || reach::tessellates(&shader, light));
-                        let wave_reach = if game == WaterGame::Reach { reach::wave_reach(&shader, &part) } else { displacement_reach(&part) };
+                        let wave_reach = if game == WaterGame::Reach { reach::wave_reach(&shader, triangles) } else { displacement_reach(part) };
                         bounds.min = bounds.min.map(|value| value - wave_reach);
                         bounds.max = bounds.max.map(|value| value + wave_reach);
                         let mesh = if game == WaterGame::Reach {
-                            patch.mesh(&reach::REACH_WATER_PATCH_TABLE, reach::records(&part), id, bounds)
+                            patch.mesh(&reach::REACH_WATER_PATCH_TABLE, reach::records(triangles), id, bounds)
                         } else {
-                            patch.mesh(&WATER_PATCH_TABLE, water_records_halo3(&part), id, bounds)
+                            patch.mesh(&WATER_PATCH_TABLE, water_records_halo3(part), id, bounds)
                         };
                         (mesh, id, tessellated, None)
                     }
                     WaterGame::Halo4 | WaterGame::H2a => {
-                        let Some((mesh, tessellation)) = halo4::surface(cx, build, sink, &part, &shader, origin.clone(), light, inputs.clone()) else { continue };
+                        let Some((mesh, tessellation)) = halo4::surface(cx, build, sink, part, &shader, origin.clone(), light, inputs.clone()) else { continue };
                         bounds = mesh.bounds;
                         let material = mesh.parts[0].material;
                         (mesh, material, false, Some(tessellation))

@@ -40,6 +40,7 @@ use blam_tags_definitions::runtime::TagReference;
 use crate::ai::ai_flocks::place_flocks;
 use crate::cubemaps::cubemap::level_cubemaps;
 use crate::geometry::geometry_definitions::{GeometrySource, LevelGeometry, level_geometry};
+use crate::geometry::water::{WaterPart, reach_lightmap_water};
 use crate::objects::object_definitions::ObjectDefinition;
 use crate::objects::object_placement::{
     CreatedObject, CreationOptions, LevelObjects, MadeObject, ObjectInputs, ObjectType, level_objects, object_placement_attach, objects_create_from_scenario,
@@ -102,7 +103,7 @@ impl Level {
     /// The level without what is drawn or heard of it, for tests and for tools
     /// that only ask where things are.
     pub fn load(tags: &Tags, inputs: &LevelInputs<'_>) -> Result<Self, LevelError> {
-        Ok(read_level(tags, inputs, &mut Clock::start())?.level)
+        Ok(read_level(tags, inputs, &mut Clock::start(), false)?.level)
     }
 
     /// The active BSP `index`.
@@ -135,6 +136,9 @@ pub struct LoadedBsp {
     /// The runtime cache checks its bitmap dependencies on a zone switch.
     unmapped_lightmap: Option<Arc<LightmapBsp>>,
     pub lightmap_validity: Option<LightmapValidity>,
+    /// Finished water from the selected loose Reach lightmap, when read
+    /// successfully with its geometry. The skim is released before this BSP.
+    reach_water: Option<Box<[WaterPart]>>,
     /// Halo 4 and Halo 2 Anniversary: what the prefab merge did. `structure`
     /// already holds the merged instances, meshes and materials.
     pub prefabs: Option<Arc<StructurePrefabMerge>>,
@@ -144,6 +148,14 @@ pub struct LoadedBsp {
     pub instance_groups: Option<Arc<InstanceGroups>>,
     pub lighting_info: BspLightingInfo,
     pub imposters: Option<Arc<BspInstanceImposters>>,
+}
+
+impl LoadedBsp {
+    pub(crate) fn reach_water(&self, scenario: &ScenarioModel, tags: &Tags) -> Option<&[WaterPart]> {
+        let water = self.reach_water.as_deref()?;
+        let lightmap = self.key.lightmap.as_ref()?;
+        (lightmap.store == tags.kit().store().id() && self.key.is_current(scenario, tags)).then_some(water)
+    }
 }
 
 /// The finished `scenario_structure_lighting_info` of a BSP.
@@ -372,7 +384,7 @@ impl LoadedLevel {
         // are parsed once.
         let decorated = tags.rules().scenario.steps.decorators;
         let layers = if decorated { Some(ScenarioLayers::open(tags, inputs.scenario)?) } else { None };
-        let ReadLevel { level, read, definitions } = read_level(tags, inputs, &mut clock)?;
+        let ReadLevel { level, read, definitions } = read_level(tags, inputs, &mut clock, true)?;
 
         let scenario = tags.tag((b"scnr", inputs.scenario)).map_err(ScenarioError::Tag)?;
         let throttles = PerformanceThrottles::level(tags, &scenario);
@@ -459,7 +471,7 @@ struct ReadLevel {
     definitions: Vec<Arc<ObjectDefinition>>,
 }
 
-fn read_level(tags: &Tags, inputs: &LevelInputs<'_>, clock: &mut Clock) -> Result<ReadLevel, LevelError> {
+fn read_level(tags: &Tags, inputs: &LevelInputs<'_>, clock: &mut Clock, assemble_water: bool) -> Result<ReadLevel, LevelError> {
     // 1. The scenario and the selection.
     let (mut scenario, read) = read_scenario(tags, inputs)?;
     let selection = inputs.selection.unwrap_or_else(|| sapien_initial_selection(&scenario));
@@ -471,7 +483,7 @@ fn read_level(tags: &Tags, inputs: &LevelInputs<'_>, clock: &mut Clock) -> Resul
     // building; each job reads only its own BSP and the referenced lightmap.
     let lightmap_sets = OnceLock::new();
     let indices: Vec<BspIndex> = active.iter().collect();
-    let read_bsps = par_map(&indices, inputs.threads, |index| read_bsp(tags, &scenario, *index, inputs.previous, &lightmap_sets));
+    let read_bsps = par_map(&indices, inputs.threads, |index| read_bsp(tags, &scenario, *index, inputs.previous, &lightmap_sets, assemble_water));
     let mut bsps = Vec::with_capacity(indices.len());
     let mut collision = LevelCollision::default();
     for bsp in read_bsps {
@@ -597,6 +609,7 @@ fn read_bsp(
     index: BspIndex,
     previous: Option<&LoadedLevel>,
     sets: &OnceLock<Option<LightmapSets>>,
+    assemble_water: bool,
 ) -> Result<Option<ReadBsp>, LevelError> {
     go_on(tags)?;
     let Some(named) = scenario.bsps.get(usize::from(index)).and_then(|row| row.structure.as_ref()) else { return Ok(None) };
@@ -646,6 +659,13 @@ fn read_bsp(
     go_on(tags)?;
 
     let sets = sets.get_or_init(|| lightmap_sets(tags, scenario)).as_ref();
+    // Reach and Halo 4 select the candidate by position. Share its skim
+    // while building the lightmap form, meshes and, in Reach, water parts.
+    let rule = tags.rules().scenario.lightmap;
+    let shared = sets
+        .filter(|_| matches!(scenario.game, GameId::HaloReach | GameId::Halo4) && !rule.by_bsp_field && !rule.falls_back_to_per_vertex)
+        .and_then(|sets| sets.per_pixel.get(usize::from(index)))
+        .and_then(Option::as_ref);
     let mut assemble = |tags: &Tags| -> Result<_, LevelError> {
         let lightmap = choose_lightmap(tags, scenario, &structure, index, sets);
         if let Some((_, lightmap, validity)) = &lightmap
@@ -657,17 +677,23 @@ fn read_bsp(
         go_on(tags)?;
         let drawn = lightmap.as_ref().map(|(tag, _, validity)| (tag, validity));
         let geometry = level_geometry(tags, &sbsp, &structure, drawn, prefabs.as_deref())?;
-        Ok((lightmap, geometry))
+        let water = if assemble_water
+            && scenario.game == GameId::HaloReach
+            && geometry.source == GeometrySource::LightmapCopy
+            && let Some(reference) = shared
+            && let Some((key, ..)) = &lightmap
+            && tags.key(reference).is_ok_and(|named| &named == key)
+            && matches!(version_of(tags, reference), version @ TagVersion::File(_) if version.is_known())
+        {
+            go_on(tags)?;
+            // The later uber-light remap changes only subpart light IDs.
+            reach_lightmap_water(tags, reference, index, &structure, &geometry)
+        } else {
+            None
+        };
+        Ok((lightmap, geometry, water))
     };
-    // Reach and Halo 4 choose one candidate by position. The lightmap form
-    // and the meshes can both use its skim; release it before the remaining
-    // BSP work. If either form was already built it still comes from its cache.
-    let rule = tags.rules().scenario.lightmap;
-    let shared = sets
-        .filter(|_| matches!(scenario.game, GameId::HaloReach | GameId::Halo4) && !rule.by_bsp_field && !rule.falls_back_to_per_vertex)
-        .and_then(|sets| sets.per_pixel.get(usize::from(index)))
-        .and_then(Option::as_ref);
-    let (lightmap, mut geometry) = match shared {
+    let (lightmap, mut geometry, reach_water) = match shared {
         Some(tag) => tags.with_shared_skim(tag, assemble),
         None => assemble(tags),
     }?;
@@ -701,6 +727,7 @@ fn read_bsp(
         lightmap,
         unmapped_lightmap,
         lightmap_validity,
+        reach_water,
         prefabs,
         instance_groups,
         lighting_info,
@@ -1010,7 +1037,7 @@ mod tests {
         open_document(&kit, &open, *b"sbsp", "structure", bsp(34));
         let after_edit = kit.tags_with_load_stats();
 
-        let load = |tags| read_bsp(tags, &scenario, 0, None, &OnceLock::new()).unwrap().unwrap().0;
+        let load = |tags| read_bsp(tags, &scenario, 0, None, &OnceLock::new(), false).unwrap().unwrap().0;
         let old = load(&before_edit);
         let new = load(&after_edit);
         assert_eq!(old.structure.import_checksum, 12);
@@ -1024,7 +1051,7 @@ mod tests {
 
         let cancelled = kit.tags_with_load_stats();
         cancelled.view().cancel();
-        assert!(matches!(read_bsp(&cancelled, &scenario, 0, None, &OnceLock::new()), Err(LevelError::Cancelled)));
+        assert!(matches!(read_bsp(&cancelled, &scenario, 0, None, &OnceLock::new(), false), Err(LevelError::Cancelled)));
         assert_eq!(cancelled.load_stats().unwrap(), Default::default());
     }
 

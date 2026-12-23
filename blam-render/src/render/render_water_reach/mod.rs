@@ -4,14 +4,13 @@ use std::sync::Arc;
 
 use blam_shade::{engine_constants::EngineConstant, interface::TextureKind};
 use blam_sim::cubemaps::cubemap::CubemapChoice;
-use blam_sim::geometry::water::WaterPart;
+use blam_sim::geometry::water::{WaterCorner, WaterPart};
 use blam_sim::render::render_view::{View, invert, mat_mul};
 use blam_sim::render_methods::render_method_forms::DefaultImage;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::render_methods::surface_shader::SurfaceShader;
 use blam_sim::scenario::scenario_lightmap::{BakedLight, LightmapKind, cluster_light};
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
-use blam_tags::math::real_math::Aabb;
 
 use crate::cubemaps::cubemap::cubemap_texture;
 use crate::rasterizer::SamplerState;
@@ -25,7 +24,7 @@ use crate::render_methods::render_method_submit::{EntryName, StorageData};
 
 mod ripples;
 pub(in crate::render) use ripples::{HEIGHT, Ripples, SLOPE};
-pub(crate) use blam_sim::geometry::water::{REACH_WATER_PATCH_TABLE, water_records_reach as records};
+pub(crate) use blam_sim::geometry::water::{REACH_WATER_PATCH_TABLE, water_batch_reach as records};
 
 pub const REACH_WATER_ENTRY: EntryName = EntryName("reach_water");
 
@@ -75,15 +74,9 @@ pub(super) fn tessellates(shader: &SurfaceShader, light: LightKind) -> bool {
 
 /// Keep adjacent triangles together to limit draws, with real bounds for each group.
 /// Every visible triangle still uses the fixed 15-segment patch.
-pub(super) fn batches(part: &WaterPart) -> Vec<WaterPart> {
-    const TRIANGLES_PER_BATCH: usize = 32;
-    part.triangles.chunks(TRIANGLES_PER_BATCH).map(|triangles| {
-        let bounds = Aabb::from_points(triangles.iter().flatten().map(|corner| corner.position));
-        WaterPart { triangles: Arc::from(triangles), bounds: [bounds.min, bounds.max], ..part.clone() }
-    }).collect()
-}
+pub(super) const TRIANGLES_PER_BATCH: usize = 32;
 
-pub(super) fn wave_reach(shader: &SurfaceShader, part: &WaterPart) -> f32 {
+pub(super) fn wave_reach(shader: &SurfaceShader, triangles: &[[WaterCorner; 3]]) -> f32 {
     let SurfaceShader::Method(method) = shader else { return 0.0 };
     // water_shading.hlsl adds the two sampled displacements, scales x/y
     // by choppiness, and adds at most 0.2 along the normal for interaction.
@@ -94,7 +87,7 @@ pub(super) fn wave_reach(shader: &SurfaceShader, part: &WaterPart) -> f32 {
     };
     let length = |vector: [f32; 3]| vector[0].hypot(vector[1]).hypot(vector[2]);
     let (mut tangent, mut normal) = (0.0f32, 0.0f32);
-    for corner in part.triangles.iter().flatten() {
+    for corner in triangles.iter().flatten() {
         tangent = tangent.max(length(corner.tangent));
         normal = normal.max(length(corner.normal));
     }

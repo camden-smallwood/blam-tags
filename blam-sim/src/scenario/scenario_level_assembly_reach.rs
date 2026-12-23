@@ -19,7 +19,7 @@ use blam_tags_definitions::runtime::TagReference;
 
 use crate::cubemaps::cubemap::ClusterCubemaps;
 use crate::cubemaps::cubemap_reach::{ReachClusterCubemaps, ReachCubemapSample, instance_cubemap_samples};
-use crate::geometry::water::{WaterPart, water_parts};
+use crate::geometry::water::{WaterPart, reach_water_parts};
 use crate::scenario::par_map::par_map;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_layers::reference;
@@ -144,10 +144,8 @@ pub(super) fn reach_level_assembly(job: &mut AssemblyJob<'_>, cubemaps: &[Option
     });
     job.done("cubemaps and lightmap bindings")?;
 
-    for part in water_parts(level, tags) {
-        if let Some(bsp) = bsps.iter_mut().find(|bsp| bsp.index == part.bsp) {
-            bsp.water.push(part);
-        }
+    for (assembly, bsp) in bsps.iter_mut().zip(&level.bsps) {
+        assembly.water = reach_water_parts(level, bsp, tags);
     }
     job.done("water")?;
 
