@@ -60,14 +60,15 @@ pub mod frame_profile {
     use std::cell::Cell;
     use std::time::Instant;
 
-    type Samples = [[u64; 3]; 6];
+    // Slot 6 is a subset of stage construction: imposter run cache misses.
+    type Samples = [[u64; 3]; 7];
     thread_local! {
         static COUNT: Cell<Option<fn() -> usize>> = const { Cell::new(None) };
-        static SAMPLES: Cell<Samples> = const { Cell::new([[0; 3]; 6]) };
+        static SAMPLES: Cell<Samples> = const { Cell::new([[0; 3]; 7]) };
     }
 
     pub fn begin(count: fn() -> usize) {
-        SAMPLES.set([[0; 3]; 6]);
+        SAMPLES.set([[0; 3]; 7]);
         COUNT.set(Some(count));
     }
 
@@ -76,7 +77,7 @@ pub mod frame_profile {
         SAMPLES.take()
     }
 
-    pub(super) fn timer() -> impl FnMut(usize) {
+    pub(crate) fn timer() -> impl FnMut(usize) {
         let mut sample = COUNT.get().map(|count| (count, count(), Instant::now()));
         move |slot| {
             if let Some((count, before, start)) = &mut sample {

@@ -588,7 +588,7 @@ impl InstanceImposters {
             return None;
         }
         picks.sort_unstable_by_key(|pick| (pick.card, pick.material, pick.reference, pick.at));
-        let runs: Vec<&[Pick]> = picks.chunk_by(|a, b| a.draws_with(b)).collect();
+        let mut runs: Vec<&[Pick]> = picks.chunk_by(|a, b| a.draws_with(b)).collect();
 
         // Keep the same leaders for resident and copied runs. Different runs
         // of one Reach material have different stipple references, so the
@@ -602,7 +602,7 @@ impl InstanceImposters {
         if profile {
             self.report_span_eligibility(&runs);
         }
-        let indices = self.runs.kept(self.run_revision(&runs), |revision| self.run_indices(&runs, revision));
+        let indices = self.runs.kept(self.run_revision(&runs), |view| self.run_indices(&mut runs, view));
         if profile {
             indices.report(self.id);
         }
@@ -636,25 +636,50 @@ impl InstanceImposters {
         hasher.finish()
     }
 
-    fn run_indices(&self, runs: &[&[Pick]], revision: u64) -> ImposterRuns {
-        let mut view = ViewIndices { revision, ..ViewIndices::default() };
+    fn run_indices(&self, runs: &mut Vec<&[Pick]>, mut view: ViewIndices) -> ImposterRuns {
+        #[cfg(feature = "test-support")]
+        let mut measure = crate::render::render_world::frame_profile::timer();
         let mut mesh = Vec::new();
-        for run in runs {
+        let mut count = 0usize;
+        // Size the streamed subset only. A resident run may be very large
+        // and needs no CPU staging at all.
+        runs.retain(|run| {
             let slot = self.entries[run[0].at].slot;
             if self.form == Some(ImposterForm::Reach) && let Some(count) = self.contiguous_count(run) {
                 mesh.push((slot, 0, 0..count));
-                continue;
+                return false;
             }
-            let first = view.indices.len() as u32;
+            let start = count;
             for pick in *run {
-                view.indices.extend(self.entries[pick.at].indices.iter());
+                count += self.entries[pick.at].indices.iter().len();
             }
-            view.runs.push((slot, 0, first..view.indices.len() as u32));
+            view.runs.push((slot, 0, start as u32..count as u32));
+            true
+        });
+        if view.indices.capacity() > count.saturating_mul(2) {
+            view.indices = Vec::new();
+        }
+        view.indices.reserve_exact(count);
+        for run in runs.iter() {
+            for pick in *run {
+                append_indices(&mut view.indices, &self.entries[pick.at].indices);
+            }
+        }
+        debug_assert_eq!(view.indices.len(), count);
+        #[cfg(feature = "test-support")]
+        {
+            static VERIFY: OnceLock<bool> = OnceLock::new();
+            if *VERIFY.get_or_init(|| std::env::var_os("BLAM_VERIFY_IMPOSTER_INDICES").is_some()) {
+                let expected = runs.iter().flat_map(|run| run.iter()).flat_map(|pick| self.entries[pick.at].indices.iter());
+                assert!(expected.eq(view.indices.iter().copied()), "imposter triangle order changed");
+            }
         }
         view.runs.sort_unstable_by_key(|(slot, part, _)| (*slot, *part));
         mesh.sort_unstable_by_key(|(slot, part, _)| (*slot, *part));
+        #[cfg(feature = "test-support")]
+        measure(6);
         ImposterRuns {
-            revision,
+            revision: view.revision,
             view: (!view.runs.is_empty()).then(|| Arc::new(view)),
             mesh: (!mesh.is_empty()).then(|| Arc::new(StageMeshIndices(mesh))),
         }
@@ -722,6 +747,26 @@ impl InstanceImposters {
             original.group_spans, original.group_bytes, backing.group_spans, backing.group_bytes,
         );
     }
+}
+
+/// BSP indices already address the final vertex buffer. Check the slice
+/// once per piece instead of decoding every wide index individually.
+fn append_indices(out: &mut Vec<u32>, span: &IndexRange) {
+    let stride = match span.format { IndexFormat::U16 => 2, IndexFormat::U32 => 4 };
+    if let Some(start) = (span.first as usize).checked_mul(stride)
+        && let Some(len) = (span.count as usize).checked_mul(stride)
+        && let Some(bytes) = span.buffer.bytes().get(start..).and_then(|tail| tail.get(..len))
+    {
+        if span.format == IndexFormat::U16 {
+            out.extend(bytes.as_chunks::<2>().0.iter().map(|&pair| u32::from(u16::from_le_bytes(pair))));
+            return;
+        }
+        if cfg!(target_endian = "little") && let Ok(indices) = bytemuck::try_cast_slice::<u8, u32>(bytes) {
+            out.extend_from_slice(indices);
+            return;
+        }
+    }
+    out.extend(span.iter());
 }
 
 /// The scene slots of the structure are final from the start; the layer's own
@@ -833,8 +878,7 @@ fn pack_indices(
 
 /// The stage that draws `shown`, `draw` with what every such stage selects.
 fn stage_of(view: &View, shown: Vec<(u32, f32)>, draw: DrawStage) -> StageDesc {
-    let mut visible = VisibleSet::default();
-    visible.instances.extend(shown);
+    let visible = VisibleSet::new(shown, Vec::new());
     let draw = DrawStage {
         select: Select { tags: DrawableTags::IMPOSTER, pass: PassFilter::All },
         entry: INSTANCE_IMPOSTER,
@@ -897,15 +941,21 @@ fn profile_spans() -> bool {
 struct RunStore(Mutex<Vec<ImposterRuns>>);
 
 impl RunStore {
-    fn kept(&self, revision: u64, make: impl FnOnce(u64) -> ImposterRuns) -> ImposterRuns {
+    fn kept(&self, revision: u64, make: impl FnOnce(ViewIndices) -> ImposterRuns) -> ImposterRuns {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let runs = match kept.iter().position(|runs| runs.revision == revision) {
-            Some(at) => kept.remove(at),
-            None => make(revision),
-        };
-        if kept.len() == KEPT_LISTS {
-            kept.remove(0);
+        if let Some(at) = kept.iter().position(|runs| runs.revision == revision) {
+            let runs = kept.remove(at);
+            kept.push(runs.clone());
+            return runs;
         }
+        // Reuse the evicted vectors only after every outstanding frame
+        // releases the view. A fresh Arc prevents a stale ring cache hit.
+        let mut view = (kept.len() == KEPT_LISTS).then(|| kept.remove(0))
+            .and_then(|old| old.view).and_then(Arc::into_inner).unwrap_or_default();
+        view.indices.clear();
+        view.runs.clear();
+        view.revision = revision;
+        let runs = make(view);
         kept.push(runs.clone());
         runs
     }
@@ -1081,6 +1131,47 @@ mod tests {
     fn rules(game: GameId) -> ImposterRules {
         let reach = game == GameId::HaloReach;
         ImposterRules { game, per_piece: !reach, exposure_stops: reach, wetness: reach, lod_modifier: 1.0 }
+    }
+
+    #[test]
+    fn bulk_indices_preserve_subranges_padding_and_truncation() {
+        for indices in [[1, 2, 3, 4, 5], [1, 2, 65_535, 4, u32::MAX]] {
+            let backing = IndexRange::new(&indices);
+            for first in 0..=6 {
+                for count in 0..=7 {
+                    let span = IndexRange { first, count, ..backing.clone() };
+                    let mut expected = vec![8];
+                    expected.extend(span.iter());
+                    let mut actual = vec![8];
+                    append_indices(&mut actual, &span);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retired_lists_reuse_storage_but_never_a_live_view_or_its_identity() {
+        let store = RunStore::default();
+        let make = |mut view: ViewIndices| {
+            assert!(view.runs.is_empty() && view.indices.is_empty());
+            view.indices.push(view.revision as u32);
+            ImposterRuns { revision: view.revision, view: Some(Arc::new(view)), mesh: None }
+        };
+        let live = store.kept(0, make).view.unwrap();
+        let old = store.kept(1, make).view.unwrap();
+        let weak = Arc::downgrade(&old);
+        let bytes = old.indices.as_ptr();
+        drop(old);
+        for revision in 2..=KEPT_LISTS {
+            store.kept(revision as u64, make);
+        }
+        let revision = KEPT_LISTS as u64 + 1;
+        let reused = store.kept(revision, make).view.unwrap();
+        assert_eq!(live.indices, [0]);
+        assert_eq!(reused.indices.as_ptr(), bytes);
+        assert!(!weak.ptr_eq(&Arc::downgrade(&reused)));
+        assert!(Arc::ptr_eq(&reused, &store.kept(revision, |_| unreachable!()).view.unwrap()));
     }
 
     /// A triangle at the origin that stands in from 100 units on.
