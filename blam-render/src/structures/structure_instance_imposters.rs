@@ -305,6 +305,7 @@ pub struct InstanceImposters {
     stands_in: Vec<Option<u32>>,
     /// Original placement layout, retained only for the Reach span census.
     profiled_spans: Vec<ProfiledSpan>,
+    profile: bool,
     runs: RunStore,
     /// Reach.
     wetness: ImposterWetness,
@@ -322,6 +323,7 @@ impl InstanceImposters {
             bsps: Vec::new(),
             stands_in: Vec::new(),
             profiled_spans: Vec::new(),
+            profile: rules.game == GameId::HaloReach && profile_spans(),
             runs: RunStore::default(),
             wetness: ImposterWetness::default(),
             id: next_revision(),
@@ -388,11 +390,11 @@ impl InstanceImposters {
         let vertices = GeometryBuffer::new(vertices);
         // The Kiva census found too few additional complete runs to pay
         // for sorting in ordinary loads. Keep this a measurement option.
-        let order = if self.form == Some(ImposterForm::Reach) && profile_spans() { index_pack_order(placed) } else { None };
+        let order = if self.profile { index_pack_order(placed) } else { None };
         let (shared, ranges) = pack_indices(placed, ranges, order.as_deref());
         let layout = imposter_layout();
 
-        if self.form == Some(ImposterForm::Reach) && profile_spans() {
+        if self.profile {
             let mut sizes = BTreeMap::new();
             for &(imposter, material) in placed {
                 if usize::from(imposter.group) < groups.len() {
@@ -596,7 +598,7 @@ impl InstanceImposters {
             runs.iter().filter(|run| run[0].reference.is_some()).map(|run| (self.entries[run[0].at].slot, run[0].byte)).collect();
         bytes.sort_unstable();
         let stipple = (!bytes.is_empty()).then(|| StippleDraw { mode: form.stipple(), bytes: bytes.into() });
-        let profile = form == ImposterForm::Reach && profile_spans();
+        let profile = self.profile;
         if profile {
             self.report_span_eligibility(&runs);
         }
@@ -1110,7 +1112,12 @@ mod tests {
     }
 
     fn layer(game: GameId, placed: &[(InstanceImposter, u32)], groups: &[InstanceGroup]) -> InstanceImposters {
+        fixture(game, placed, groups, false)
+    }
+
+    fn fixture(game: GameId, placed: &[(InstanceImposter, u32)], groups: &[InstanceGroup], profile: bool) -> InstanceImposters {
         let mut layer = InstanceImposters::empty(rules(game));
+        layer.profile = profile;
         let placed: Vec<_> = placed.iter().map(|(imposter, material)| (imposter, MaterialId(*material))).collect();
         layer.place(&mut SceneSink::default(), 0, &placed, &places(), groups, None);
         layer
@@ -1280,7 +1287,10 @@ mod tests {
     #[test]
     fn imposters_of_one_look_are_one_draw() {
         let placed = [(imposter(0, 0, POLYGON), 0), (imposter(1, 0, CARD), 1), (imposter(2, 0, POLYGON), 0)];
-        let layer = layer(GameId::HaloReach, &placed, &[]);
+        let ordinary = layer(GameId::HaloReach, &placed, &[]);
+        assert_eq!(ordinary.entries[1].indices.first, 3);
+        assert_eq!(ordinary.entries[2].indices.first, 6);
+        let layer = fixture(GameId::HaloReach, &placed, &[], true);
         let stage_draw = |shown: &[(u32, f32)]| {
             let stage = layer.stage(&view_at(0.0), shown, None).expect("something shows");
             assert_eq!(stage.stencil_reference, IMPOSTER_STENCIL_BITS);
@@ -1305,7 +1315,7 @@ mod tests {
         // A run spanning two adjacent entries keeps the original leader and
         // extends its mesh range rather than adding a draw.
         let adjacent = [(imposter(0, 0, CARD), 1), (imposter(1, 0, POLYGON), 0), (imposter(2, 0, POLYGON), 0)];
-        let adjacent_layer = self::layer(GameId::HaloReach, &adjacent, &[]);
+        let adjacent_layer = fixture(GameId::HaloReach, &adjacent, &[], true);
         assert_eq!(adjacent_layer.entries[0].indices.first, 0, "already adjacent classes need no repack");
         let stage = adjacent_layer.stage(&view_at(0.0), &[(1, 1.0), (2, 1.0)], None).unwrap();
         let visible = stage.view.as_ref().and_then(|view| view.visible.as_ref()).unwrap();
@@ -1329,10 +1339,7 @@ mod tests {
             (imposter(2, 0, POLYGON), 0),
             (imposter(3, 1, POLYGON), 0),
         ];
-        let mut layer = layer(GameId::HaloReach, &placed, &[group(&[0, 1, 2], 0.0), group(&[3], 0.0)]);
-        layer.profiled_spans = [2, 1, 2, 1].into_iter().enumerate().map(|(at, group_class_size)| {
-            ProfiledSpan { original_first: at as u32 * 3, group_class_size }
-        }).collect();
+        let layer = fixture(GameId::HaloReach, &placed, &[group(&[0, 1, 2], 0.0), group(&[3], 0.0)], true);
         let pick = |at, card| Pick { card, material: card as u32, reference: None, at, alpha: 1.0, byte: 0 };
         let polygons = [pick(0, false), pick(2, false), pick(3, false)];
         let cards = [pick(1, true)];
@@ -1378,7 +1385,7 @@ mod tests {
         }
 
         let groups = [group(&[0, 1, 3], 0.0), group(&[2, 4, 5], 0.0)];
-        let packed = layer(GameId::HaloReach, &placed, &groups);
+        let packed = fixture(GameId::HaloReach, &placed, &groups, true);
         let mut original = layer(GameId::HaloReach, &placed, &groups);
         let (backing, ranges) = pack_indices(&input, [0, 3, 6, 9, 12, 15].map(|base| (base, 0)).to_vec(), None);
         for (entry, (first, count)) in original.entries.iter_mut().zip(ranges) {
