@@ -169,6 +169,16 @@ impl ViewState {
     pub fn restart(&mut self, world: &RenderWorld) {
         *self = Self::new(self.id, self.owner, world);
     }
+
+    /// Let an idle or hidden pane release its all-clusters frame without
+    /// building another view just to advance the warm-frame cache.
+    pub fn retire_finished_warm_frame(&mut self) -> bool {
+        let shown = self.warm.is_some() && self.feedback.read(|report| report.gate.shown);
+        if shown {
+            self.warm = None;
+        }
+        shown
+    }
 }
 
 /// A frame's camera as the next frame sees it.
@@ -641,6 +651,45 @@ mod tests {
         assert!(shows(ObjectOrigin::Sky { index: 0 }, Some(&[])), "the sky is no item");
         assert!(shows(ObjectOrigin::Made, None), "a flock member has no placement whose type counts");
         assert!(!shows(ObjectOrigin::Made, Some(&[3])));
+    }
+
+    #[test]
+    fn a_whole_picture_releases_the_warm_cache_without_another_frame() {
+        use crate::render::render_scene::Scene;
+
+        let world = RenderWorld::of_scene(None, Scene::default());
+        let mut state = ViewState::new(ViewId(1), OwnerId(1), &world);
+        let caps = GraphCaps {
+            backend: wgpu::Backend::Metal,
+            hdr: wgpu::TextureFormat::Rgba16Float,
+            depth: wgpu::TextureFormat::Depth32Float,
+            size: [64, 64],
+            unorm16: false,
+            packed_hdr: false,
+            transient: false,
+            uniform_limit: 65536,
+        };
+        let input = ViewInput {
+            view: View::default(),
+            layers: LevelLayers::ALL_ON,
+            color: None,
+            all_clusters: false,
+            app_frame: 1,
+            overlay: Arc::default(),
+            labels: None,
+            hidden: Arc::default(),
+            only: None,
+            studio: None,
+        };
+        let warm = world.warm_frame(&mut state, &input, &caps).expect("a warm frame");
+        let weak = Arc::downgrade(&warm);
+        drop(warm);
+        assert!(!state.retire_finished_warm_frame());
+        assert!(weak.upgrade().is_some(), "an unfinished view can still reuse its warm frame");
+
+        state.feedback.write(|report| report.gate.shown = true);
+        assert!(state.retire_finished_warm_frame());
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

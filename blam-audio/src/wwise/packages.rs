@@ -50,7 +50,7 @@ use std::sync::{Arc, OnceLock};
 use blam_sim::sound::sound_banks::{BankRequest, BankScope, StreamingPack};
 use blam_sim::sound::sound_commands::SilenceReason;
 use blam_tags::audio::wwise::bnk::BankIndex;
-use blam_tags::audio::wwise::{Pck, PckEntry, PckExternal, external_key, hash_name};
+use blam_tags::audio::wwise::{Pck, external_key, hash_name};
 
 /// Why packages or a file in them could not be read.
 pub type PackageError = (SilenceReason, String);
@@ -210,12 +210,19 @@ impl Seek for WatchedFile {
     }
 }
 
+/// The winning row's payload. Its lookup key and language are already
+/// accounted for by the table and the package mounting rules.
+#[derive(Debug)]
+struct PackageSpan {
+    package: usize,
+    offset: u64,
+    size: u64,
+}
+
 /// Where one bank lies.
 #[derive(Debug)]
 struct BankPlace {
-    /// Its package, in mount order.
-    package: usize,
-    entry: PckEntry,
+    span: PackageSpan,
     /// The recordings in its `DATA`: `(id, offset in the bank, size)`. Known
     /// once the bank's index was read.
     embedded: OnceLock<Vec<(u32, u64, u32)>>,
@@ -244,13 +251,13 @@ pub struct WwisePackages {
     localized: Vec<bool>,
     /// By bank id (first in lookup order wins).
     banks: HashMap<u32, BankPlace>,
-    /// Streamed file id → package and entry.
-    streams: HashMap<u32, (usize, PckEntry)>,
-    /// External-table key → package and row (first in lookup order wins;
+    /// Streamed file id → payload.
+    streams: HashMap<u32, PackageSpan>,
+    /// External-table key → payload (first in lookup order wins;
     /// rows of a language other than the selected one or `sfx` are left
     /// out; the key is only meaningful with its package, streaming.md
     /// "Include package identity").
-    externals: HashMap<u64, (usize, PckExternal)>,
+    externals: HashMap<u64, PackageSpan>,
     /// Bank ids in lookup order.
     bank_order: Vec<u32>,
     /// The package files opened, in open order.
@@ -302,19 +309,22 @@ impl WwisePackages {
         let selected = packages.language_dir.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
         // Localized packages first, then shared; within each, the last
         // mounted first (successful mounts are prepended).
-        for index in lookup_order(&packages.localized.clone()) {
-            let Some(pck) = packages.pcks.get(index) else { continue };
-            for entry in &pck.banks {
+        for index in lookup_order(&packages.localized) {
+            let pck = &mut packages.pcks[index];
+            // Keep the Pck's file identity for validated range reads, but
+            // consume its directory tables as they are folded into the lookup.
+            for entry in std::mem::take(&mut pck.banks) {
                 if let Entry::Vacant(place) = packages.banks.entry(entry.id) {
                     packages.bank_order.push(entry.id);
-                    place.insert(BankPlace { package: index, entry: entry.clone(), embedded: OnceLock::new() });
+                    let span = PackageSpan { package: index, offset: entry.offset, size: entry.size };
+                    place.insert(BankPlace { span, embedded: OnceLock::new() });
                 }
             }
-            for entry in &pck.streams {
-                packages.streams.entry(entry.id).or_insert_with(|| (index, entry.clone()));
+            for entry in std::mem::take(&mut pck.streams) {
+                packages.streams.entry(entry.id).or_insert(PackageSpan { package: index, offset: entry.offset, size: entry.size });
             }
-            for entry in pck.externals.iter().filter(|e| row_language_serves(&e.language, selected.as_deref())) {
-                packages.externals.entry(entry.key).or_insert_with(|| (index, entry.clone()));
+            for entry in std::mem::take(&mut pck.externals).into_iter().filter(|e| row_language_serves(&e.language, selected.as_deref())) {
+                packages.externals.entry(entry.key).or_insert(PackageSpan { package: index, offset: entry.offset, size: entry.size });
             }
         }
         if packages.pcks.is_empty() {
@@ -378,18 +388,18 @@ impl WwisePackages {
 
     /// The package file bank `id` resolves to.
     pub fn bank_package(&self, id: u32) -> Option<&Path> {
-        self.banks.get(&id).and_then(|bank| self.opened.get(bank.package)).map(PathBuf::as_path)
+        self.banks.get(&id).and_then(|bank| self.opened.get(bank.span.package)).map(PathBuf::as_path)
     }
 
     /// The package file streamed file `id` resolves to.
     pub fn stream_package(&self, id: u32) -> Option<&Path> {
-        self.streams.get(&id).and_then(|(i, _)| self.opened.get(*i)).map(PathBuf::as_path)
+        self.streams.get(&id).and_then(|span| self.opened.get(span.package)).map(PathBuf::as_path)
     }
 
     /// The package file whose external table [`Self::read_external`] finds
     /// `file_id` in.
     pub fn external_package(&self, file_id: u32) -> Option<&Path> {
-        self.externals.get(&external_key(file_id)).and_then(|(i, _)| self.opened.get(*i)).map(PathBuf::as_path)
+        self.externals.get(&external_key(file_id)).and_then(|span| self.opened.get(span.package)).map(PathBuf::as_path)
     }
 
     /// The banks `scope` asks for that an opened package holds, in the order
@@ -444,7 +454,7 @@ impl WwisePackages {
 
     fn bank(&self, id: u32) -> Result<(&Pck, &BankPlace), PackageError> {
         let bank = self.banks.get(&id).ok_or_else(|| (SilenceReason::BankUnavailable, format!("bank {id} is in no opened package ({})", self.describe_opened())))?;
-        let pck = self.pcks.get(bank.package).ok_or_else(|| (SilenceReason::BankUnavailable, format!("bank {id}: package index past the opened packages")))?;
+        let pck = self.pcks.get(bank.span.package).ok_or_else(|| (SilenceReason::BankUnavailable, format!("bank {id}: package index past the opened packages")))?;
         Ok((pck, bank))
     }
 
@@ -454,9 +464,9 @@ impl WwisePackages {
     /// load result 1 reaches `Ready`; "Invalid file" is result 7).
     pub(super) fn read_index(&self, id: u32) -> Result<BankIndex, PackageError> {
         let (pck, bank) = self.bank(id)?;
-        let file = open_span(pck, bank.entry.offset, bank.entry.size, &format!("bank {id}"))?;
+        let file = open_span(pck, bank.span.offset, bank.span.size, &format!("bank {id}"))?;
         let mut input = WatchedFile { file, fault: None };
-        let index = BankIndex::read(&mut input, bank.entry.offset, bank.entry.size).map_err(|e| (input.fault.unwrap_or(SilenceReason::LoadRejected), format!("bank {id}: {e}")))?;
+        let index = BankIndex::read(&mut input, bank.span.offset, bank.span.size).map_err(|e| (input.fault.unwrap_or(SilenceReason::LoadRejected), format!("bank {id}: {e}")))?;
         bank.embedded.get_or_init(|| index.embedded.clone());
         Ok(index)
     }
@@ -470,7 +480,7 @@ impl WwisePackages {
         }
         let found = place.embedded.get().and_then(|embedded| embedded.iter().find(|(media, _, _)| *media == id));
         let &(_, offset, size) = found.ok_or_else(|| (SilenceReason::MissingMedia, format!("bank {bank} has no embedded WEM {id} in its DATA")))?;
-        read_span(pck, place.entry.offset.saturating_add(offset), u64::from(size), &format!("WEM {id} of bank {bank}"))
+        read_span(pck, place.span.offset.saturating_add(offset), u64::from(size), &format!("WEM {id} of bank {bank}"))
     }
 
     /// Whether an opened package's external table holds external file
@@ -488,17 +498,17 @@ impl WwisePackages {
     /// h2amp-kit-media.md: the H2AMP kit has none).
     pub fn read_external(&self, file_id: u32) -> Result<Vec<u8>, PackageError> {
         let key = external_key(file_id);
-        let (pck, entry) = self.externals.get(&key).ok_or_else(|| (SilenceReason::MissingPackageEntry, format!("external WEM {file_id}.wem (key {key:016x}) is in no opened package's external table ({})", self.describe_opened())))?;
-        let pck = self.pcks.get(*pck).ok_or_else(|| (SilenceReason::BankUnavailable, format!("external WEM {file_id}: package index past the opened packages")))?;
-        read_span(pck, entry.offset, entry.size, &format!("external WEM {file_id}"))
+        let span = self.externals.get(&key).ok_or_else(|| (SilenceReason::MissingPackageEntry, format!("external WEM {file_id}.wem (key {key:016x}) is in no opened package's external table ({})", self.describe_opened())))?;
+        let pck = self.pcks.get(span.package).ok_or_else(|| (SilenceReason::BankUnavailable, format!("external WEM {file_id}: package index past the opened packages")))?;
+        read_span(pck, span.offset, span.size, &format!("external WEM {file_id}"))
     }
 
     /// Read one streamed file whole. An id no mounted package lists is a
     /// missing package entry (streaming.md #3).
     pub fn read_stream(&self, id: u32) -> Result<Vec<u8>, PackageError> {
-        let (pck, entry) = self.streams.get(&id).ok_or_else(|| (SilenceReason::MissingPackageEntry, format!("streamed WEM {id} is in no opened package ({})", self.describe_opened())))?;
-        let pck = self.pcks.get(*pck).ok_or_else(|| (SilenceReason::BankUnavailable, format!("WEM {id}: package index past the opened packages")))?;
-        read_span(pck, entry.offset, entry.size, &format!("WEM {id}"))
+        let span = self.streams.get(&id).ok_or_else(|| (SilenceReason::MissingPackageEntry, format!("streamed WEM {id} is in no opened package ({})", self.describe_opened())))?;
+        let pck = self.pcks.get(span.package).ok_or_else(|| (SilenceReason::BankUnavailable, format!("WEM {id}: package index past the opened packages")))?;
+        read_span(pck, span.offset, span.size, &format!("WEM {id}"))
     }
 }
 
@@ -590,19 +600,27 @@ mod tests {
         // Both packages hold bank 7.
         write_pck(&dir.join("sfxbank.pck"), 7, b"shared!!");
         write_pck(&lang.join("soundbank.pck"), 7, b"local!!!");
+        write_pck_entry(&dir.join("sfxstream.pck"), 8, b"shared stream", true);
+        write_pck_entry(&lang.join("soundstream.pck"), 8, b"local stream", true);
         let packages = WwisePackages::open(&request(&dir, None)).expect("opens");
         assert_eq!(packages.bank_package(7), Some(lang.join("soundbank.pck").as_path()));
         assert!(packages.describe_opened().starts_with("english(us)"), "{}", packages.describe_opened());
+        assert_eq!(packages.stream_package(8), Some(lang.join("soundstream.pck").as_path()));
+        assert_eq!(packages.read_stream(8).unwrap(), b"local stream");
+        assert!(packages.pcks.iter().all(|pck| pck.banks.capacity() == 0 && pck.streams.capacity() == 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A one-bank AKPK: header, an empty language table, one bank entry
     /// (block size 1) and its bytes.
     fn write_pck(path: &Path, id: u32, body: &[u8]) {
+        write_pck_entry(path, id, body, false);
+    }
+
+    fn write_pck_entry(path: &Path, id: u32, body: &[u8], streamed: bool) {
         let mut b = Vec::new();
         let languages = 4u32; // count 0
-        let banks = 4u32 + 20;
-        let streams = 4u32;
+        let (banks, streams) = if streamed { (4u32, 24u32) } else { (24u32, 4u32) };
         let header = 4 * 4 + languages + banks + streams + 4; // version..externals + sections
         b.extend_from_slice(b"AKPK");
         b.extend_from_slice(&header.to_le_bytes());
@@ -611,11 +629,16 @@ mod tests {
         }
         b.extend_from_slice(&0u32.to_le_bytes());
         let start = 8 + header;
+        if streamed {
+            b.extend_from_slice(&0u32.to_le_bytes()); // no banks
+        }
         b.extend_from_slice(&1u32.to_le_bytes());
         for v in [id, 1, body.len() as u32, start, 0] {
             b.extend_from_slice(&v.to_le_bytes());
         }
-        b.extend_from_slice(&0u32.to_le_bytes());
+        if !streamed {
+            b.extend_from_slice(&0u32.to_le_bytes()); // no streams
+        }
         b.resize(start as usize, 0);
         b.extend_from_slice(body);
         let _ = std::fs::write(path, b);
@@ -634,6 +657,7 @@ mod tests {
         let packages = WwisePackages::open(&request(&dir, None)).expect("opens");
         assert!(packages.has_external(3_999_326_682));
         assert_eq!(packages.read_external(3_999_326_682).expect("reads"), b"RIFFvoice");
+        assert!(packages.pcks.iter().all(|pck| pck.externals.capacity() == 0));
         let Err((reason, detail)) = packages.read_external(1) else { panic!("an unbound id read") };
         assert_eq!(reason, SilenceReason::MissingPackageEntry);
         assert!(detail.contains("1.wem"), "{detail}");

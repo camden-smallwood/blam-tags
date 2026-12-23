@@ -12,7 +12,7 @@ use crate::render::render_frame_slots::Halo4Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_lights_screen::{LightVolume, light_bounds, screen_light_state};
-use crate::render::render_receivers::{ReceiverKinds, ReceiverQuery, draw_again};
+use crate::render::render_receivers::{ReceiverKinds, ReceiverQuery, draw_again_where};
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{DrawOrder, DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageView, StippleDraw, StippleMode, TargetRef, TargetSet, TextureSlot};
@@ -62,11 +62,9 @@ impl ForwardSpot {
         let bounds = light_bounds(&cx.input.view, volume)?;
         let want = ReceiverKinds { structure: true, instances: true, objects: !self.spot.ignore_objects, transparents: false };
         // The lamp's set is independent of the camera (`0x140C5CA20`).
-        let mut reached = draw_again(&ReceiverQuery { world: cx.world, visible: None, sphere: self.spot.sphere(), planes: None, want });
-        reached.instances.retain(|&(slot, _)| {
-            cx.input.layers.shown(cx.world.instance(slot).layer)
-                && cx.input.shows(cx.world, slot)
-                && self.spot.reaches(&cx.world.sphere(slot))
+        let query = ReceiverQuery { world: cx.world, visible: None, sphere: self.spot.sphere(), planes: None, want };
+        let reached = draw_again_where(&query, |slot, instance, sphere| {
+            cx.input.layers.shown(instance.layer) && cx.input.shows(cx.world, slot) && self.spot.reaches(sphere)
         });
         if reached.instances.is_empty() {
             return None;

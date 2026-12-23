@@ -151,7 +151,7 @@ fn decode_route(planned: &PlannedMedia, library: &MediaLibrary) -> Result<(Clip,
     match &media.source {
         MediaSource::InTag { samples, codec, channels, sample_rate, stored_frames } => {
             let layout = if samples.store.game() == Some(GameId::Halo2) { Pieces::Chunks } else { Pieces::Streams };
-            let clip = decode_inline(media.id, &samples.read()?, layout, *codec, *channels, *sample_rate, *stored_frames, notes)?;
+            let clip = decode_inline(media.id, samples.read()?, layout, *codec, *channels, *sample_rate, *stored_frames, notes)?;
             let frames = clip.frames;
             Ok((clip, None, frames))
         }
@@ -308,8 +308,11 @@ enum Pieces {
 /// The route of samples in a tag: every piece, then the length the tag
 /// stores.
 #[allow(clippy::too_many_arguments)]
-fn decode_inline(id: MediaId, samples: &InlineSamples, layout: Pieces, codec: InlineCodec, channels: u16, sample_rate: u32, stored_frames: Option<u64>, mut notes: Vec<String>) -> Result<Clip, DecodeError> {
-    let (mut pcm, lap) = decode_pieces(samples, layout, codec, channels, sample_rate, &mut notes)?;
+fn decode_inline(id: MediaId, samples: InlineSamples, layout: Pieces, codec: InlineCodec, channels: u16, sample_rate: u32, stored_frames: Option<u64>, mut notes: Vec<String>) -> Result<Clip, DecodeError> {
+    let (mut pcm, lap) = decode_pieces(&samples, layout, codec, channels, sample_rate, &mut notes)?;
+    // The input can be as large as the decoded PCM. Release it before padding
+    // the PCM or copying it into the shared clip buffer.
+    drop(samples);
     if let Some(stored) = stored_frames {
         fit_to_stored_frames(&mut pcm, stored, &mut notes);
     }
@@ -603,7 +606,7 @@ mod tests {
 
     /// Stereo samples in a tag at 44.1 kHz, their pieces ending at `ends`.
     fn inline(codec: InlineCodec, layout: Pieces, bytes: Vec<u8>, ends: Vec<usize>, stored_frames: Option<u64>) -> Result<Clip, DecodeError> {
-        decode_inline(MediaId(1), &InlineSamples { bytes, pieces: ends }, layout, codec, 2, 44_100, stored_frames, Vec::new())
+        decode_inline(MediaId(1), InlineSamples { bytes, pieces: ends }, layout, codec, 2, 44_100, stored_frames, Vec::new())
     }
 
     const PCM: InlineCodec = InlineCodec::Pcm { big_endian: false };

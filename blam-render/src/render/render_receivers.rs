@@ -65,9 +65,18 @@ impl ReceiverKinds {
 /// Whole instances by their sphere, then parts by their local box. Order: slot.
 /// Halo 2 lists (`collection`) and CE surfaces have their own.
 pub fn draw_again(query: &ReceiverQuery<'_>) -> DrawAgain {
+    draw_again_where(query, |_, _, _| true)
+}
+
+/// Reject candidates after the coarse receiver tests, before looking up their parts.
+pub(crate) fn draw_again_where(
+    query: &ReceiverQuery<'_>,
+    keep: impl Fn(u32, &Instance, &BoundingSphere) -> bool,
+) -> DrawAgain {
     let mut instances = Vec::new();
     let mut parts = Vec::new();
-    let mut add = |slot: u32, fade: f32| match query.touched(slot) {
+    let mut scratch = Vec::new();
+    let mut add = |slot: u32, fade: f32| match query.touched(slot, &keep, &mut scratch) {
         Touched::Nothing => {}
         Touched::Whole => instances.push((slot, fade)),
         Touched::Parts(some) => {
@@ -76,11 +85,14 @@ pub fn draw_again(query: &ReceiverQuery<'_>) -> DrawAgain {
         }
     };
     match query.visible {
-        Some(visible) => visible.set.instances.iter().for_each(|&(slot, fade)| add(slot, fade)),
+        Some(visible) => {
+            visible.set.instances.iter().for_each(|&(slot, fade)| add(slot, fade));
+            instances.sort_unstable_by_key(|(slot, _)| *slot);
+            parts.sort_unstable_by_key(|(slot, _)| *slot);
+        }
+        // The live world iterator already visits slots in order.
         None => query.world.instances.iter().for_each(|(slot, _)| add(slot, 1.0)),
     }
-    instances.sort_unstable_by_key(|(slot, _)| *slot);
-    parts.sort_unstable_by_key(|(slot, _)| *slot);
     DrawAgain { instances, parts: Arc::new(StageParts(parts)) }
 }
 
@@ -93,12 +105,21 @@ enum Touched {
 }
 
 impl ReceiverQuery<'_> {
-    fn touched(&self, slot: u32) -> Touched {
+    fn touched(
+        &self,
+        slot: u32,
+        keep: impl FnOnce(u32, &Instance, &BoundingSphere) -> bool,
+        scratch: &mut Vec<u16>,
+    ) -> Touched {
         if slot as usize >= self.world.instances.len() {
             return Touched::Nothing;
         }
         let instance = self.world.instance(slot);
-        if !self.want.take(instance) || !self.reaches(&self.world.sphere(slot)) {
+        if !self.want.take(instance) {
+            return Touched::Nothing;
+        }
+        let sphere = self.world.sphere(slot);
+        if !self.reaches(&sphere) || !keep(slot, instance, &sphere) {
             return Touched::Nothing;
         }
         // The view's own choice of parts goes before the instance's, as it does
@@ -119,16 +140,23 @@ impl ReceiverQuery<'_> {
             let bounds = origins.part(instance.mesh, part).and_then(|part| part.bounds);
             (row.kind == PartKind::Opaque || self.want.transparents) && bounds.is_none_or(|bounds| volume.touches(&bounds))
         };
-        let (drawn, touched): (usize, Vec<u16>) = match chosen {
-            Some(parts) => (parts.len(), parts.iter().copied().filter(touches).collect()),
-            None => (rows.len(), (0..rows.len()).map_while(|part| u16::try_from(part).ok()).filter(touches).collect()),
+        scratch.clear();
+        let drawn = match chosen {
+            Some(parts) => {
+                scratch.extend(parts.iter().copied().filter(touches));
+                parts.len()
+            }
+            None => {
+                scratch.extend((0..rows.len()).map_while(|part| u16::try_from(part).ok()).filter(touches));
+                rows.len()
+            }
         };
-        if touched.is_empty() {
+        if scratch.is_empty() {
             Touched::Nothing
-        } else if touched.len() == drawn {
+        } else if scratch.len() == drawn {
             Touched::Whole
         } else {
-            Touched::Parts(touched.into())
+            Touched::Parts(Arc::from(scratch.as_slice()))
         }
     }
 
@@ -200,6 +228,7 @@ impl LocalVolume {
 
 #[cfg(test)]
 mod tests {
+    use blam_sim::structures::structure_lighting_info_halo4::H4ForwardSpot;
     use blam_sim::visibility::visibility_collection::FadeRange;
     use blam_tags::game::GameId;
     use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
@@ -207,7 +236,7 @@ mod tests {
     use super::*;
     use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
     use crate::render::render_instance::{InstanceLighting, PickId};
-    use crate::render::render_layer_filter::Layer;
+    use crate::render::render_layer_filter::{Layer, LevelLayers};
     use crate::render::render_mesh::{MeshDesc, MeshEntry, MeshId, MeshPart};
     use crate::render::render_scene::Scene;
     use crate::render::render_structure::{SceneOrigins, StructurePart, StructureParts};
@@ -283,6 +312,52 @@ mod tests {
         });
     }
 
+    #[test]
+    fn early_spot_rejection_matches_filtering_drawn_receivers() {
+        let structure = |at| placed(at, DrawableTags::STRUCTURE, PartChoice::All);
+        let chosen = |parts: &[u16]| placed(12.0, DrawableTags::INSTANCE, PartChoice::Some(some(parts)));
+        let hidden_layer = Instance { layer: Layer::Decals, ..structure(0.0) };
+        let outside_solo = placed(0.0, DrawableTags::OBJECT, PartChoice::All);
+        let sky = placed(0.0, DrawableTags::SKY.union(DrawableTags::STRUCTURE), PartChoice::All);
+        let instances = vec![
+            structure(0.0), structure(-31.0), hidden_layer, outside_solo,
+            chosen(&[0, 2]), chosen(&[1]), chosen(&[1, 2]), structure(100.0), sky,
+        ];
+        let spot = H4ForwardSpot {
+            position: [-10.0, 0.5, 0.5], forward: [1.0, 0.0, 0.0], colour: [1.0; 3],
+            start: 0.0, end: 24.0, inner: 0.25, outer: 0.5, specular: 0.0, diffuse: 1.0,
+            camera_fade: (0.0, 0.0), ignore_objects: false, instance: 0, gobo: None,
+        };
+        with_world(instances, |world| {
+            let want = ReceiverKinds { transparents: false, ..EVERYTHING };
+            let layers = LevelLayers::ALL_ON.without(Layer::Decals);
+            let compare = |spot: &H4ForwardSpot| {
+                let query = ReceiverQuery { world, visible: None, sphere: spot.sphere(), planes: None, want };
+                let keep = |slot, instance: &Instance, sphere: &BoundingSphere| {
+                    layers.shown(instance.layer) && slot != 3 && spot.reaches(sphere)
+                };
+                let mut late = draw_again(&query);
+                late.instances.retain(|&(slot, _)| keep(slot, world.instance(slot), &world.sphere(slot)));
+                // Parts for rejected slots used to survive in the stage but
+                // were never looked up because those slots were not drawn.
+                Arc::make_mut(&mut late.parts).0.retain(|(slot, _)| late.instances.iter().any(|&(kept, _)| kept == *slot));
+                let early = draw_again_where(&query, |slot, instance, sphere| {
+                    assert!(slot < 7, "reject distant and sky slots before the predicate");
+                    keep(slot, instance, sphere)
+                });
+                assert_eq!(early, late);
+                early
+            };
+            let first = compare(&spot);
+            assert_eq!(first.instances, [(0, 1.0), (4, 1.0), (6, 1.0)]);
+            assert_eq!(first.parts.0, [(0, some(&[0, 2])), (6, some(&[2]))]);
+            let moved = H4ForwardSpot { position: [-11.0, 0.5, 0.5], forward: [-1.0, 0.0, 0.0], ..spot };
+            let second = compare(&moved);
+            assert_eq!(second.instances, [(1, 1.0)]);
+            assert_eq!(second.parts.0, [(1, some(&[0, 2]))]);
+        });
+    }
+
     /// Outward planes: a point is inside where every distance is negative.
     #[test]
     fn planes_cut_what_the_sphere_reaches() {
@@ -313,11 +388,15 @@ mod tests {
     /// fade goes along.
     #[test]
     fn a_views_own_parts_go_first() {
-        with_world(vec![placed(0.0, DrawableTags::STRUCTURE, PartChoice::All)], |world| {
-            let set = VisibleSet::new(vec![(0, 0.5)], vec![(0, some(&[1, 2]))]);
+        let structure = || placed(0.0, DrawableTags::STRUCTURE, PartChoice::All);
+        with_world(vec![structure(), structure()], |world| {
+            let set = VisibleSet::new(vec![(1, 0.25), (0, 0.5)], vec![(0, some(&[1, 2]))]);
             let visible = VisibleLevel { set, ..VisibleLevel::default() };
             let query = ReceiverQuery { visible: Some(&visible), ..around(world, 0.5, EVERYTHING) };
-            assert_eq!(draw_again(&query), DrawAgain { instances: vec![(0, 0.5)], parts: Arc::new(StageParts(vec![(0, some(&[2]))])) });
+            assert_eq!(draw_again(&query), DrawAgain {
+                instances: vec![(0, 0.5), (1, 0.25)],
+                parts: Arc::new(StageParts(vec![(0, some(&[2])), (1, some(&[0, 2]))])),
+            });
         });
     }
 }
