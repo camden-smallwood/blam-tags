@@ -36,9 +36,14 @@ use crate::render_methods::render_method_submit::MaterialTexture;
 /// stalling one.
 const TAKEN_PER_FRAME: u64 = 96 << 20;
 
-/// How much the workers hold at once, read or made and not yet taken over. A
-/// host that stops drawing stops them there.
+/// Admission budget for the workers: estimated bytes while making a texture,
+/// raised to its logical GPU size if that is bigger, until the frame takes it.
+/// The driver allocates and retires its own upload staging.
 const AT_WORK: u64 = 256 << 20;
+
+/// Bound the number of results even for tiny pictures or failed reads. Warm
+/// work normally fills only half of each budget, leaving room for visible requests.
+const JOBS_AT_WORK: usize = 1024;
 
 /// App frames until a texture that found no memory twice, or whose pixels had
 /// changed, is asked for again.
@@ -111,8 +116,7 @@ pub struct TextureView {
 pub trait TextureSource: Send + Sync + std::fmt::Debug {
     fn load(&self) -> Result<TextureLevels, TextureFault>;
 
-    /// About what loading it holds, for the limit of what is decoded at once:
-    /// asked before anything is read.
+    /// Estimated load bytes for worker admission, before anything is read.
     fn bytes(&self) -> usize;
 
     /// For the note when it cannot be made: the tag's name.
@@ -145,6 +149,8 @@ pub enum TextureBytes {
     Owned(Vec<u8>),
     /// As the tag stores them.
     Shared(TagBytes),
+    /// A generated, single-level RGBA8 image already in upload order.
+    Picture(Arc<blam_sim::bitmaps::bitmap_images::MadeImage>),
 }
 
 impl Deref for TextureBytes {
@@ -154,6 +160,7 @@ impl Deref for TextureBytes {
         match self {
             Self::Owned(bytes) => bytes,
             Self::Shared(bytes) => bytes,
+            Self::Picture(image) => image.levels.first().map_or(&[], Vec::as_slice),
         }
     }
 }
@@ -295,9 +302,15 @@ fn gpu_bytes(texture: &GpuTexture) -> u64 {
 }
 
 /// Reads, decodes and makes the texture of `source`. Any thread.
-fn make(gpu: &Gpu, source: &dyn TextureSource) -> Result<CachedTexture, TextureFault> {
+fn make(gpu: &Gpu, source: &dyn TextureSource, wanted: impl FnOnce() -> bool) -> Result<CachedTexture, TextureFault> {
     let made = catch_unwind(AssertUnwindSafe(|| -> Result<CachedTexture, TextureFault> {
         let levels = source.load()?;
+        // Dropping a GPU result does not undo Queue::write_texture: wgpu can
+        // retain its upload buffers until a submission runs. If the request
+        // died during decode, drop the CPU levels before creating or writing it.
+        if !wanted() {
+            return Err(TextureFault::Cancelled);
+        }
         let texture = create_texture(gpu, &levels)?;
         match texture.format.sample_type(None, Some(gpu.features)) {
             Some(wgpu::TextureSampleType::Float { filterable }) => {
@@ -339,8 +352,21 @@ struct Job {
 struct Finished {
     key: TextureKey,
     generation: u64,
+    /// Zero for a fault; otherwise the higher of the load estimate and the
+    /// texture's logical GPU size.
     bytes: u64,
     made: Result<CachedTexture, TextureFault>,
+}
+
+struct Running {
+    bytes: u64,
+    wanted: bool,
+}
+
+/// One oversized job consumes the entire budget (and then some), without a
+/// large estimate affecting the arithmetic when other reservations go away.
+fn charge(bytes: u64) -> u64 {
+    bytes.clamp(1, AT_WORK + 1)
 }
 
 #[derive(Default)]
@@ -348,7 +374,7 @@ struct Work {
     visible: VecDeque<Job>,
     warm: VecDeque<Job>,
     /// Running generations, marked false when their owner no longer needs them.
-    running: HashMap<u64, bool>,
+    running: HashMap<u64, Running>,
     finished: VecDeque<Finished>,
     /// Bytes of what is being made and of `finished`.
     held: u64,
@@ -356,17 +382,35 @@ struct Work {
 }
 
 impl Work {
-    /// The next job, unless it does not fit beside what is held.
+    /// The next job, unless it does not fit beside what is held. A job that
+    /// exceeds its budget can go alone, including when it was only warmed.
     fn next_job(&mut self) -> Option<Job> {
-        let queue = if self.visible.is_empty() { &mut self.warm } else { &mut self.visible };
-        let bytes = queue.front()?.bytes;
-        if self.held > 0 && self.held.saturating_add(bytes) > AT_WORK {
+        let (queue, max_bytes, max_jobs) = if self.visible.is_empty() {
+            (&mut self.warm, AT_WORK / 2, JOBS_AT_WORK / 2)
+        } else {
+            (&mut self.visible, AT_WORK, JOBS_AT_WORK)
+        };
+        let bytes = charge(queue.front()?.bytes);
+        let jobs = self.running.len() + self.finished.len();
+        if jobs >= max_jobs || (jobs > 0 && self.held + bytes > max_bytes) {
             return None;
         }
         let job = queue.pop_front()?;
-        self.held = self.held.saturating_add(bytes);
-        self.running.insert(job.generation, true);
+        self.held += bytes;
+        self.running.insert(job.generation, Running { bytes: job.bytes, wanted: true });
         Some(job)
+    }
+
+    fn finish(&mut self, key: TextureKey, generation: u64, made: Result<CachedTexture, TextureFault>) -> bool {
+        let running = self.running.remove(&generation).expect("only a running request can finish");
+        self.held -= charge(running.bytes);
+        if !running.wanted || self.closed {
+            return false;
+        }
+        let bytes = made.as_ref().map_or(0, |texture| running.bytes.max(gpu_bytes(&texture.texture)));
+        self.held += charge(bytes);
+        self.finished.push_back(Finished { key, generation, bytes, made });
+        true
     }
 }
 
@@ -402,20 +446,22 @@ impl Shared {
                     work = self.wake.wait(work).unwrap_or_else(PoisonError::into_inner);
                 }
             };
-            let made = make(gpu, &*job.source);
-            let Job { key, generation, bytes, source } = job;
+            let Job { key, generation, source, .. } = job;
+            let made = make(gpu, &*source, || {
+                let work = lock(&self.work);
+                !work.closed && work.running.get(&generation).is_some_and(|running| running.wanted)
+            });
             drop(source);
             let mut work = lock(&self.work);
-            let wanted = work.running.remove(&generation) == Some(true) && !work.closed;
-            if wanted {
-                work.finished.push_back(Finished { key, generation, bytes, made });
-                drop(work);
-                self.done();
-            } else {
-                work.held = work.held.saturating_sub(bytes);
-                drop(work);
-                drop(made);
+            let held = work.held;
+            let finished = work.finish(key, generation, made);
+            let made_room = work.held < held;
+            drop(work);
+            if made_room {
                 self.wake.notify_all();
+            }
+            if finished {
+                self.done();
             }
         }
     }
@@ -457,6 +503,8 @@ impl Workers {
             && let Some(job) = work.warm.remove(at)
         {
             work.visible.push_back(job);
+            drop(work);
+            self.shared.wake.notify_all();
         }
     }
 
@@ -467,15 +515,15 @@ impl Workers {
         let Work { visible, warm, running, finished, held, .. } = &mut *work;
         visible.retain(|job| !gone(job.generation));
         warm.retain(|job| !gone(job.generation));
-        for (generation, wanted) in running {
+        for (generation, running) in running {
             if gone(*generation) {
-                *wanted = false;
+                running.wanted = false;
             }
         }
         finished.retain(|done| {
             let stays = !gone(done.generation);
             if !stays {
-                *held = held.saturating_sub(done.bytes);
+                *held -= charge(done.bytes);
             }
             stays
         });
@@ -495,7 +543,7 @@ impl Workers {
                 break;
             }
             bytes = bytes.saturating_add(next);
-            work.held = work.held.saturating_sub(next);
+            work.held -= charge(next);
             taken.extend(work.finished.pop_front());
         }
         let more = !work.finished.is_empty();
@@ -669,7 +717,7 @@ impl TextureCache {
     fn make_here(&mut self, gpu: &Gpu, texture: &MaterialTexture, kind: TextureKind, tries: u32) -> TextureLookup {
         let mut owners = self.forget(&texture.key);
         owners.note(self.owner);
-        let made = make(gpu, &*texture.source);
+        let made = make(gpu, &*texture.source, || true);
         self.settle(texture.key.clone(), made, owners, tries);
         if let Some(held) = self.held.get(&texture.key) {
             return held.lookup(kind);
@@ -719,8 +767,9 @@ impl TextureCache {
         self.make_here(gpu, texture, kind, tries)
     }
 
-    /// Takes over what the workers finished, at most 96 MiB a frame. True:
-    /// something new is there, a texture or the end of the wait for one.
+    /// Takes over what the workers finished, up to 96 MiB a call except that
+    /// the first result always goes through. True: a texture or the end of
+    /// the wait for one is new.
     pub fn upload_finished(&mut self, gpu: &Gpu) -> bool {
         debug_assert_eq!(gpu.id, self.gpu.id, "a cache belongs to the device it was made on");
         self.take_finished(TAKEN_PER_FRAME)
@@ -771,6 +820,11 @@ impl TextureCache {
 
     pub fn held_bytes(&self) -> u64 {
         self.held.bytes()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn residency(&self) -> (usize, u64, u64, u64) {
+        (self.held.len(), self.held.reclaimable_bytes(), self.held.stats.evicted_bytes, self.held.stats.inserts)
     }
 
     /// Lets go of textures until at most `bytes` are held: the longest unused
@@ -918,6 +972,101 @@ mod tests {
 
     fn flat(number: u64, color: [u8; 4]) -> MaterialTexture {
         texture(number, Layers { shape: TextureShape::D2, colors: vec![color] })
+    }
+
+    fn job(generation: u64, bytes: u64) -> Job {
+        let MaterialTexture { key, source, .. } = flat(generation, RED);
+        Job { key, generation, bytes, source }
+    }
+
+    #[test]
+    fn warm_jobs_leave_room_for_visible_work_and_an_oversize_job_goes_alone() {
+        let workers = Workers { shared: Arc::default(), threads: Vec::new() };
+        workers.ask(job(1, AT_WORK / 2), Need::Warm);
+        workers.ask(job(2, 1), Need::Warm);
+        let warm = lock(&workers.shared.work).next_job().unwrap();
+        assert!(lock(&workers.shared.work).next_job().is_none(), "warm work cannot use the visible reserve");
+
+        workers.ask(job(3, AT_WORK / 2), Need::Visible);
+        workers.ask(job(4, u64::MAX), Need::Visible);
+        let visible = lock(&workers.shared.work).next_job().unwrap();
+        assert_eq!(visible.generation, 3);
+        assert!(lock(&workers.shared.work).next_job().is_none(), "the oversize job waits even with warm work queued");
+
+        workers.cancel(|generation| generation == warm.generation);
+        let mut work = lock(&workers.shared.work);
+        assert_eq!(work.held, AT_WORK, "cancellation does not release a running reservation early");
+        assert!(!work.finish(warm.key, warm.generation, Err(TextureFault::Cancelled)));
+        assert!(work.finish(visible.key, visible.generation, Err(TextureFault::OutOfMemory)));
+        assert_eq!(work.held, 1, "only the result slot of the failed load remains");
+        assert!(work.next_job().is_none());
+        drop(work);
+
+        assert_eq!(workers.take(0).len(), 1, "the failure is handed off even with no byte allowance");
+        let mut work = lock(&workers.shared.work);
+        let oversized = work.next_job().unwrap();
+        assert_eq!(oversized.generation, 4);
+        assert!(work.next_job().is_none());
+        assert!(work.finish(oversized.key, oversized.generation, Err(TextureFault::OutOfMemory)));
+        drop(work);
+        workers.cancel(|generation| generation == 4);
+        let mut work = lock(&workers.shared.work);
+        assert_eq!(work.held, 0, "cancellation also drops a completed reservation");
+        let small = work.next_job().unwrap();
+        assert_eq!(small.generation, 2);
+        work.warm.push_back(job(5, AT_WORK / 2 + 1));
+        assert!(work.next_job().is_none());
+        assert!(work.finish(small.key, small.generation, Err(TextureFault::OutOfMemory)));
+        drop(work);
+        assert_eq!(workers.take(0).len(), 1);
+        assert_eq!(lock(&workers.shared.work).next_job().unwrap().generation, 5, "oversize warm work can also go alone");
+    }
+
+    #[test]
+    fn the_job_limit_also_counts_zero_estimates_and_failed_results() {
+        let mut work = Work::default();
+        for generation in 0..=JOBS_AT_WORK / 2 {
+            work.warm.push_back(job(generation as u64, 0));
+        }
+        for _ in 0..JOBS_AT_WORK / 2 {
+            let warm = work.next_job().unwrap();
+            assert!(work.finish(warm.key, warm.generation, Err(TextureFault::OutOfMemory)));
+        }
+        assert_eq!(work.held, (JOBS_AT_WORK / 2) as u64);
+        assert!(work.next_job().is_none());
+        for generation in (JOBS_AT_WORK / 2 + 1)..=JOBS_AT_WORK {
+            work.visible.push_back(job(generation as u64, 0));
+            assert!(work.next_job().is_some());
+        }
+        work.visible.push_back(job(JOBS_AT_WORK as u64 + 1, 0));
+        assert_eq!(work.held, JOBS_AT_WORK as u64);
+        assert!(work.next_job().is_none());
+    }
+
+    #[test]
+    fn a_ready_texture_is_charged_for_its_gpu_bytes_when_the_estimate_is_low() {
+        let Some(gpu) = gpu_for("a_ready_texture_is_charged_for_its_gpu_bytes_when_the_estimate_is_low") else { return };
+        let workers = Workers { shared: Arc::default(), threads: Vec::new() };
+        for generation in [1, 2] {
+            workers.ask(job(generation, 1), Need::Visible);
+            let started = lock(&workers.shared.work).next_job().unwrap();
+            let made = make(gpu, &*started.source, || true);
+            assert!(made.is_ok());
+            assert!(lock(&workers.shared.work).finish(started.key, started.generation, made));
+        }
+        assert_eq!(lock(&workers.shared.work).held, 128);
+        assert_eq!(workers.take(1).len(), 1, "one over-budget texture still goes through");
+        assert_eq!(lock(&workers.shared.work).held, 64);
+        assert_eq!(workers.take(64).len(), 1);
+        assert_eq!(lock(&workers.shared.work).held, 0);
+    }
+
+    #[test]
+    fn cancelled_decodes_do_not_reach_gpu_creation() {
+        let Some(gpu) = gpu_for("cancelled_decodes_do_not_reach_gpu_creation") else { return };
+        let invalid = Layers { shape: TextureShape::D2, colors: vec![RED, BLUE] };
+        assert!(matches!(make(gpu, &invalid, || false), Err(TextureFault::Cancelled)));
+        assert!(matches!(make(gpu, &invalid, || true), Err(TextureFault::Unreadable(_))));
     }
 
     /// Ends every load with the same fault, and counts them.

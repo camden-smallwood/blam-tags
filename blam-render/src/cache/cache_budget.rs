@@ -245,6 +245,13 @@ impl<K: Eq + Hash + Clone, V> LruStore<K, V> {
         self.bytes
     }
 
+    /// A diagnostic walk, matching the selection in `free_down_to`. Do not
+    /// touch the LRU while measuring it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn reclaimable_bytes(&self) -> u64 {
+        self.entries.values().filter(|e| e.pinned == 0 && e.last_used < self.frame).map(|e| e.bytes).sum()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -403,6 +410,12 @@ pub struct ResourceCaches {
 }
 
 impl ResourceCaches {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn fix_budget(&mut self, bytes: u64) {
+        self.driver = None;
+        self.budget.limit_bytes = bytes;
+    }
+
     /// Empty caches on `gpu` under `budget`: [`Budget::of`] for one that
     /// follows the driver, any other for one that stays.
     pub fn new(gpu: &Gpu, budget: Budget) -> Self {
@@ -543,7 +556,9 @@ mod tests {
         store.begin_frame();
         store.pin(&2);
         let _ = store.get(&3);
+        assert_eq!(store.reclaimable_bytes(), 200);
         assert_eq!(store.trim(0), 2, "0 and 1 go; 2 is pinned, 3 used this frame");
+        assert_eq!(store.reclaimable_bytes(), 0);
         assert!(store.contains(&2) && store.contains(&3));
         store.begin_frame();
         store.unpin(&2);

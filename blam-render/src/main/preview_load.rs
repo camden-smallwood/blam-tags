@@ -397,7 +397,11 @@ impl Job {
     pub(super) fn run<T>(services: LoadServices, work: impl FnOnce(&mut Self) -> Result<T, LoadError>) -> Result<T, LoadError> {
         let LoadServices { kit, shaders, sink, cancel, progress, pool } = services;
         cancel.check()?;
-        let tags = kit.tags();
+        let tags = if cfg!(feature = "test-support") && std::env::var_os("BABOON_RESIDENCY").is_some() {
+            kit.tags_with_load_stats()
+        } else {
+            kit.tags()
+        };
         let watching = cancel.watch_while(tags.view());
         progress.watch(&shaders);
         let mut job = Self {
@@ -411,6 +415,10 @@ impl Job {
             _watching: watching,
         };
         let result = guarded(|| work(&mut job));
+        #[cfg(feature = "test-support")]
+        if let Some(stats) = job.tags.load_stats() {
+            eprintln!("load_activity success={} {stats:?}", result.is_ok());
+        }
         job.progress.end();
         job.cancel.check()?;
         result

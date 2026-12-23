@@ -452,9 +452,9 @@ impl StoredBitmap {
         let (format, bytes, parts) = match &pixels.encoding {
             PixelEncoding::Plain => {
                 let places = places(largest.layers.max(1) as usize, levels.iter().map(|level| (layer_bytes(level), level.at.len())));
-                let wanted = of_layers(&places, &layers);
-                let end = wanted.iter().map(|place| place.end).max().unwrap_or(0);
-                self.converted(self.data(&pixels.at.part(0..end))?, &levels, wanted, upload)?
+                let mut wanted = of_layers(&places, &layers);
+                let range = rebase_parts(&mut wanted);
+                self.converted(self.data(&pixels.at.part(range))?, &levels, wanted, upload)?
             }
             PixelEncoding::Tiled(tiling) => {
                 let (bytes, places) = self.untiled(tiling, &levels)?;
@@ -502,7 +502,11 @@ impl StoredBitmap {
                 let start = bytes.len() + layer * one;
                 places.push(start..start + one);
             }
-            bytes.extend_from_slice(&linear);
+            if bytes.is_empty() {
+                bytes = linear;
+            } else {
+                bytes.extend_from_slice(&linear);
+            }
         }
         Ok((TagBytes::of(bytes), places))
     }
@@ -549,7 +553,12 @@ impl Packed {
 
     fn push(&mut self, rgba: Vec<u8>) {
         let start = self.bytes.len();
-        self.bytes.extend_from_slice(&pack_rgba8(rgba, self.format));
+        let packed = pack_rgba8(rgba, self.format);
+        if start == 0 {
+            self.bytes = packed;
+        } else {
+            self.bytes.extend_from_slice(&packed);
+        }
         self.parts.push(start..self.bytes.len());
     }
 }
@@ -602,6 +611,20 @@ fn of_layers(places: &[LevelRanges], layers: &[u32]) -> Vec<Range<usize>> {
     layers.iter().filter_map(|layer| places.get(*layer as usize)).flatten().cloned().collect()
 }
 
+/// Only read the span containing the selected subresources. Cube face order
+/// on the GPU differs from storage order, so the first part need not be first.
+fn rebase_parts(parts: &mut [Range<usize>]) -> Range<usize> {
+    let start = parts.iter().map(|p| p.start).min().unwrap_or(0);
+    let end = parts.iter().map(|p| p.end).max().unwrap_or(0);
+    if start != 0 {
+        for part in parts {
+            part.start -= start;
+            part.end -= start;
+        }
+    }
+    start..end
+}
+
 // ---------------------------------------------------------------------------
 // Pictures of ours
 
@@ -625,21 +648,32 @@ impl TextureSource for Picture {
             ImageShape::Volume { depth } => (TextureShape::D3, depth),
             ImageShape::Array { layers } => (TextureShape::D2Array, layers),
         };
-        let mut whole = Packed::new(format);
-        for level in levels {
-            whole.push(level.clone());
-        }
+        let signed = matches!(texels, ImageTexels::Signed);
+        let bytes = if levels.len() == 1 && !signed {
+            TextureBytes::Picture(Arc::clone(&self.0))
+        } else {
+            let mut packed = Vec::with_capacity(self.bytes());
+            for level in levels {
+                if signed {
+                    packed.extend(level.iter().map(|byte| byte.wrapping_sub(128)));
+                } else {
+                    packed.extend_from_slice(level);
+                }
+            }
+            TextureBytes::Owned(packed)
+        };
         // A volume's slices go up together.
         let apart = if shape == TextureShape::D3 { 1 } else { layers.max(1) as usize };
-        let parts = (0..apart)
-            .flat_map(|layer| {
-                whole.parts.iter().map(move |level| {
-                    let one = level.len() / apart;
-                    level.start + layer * one..level.start + (layer + 1) * one
-                })
-            })
-            .collect();
-        Ok(TextureLevels { format, shape, width: *width, height: *height, layers, mips: levels.len() as u32, bytes: TextureBytes::Owned(whole.bytes), parts })
+        let mut parts = Vec::with_capacity(apart * levels.len());
+        for layer in 0..apart {
+            let mut start = 0;
+            for level in levels {
+                let one = level.len() / apart;
+                parts.push(start + layer * one..start + (layer + 1) * one);
+                start += level.len();
+            }
+        }
+        Ok(TextureLevels { format, shape, width: *width, height: *height, layers, mips: levels.len() as u32, bytes, parts })
     }
 
     fn bytes(&self) -> usize {
@@ -738,6 +772,9 @@ mod tests {
         let faces = of_layers(&cube, &CUBE_FACES);
         assert_eq!((faces.len(), faces[3].clone()), (18, 64..96));
         assert_eq!(of_layers(&array, &[1]), [48..80, 80..88, 88..96]);
+        let mut selected = of_layers(&array, &[2, 1]);
+        assert_eq!(rebase_parts(&mut selected), 48..144);
+        assert_eq!(selected, [48..80, 80..88, 88..96, 0..32, 32..40, 40..48]);
     }
 
     /// A slot takes an image of its own kind, the first layer of an array or a
@@ -803,6 +840,19 @@ mod tests {
     }
 
     /// The middle of each face points along the face's axis.
+    #[test]
+    fn an_unsigned_picture_and_first_decoded_level_keep_the_original_allocation() {
+        let image = Arc::new(normalization_cube());
+        let ptr = image.levels[0].as_ptr();
+        let upload = Picture(image).load().unwrap();
+        assert_eq!(upload.bytes.as_ptr(), ptr);
+        let mut decoded = Packed::new(wgpu::TextureFormat::Rgba8Unorm);
+        let rgba = vec![1; 4096];
+        let ptr = rgba.as_ptr();
+        decoded.push(rgba);
+        assert_eq!(decoded.bytes.as_ptr(), ptr);
+    }
+
     #[test]
     fn the_normalization_cube_points_outward() {
         let up = TextureTable::normalization(SamplerState::point_clamp()).source.load().unwrap();

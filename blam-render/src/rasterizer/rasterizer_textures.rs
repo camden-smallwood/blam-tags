@@ -126,14 +126,26 @@ fn decoded_twin(format: wgpu::TextureFormat) -> Option<(BitmapFormat, wgpu::Text
 
 /// Decoded RGBA8 in the bytes of `format`. The decoder gives signed formats
 /// biased by 128: back to two's complement under a signed view.
-pub(crate) fn pack_rgba8(rgba: Vec<u8>, format: wgpu::TextureFormat) -> Vec<u8> {
-    let signed = |byte: u8| byte.wrapping_sub(128);
+pub(crate) fn pack_rgba8(mut rgba: Vec<u8>, format: wgpu::TextureFormat) -> Vec<u8> {
     match format {
-        wgpu::TextureFormat::Rgba8Snorm => rgba.into_iter().map(signed).collect(),
-        wgpu::TextureFormat::Rg8Unorm => rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1]]).collect(),
-        wgpu::TextureFormat::Rg8Snorm => rgba.as_chunks::<4>().0.iter().flat_map(|p| [signed(p[0]), signed(p[1])]).collect(),
-        _ => rgba,
+        wgpu::TextureFormat::Rgba8Snorm => {
+            for byte in &mut rgba {
+                *byte = byte.wrapping_sub(128);
+            }
+        }
+        wgpu::TextureFormat::Rg8Unorm | wgpu::TextureFormat::Rg8Snorm => {
+            // Write behind the read cursor, reusing the decoder's allocation.
+            let bias = if format == wgpu::TextureFormat::Rg8Snorm { 128 } else { 0 };
+            let pixels = rgba.len() / 4;
+            for i in 0..pixels {
+                rgba[2 * i] = rgba[4 * i].wrapping_sub(bias);
+                rgba[2 * i + 1] = rgba[4 * i + 1].wrapping_sub(bias);
+            }
+            rgba.truncate(pixels * 2);
+        }
+        _ => {}
     }
+    rgba
 }
 
 /// The view a shape is bound through.
@@ -305,7 +317,12 @@ fn decoded(levels: &TextureLevels) -> Result<TextureLevels, TextureFault> {
             for slice in 0..depth {
                 let rgba = decode_to_rgba8(stored, width, height, &input[slice * one..(slice + 1) * one], P8Palette::Halo2)
                     .map_err(decode_fault)?;
-                bytes.extend_from_slice(&pack_rgba8(rgba, format));
+                let packed = pack_rgba8(rgba, format);
+                if bytes.is_empty() {
+                    bytes = packed;
+                } else {
+                    bytes.extend_from_slice(&packed);
+                }
             }
             parts.push(start..bytes.len());
         }
@@ -388,6 +405,15 @@ mod tests {
         assert_eq!(upload_format(B::A8y8, Linear, halo4), Decoded(F::Rgba8Unorm));
         assert_eq!(upload_format(B::V8u8, Signed, halo3), Stored(F::Rg8Snorm));
         assert_eq!(upload_format(B::X8r8g8b8, Srgb, halo3), Decoded(F::Rgba8UnormSrgb));
+    }
+
+    #[test]
+    fn compacting_two_channels_keeps_the_decoder_allocation() {
+        let rgba = vec![0, 255, 2, 3, 128, 127, 8, 9, 255, 20, 7, 6];
+        let ptr = rgba.as_ptr();
+        let rg = pack_rgba8(rgba, wgpu::TextureFormat::Rg8Snorm);
+        assert_eq!(rg.as_ptr(), ptr);
+        assert_eq!(rg, [128, 127, 0, 255, 127, 148]);
     }
 
     #[test]

@@ -313,9 +313,10 @@ pub(crate) enum Request {
 pub(crate) struct RequestQueue(Mutex<Receiver<(OwnerId, Request)>>);
 
 impl RequestQueue {
-    /// What has come since the last call. Never waits.
-    pub(crate) fn take(&self) -> Vec<(OwnerId, Request)> {
-        lock(&self.0).try_iter().collect()
+    /// Drain directly into the caches. A load can send thousands of meshes;
+    /// collecting the entire burst first duplicates the queue's storage.
+    pub(crate) fn take(&mut self) -> impl Iterator<Item = (OwnerId, Request)> + '_ {
+        self.0.get_mut().unwrap_or_else(PoisonError::into_inner).try_iter()
     }
 }
 
@@ -351,7 +352,18 @@ impl RequestSink {
     }
 
     pub fn mesh(&self, mesh: &MeshDesc) {
-        self.send(|| Request::Mesh(mesh.clone()));
+        // The cache keys and uploads only the layout and buffer ranges. Keep
+        // draw parts, skeleton and facial source data with the scene.
+        self.send(|| Request::Mesh(MeshDesc {
+            layout: mesh.layout.clone(),
+            vertices: mesh.vertices.clone(),
+            indices: mesh.indices.clone(),
+            streams: mesh.streams.clone(),
+            bounds: mesh.bounds,
+            parts: Vec::new(),
+            nodes: Arc::default(),
+            facial: None,
+        }));
     }
 
     /// Pipelines this stage was drawn with before (the recorded list on disk)
@@ -428,15 +440,31 @@ mod tests {
     }
 
     #[test]
+    fn preloading_keeps_buffers_without_copying_parts_or_holding_bones() {
+        use crate::render::render_mesh::MeshPart;
+        use crate::render_methods::render_method_submit::MaterialId;
+        let (sink, mut queue) = RequestSink::channel();
+        let mut mesh = MeshDesc::new(Default::default(), vec![0u8; 24], vec![0u32, 1, 2],
+            vec![MeshPart::new(0, 3, MaterialId(1))], Default::default());
+        mesh.nodes = Arc::from([1, 3]);
+        sink.mesh(&mesh);
+        let (_, Request::Mesh(sent)) = queue.take().next().unwrap() else { panic!("expected a mesh") };
+        assert!(sent.nodes.is_empty() && sent.parts.is_empty());
+        assert_eq!(sent.vertices.buffer.id(), mesh.vertices.buffer.id());
+        assert_eq!(sent.indices.buffer.id(), mesh.indices.buffer.id());
+        assert_eq!(sent.layout_id(), mesh.layout_id());
+    }
+
+    #[test]
     fn requests_arrive_under_their_owner() {
-        let (sink, queue) = RequestSink::channel();
+        let (sink, mut queue) = RequestSink::channel();
         let stage = ShaderStage::wgsl("test", "@vertex fn vs() {}", "vs");
         sink.owned_by(OwnerId(7)).stage(&stage);
         RequestSink::none().stage(&stage);
-        let taken = queue.take();
+        let taken: Vec<_> = queue.take().collect();
         assert_eq!(taken.len(), 1);
         assert!(matches!(&taken[0], (OwnerId(7), Request::Stage(sent)) if Arc::ptr_eq(sent, &stage)));
-        assert!(queue.take().is_empty());
+        assert!(queue.take().next().is_none());
         // The queue is gone with its device: a late request is no error.
         drop(queue);
         sink.stage(&stage);

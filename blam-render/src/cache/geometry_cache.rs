@@ -252,6 +252,13 @@ impl MeshCache {
         self.lock().bytes + self.zero_bytes()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn residency(&self) -> (usize, u64, u64) {
+        let buffers = self.lock();
+        let unused = buffers.held.values().filter(|b| b.last_used < self.frame).map(HeldBuffer::bytes).sum();
+        (buffers.held.len(), unused, buffers.made)
+    }
+
     /// Lets go of the longest unused buffers until at most `bytes` are held.
     /// Nothing the present app frame used goes: then more is held.
     pub fn free_down_to(&mut self, bytes: u64) -> Released {

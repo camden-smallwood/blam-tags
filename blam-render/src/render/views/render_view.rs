@@ -156,7 +156,56 @@ struct Memory {
     freed: u64,
 }
 
+/// A point-in-time estimate of GPU cache storage, excluding driver overhead.
+/// Reclaimable entries are eligible at this instant; a later pane in the same
+/// app frame can still claim them. Pooled targets are a subset of targets.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default)]
+pub struct Residency {
+    pub held: crate::cache::HeldBytes,
+    pub budget: u64,
+    pub pooled_targets: u64,
+    pub textures: usize,
+    pub textures_reclaimable: u64,
+    pub textures_evicted_bytes: u64,
+    pub textures_inserted: u64,
+    pub textures_pending: usize,
+    pub geometry_buffers: usize,
+    pub geometry_reclaimable: u64,
+    pub geometry_created: u64,
+    pub meshes_queued: usize,
+    pub pipelines: usize,
+    pub pipelines_pending: usize,
+    pub views: usize,
+}
+
 impl ViewportResources {
+    /// Fixed test limit, including targets. Normal eviction and protection
+    /// of resources being drawn are unchanged.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fix_budget(&mut self, bytes: u64) {
+        self.caches.fix_budget(bytes);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn residency(&self) -> Residency {
+        let (targets, buffers) = self.frame_bytes();
+        let (textures, textures_reclaimable, textures_evicted_bytes, textures_inserted) = self.caches.textures.residency();
+        let (geometry_buffers, geometry_reclaimable, geometry_created) = self.caches.meshes.residency();
+        Residency {
+            held: crate::cache::HeldBytes { targets, buffers, ..self.caches.held() },
+            budget: self.caches.budget.limit_bytes,
+            pooled_targets: self.targets.held_bytes(),
+            textures, textures_reclaimable, textures_evicted_bytes, textures_inserted,
+            textures_pending: self.caches.textures.pending(),
+            geometry_buffers, geometry_reclaimable, geometry_created,
+            meshes_queued: self.meshes.len(),
+            pipelines: self.caches.pipelines.len(),
+            pipelines_pending: self.caches.pipelines.pending(),
+            views: self.views.len(),
+        }
+    }
+
     /// `target_format`: that of the pass [`Self::paint`] draws into. Never
     /// panics: what wgpu refuses is in [`Self::failure`].
     pub fn new(gpu: &Gpu, target_format: wgpu::TextureFormat) -> Self {
