@@ -343,6 +343,70 @@ fn declares_view(text: &str) -> bool {
     text.contains(" uniform baboon_View {")
 }
 
+/// Shorten a CE kit vertex bank before linking, keeping each register at its
+/// original index. The kit translator emits the loose declaration on its own
+/// line. Everything other than the declaration is left as emitted.
+pub(crate) fn trim_static_vertex_bank(text: &str) -> Option<String> {
+    const DECLARATION: &str = "uniform vec4 c[";
+    let (start, _) = text.match_indices(DECLARATION)
+        .find(|&(at, _)| at == 0 || text.as_bytes()[at - 1] == b'\n')?;
+    let (declared, after) = text[start + DECLARATION.len()..].split_once("];\n")?;
+    let rows: u32 = declared.parse().ok()?;
+    if declared != rows.to_string() {
+        return None;
+    }
+    let before = &text[..start];
+    let mut used = 0;
+    for body in [before, after] {
+        let mut from = 0;
+        while let Some(at) = next_word(body, BANK, from) {
+            let rest = body[at + BANK.len()..].trim_ascii_start();
+            let close = closing_bracket(rest)?;
+            let row = static_vertex_row(&rest[1..close])?;
+            if row >= rows {
+                return None;
+            }
+            used = used.max(row + 1);
+            from = body.len() - rest.len() + close + 1;
+        }
+    }
+    (used != 0 && used < rows).then(|| format!("{before}{DECLARATION}{used}];\n{after}"))
+}
+
+/// Recognize just the decimal literals and parenthesized sums emitted for
+/// CE's register-offset macros. Reject other syntax and signed overflow.
+fn static_vertex_row(row: &str) -> Option<u32> {
+    fn term(rest: &mut &str, depth: u8) -> Option<i32> {
+        *rest = rest.trim_ascii_start();
+        if let Some(inner) = rest.strip_prefix('(') {
+            *rest = inner;
+            let value = sum(rest, depth.checked_sub(1)?)?;
+            *rest = rest.trim_ascii_start().strip_prefix(')')?;
+            return Some(value);
+        }
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let (literal, after) = rest.split_at(digits);
+        if literal.len() > 1 && literal.starts_with('0') {
+            return None;
+        }
+        *rest = after;
+        literal.parse().ok()
+    }
+
+    fn sum(rest: &mut &str, depth: u8) -> Option<i32> {
+        let mut total = term(rest, depth)?;
+        while let Some(after) = rest.trim_ascii_start().strip_prefix('+') {
+            *rest = after;
+            total = total.checked_add(term(rest, depth)?)?;
+        }
+        Some(total)
+    }
+
+    let mut rest = row;
+    let value = sum(&mut rest, 32)?;
+    rest.trim_ascii().is_empty().then_some(value as u32)
+}
+
 /// The vertex stage's body with its registers read from the blocks, `members`
 /// filled with those it reads, and the functions it needs in front.
 fn vertex_reads(vertex: &Parts<'_>, rules: &Dx9LinkRules, members: &mut Vec<Member>) -> Result<String, String> {
@@ -717,6 +781,65 @@ void main() {
         let (vertex, _) = checked(&viewed);
         assert!(vertex.contains("dot(p, baboon_view_row(3))") && vertex.contains("if (at < 4) {"), "{vertex}");
         assert!(viewed.interface.block(BlockLifetime::View).is_some());
+    }
+
+    #[test]
+    fn static_vertex_bank_trims_only_the_tail_in_both_blocks() {
+        let source = KIT_VERTEX.replace("c[18]", "c[(10 + 2)]")
+            .replace("c[29 + node * 3]", "c[(13 + (2 + 1))]");
+        let trimmed = trim_static_vertex_bank(&source).expect("the last register read is c16");
+        assert_eq!(trimmed, source.replace("c[208];", "c[17];"));
+
+        let pixel = one_input("v_tc0 * c[1]");
+        let full = link_dx9(&source, &pixel, &KIT).unwrap();
+        let linked = link_dx9(&trimmed, &pixel, &KIT).unwrap();
+        let (vertex, pixel) = checked(&linked);
+        let restore = |text: &str| text.replace("vertex_c[17];", "vertex_c[208];");
+        assert_eq!(restore(vertex), &*full.vertex);
+        assert_eq!(restore(pixel), full.pixel.as_deref().unwrap());
+
+        for lifetime in [BlockLifetime::Material, BlockLifetime::Draw] {
+            let block = linked.interface.block(lifetime).unwrap();
+            assert_eq!(names(Some(block)), [(VERTEX_BANK, 0, 17), ("c", 272, 2)]);
+            assert_eq!(block.members[0].stride, 16);
+            assert_eq!(block.size, 304);
+
+            use crate::uniform_writer::UniformWriter;
+            let mut bytes = vec![0; block.size as usize];
+            let mut writer = UniformWriter::new(block, &mut bytes);
+            writer.write_register(VERTEX_BANK, 16, [1.0; 4]);
+            writer.write_register("c", 1, [2.0; 4]);
+            writer.write_register(VERTEX_BANK, 18, [3.0; 4]);
+            assert_eq!(&bytes[256..272], &[1.0f32.to_ne_bytes(); 4].concat());
+            assert_eq!(&bytes[288..304], &[2.0f32.to_ne_bytes(); 4].concat());
+        }
+    }
+
+    #[test]
+    fn a_dynamic_vertex_read_keeps_the_full_bank_even_with_static_reads() {
+        for index in ["29 + node * 3", "int(c[19].x)", "node == 0 ? 1 : 2"] {
+            let source = KIT_VERTEX.replace("29 + node * 3", index);
+            assert!(trim_static_vertex_bank(&source).is_none(), "{index}");
+            let linked = link_dx9(&source, &one_input("v_tc0 * c[1]"), &KIT).unwrap();
+            let (vertex, _) = checked(&linked);
+            assert!(vertex.contains("vec4 baboon_row_vertex_c(int at)"));
+            assert_eq!(names(linked.interface.block(BlockLifetime::Draw)), [(VERTEX_BANK, 0, 208), ("c", 3328, 2)]);
+        }
+    }
+
+    #[test]
+    fn an_unproven_vertex_read_never_shortens_the_bank() {
+        for index in [
+            "0x10", "010", "16u", "int(16.0)", "17 - 1", "2 * 8", "-1", "(16 + )",
+            "16/* comment */", "208", "4294967296", "2147483647 + 1",
+        ] {
+            let source = KIT_VERTEX.replace("29 + node * 3", index);
+            assert!(trim_static_vertex_bank(&source).is_none(), "{index}");
+        }
+        let source = KIT_VERTEX.replace("c[29 + node * 3]", "c");
+        assert!(trim_static_vertex_bank(&source).is_none(), "a whole-bank use");
+        let source = KIT_VERTEX.replace("29 + node * 3", "207");
+        assert!(trim_static_vertex_bank(&source).is_none(), "the declared tail is read");
     }
 
     /// A computed row keeps the whole bank, and can come from a register.

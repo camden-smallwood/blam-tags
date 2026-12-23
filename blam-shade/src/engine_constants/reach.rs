@@ -59,6 +59,8 @@ engine_constants! {
             // templated\self_illumination_halogram.
             GlobalDepthConstants = "UserParameter_global_depth_constants": Vec4,
             GlobalCameraForward = "UserParameter_global_camera_forward": Vec3,
+            // templated\foliage uses the same timer for the entire view.
+            TreeAnimationCoeff = "UserParameter_g_tree_animation_coeff": Float,
         }
         Object {
             PositionCompressionScale = "Position_Compression_Scale": Vec4,
@@ -99,8 +101,6 @@ engine_constants! {
             SecondaryChangeColor = "UserParameter_secondary_change_color": Vec3,
             TertiaryChangeColor = "UserParameter_tertiary_change_color": Vec3,
             QuaternaryChangeColor = "UserParameter_quaternary_change_color": Vec3,
-            // templated\foliage.
-            TreeAnimationCoeff = "UserParameter_g_tree_animation_coeff": Float,
             // `float4 Nodes[70][3]`.
             Nodes = "Nodes": Vec4[210],
         }

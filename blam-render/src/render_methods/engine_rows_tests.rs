@@ -510,6 +510,32 @@ fn an_object_alone_takes_the_studios_light() {
     }
 }
 
+#[test]
+fn foliage_time_changes_the_view_without_invalidating_resting_object_rows() {
+    for (game, family, game_view) in [
+        (GameId::Halo3, ConstantFamily::Halo3, GameView::Halo3(Box::default())),
+        (GameId::Halo3Odst, ConstantFamily::Halo3, GameView::Halo3(Box::default())),
+        (GameId::HaloReach, ConstantFamily::Reach, GameView::Reach(Box::default())),
+    ] {
+        let world = world(game, WorldKind::Level, vec![piece(InstanceLighting::None)], PieceLights::default());
+        let mut frame = frame(&world, game_view);
+        let stamp = object_row_stamp(family, 0, parts(&world), &frame, false);
+        let row = object_row(family, 0, &world, &frame);
+        let timer = EngineConstant::TreeAnimationCoeff;
+        assert_eq!(ConstantTable::of(family).row(timer).unwrap().lifetime, BlockLifetime::View);
+        for time in [0.0, 1.0, 2.5] {
+            frame.time = time;
+            frame.clock = f64::from(time);
+            use super::material_pass_rules::Gen3Rules;
+            let timer_of = if game == GameId::HaloReach { Gen3Rules::REACH.tree_timer } else { Gen3Rules::HALO3.tree_timer };
+            let expected = timer_of(time)[0];
+            assert_eq!(floats(family, timer, &view_row(family, 0, &frame))[0][0], expected);
+            assert_eq!(object_row_stamp(family, 0, parts(&world), &frame, false), stamp, "{game:?}");
+            assert_eq!(object_row(family, 0, &world, &frame), row, "{game:?}");
+        }
+    }
+}
+
 /// The stamp follows the view's lights, and not the clock while nothing of the
 /// row moves with it.
 #[test]

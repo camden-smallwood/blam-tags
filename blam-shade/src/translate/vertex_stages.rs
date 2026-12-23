@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use super::decorator_vertex_shaders_halo2::{as_dx9_stage, as_halo1_stage, kit_vertex_stage};
 use crate::hlsl::pre::Lines;
-use crate::link_dx9::{Dx9LinkRules, VERTEX_BANK, word_count};
+use crate::link_dx9::{Dx9LinkRules, VERTEX_BANK, trim_static_vertex_bank, word_count};
 use crate::shader_library::{ShaderFault, ShaderFaultKind, ShaderFile, ShaderSources, SourceError};
 
 /// Halo CE's vertex stage of a pass, by the part it plays, or by the kit's
@@ -549,7 +549,15 @@ fn kit_text_halo1(path: &str, sources: &dyn ShaderSources) -> Result<String, Sha
         }
     });
     match (translated, missing) {
-        (Ok(text), _) => Ok(as_halo1_stage(&text)),
+        (Ok(text), _) => {
+            let trimmed = match path.strip_prefix(HALO1_FOLDER) {
+                // These world shaders read the kit bank directly. Other kit
+                // shaders can have runtime indices or external bank writers.
+                Some("environment_lightmap.vsh" | "environment_texture.vsh" | "environment_fog.vsh") => trim_static_vertex_bank(&text),
+                _ => None,
+            };
+            Ok(as_halo1_stage(trimmed.as_deref().unwrap_or(&text)))
+        }
         (Err(_), Some(missing)) => Err(missing),
         (Err(why), None) => Err(fault(&file, why)),
     }

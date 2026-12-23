@@ -65,6 +65,9 @@ engine_constants! {
             // self_illumination_halogram.fx (ODST).
             GlobalDepthConstants = "UserParameter_global_depth_constants": Vec4,
             GlobalCameraForward = "UserParameter_global_camera_forward": Vec3,
+            // foliage.fx: a function of the frame clock alone. Keep it out
+            // of the retained object rows shared with non-foliage draws.
+            TreeAnimationCoeff = "UserParameter_g_tree_animation_coeff": Float,
         }
         Object {
             // hlsl_constant_oneshot.fx.
@@ -102,8 +105,6 @@ engine_constants! {
             SecondaryChangeColor = "UserParameter_secondary_change_color": Vec3,
             TertiaryChangeColor = "UserParameter_tertiary_change_color": Vec3,
             QuaternaryChangeColor = "UserParameter_quaternary_change_color": Vec3,
-            // foliage.fx: the tree animation timer extern.
-            TreeAnimationCoeff = "UserParameter_g_tree_animation_coeff": Float,
             // `float4 Nodes[70][3]`.
             Nodes = "Nodes": Vec4[210],
         }

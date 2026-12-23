@@ -148,6 +148,31 @@ fn ce_kit_outputs_link_with_the_structure_stream() {
     assert_eq!(linked.vertex.matches("gl_Position.y = -gl_Position.y;").count(), 1);
 }
 
+#[test]
+fn ce_environment_kit_stages_trim_their_static_vertex_banks() {
+    use crate::interface::BlockLifetime;
+    use crate::link_dx9::VERTEX_BANK;
+
+    let Some(root) = blam_tags::test_kits::kit_tags("BLAM_TEST_HCEEK") else { return };
+    let sources = KitFiles::beside(&root);
+    for (vertex, rows) in [
+        (Halo1Vertex::Environment, 17),
+        (kit("environment_texture"), 13),
+        (kit("environment_fog"), 9),
+    ] {
+        let name = format!("{vertex:?}");
+        let text = vertex.text(&sources).unwrap_or_else(|fault| panic!("{name}: {:?}", fault.why));
+        assert!(text.contains(&format!("uniform vec4 c[{rows}];")), "{name}: {text}");
+        let linked = checked(&name, &text, &vertex.link_rules());
+        for lifetime in [BlockLifetime::Material, BlockLifetime::Draw] {
+            let block = linked.interface.block(lifetime).unwrap();
+            assert_eq!(block.members[0].name, VERTEX_BANK, "{name}");
+            assert_eq!(block.members[0].count, rows, "{name}");
+            assert_eq!(block.members[0].offset, 0, "{name}");
+        }
+    }
+}
+
 /// A shiny part fades by where its object is, not by where it is itself
 /// (sapien 0x61EEF0), so that all parts of one object fade together.
 #[test]
