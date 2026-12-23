@@ -767,10 +767,10 @@ impl<'a> TagField<'a> {
     /// into containers.
     ///
     /// The value is owned, so an enum's option name, a flags field's set-bit
-    /// names and a data field's bytes are copied out of the tag. A read that
-    /// needs only those uses the borrowed accessors instead, which copy
-    /// nothing: [`Self::enum_index`] / [`Self::enum_option`],
-    /// [`Self::flag_bits`] / [`Self::flag_names`], and [`Self::as_data`].
+    /// names and data or API interop payloads are copied out of the tag.
+    /// The borrowed accessors copy nothing: [`Self::enum_index`] /
+    /// [`Self::enum_option`], [`Self::flag_bits`] / [`Self::flag_names`],
+    /// [`Self::as_data`], and [`Self::as_api_interop`].
     pub fn value(&self) -> Option<TagFieldData> {
         let field = self.placed();
         // Only a value that is not in the element's own bytes asks for the
@@ -937,6 +937,19 @@ impl<'a> TagField<'a> {
         }
         match self.sub_chunk()? {
             TagSubChunkContent::Data(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Borrow the API interop payload and return its wire endian, without
+    /// copying the bytes as [`Self::value`] does. Returns `None` for a
+    /// different field type or a missing payload.
+    pub fn as_api_interop(&self) -> Option<(&'a [u8], Endian)> {
+        if self.field_type() != TagFieldType::ApiInterop {
+            return None;
+        }
+        match self.sub_chunk()? {
+            TagSubChunkContent::ApiInterop(bytes) => Some((bytes.as_slice(), self.endian)),
             _ => None,
         }
     }
@@ -2669,6 +2682,38 @@ impl std::fmt::Display for TagIndexError {
 }
 
 impl std::error::Error for TagIndexError {}
+
+#[cfg(test)]
+mod binary_payload_tests {
+    use super::{TagField, TagFieldType, TagSubChunkContent};
+    use crate::{TagFieldData, TagFile};
+
+    #[test]
+    fn api_interop_borrows_the_stored_payload() {
+        let tag = TagFile::new(crate::test_kits::definition("halo4_mcc/polyart_asset.json")).unwrap();
+        let root = tag.root();
+        let field = root.field("vertex buffer interop").unwrap();
+        let Some(TagSubChunkContent::ApiInterop(stored)) = field.sub_chunk() else {
+            panic!("expected an interop sub-chunk");
+        };
+        let (bytes, endian) = field.as_api_interop().unwrap();
+        assert!(std::ptr::eq(bytes, stored.as_slice()));
+        let Some(TagFieldData::ApiInterop(owned)) = field.value() else {
+            panic!("expected an interop value");
+        };
+        assert_eq!(bytes, owned.raw.as_slice());
+        assert_eq!(endian, owned.endian);
+
+        let other = root.fields().find(|field| field.field_type() != TagFieldType::ApiInterop).unwrap();
+        assert!(other.as_api_interop().is_none());
+
+        let mut without_chunks = field.struct_data.clone();
+        without_chunks.sub_chunks = Box::new([]);
+        let missing = TagField { struct_data: &without_chunks, ..field };
+        assert!(missing.as_api_interop().is_none());
+        assert!(missing.value().is_none());
+    }
+}
 
 #[cfg(test)]
 mod resource_copy_tests {
