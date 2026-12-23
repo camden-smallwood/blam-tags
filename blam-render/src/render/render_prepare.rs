@@ -56,10 +56,10 @@ use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render::render_frame_graph::{CompiledFrame, GraphCaps, StageFormats, stage_formats};
 use crate::render::render_instance::InstanceRow;
 use crate::render::render_mesh::{MeshId, PartKind};
-use crate::render::render_plan::{DrawInstance, EffectAt, FramePlan, PlannedDraw, PlannedIndices, ResolvedPass};
+use crate::render::render_plan::{DrawInstance, EffectAt, FrameIndices, FramePlan, PlannedDraw, PlannedIndices, ResolvedPass};
 #[cfg(debug_assertions)]
 use crate::render::render_screen_stages::TexelReads;
-use crate::render::render_stages::{DrawOverrides, DrawStage, FrameDesc, StageDesc, StageKind, TargetRef, TextureSlot};
+use crate::render::render_stages::{DrawOverrides, DrawStage, FrameDesc, StageDesc, StageKind, TargetRef, TextureSlot, ViewIndices};
 use crate::render::render_transparents::TRANSPARENT_ENTRY;
 use crate::render::render_world::{DynamicMeshes, LevelAssets, WorldId, WorldRef};
 use crate::render::views::render_view_frame::{FramePacket, ViewFrame};
@@ -106,6 +106,8 @@ const MOST_PROBLEMS: usize = 16;
 const ROW: u32 = size_of::<InstanceRow>() as u32;
 
 pub(crate) struct PrepareCx<'a> {
+    /// Only for unsubmitted warm work after cache pressure.
+    pub pipeline_only: bool,
     pub gpu: &'a Gpu,
     pub packet: &'a FramePacket,
     pub frame: &'a ViewFrame,
@@ -1392,6 +1394,65 @@ struct DynamicSlice {
     indices: Option<(RingSlice, u32)>,
 }
 
+struct CachedIndices {
+    source: Weak<ViewIndices>,
+    turn: u64,
+    slice: RingSlice,
+}
+
+#[derive(Default)]
+struct IndexBindings {
+    streamed: Option<RingSlice>,
+    reused: Option<(Range<u32>, RingSlice)>,
+}
+
+impl IndexBindings {
+    fn upload(
+        gpu: &Gpu, uploads: &mut UploadRing, indices: &FrameIndices, cache: &mut Option<CachedIndices>,
+    ) -> Result<Self, CreateError> {
+        let candidate = indices.largest_view();
+        if let Some((at, range, source)) = &candidate
+            && let Some(kept) = cache.as_ref()
+            && std::ptr::eq(kept.source.as_ptr(), Arc::as_ptr(source))
+            && uploads.has_index_slice(kept.turn, &kept.slice)
+        {
+            let count = indices.len() - range.len();
+            let parts = indices.parts().enumerate().filter_map(|(i, part)| (i != *at).then_some(part));
+            let streamed = if count == 0 { None } else { Some(uploads.frame_indices(gpu, count, parts)?) };
+            return Ok(Self { streamed, reused: Some((range.clone(), kept.slice.clone())) });
+        }
+        *cache = None;
+        if indices.len() == 0 {
+            return Ok(Self::default());
+        }
+        let all = uploads.frame_indices(gpu, indices.len(), indices.parts())?;
+        if let Some((_, range, source)) = candidate {
+            let offset = |i: u32| all.range.start + u64::from(i) * 4;
+            *cache = Some(CachedIndices {
+                source: Arc::downgrade(source), turn: uploads.turn(),
+                slice: RingSlice { buffer: all.buffer.clone(), range: offset(range.start)..offset(range.end) },
+            });
+        }
+        Ok(Self { streamed: Some(all), reused: None })
+    }
+
+    fn get(&self, range: &Range<u32>) -> Option<(&RingSlice, Range<u32>)> {
+        if let Some((old, slice)) = &self.reused {
+            if old.start <= range.start && range.end <= old.end {
+                return Some((slice, range.start - old.start..range.end - old.start));
+            }
+            if range.start >= old.end {
+                let shift = old.end - old.start;
+                return Some((self.streamed.as_ref()?, range.start - shift..range.end - shift));
+            }
+            if range.end > old.start {
+                return None;
+            }
+        }
+        Some((self.streamed.as_ref()?, range.clone()))
+    }
+}
+
 /// What a view keeps for its draws: rows, blocks and bind groups with their
 /// keys. One per [`FrameStore`](crate::render::render::FrameStore).
 pub(crate) struct DrawStore {
@@ -1418,6 +1479,7 @@ pub(crate) struct DrawStore {
     placed: Blocks,
     rows: Rows,
     dynamic: HashMap<MeshId, DynamicSlice, Quick>,
+    index_cache: Option<CachedIndices>,
     layouts: PassLayouts,
     groups: Groups,
 }
@@ -1430,7 +1492,11 @@ impl DrawStore {
         });
         let groups = self.groups.kept.rows.iter().chain(&self.groups.brief.rows).flat_map(|row| &row.key.parts)
             .filter_map(|part| if let Part::Buffer(buffer, ..) = part { Some(buffer) } else { None });
-        heaps.chain(dynamic).chain(groups)
+        heaps.chain(dynamic).chain(groups).chain(self.index_cache.iter().map(|kept| &kept.slice.buffer))
+    }
+
+    pub(crate) fn forget_indices(&mut self) {
+        self.index_cache = None;
     }
 
     pub fn new() -> Self {
@@ -1451,6 +1517,7 @@ impl DrawStore {
             placed: Blocks::new("object blocks"),
             rows: Rows::new(),
             dynamic: HashMap::default(),
+            index_cache: None,
             layouts: PassLayouts::default(),
             groups: Groups::new(),
         }
@@ -2012,10 +2079,7 @@ impl DrawStore {
     ) -> Result<PreparedDraws, CreateError> {
         let Gathered { draws, written, .. } = gathered;
         let (blocks_written, blocks_kept) = (written.blocks_written, written.blocks_kept);
-        let indices = match work.plan.indices.len() {
-            0 => None,
-            count => Some(uploads.frame_indices(cx.gpu, count, work.plan.indices.parts())?),
-        };
+        let indices = IndexBindings::upload(cx.gpu, uploads, &work.plan.indices, &mut self.index_cache)?;
         // What may be drawn soon waits behind what is drawn now.
         let warms = cx.packet.warm.as_ref().is_some_and(|warm| std::ptr::eq(&warm.frame, cx.frame));
         let mut binder = Binder {
@@ -2025,6 +2089,7 @@ impl DrawStore {
             recipe: cx.recipe,
             targets: cx.targets,
             need: if warms { Need::Warm } else { Need::Visible },
+            pipeline_only: warms && cx.pipeline_only,
             uploads,
             caches,
             passes: &mut self.passes,
@@ -2106,6 +2171,7 @@ struct Binder<'a> {
     recipe: &'a FrameDesc,
     targets: &'a [GpuTexture],
     need: Need,
+    pipeline_only: bool,
     uploads: &'a mut UploadRing,
     caches: &'a mut ResourceCaches,
     passes: &'a mut Table<PassKey, PassInfo>,
@@ -2115,7 +2181,7 @@ struct Binder<'a> {
     groups: &'a mut Groups,
     written: Written,
     /// [`FramePlan::indices`].
-    indices: Option<RingSlice>,
+    indices: IndexBindings,
     meshes: Vec<MeshBuffers>,
     vertices: Vec<(wgpu::Buffer, Range<u64>)>,
     mesh_places: HashMap<(MeshId, Option<u32>), usize, Quick>,
@@ -2175,8 +2241,9 @@ impl Binder<'_> {
                 }
                 (mesh.indices.clone(), mesh.first + range.start..mesh.first + range.end)
             }
-            (PlannedIndices::Frame(range), Some(own)) if range.end as usize <= self.work.plan.indices.len() => {
-                ((own.buffer.clone(), wgpu::IndexFormat::Uint32, own.range.clone()), range.clone())
+            (PlannedIndices::Frame(range), bindings) if range.end as usize <= self.work.plan.indices.len() => {
+                let (own, local) = bindings.get(range).ok_or_else(|| CreateError::Invalid("frame indices cross upload ranges".to_owned()))?;
+                ((own.buffer.clone(), wgpu::IndexFormat::Uint32, own.range.clone()), local)
             }
             (PlannedIndices::Frame(range), _) => {
                 return Err(CreateError::Invalid(format!("it draws the indices {range:?} of the frame's {}", self.work.plan.indices.len())));
@@ -2322,6 +2389,13 @@ impl Binder<'_> {
                     #[cfg(debug_assertions)]
                     { actual = false; }
                     of_cache(&self.caches.textures.zero_of(self.gpu, of.kind))
+                }
+                // An unsubmitted warm piece can finish linking without
+                // reloading an image the budget just evicted. A real draw
+                // resolves its own layout, including actual filterability.
+                Picture::Image(_) if self.pipeline_only => {
+                    waits = true;
+                    continue;
                 }
                 // In the camera-demand experiment this binder is used only
                 // to link pipelines. Warm pieces are never submitted and use
@@ -2682,6 +2756,39 @@ mod tests {
         assert_eq!(table.find(&"first", 41), None);
         let second = table.find(&"second", 41);
         assert_eq!(second.map(|at| *table.get(at)), Some(2));
+    }
+
+    #[test]
+    fn frame_index_reuse_requires_the_same_live_list_and_an_unexpired_ring_turn() {
+        let Some(gpu) = crate::harness::device::gpu_for("frame_index_reuse") else { return };
+        let make = || Arc::new(ViewIndices { indices: (0..16384).collect(), ..Default::default() });
+        let plan = |view: &Arc<ViewIndices>| {
+            let mut indices = FrameIndices::default();
+            indices.extend_from_slice(&[10, 11, 12]);
+            assert_eq!(indices.view(view), 3);
+            indices.extend_from_slice(&[20, 21, 22]);
+            indices
+        };
+        let mut ring = UploadRing::new();
+        let mut cache = None;
+        let view = make();
+        for (turn, reuse) in [(1, false), (2, true), (3, true), (4, false)] {
+            ring.begin_app_frame(turn);
+            let bindings = IndexBindings::upload(gpu, &mut ring, &plan(&view), &mut cache).unwrap();
+            assert_eq!(bindings.reused.is_some(), reuse);
+            assert_eq!(bindings.get(&(0..3)).unwrap().1, 0..3);
+            if reuse {
+                assert_eq!(bindings.get(&(3..6)).unwrap().1, 0..3);
+                assert_eq!(bindings.get(&(16387..16390)).unwrap().1, 3..6);
+                assert!(bindings.get(&(2..4)).is_none());
+            }
+            assert_eq!(ring.flush(gpu, None), if reuse { 32 } else { 65536 + 32 });
+            gpu.queue.submit([]);
+        }
+        ring.begin_app_frame(5);
+        let replacement = make();
+        assert_eq!(view.revision, replacement.revision);
+        assert!(IndexBindings::upload(gpu, &mut ring, &plan(&replacement), &mut cache).unwrap().reused.is_none());
     }
 
     #[test]

@@ -397,7 +397,7 @@ impl FrameStore {
             }
         }
 
-        let prepare = PrepareCx { gpu: cx.gpu, packet, frame, recipe, sets: &sets, compiled: &compiled, targets: &targets, pool: cx.pool };
+        let prepare = PrepareCx { gpu: cx.gpu, packet, frame, recipe, sets: &sets, compiled: &compiled, targets: &targets, pool: cx.pool, pipeline_only: false };
         let ready = prepare_stages(
             &mut self.draws, &mut self.screens, &mut self.uploads, cx.caches, &prepare, &plan, &runs, &mut stats,
             ce_seed.map(|seed| seed.state),
@@ -405,6 +405,9 @@ impl FrameStore {
         // Also when the frame stays undrawn: what the store takes as written has
         // to be on its way.
         stats.bytes_uploaded = self.uploads.flush(cx.gpu, stats.upload_bytes.as_mut());
+        if !self.uploads.writes_succeeded() {
+            self.draws.forget_indices();
+        }
         if stats.upload_bytes.is_some() {
             stats.index_sources = plan.indices.source_bytes();
         }
@@ -832,6 +835,9 @@ struct Warming {
 }
 
 struct WarmWork {
+    /// A warm pass can cover a larger set of images than the device budget.
+    /// Once eviction starts, finish linking and defer misses to actual draws.
+    initial_trims: u64,
     /// Parts of the draw plan, those not asked for yet first.
     pieces: VecDeque<(FramePlan, Vec<PipelineKey>)>,
     /// Stages without meshes, by index.
@@ -892,6 +898,7 @@ impl WarmWork {
         };
         let screens = (0u16..).zip(stages).filter(|(_, stage)| bindable(stage)).map(|(index, _)| index).collect();
         Some(Self {
+            initial_trims: cx.caches.textures.trims(),
             pieces: pieces_of(plan, stages), screens, images: warm.images.clone(), sets, compiled, targets, recipe,
             draws: DrawStore::new(), uploads: UploadRing::new(),
         })
@@ -967,6 +974,12 @@ impl WarmWork {
         started: Instant,
         budget: Duration,
     ) -> bool {
+        let pipeline_only = cx.caches.textures.trims() != self.initial_trims;
+        if pipeline_only {
+            // Retrying all evicted textures in every warm piece can keep
+            // replacing one region with another indefinitely.
+            self.images.clear();
+        }
         self.images.retain(|(texture, kind)| match cx.caches.textures.get(texture, *kind, Need::Warm) {
             TextureLookup::Pending => true,
             TextureLookup::Ready(_) | TextureLookup::Failed | TextureLookup::OutOfMemory => false,
@@ -975,6 +988,7 @@ impl WarmWork {
         // attempts and discard the bytes once the bindings have been made.
         self.uploads.begin_app_frame(app_frame);
         let prepare = PrepareCx {
+            pipeline_only,
             gpu: cx.gpu,
             packet,
             frame: &warm.frame,

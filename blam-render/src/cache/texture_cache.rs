@@ -648,6 +648,9 @@ pub struct TextureCache {
     /// Counts the times the cache let something go: memory for those that
     /// found none.
     freed: u64,
+    /// Counts budget trims that reclaimed at least one entry. Closing an
+    /// unrelated tab does not indicate memory pressure.
+    trims: u64,
     zeros: [OnceLock<Arc<CachedTexture>>; 4],
 }
 
@@ -666,6 +669,7 @@ impl TextureCache {
             owner: None,
             app_frame: None,
             freed: 0,
+            trims: 0,
             zeros: Default::default(),
         }
     }
@@ -932,7 +936,12 @@ impl TextureCache {
     /// allows, and [`Self::held_bytes`] says so.
     pub fn free_down_to(&mut self, bytes: u64) -> Released {
         let released = self.held.free_down_to(bytes);
+        self.trims += u64::from(released.entries != 0);
         self.note_freed(released)
+    }
+
+    pub(crate) fn trims(&self) -> u64 {
+        self.trims
     }
 
     fn note_freed(&mut self, released: Released) -> Released {
@@ -1551,10 +1560,12 @@ mod tests {
             assert_eq!(cache.free_down_to(0), Released::default());
         }
         assert_eq!((first[0], first[1]), (first[4], first[5]), "made once");
+        assert_eq!(cache.trims(), 0, "an over-budget frame alone is not an eviction");
         assert_eq!(cache.held_bytes(), 128);
         cache.begin_frame(4);
         assert!(matches!(cache.get(&textures[1], TextureKind::D2, Need::Visible), TextureLookup::Ready(_)));
         assert_eq!(cache.free_down_to(0), Released { entries: 1, bytes: 64 });
+        assert_eq!(cache.trims(), 1);
     }
 
     /// A picture asked for now is made here, though a worker was asked before.

@@ -253,7 +253,7 @@ pub(crate) struct UploadRing {
     /// By [`RingUse`].
     lanes: [Lane; RingUse::COUNT],
     writes: Vec<Write>,
-    /// For buffers that are not the ring's ([`Self::write_kept`]).
+    /// For buffers that are not the ring's ([`Self::write_kept_as`]).
     kept: Vec<Write>,
     spare: Vec<Vec<u8>>,
     /// Why the last [`Self::flush`] lost bytes, for the next caller that can
@@ -306,6 +306,15 @@ impl UploadRing {
     /// Whether bytes written in app frame `turn` are still in their buffer.
     pub fn holds(&self, turn: u64) -> bool {
         self.turn - turn < FRAMES
+    }
+
+    pub fn has_index_slice(&self, turn: u64, slice: &RingSlice) -> bool {
+        self.failure.is_none() && self.holds(turn)
+            && self.lanes[RingUse::Index as usize].buffer.as_ref() == Some(&slice.buffer)
+    }
+
+    pub fn writes_succeeded(&self) -> bool {
+        self.failure.is_none()
     }
 
     pub fn write(&mut self, gpu: &Gpu, what: RingUse, bytes: &[u8]) -> Result<RingSlice, CreateError> {

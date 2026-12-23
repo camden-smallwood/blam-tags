@@ -119,7 +119,31 @@ impl FrameIndices {
         })
     }
 
-    fn view(&mut self, view: &Arc<ViewIndices>) -> u32 {
+    /// Keep a large, unchanged view list in its existing ring slot. Small
+    /// lists stay with the batch to avoid extra index-buffer switches.
+    pub fn largest_view(&self) -> Option<(usize, Range<u32>, &Arc<ViewIndices>)> {
+        let mut start = 0;
+        let mut best = None;
+        let mut largest = 16 * 1024;
+        for (i, part) in self.parts.iter().enumerate() {
+            let len = match part {
+                IndexPart::View(view) => {
+                    let len = view.indices.len();
+                    if len >= largest {
+                        largest = len;
+                        best = Some((i, start as u32..(start + len) as u32, view));
+                    }
+                    len
+                }
+                IndexPart::Stage(list) => list.len(),
+                IndexPart::Effect(batch) => batch.indices.len(),
+            };
+            start += len;
+        }
+        best
+    }
+
+    pub(super) fn view(&mut self, view: &Arc<ViewIndices>) -> u32 {
         let mut start = 0;
         for part in &self.parts {
             match part {
@@ -143,7 +167,7 @@ impl FrameIndices {
         }
     }
 
-    fn extend_from_slice(&mut self, indices: &[u32]) {
+    pub(super) fn extend_from_slice(&mut self, indices: &[u32]) {
         if !matches!(self.parts.last(), Some(IndexPart::Stage(_))) {
             self.parts.push(IndexPart::Stage(Vec::new()));
         }
