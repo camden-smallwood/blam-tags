@@ -12,6 +12,7 @@
 mod base;
 mod camo;
 mod environment;
+mod fog_screen;
 mod glass;
 mod model;
 mod special;
@@ -36,6 +37,8 @@ pub(crate) const REFLECTION_MASK: EntryName = EntryName("ce structure reflection
 pub(crate) const REFLECTION: EntryName = EntryName("ce structure reflection");
 /// The fog over a wall.
 pub(crate) const FOG: EntryName = EntryName("ce structure fog");
+pub(crate) const FOG_SCREEN_DEPTH: EntryName = EntryName("ce fog screen depth");
+pub(crate) const FOG_SCREEN_COVERAGE: EntryName = EntryName("ce fog screen coverage");
 /// Glass of the `dynamic mirror` type, in a frame that has a mirror's picture.
 pub(crate) const MIRROR_GLASS: EntryName = EntryName("ce mirror glass");
 /// A level's transparent surfaces that draw as they are submitted, unsorted:
@@ -89,6 +92,9 @@ pub(crate) fn halo1_passes(shader: &Halo1Shader, permutation: i16, place: Dx9Pla
         Dx9Place::Structure | Dx9Place::Decal | Dx9Place::Effect | Dx9Place::Hud => {}
         Dx9Place::Object => passes.extend(camo::camouflage_passes(shader, image)),
         Dx9Place::Sky => passes.iter_mut().for_each(draw_in_sky),
+    }
+    if !passes.is_empty() {
+        passes.extend(fog_screen::passes(shader, image, place).into_iter().flatten());
     }
     if matches!(place, Dx9Place::Structure | Dx9Place::Object | Dx9Place::Sky) {
         let skinned = matches!(place, Dx9Place::Object | Dx9Place::Sky);

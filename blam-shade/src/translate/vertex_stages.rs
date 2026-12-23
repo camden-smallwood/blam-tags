@@ -206,6 +206,8 @@ pub(super) enum Program {
     LightFrustumDetail,
     /// Halo CE's `model.vsh`.
     CeModel,
+    /// Shared output of CE's model and environment fog-screen vertices.
+    CeFogScreen,
     /// Halo CE's `Bumped`, whose two passes fade in the fog.
     CeBumped,
     /// Halo CE's `transparent_generic`: four maps through their transforms,
@@ -301,8 +303,10 @@ pub(super) const HALO2_PROGRAMS: [(&str, Program); 32] = [
 ];
 
 /// Halo CE's, without the `_m` of a file for skinned vertices.
-pub(super) const HALO1_PROGRAMS: [(&str, Program); 16] = [
+pub(super) const HALO1_PROGRAMS: [(&str, Program); 18] = [
     ("model", Program::CeModel),
+    ("environment_fog_screen", Program::CeFogScreen),
+    ("model_fog_screen", Program::CeFogScreen),
     ("model_active_camouflage", Program::CeActiveCamo),
     ("transparent_generic", Program::CeTransparent),
     ("transparent_generic_reflection", Program::CeTransparentReflection),
@@ -717,6 +721,11 @@ impl Program {
                 "",
             ),
             Self::CeModel => (CE_MODEL, ""),
+            Self::CeFogScreen => (
+                "v_tc0.x = row(1, position);
+    v_tc1.xy = uv.xy * u_texture_rows[0].xy;",
+                "",
+            ),
             Self::CeTransparent => (CE_TRANSPARENT, ""),
             Self::CeTransparentReflection => ("vec3 cube = normal * dot(to_eye, normal) * 2.0 - to_eye;", CE_TRANSPARENT_CUBE),
             Self::CeTransparentObject => ("vec3 cube = normal;", CE_TRANSPARENT_CUBE),

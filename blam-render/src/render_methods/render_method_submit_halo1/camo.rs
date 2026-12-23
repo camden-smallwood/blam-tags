@@ -80,7 +80,9 @@ mod tests {
     #[test]
     fn a_camouflaged_model_draws_where_its_base_map_laid_depth() {
         let model = Halo1Shader::Model(Halo1ModelShader { map_scale: [2.0, 3.0], ..plain_model() });
-        let [own, depth, camouflage]: [Dx9DrawPass; 3] = halo1_passes(&model, 0, Dx9Place::Object).try_into().unwrap();
+        let [own, depth, camouflage, fog_depth, fog_coverage]: [Dx9DrawPass; 5] = halo1_passes(&model, 0, Dx9Place::Object).try_into().unwrap();
+        assert_eq!(fog_depth.entry, super::super::FOG_SCREEN_DEPTH);
+        assert_eq!(fog_coverage.entry, super::super::FOG_SCREEN_COVERAGE);
         assert_eq!(own.layer, Dx9Layer::Lightmap);
         assert_eq!((depth.entry, depth.depth, depth.channels), (CAMOUFLAGE_DEPTH, SOLID, NO_COLOR));
         assert_eq!((depth.texture_rows[0][0], depth.texture_rows[1][1]), (2.0, 3.0), "the base map's own scale");

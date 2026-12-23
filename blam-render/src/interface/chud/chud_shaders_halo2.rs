@@ -417,6 +417,7 @@ fn request(pass: &Dx9Pass) -> PassRequest {
         file: ShaderFile::Kit(format!("{PIXEL_SHADERS}\\{}", pass.pixel_shader_file())),
         cases: Box::default(),
         alpha_test: pass.alpha_test,
+        og_xbox_mip_slots: 0,
     }
 }
 

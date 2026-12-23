@@ -379,6 +379,23 @@ fn construct_meters_down_from_its_initial_exposure() {
 }
 
 #[test]
+fn b30_underwater_fog_has_partial_geometry_coverage() {
+    use crate::render::render_frame_ids::TargetId;
+    let game = GameId::HaloCe;
+    let Some(mut shot) = WorldShot::level(game, r"levels\b30\b30", None) else { return };
+    shot.advance_to(1.0);
+    let input = shot.input(view_at(game, [-50.0, 70.0, -0.25], -1.3, -0.2, [800, 500]));
+    let picture = draw(&mut shot, &input, "b30 underwater");
+    let stages = &picture.frame.stages.stages;
+    let first = |id| stages.iter().position(|stage| stage.id == id).expect("fog pass");
+    assert!(first(StageId::CeFogScreenDepth) < first(StageId::CeFogScreenCoverage));
+    assert!(first(StageId::CeFogScreenCoverage) < first(StageId::FogScreen));
+    let coverage = shot.target(&input, TargetId::CeFogScreenCoverage);
+    let partial = coverage.as_chunks::<4>().0.iter().filter(|rgba| (0.01..0.99).contains(&rgba[3])).count();
+    assert!((1000..400_000).contains(&partial), "{partial} pixels with partial coverage");
+}
+
+#[test]
 fn sanctuary_imposters_and_patchy_fog_keep_their_color() {
     let game = GameId::Halo2Amp;
     let scenario = r"levels\sway\ca_sanctuary\ca_sanctuary";

@@ -42,11 +42,19 @@ const INCOMPLETE: &str = "The pixel shader file is incomplete.";
 /// left out reads 0), under the pass's alpha test. The game's own rule for a
 /// test against 0 counts: `greater` drops what is fully transparent.
 pub fn translate_halo2(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTest>) -> Result<Dx9Pixel, ShaderFault> {
-    translated(text, cases, alpha_test)
+    translate_halo2_with_mip_bias(text, cases, alpha_test, 0)
+}
+
+/// As [`translate_halo2`], with the original Xbox mip bias on the indicated
+/// bitmap slots. The bias uses the current view, not the size at translation.
+pub(crate) fn translate_halo2_with_mip_bias(
+    text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTest>, og_xbox_mip_slots: u8,
+) -> Result<Dx9Pixel, ShaderFault> {
+    translated(text, cases, alpha_test, og_xbox_mip_slots)
         .map_err(|why| ShaderFault { what: "a Halo 2 pixel shader".to_owned(), why: ShaderFaultKind::Translate(why) })
 }
 
-fn translated(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTest>) -> Result<Dx9Pixel, String> {
+fn translated(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTest>, og_xbox_mip_slots: u8) -> Result<Dx9Pixel, String> {
     let source = strip_block_comments(&text.replace("\r\n", "\n"));
     let (header, section) = select_section(&source, cases)?;
     if !section.match_indices("main").any(|(at, name)| section[at + name.len()..].trim_start().starts_with('(')) {
@@ -94,7 +102,43 @@ fn translated(text: &str, cases: &[(Box<str>, i32)], alpha_test: Option<AlphaTes
     write_inputs(&mut code, signature, &body)?;
     code.push_str(&body);
     let _ = write!(code, "}}\nvoid main() {{\n    out_color = pixel_main();\n{}}}\n", shaded_depth());
+    bias_samples(&mut code, &textures, og_xbox_mip_slots);
     Ok(pixel_stage(&textures, registers, &code))
+}
+
+/// The generated DX11 sources use texture `.Sample` or the legacy DX11
+/// macros. In our translated text those calls name the sampler as `sN`.
+/// Keep it an argument so `pixel_stage` still discovers the same bindings.
+fn bias_samples(code: &mut String, textures: &[SamplerBinding], slots: u8) {
+    const CALLS: [(&str, &str); 4] = [
+        ("texture", "h2_xbox_sample"),
+        ("DX11_tex2D", "h2_xbox_sample_2d"),
+        ("DX11_tex2Dproj", "h2_xbox_sample_projected"),
+        ("DX11_texCUBE", "h2_xbox_sample_cube"),
+    ];
+    let mut changed = false;
+    for texture in textures.iter().filter(|texture| slots & 1u8.checked_shl(texture.slot).unwrap_or(0) != 0) {
+        for (call, biased) in CALLS {
+            let pattern = format!("{call}(s{},", texture.slot);
+            let starts: Vec<_> = code.match_indices(&pattern).map(|(start, _)| start).filter(|&start| {
+                !start.checked_sub(1).and_then(|before| code.as_bytes().get(before))
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            }).collect();
+            for start in starts.into_iter().rev() {
+                code.replace_range(start..start + call.len(), biased);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        // DrawParams.z is the active viewport height. Using the existing View
+        // block makes the rule follow viewport changes without a new pass.
+        code.insert_str(0, "\
+#define h2_xbox_sample(s, at) texture(s, at, log2(baboon_draw_params.z / 480.0))\n\
+#define h2_xbox_sample_2d(s, at) h2_xbox_sample(s, to2(at))\n\
+#define h2_xbox_sample_projected(s, at) h2_xbox_sample(s, (at).xy / (at).w)\n\
+#define h2_xbox_sample_cube(s, at) h2_xbox_sample(s, to3(at))\n");
+    }
 }
 
 /// Inputs are local copies because the generated code may assign to them.
@@ -429,6 +473,26 @@ mod tests {
         assert_eq!(*pixel.registers, [ConstantBinding { register: 1, components: "rgb".into(), source: "tint".into() }]);
         assert_eq!(pixel.interface.textures[0].name, "s0");
         linked(&pixel).unwrap();
+    }
+
+    #[test]
+    fn original_xbox_bias_changes_only_the_selected_sampler_calls() {
+        let source = "\
+DX11_sampler2D(0);
+DX11_sampler2D(1);
+float4 main(float4 tc : TEXCOORD0) : COLOR {
+    return s0tex.Sample(s0, tc.xy) + DX11_tex2Dproj(s0, tc) + DX11_tex2D(s1, tc.xy);
+}";
+        let plain = translate_halo2(source, &[], None).unwrap();
+        let biased = translate_halo2_with_mip_bias(source, &[], None, 1).unwrap();
+        assert_eq!(plain.interface.textures, biased.interface.textures);
+        assert!(!plain.text.contains("baboon_draw_params"));
+        assert!(plain.text.contains("texture(s0,") && plain.text.contains("DX11_tex2Dproj(s0,"));
+        assert!(biased.text.contains("h2_xbox_sample(s0,") && biased.text.contains("h2_xbox_sample_projected(s0,"));
+        assert!(biased.text.contains("log2(baboon_draw_params.z / 480.0)"));
+        assert!(biased.text.contains("DX11_tex2D(s1,"));
+        assert!(!biased.text.contains("h2_xbox_sample_2d(s1,"));
+        linked(&biased).unwrap();
     }
 
     #[test]

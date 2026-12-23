@@ -24,7 +24,7 @@ use crate::shader_compiler::{Entry, PassRecipe, StageEntry, StageRecipe, StageTe
 use crate::stage::ShaderStage;
 use crate::translate::Dx9Pixel;
 use crate::translate::translate_halo1::translate_halo1;
-use crate::translate::translate_halo2::translate_halo2;
+use crate::translate::translate_halo2::translate_halo2_with_mip_bias;
 
 /// How many parsed programs a job keeps. The passes of one material are asked
 /// for together, and a template's vertex programs come round again material
@@ -343,11 +343,11 @@ impl Job {
                     Ok((vertex, pixel))
                 })
             }
-            PassRequest::Halo2 { vertex, file, cases, alpha_test } => {
+            PassRequest::Halo2 { vertex, file, cases, alpha_test, og_xbox_mip_slots } => {
                 self.classic(request.scope(), &vertex.link_rules(), stage, seen, |reader| {
                     let vertex = vertex.text(reader).map_err(inner)?;
                     let source = reader.open(file)?;
-                    let pixel = translate_halo2(&source.text, cases, *alpha_test).map_err(inner)?;
+                    let pixel = translate_halo2_with_mip_bias(&source.text, cases, *alpha_test, *og_xbox_mip_slots).map_err(inner)?;
                     Ok((vertex, pixel))
                 })
             }

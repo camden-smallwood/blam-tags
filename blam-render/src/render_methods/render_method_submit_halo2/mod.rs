@@ -11,7 +11,7 @@ use crate::render_methods::render_method_submit_dx9::Dx9DrawPass;
 
 mod prepare;
 pub(crate) use prepare::{fill_template, vertex_for};
-pub(super) use prepare::channel_mask;
+pub(super) use prepare::{channel_mask, og_xbox_mip_slots};
 
 pub const TEXACCUM_TARGET: TargetRef = TargetRef::Frame(TargetId::TexAccum);
 pub const FRAME_COPY_TARGET: TargetRef = TargetRef::Frame(TargetId::Behind);

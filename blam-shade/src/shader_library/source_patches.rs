@@ -262,6 +262,16 @@ pub(super) fn patched(file: &ShaderFile, source: Arc<SourceText>) -> Result<Arc<
             found => return Err(format!("{path}: expected one ripple sample, found {found}")),
         }
     }
+    if let ShaderFile::Kit(path) = file
+        && matches!(path.replace('/', "\\").to_ascii_lowercase().as_str(), "shaders\\psh\\fog.psh" | "shaders\\psh\\fog_akill.psh")
+    {
+        // D3D splats the returned scalar into RGBA; the GLSL linker needs
+        // the conversion written out. Leave the base-map clip alone.
+        let scalar = "return lerp(1 - input.T0.x, result, fog_c.y);";
+        if text.contains(scalar) {
+            text = Cow::Owned(text.replace(scalar, "return float4(lerp(1 - input.T0.x, result, fog_c.y));"));
+        }
+    }
     for patch in SOURCE_PATCHES.iter().filter(|patch| patch.is_of(file)) {
         let found = text.matches(patch.anchor).count();
         if found == 0 {
@@ -360,6 +370,43 @@ mod tests {
         let reflection = patched(&file, source(&format!("{CE_RIPPLE_SAMPLE}; {cube};"))).unwrap();
         assert_eq!(&*reflection.text, format!("{CE_RIPPLE_SAMPLE_BIASED}; {cube};"));
         assert!(patched(&file, source(&format!("{CE_RIPPLE_SAMPLE}; {CE_RIPPLE_SAMPLE};"))).is_err());
+    }
+
+    #[test]
+    fn ce_fog_akill_keeps_the_base_map_clip_when_linked() {
+        use crate::hlsl::{emit::Stage, naga_check::naga_check};
+        use crate::link_dx9::link_dx9;
+        use crate::shader_library::{Halo1Vertex, ShaderSources, SourceError};
+        use crate::translate::translate_halo1::translate_halo1;
+
+        struct NoIncludes;
+        impl ShaderSources for NoIncludes {
+            fn file(&self, _: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
+                Err(SourceError::Missing)
+            }
+        }
+
+        let path = "shaders\\psh\\fog_akill.psh";
+        let shader = source(
+            "SamplerState S0 : register(s0);\nTexture2D S0Tex : register(t0);\n\
+             SamplerState S1 : register(s1);\nTexture2D S1Tex : register(t1);\n\
+             struct PS_INPUT {\nfloat4 T0 : TEXCOORD0;\nfloat4 T1 : TEXCOORD1;\n};\n\
+             float4 fog_c : register(c0);\n\
+             half4 main(PS_INPUT input) : SV_TARGET\n{\n\
+             half4 tex1 = S1Tex.Sample(S1, input.T1.xy);\n\
+             clip(tex1.a - 0.001);\n\
+             half4 tex = S0Tex.Sample(S0, input.T0.xy);\n\
+             half result = 1 - lerp(fog_c.x, 1, tex.b);\n\
+             return lerp(1 - input.T0.x, result, fog_c.y);\n}\n",
+        );
+        let shader = patched(&ShaderFile::Kit(path.to_owned()), shader).unwrap();
+        let pixel = translate_halo1(path, &shader.text, "main", None, &NoIncludes).unwrap();
+        assert!(pixel.text.contains("clip(tex1.a - 0.001);"));
+        assert_eq!(pixel.samplers.iter().map(|binding| binding.slot).collect::<Vec<_>>(), [0, 1]);
+        let vertex = Halo1Vertex::Kit("model_fog_screen.vsh".to_owned()).for_mesh(true);
+        let linked = link_dx9(&vertex.text(&NoIncludes).unwrap(), &pixel, &vertex.link_rules()).unwrap();
+        naga_check(&linked.vertex, Stage::Vertex).unwrap();
+        naga_check(linked.pixel.as_deref().unwrap(), Stage::Pixel).unwrap();
     }
 
     #[test]

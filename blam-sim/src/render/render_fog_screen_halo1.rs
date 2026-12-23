@@ -99,6 +99,20 @@ pub struct FogScreenFrame {
     pub gradient: [f32; 3],
     /// Not `no texture-based falloff`: the ramp reads the density map.
     pub texture_falloff: bool,
+    pub no_environment_multipass: bool,
+    pub no_model_multipass: bool,
+    pub equal_densities: bool,
+}
+
+impl FogScreenFrame {
+    /// Sapien c10: `(forward · (point - eye) - near) / (far - near)`.
+    pub fn gradient_plane(&self, view: &View) -> [f32; 4] {
+        let [near, far, _] = self.gradient;
+        let camera = view_frame_of(view);
+        let scale = if far == near { 0.0 } else { (far - near).recip() };
+        let [x, y, z] = camera.forward.map(|axis| axis * scale);
+        [x, y, z, -(dot3(camera.forward, camera.eye) + near) * scale]
+    }
 }
 
 /// The per-window state (80 bytes at MCC `0x563B360`).
@@ -229,6 +243,9 @@ impl FogScreenState {
             color: screen.color.unwrap_or(planar_color),
             gradient: [near, far, if screen.density.1 != 0.0 { screen.density.0 / screen.density.1 } else { 0.0 }],
             texture_falloff: !screen.no_texture_based_falloff,
+            no_environment_multipass: screen.no_environment_multipass,
+            no_model_multipass: screen.no_model_multipass,
+            equal_densities: screen.density.0 == screen.density.1,
         };
         for i in 0..count {
             let slot = (i + usize::from(self.layer_index)) % count;

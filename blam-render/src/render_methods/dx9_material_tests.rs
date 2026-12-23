@@ -50,6 +50,52 @@ fn halo2_ordinary_samplers_keep_the_border_axes_and_argb_color() {
 }
 
 #[test]
+fn halo2_kit_holo_glass_biases_its_illumination_map_only() {
+    use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
+    use blam_shade::stage::StageSource;
+    use blam_sim::tag_files::test_kits::kit;
+    use blam_tags::bitmap::{BitmapGroupFlags, BitmapHeader};
+    use blam_tags::game::GameId;
+
+    use crate::cache::texture_table::TextureTable;
+    use crate::main::load_pool::RequestSink;
+    use crate::render::render_world::MaterialStores;
+    use crate::render_methods::material_build::{PassStore, SurfaceInputs};
+    use crate::render_methods::render_method_submit::MaterialPasses;
+
+    let Some(kit) = kit(GameId::Halo2) else { return };
+    let tags = kit.tags();
+    let flagged = |name: &str| tags.runtime::<BitmapHeader>((b"bitm", name), &()).unwrap()
+        .flags.contains(BitmapGroupFlags::OgXboxMipmapSelection);
+    assert!(flagged(r"scenarios\bitmaps\solo\spacestation\panel_int_holo_glass_tall"));
+    assert!(!flagged(r"scenarios\bitmaps\reflection_maps\glass"));
+
+    let stores = MaterialStores {
+        shaders: ShaderLibrary::new(ShaderLibraryConfig::default()),
+        passes: PassStore::default(),
+        textures: TextureTable::new(kit),
+        anisotropy_level: 1.0,
+        sink: RequestSink::none(),
+    };
+    let session = stores.session(&tags);
+    let cx = stores.build(GameId::Halo2, &tags, &session);
+    let shader = tags.runtime::<Halo2Shader>((b"shad", r"scenarios\shaders\solo\spacestation\int_holo_glass_tall"), &()).unwrap();
+    let material = Dx9Material::new(&cx, &SurfaceShader::Halo2(shader), Dx9Place::Structure, SurfaceInputs::default()).unwrap();
+    let mut saw_glass = false;
+    material.passes(&mut |_, _, pass| {
+        let Some(fragment) = pass.fragment.as_ref() else { return };
+        let StageSource::Glsl { source, .. } = fragment.source() else { return };
+        if source.contains("h2_xbox_sample(s2,") {
+            saw_glass = true;
+            assert!(source.contains("texture(s0,"), "the unflagged environment map keeps its ordinary sample");
+            assert!(!source.contains("h2_xbox_sample(s0,"));
+            assert!(pass.interface.as_ref().unwrap().block(BlockLifetime::View).is_some());
+        }
+    });
+    assert!(saw_glass, "the ordinary material must use the biased variant for the illumination map");
+}
+
+#[test]
 fn halo1_point_filter_never_inherits_anisotropy_or_a_water_mip_limit() {
     let mut texture = Dx9DrawTexture::of(0, TextureKind::D2, Dx9TextureSource::FrameCopy);
     texture.filter = Filter::Point;
@@ -89,6 +135,7 @@ fn a_register_that_can_become_zero_has_no_material_value_in_any_lane() {
     };
     let request = PassRequest::Halo2 {
         vertex: Halo2Vertex::World, file: ShaderFile::Kit("test.psh".to_owned()), cases: Box::default(), alpha_test: None,
+        og_xbox_mip_slots: 0,
     };
     let layer = Dx9Layer::Lightmap;
     let mut draw = Dx9DrawPass::new(layer_entry(layer), layer, request, Dx9Depth::default());

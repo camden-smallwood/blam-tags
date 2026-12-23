@@ -381,6 +381,7 @@ enum Dx9Source {
     FogVertex,
     FogVertexRegister(usize),
     FogPixel(usize),
+    FogScreenPixel,
     ViewProjection(usize),
     Object,
     Center,
@@ -509,9 +510,10 @@ impl Dx9Material {
             }
             let vertex = vertex_kind(place, &part);
             match (&description.template, &mut description.request) {
-                (Some(template), PassRequest::Halo2 { vertex: stage, .. }) => {
+                (Some(template), PassRequest::Halo2 { vertex: stage, og_xbox_mip_slots, .. }) => {
                     let selected = vertex_for(template, place, vertex, part.classification);
                     *stage = if place == Dx9Place::Sky { selected.at_far_plane() } else { selected };
+                    *og_xbox_mip_slots = crate::render_methods::render_method_submit_halo2::og_xbox_mip_slots(template, cx.tags);
                 }
                 (_, PassRequest::Halo1 { vertex: stage, .. }) => *stage = stage.for_mesh(vertex != VertexKind::World),
                 _ => {}
@@ -530,7 +532,7 @@ impl Dx9Material {
             }
             entries.push(Dx9PassPlan::build(cx, description, &translated, place, &part, rules, &inputs));
         }
-        if entries.is_empty() && !faults.is_empty() {
+        if entries.iter().all(|plan| ce_fog_screen(plan.entry)) && !faults.is_empty() {
             return Err(faults.join("; "));
         }
         for fault in faults {
@@ -863,7 +865,8 @@ impl Dx9PassPlan {
         let mut texture_animations = Vec::new();
         let mut textures = Vec::new();
         let mut stand_ins = Vec::new();
-        let fog_maps = description.planar_fog.then(|| read_fog_maps(cx.tags));
+        let fog_screen = ce_fog_screen(description.entry);
+        let fog_maps = (description.planar_fog || fog_screen).then(|| read_fog_maps(cx.tags));
         if let Some(Err(error)) = &fog_maps {
             cx.tags.note(error.to_string());
         }
@@ -871,7 +874,14 @@ impl Dx9PassPlan {
             let slot = binding.name.strip_prefix('s').and_then(|name| name.parse::<u32>().ok());
             let unit = slot.and_then(|slot| description.textures.iter().find(|texture| texture.slot == slot));
             let (texture, stand_in) = match (&fog_maps, slot) {
-                (Some(Ok(maps)), Some(slot @ 0..=1)) => (
+                (_, Some(0)) if fog_screen => (
+                    TextureSlotPlan::Own(cx.textures.bitmap(
+                        cx.tags, fog_maps.as_ref().and_then(|maps| maps.as_ref().ok()).map(|maps| &maps[1]),
+                        DefaultImage::White, binding.kind, SamplerState::LINEAR_CLAMP,
+                    )),
+                    None,
+                ),
+                (Some(Ok(maps)), Some(slot @ 0..=1)) if description.planar_fog => (
                     TextureSlotPlan::Own(cx.textures.bitmap(cx.tags, Some(&maps[slot as usize]), DefaultImage::White, binding.kind, SamplerState::LINEAR_CLAMP)),
                     None,
                 ),
@@ -1149,6 +1159,12 @@ fn pixel_row(
     pass: &Dx9DrawPass, registers: &std::collections::BTreeMap<u32, ([f32; 4], Vec<RegisterChange>)>,
     lifetime: BlockLifetime, member: UniformMember, register: u32, rows: &mut Vec<Row>,
 ) {
+    if ce_fog_screen(pass.entry) && register == 0 {
+        if lifetime == BlockLifetime::Draw {
+            rows.push(Row { member, source: Dx9Source::FogScreenPixel, lifetime });
+        }
+        return;
+    }
     let Some((base, changes)) = registers.get(&register) else { return };
     if pass.planar_fog && register < 4 {
         if lifetime == BlockLifetime::Draw {
@@ -1162,8 +1178,12 @@ fn pixel_row(
     }
 }
 
+fn ce_fog_screen(entry: EntryName) -> bool {
+    matches!(entry, ce::FOG_SCREEN_DEPTH | ce::FOG_SCREEN_COVERAGE)
+}
+
 fn texture_lifetime(pass: &Dx9DrawPass) -> BlockLifetime {
-    let depends_on_draw = ce_vertex_fog(pass) || ce_model(pass) || pass.first_map_by_distance
+    let depends_on_draw = ce_vertex_fog(pass) || ce_model(pass) || ce_fog_screen(pass.entry) || pass.first_map_by_distance
         || pass.own_animation.as_ref().is_some_and(|animation| animation.reads_outputs())
         || pass.externs.iter().any(|(target, _)| matches!(target, Dx9Target::Row { .. }))
         || pass.animated_row_values.iter().any(|(_, _, list)| list.iter().any(object_animation))
@@ -1352,6 +1372,11 @@ impl<'a> Moment<'a> {
         }
         if ce_vertex_fog(pass) {
             rows[9] = self.fog.map_or([0.0; 4], |fog| fog.vertex_constants().c9);
+        }
+        if ce_fog_screen(pass.entry)
+            && let Some(fog) = self.draw.frame.game.halo1().and_then(|view| view.weather.fog_screen.as_ref())
+        {
+            rows[1] = fog.gradient_plane(self.draw.view);
         }
         for &(target, which) in &pass.externs {
             if let Dx9Target::Row { row, component } = target {
@@ -1718,6 +1743,8 @@ impl Dx9Material {
                 }
                 Dx9Source::FogVertexRegister(at) => vertex_fog.get_or_insert_with(fog_rows)[*at],
                 Dx9Source::FogPixel(at) => pixel_fog.get_or_insert_with(|| moment.fog.map_or([[0.0; 4]; 4], Halo1ViewFog::structure_fog_pass_constants))[*at],
+                Dx9Source::FogScreenPixel => draw.frame.game.halo1().and_then(|view| view.weather.fog_screen.as_ref())
+                    .map_or([0.0; 4], |fog| [fog.gradient[2], f32::from(u8::from(fog.texture_falloff)), 1.0, 1.0]),
                 Dx9Source::ViewProjection(at) => mat_row(vp.get_or_insert_with(|| draw.view.view_projection()), *at),
                 Dx9Source::Object => {
                     let transform = moment.transform(self);

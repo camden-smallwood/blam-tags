@@ -26,6 +26,7 @@ use super::receiver_surfaces::{MAX_SURFACES, ReceiverGather, ReceiverVolume, tra
 use super::receivers::ReceiverRuns;
 pub use super::receivers::ReceiverIndices;
 use super::{DIFFUSE, FOG, IMMEDIATE, LIGHTMAP, MIRROR, MIRROR_GLASS, REFLECTION, REFLECTION_MASK, TRANSPARENT, TRANSPARENT_WATER};
+use crate::render_methods::render_method_submit_halo1::FOG_SCREEN_DEPTH;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SurfaceFlags(pub Vec<Vec<bool>>);
@@ -76,7 +77,9 @@ fn bsp_surface_flags(data: &Halo1SurfaceVisibility, bsp: BspIndex, visibility: &
     selected
 }
 
-const ENTRIES: [EntryName; 10] = [LIGHTMAP, DIFFUSE, REFLECTION_MASK, REFLECTION, MIRROR, FOG, IMMEDIATE, TRANSPARENT_WATER, TRANSPARENT, MIRROR_GLASS];
+const ENTRIES: [EntryName; 11] = [
+    LIGHTMAP, DIFFUSE, REFLECTION_MASK, REFLECTION, MIRROR, FOG, IMMEDIATE, TRANSPARENT_WATER, TRANSPARENT, MIRROR_GLASS, FOG_SCREEN_DEPTH,
+];
 const IMMEDIATE_INDEX: usize = 6;
 const TRANSPARENT_INDEX: usize = 8;
 const MIRROR_GLASS_INDEX: usize = 9;
@@ -99,6 +102,7 @@ struct Run {
     light: Option<LightRows>,
     glass_rows: Option<Arc<[[f32; 4]]>>,
     glass: bool,
+    water: bool,
 }
 
 #[derive(Debug)]
@@ -161,7 +165,7 @@ impl SurfaceGeometry {
                     bsp: bsp.index, slot: slot as u32, part: part as u16, material: *material, triangles: Arc::clone(triangles), entries,
                     transparent: range.kind == PartKind::Transparent,
                     light: facts.map(|facts| LightRows::new(&facts.lighting)),
-                    glass_rows, glass,
+                    glass_rows, glass, water: group == Some(*b"swat"),
                 });
             }
         }
@@ -196,6 +200,7 @@ impl SurfaceGeometry {
         let mut transparent = Vec::new();
         let mut mirrored = Vec::new();
         let mut previous_glass = None;
+        let mut water = false;
         let mut selected = Vec::new();
         for run in &self.runs {
             selected.clear();
@@ -204,6 +209,7 @@ impl SurfaceGeometry {
             if selected.is_empty() {
                 continue;
             }
+            water |= run.water;
             let glass_surface = run.glass.then(|| run.triangles.as_ptr());
             let later_glass_turn = glass_surface.is_some() && glass_surface == previous_glass;
             previous_glass = glass_surface;
@@ -251,7 +257,7 @@ impl SurfaceGeometry {
             geometry: self.revision, flags: flags.clone(), entries: entries.map(&mut stamp),
             with_mirror: stamp(with_mirror), empty: Arc::new(ViewIndices::default()),
             transparent_light: GlassOverrides::new(transparent),
-            mirrored_light: GlassOverrides::new(mirrored),
+            mirrored_light: GlassOverrides::new(mirrored), water,
         })
     }
 
@@ -350,6 +356,7 @@ pub struct SurfaceRuns {
     empty: Arc<ViewIndices>,
     transparent_light: GlassOverrides,
     mirrored_light: GlassOverrides,
+    pub(crate) water: bool,
 }
 
 impl SurfaceRuns {
@@ -419,7 +426,7 @@ mod tests {
             bsp: 0, slot, part: 0, material: slot as u16,
             triangles: Arc::from([Triangle { surface, indices: [surface, 2, 1] }]),
             entries: ENTRIES.map(|known| known == entry), transparent: entry != LIGHTMAP,
-            light: None, glass_rows: None, glass: false,
+            light: None, glass_rows: None, glass: false, water: false,
         }
     }
 
@@ -439,6 +446,25 @@ mod tests {
         let all = geometry.visible(&SurfaceFlags::default(), Some(&view));
         assert_eq!(all.indices(TRANSPARENT_WATER).runs.len(), 3);
         assert_eq!(all.indices(IMMEDIATE).indices, [3, 2, 1]);
+    }
+
+    #[test]
+    fn fog_screen_uses_opaque_runs_and_only_visible_water_triggers_the_clear() {
+        let geometry = SurfaceGeometry {
+            revision: next_revision(),
+            runs: vec![
+                Run { transparent: false, ..run(0, 0, FOG_SCREEN_DEPTH) },
+                run(1, 1, TRANSPARENT_WATER),
+                Run { water: true, ..run(2, 2, IMMEDIATE) },
+            ],
+            bsps: Vec::new(), portals: Arc::default(),
+        };
+        let mut flags = SurfaceFlags(vec![vec![true, true, false]]);
+        let hidden_water = geometry.visible(&flags, None);
+        assert!(!hidden_water.water);
+        assert_eq!(hidden_water.indices(FOG_SCREEN_DEPTH).runs, [(0, 0, 0..3)]);
+        flags.0[0][2] = true;
+        assert!(geometry.visible(&flags, Some(&hidden_water)).water);
     }
 
     #[test]

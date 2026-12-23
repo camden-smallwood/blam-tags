@@ -406,7 +406,7 @@ fn join_transparents(mut stages: Vec<StageDesc>) -> Vec<StageDesc> {
     stages
 }
 
-fn matching_parts(world: WorldRef<'_>, visible: &VisibleLevel, slot: u32, matches: impl Fn(&MeshPart) -> bool) -> Vec<u16> {
+pub(crate) fn matching_parts(world: WorldRef<'_>, visible: &VisibleLevel, slot: u32, matches: impl Fn(&MeshPart) -> bool) -> Vec<u16> {
     let row = world.instance(slot);
     let Some(MeshEntry { desc, .. }) = world.assets.meshes.get(row.mesh.0 as usize) else { return Vec::new() };
     let accepts = |part: &u16| desc.parts.get(usize::from(*part)).is_some_and(&matches);

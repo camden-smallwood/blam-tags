@@ -65,6 +65,7 @@ ids! {
         OcclusionTests, OcclusionPoll,
         // editor
         HelpersUnder, HelpersOver, Labels, Wireframe, PlainDepth, PlainOpaque, PlainTransparents, PlainEncode,
+        CeFogScreenDepth, CeFogScreenCoverage,
     }
 }
 
@@ -84,6 +85,7 @@ ids! {
         BloomTiny, BloomTinyScratch, BloomMini, BloomMiniScratch, Exposure, ExposureInput,
         HelpersDepth, Spare0, Spare1, RerenderShadowMap,
         HologramSurface, HologramDepth, HologramCombined, HologramBackground, LightShaftsTemp, DistortionSource,
+        CeFogScreenDepth, CeFogScreenCoverage,
     }
 }
 

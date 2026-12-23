@@ -22,7 +22,7 @@ use blam_sim::render_methods::render_method_definitions_halo2::passes::{
 use blam_sim::render_methods::render_method_definitions_halo2::{ChannelMask, ComponentMask, Dx9ParameterValue, Dx9Pass, H2Extern, RegisterBank};
 use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage, ExternTexture};
 use blam_sim::tag_files::Tags;
-use blam_tags::bitmap::SamplerKind;
+use blam_tags::bitmap::{BitmapGroupFlags, BitmapHeader, SamplerKind};
 
 use crate::rasterizer::Filter;
 use crate::render::render_stages::CopyWhen;
@@ -72,6 +72,7 @@ pub(super) fn draw_pass(pass: &Dx9Pass, layer: Dx9Layer, place: Dx9Place) -> Dx9
             ("specular_type", pass.switches.specular_type),
         ].map(|(name, value)| (Box::<str>::from(name), value)).into(),
         alpha_test: pass.alpha_test,
+        og_xbox_mip_slots: 0,
     };
     let mut draw = Dx9DrawPass::new(layer_entry(layer), layer, request, pass.depth);
     draw.blend = pass.blend;
@@ -315,6 +316,21 @@ fn scale_row(row: &mut [f32; 4], components: ComponentMask, [x, y]: [f32; 2]) ->
 }
 
 // ------------------------------------------------------------- the pixel side
+
+/// MCC applies the viewport bias only in the ordinary bitmap-parameter branch
+/// of shader submit (0xA806E0, flag check at 0xA80887). The flag is on the bitmap
+/// group, so all frames of an animated image have the same rule.
+pub(in crate::render_methods) fn og_xbox_mip_slots(pass: &Dx9Pass, tags: &Tags) -> u8 {
+    pass.textures.iter().take(u8::BITS as usize).enumerate().fold(0, |mask, (slot, stage)| {
+        let Dx9ParameterValue::Bitmap(path) = &stage.value else { return mask };
+        if path.is_empty() {
+            return mask;
+        }
+        let flagged = tags.runtime::<BitmapHeader>((b"bitm", path.as_str()), &())
+            .is_ok_and(|bitmap| bitmap.flags.contains(BitmapGroupFlags::OgXboxMipmapSelection));
+        mask | (u8::from(flagged) << slot)
+    })
+}
 
 /// Fills what only the translated pixel shader says: which registers and
 /// texture units `draw`'s parameters go to. `Err`: a unit asks for a picture of

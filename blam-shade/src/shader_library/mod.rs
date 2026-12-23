@@ -397,6 +397,8 @@ pub enum PassRequest {
         file: ShaderFile,
         cases: Box<[(Box<str>, i32)]>,
         alpha_test: Option<AlphaTest>,
+        /// Slots whose bitmaps ask for the original Xbox mip selection rule.
+        og_xbox_mip_slots: u8,
     },
 }
 
@@ -436,6 +438,7 @@ enum RequestKey<'a> {
         file: &'a ShaderFile,
         cases: &'a [(Box<str>, i32)],
         alpha_test: Option<(u8, u32)>,
+        og_xbox_mip_slots: u8,
     },
 }
 
@@ -463,10 +466,11 @@ impl PassRequest {
             Self::Halo1 { vertex, file, entry, .. } => {
                 RequestKey::Halo1 { vertex, file, entry, alpha_reference: self.alpha_reference().map(f32::to_bits) }
             }
-            Self::Halo2 { vertex, file, cases, alpha_test } => RequestKey::Halo2 {
+            Self::Halo2 { vertex, file, cases, alpha_test, og_xbox_mip_slots } => RequestKey::Halo2 {
                 vertex,
                 file,
                 cases,
+                og_xbox_mip_slots: *og_xbox_mip_slots,
                 alpha_test: alpha_test.map(|test| {
                     let compare = match test.compare {
                         AlphaCompare::Greater => 0,
@@ -1251,9 +1255,15 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
             file: ShaderFile::Kit("a.psh".to_owned()),
             cases: Box::default(),
             alpha_test: Some(AlphaTest { compare: AlphaCompare::Greater, reference }),
+            og_xbox_mip_slots: 0,
         };
         assert_eq!(halo2(f32::NAN), halo2(f32::NAN));
         assert_ne!(halo2(0.0), halo2(0.5));
+        let mut biased = halo2(0.0);
+        if let PassRequest::Halo2 { og_xbox_mip_slots, .. } = &mut biased {
+            *og_xbox_mip_slots = 1;
+        }
+        assert_ne!(halo2(0.0), biased);
     }
 
     #[test]
@@ -1268,7 +1278,7 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
         assert_eq!(halo1("transparent_plasma_m.vsh").scope(), PassScope::Surface);
         let name = "rasterizer\\vertex_shaders_dx9\\lightmap_dynamic".to_owned();
         let vertex = Halo2Vertex::Translated(ShaderFile::Tag { group: *b"vrtx", name, field: "geometry classifications dx9[1]/code" });
-        let halo2 = PassRequest::Halo2 { vertex, file: ShaderFile::Kit("a.psh".to_owned()), cases: Box::default(), alpha_test: None };
+        let halo2 = PassRequest::Halo2 { vertex, file: ShaderFile::Kit("a.psh".to_owned()), cases: Box::default(), alpha_test: None, og_xbox_mip_slots: 0 };
         assert_eq!(halo2.scope(), PassScope::Surface);
     }
 

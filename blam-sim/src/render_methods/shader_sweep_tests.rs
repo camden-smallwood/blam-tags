@@ -494,6 +494,7 @@ fn sweep_halo2(sweep: &mut Sweep, root: &Path, limit: usize) {
         file: ShaderFile::Kit(file.to_owned()),
         cases: cases.into(),
         alpha_test,
+        og_xbox_mip_slots: 0,
     };
     let greater = AlphaTest { compare: AlphaCompare::Greater, reference: 0.5 };
     let mut requests = Vec::new();

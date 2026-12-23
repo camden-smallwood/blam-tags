@@ -446,7 +446,8 @@ pub(super) fn stages(mirror: &MirrorView, rectangle: [u32; 4], frame: Vec<StageD
 fn stays(id: StageId) -> bool {
     !matches!(id,
         StageId::Clear | StageId::MirrorClear | StageId::MirrorView | StageId::MirrorGlass
-        | StageId::FogScreen | StageId::WaterDepthCopy | StageId::Weather | StageId::FlareCount | StageId::Flares | StageId::SunGlowMask
+        | StageId::FogScreen | StageId::CeFogScreenDepth | StageId::CeFogScreenCoverage | StageId::WaterDepthCopy
+        | StageId::Weather | StageId::FlareCount | StageId::Flares | StageId::SunGlowMask
         | StageId::SunGlowCopy | StageId::SunGlowBlur | StageId::SunGlow | StageId::ScreenShaders | StageId::ScreenBlur
         | StageId::HelpersUnder | StageId::HelpersOver
     )

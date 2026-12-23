@@ -1,5 +1,6 @@
-//! Halo CE's camera-relative fog screen (MCC 0x893D30), drawn after sorted
-//! transparents using the depth before transparent water.
+//! Halo CE's camera-relative fog screen, drawn after sorted transparents.
+//! Sapien `0x628F80` redraws eligible geometry against retained or cleared
+//! depth, then `0x62ADB0` composites with the redraw's coverage.
 
 use std::sync::Arc;
 
@@ -7,16 +8,18 @@ use blam_shade::engine_constants::DRAW_WGSL;
 use blam_shade::interface::TextureKind;
 use blam_shade::stage::ShaderStage;
 use blam_shade::uniform_writer::UniformValue;
-use blam_sim::render::render_fog_halo1::{fog_screen_active, fog_screen_eye_density, read_fog_maps};
+use blam_sim::render::render_fog_halo1::{fog_screen_active, fog_screen_eye_density};
 use blam_sim::render::render_fog_screen_halo1::FogScreenFrame;
-use blam_sim::render::render_view::View;
-use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
+use blam_sim::render::render_view::{View, ViewFrame, view_frame_of};
+use blam_sim::render_methods::render_method_forms::BitmapUse;
 use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
 use blam_tags::bitmap::BitmapHeader;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::{dot, minus};
 
 use crate::cache::texture_table::TextureTable;
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::rasterizer::rasterizer_render_targets::{DEPTH_CLEAR, LDR_FORMAT};
 use crate::rasterizer::rasterizer_states::{BlendKey, CullKey};
 use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
 use crate::rasterizer::{Filter, PassState, SamplerState};
@@ -25,27 +28,30 @@ use crate::render::render_frame_slots::Halo1Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
 use crate::render::render_instance::{DrawableTags, Instance, PickId};
 use crate::render::render_layer_filter::Layer;
+use crate::render::render_mesh::PartKind;
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_stages::{DrawStage, Read, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet};
+use crate::render::render_stages::{ClearValues, DrawOrder, DrawStage, PassFilter, Read, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet, ViewIndices};
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_volume_meshes::screen_mesh;
 use crate::render::views::game_views::{Halo1Game, Halo1View, Halo1ViewState};
-use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture};
+use crate::render::views::render_player_view_halo1::matching_parts;
+use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture, VertexKind};
+use crate::render_methods::render_method_submit_halo1::{FOG_SCREEN_COVERAGE, FOG_SCREEN_DEPTH};
 use crate::render_methods::shader_pass::ShaderPass;
 
 const ENTRY: EntryName = EntryName("ce fog screen");
-const FOG_DEPTH: TargetRef = TargetRef::Frame(TargetId::WaterDepth);
+const FOG_DEPTH: TargetRef = TargetRef::Frame(TargetId::CeFogScreenDepth);
+const FOG_COVERAGE: TargetRef = TargetRef::Frame(TargetId::CeFogScreenCoverage);
+const MAX_MODEL_GROUPS: usize = 128;
 const PAGE_NAMES: [&str; 4] = ["t0", "t1", "t2", "t3"];
 const DRAW_FIELDS: &[&str] = &["fog_screen", "t0", "t1", "t2", "t3"];
 
 const FOG_SCREEN_WGSL: &str = r#"
 struct Draw {
-    depth: vec4<f32>,              // 0
-    gradient: vec4<f32>,           // 16: near, 1 / (far - near), density ratio, textured
-    xform_x: array<vec4<f32>, 4>,  // 32
-    xform_y: array<vec4<f32>, 4>,  // 96
-    weights: array<vec4<f32>, 4>,  // 160
-    color: vec4<f32>,              // 224
+    xform_x: array<vec4<f32>, 4>,
+    xform_y: array<vec4<f32>, 4>,
+    weights: array<vec4<f32>, 4>,
+    color: vec4<f32>,
 };
 @group(3) @binding(3) var<uniform> fog_screen: Draw;
 @group(1) @binding(0) var t0: texture_2d<f32>;
@@ -56,9 +62,7 @@ struct Draw {
 @group(1) @binding(5) var s2: sampler;
 @group(1) @binding(6) var t3: texture_2d<f32>;
 @group(1) @binding(7) var s3: sampler;
-@group(1) @binding(8) var density_map: texture_2d<f32>;
-@group(1) @binding(9) var density_sampler: sampler;
-@group(1) @binding(10) var scene_depth: texture_2d<f32>;
+@group(1) @binding(8) var coverage: texture_2d<f32>;
 
 struct VsIn {
     @location(0) corner: vec3<f32>,
@@ -71,7 +75,7 @@ fn vs_fog_screen(v: VsIn) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_fog_screen(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let size = vec2<f32>(textureDimensions(scene_depth));
+    let size = vec2<f32>(textureDimensions(coverage));
     // The view's clip xy (y up on the picture; the stages turn y).
     let ndc = vec2<f32>(frag.x / size.x * 2.0 - 1.0, frag.y / size.y * 2.0 - 1.0);
     // convolution.vsh: the quad's texcoord is its position.
@@ -86,38 +90,93 @@ fn fs_fog_screen(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         * (1.0 - dot(c2, fog_screen.weights[2].xyz))
         * (1.0 - dot(c3, fog_screen.weights[3].xyz));
     let fog = (1.0 - transmission) * fog_screen.color.rgb;
-    // The ramp psh/fog.psh leaves in destination alpha, from the depth.
-    var g = 1.0;
-    let z = textureLoad(scene_depth, vec2<i32>(frag.xy), 0).r;
-    if (z > 0.0) {
-        let k = fog_screen.depth;
-        let depth = (k.x + k.y * z) / (k.z + k.w * z);
-        let t = clamp((depth - fog_screen.gradient.x) * fog_screen.gradient.y, 0.0, 1.0);
-        if (fog_screen.gradient.w > 0.5) {
-            let s = textureSampleLevel(density_map, density_sampler, vec2<f32>(t, 0.5), 0.0).b;
-            g = mix(fog_screen.gradient.z, 1.0, s);
-        } else {
-            g = t;
-        }
-    }
-    return vec4<f32>(fog * g, 1.0);
+    let alpha = textureLoad(coverage, vec2<i32>(frag.xy), 0).a;
+    return vec4<f32>(fog * (1.0 - alpha), transmission);
 }
 "#;
 
-fn fog_rows(view: &View, frame: &FogScreenFrame) -> [[f32; 4]; 15] {
-    let mut rows = [[0.0; 4]; 15];
-    let [near, far, ratio] = frame.gradient;
-    let inv = if far != near { 1.0 / (far - near) } else { 0.0 };
-    rows[0] = view.depth_to_distance();
-    rows[1] = [near, inv, ratio, f32::from(u8::from(frame.texture_falloff))];
-    rows[2..6].copy_from_slice(&frame.xform_x);
-    rows[6..10].copy_from_slice(&frame.xform_y);
-    for (row, &[r, g, b]) in rows[10..14].iter_mut().zip(frame.weights.iter().take(frame.layers)) {
+fn fog_rows(frame: &FogScreenFrame) -> [[f32; 4]; 13] {
+    let mut rows = [[0.0; 4]; 13];
+    rows[..4].copy_from_slice(&frame.xform_x);
+    rows[4..8].copy_from_slice(&frame.xform_y);
+    for (row, &[r, g, b]) in rows[8..12].iter_mut().zip(frame.weights.iter().take(frame.layers)) {
         *row = [r, g, b, 0.0];
     }
     let [r, g, b] = frame.color;
-    rows[14] = [r, g, b, 1.0];
+    rows[12] = [r, g, b, 1.0];
     rows
+}
+
+fn composite_state(multipass: bool) -> PassState {
+    let color = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: if multipass { wgpu::BlendFactor::One } else { wgpu::BlendFactor::SrcAlpha },
+        operation: wgpu::BlendOperation::Add,
+    };
+    PassState {
+        blend: [BlendKey::new(Some(wgpu::BlendState { color, alpha: wgpu::BlendComponent::REPLACE })); 4],
+        write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4],
+        cull: CullKey::NONE,
+        depth_write: false,
+        ..PassState::default()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Redraw {
+    environment: bool,
+    models: bool,
+    clear_depth: bool,
+}
+
+impl Redraw {
+    fn of(frame: &FogScreenFrame, has_models: bool, water: bool) -> Self {
+        let environment = !frame.equal_densities && !frame.no_environment_multipass;
+        let models = !frame.equal_densities && !frame.no_model_multipass && has_models;
+        let clear_depth = (environment || models)
+            && (frame.no_environment_multipass || (frame.no_model_multipass && has_models) || water);
+        Self { environment, models, clear_depth }
+    }
+
+    fn multipass(&self) -> bool {
+        self.environment || self.models
+    }
+}
+
+fn model_in_ramp(camera: ViewFrame, center: [f32; 3], far: f32) -> bool {
+    dot(minus(center, camera.eye), camera.forward) < far
+}
+
+fn model_groups(cx: &FrameContext<'_>, far: f32, warm: bool) -> VisibleSet {
+    let camera = view_frame_of(&cx.input.view);
+    let mut remaining = if warm { usize::MAX } else { MAX_MODEL_GROUPS };
+    let mut instances = Vec::new();
+    let mut selected = Vec::new();
+    // Collect in the CE view's submission order, before material/state sorting.
+    for &(slot, fade) in &cx.visible.set.instances {
+        let row = cx.world.instance(slot);
+        if !row.tags.intersects(DrawableTags::OBJECT) || row.tags.intersects(DrawableTags::SKY) {
+            continue;
+        }
+        if !warm && !model_in_ramp(camera, cx.world.sphere(slot).center, far) {
+            continue;
+        }
+        let mut parts = matching_parts(cx.world, cx.visible, slot, |part| {
+            part.kind == PartKind::Opaque
+                && cx.world.material(part.material).passes.pass(FOG_SCREEN_DEPTH, VertexKind::Skinned).is_some()
+        });
+        parts.truncate(remaining);
+        if !parts.is_empty() {
+            remaining -= parts.len();
+            instances.push((slot, fade));
+            selected.push((slot, Arc::from(parts)));
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    selected.sort_unstable_by_key(|(slot, _)| *slot);
+    VisibleSet::new(instances, selected)
 }
 
 pub struct CeFogScreen {
@@ -142,31 +201,20 @@ impl CeFogScreen {
         if maps.iter().all(Vec::is_empty) {
             return Ok(Some(Self { assembly: Arc::clone(&level.assembly), maps, instance: None }));
         }
-        let density = cx.tags.noted(read_fog_maps(cx.tags)).map(|[_, planar]| planar);
-        let density = textures.bitmap(cx.tags, density.as_ref(), DefaultImage::White, TextureKind::D2, SamplerState::LINEAR_CLAMP);
         let black = TextureTable::constant(TextureKind::D2, [0, 0, 0, 255], wrap);
-        let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-        let state = PassState {
-            blend: [BlendKey::new(Some(wgpu::BlendState { color: add, alpha: wgpu::BlendComponent::REPLACE })); 4],
-            write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4],
-            cull: CullKey::NONE,
-            depth_write: false,
-            ..PassState::default()
-        };
         let code: Arc<str> = format!("{DRAW_WGSL}\n{FOG_SCREEN_WGSL}").into();
         let vertex = ShaderStage::wgsl("ce fog screen", Arc::clone(&code), "vs_fog_screen");
         let fragment = ShaderStage::wgsl("ce fog screen", code, "fs_fog_screen");
-        let mut pass = ShaderPass::wgsl(vertex, Some(fragment), &[TextureKind::D2; 6])
-            .entry(ENTRY).layout(position_layout().id()).state(state)
-            .texture("density_map", density)
-            .texture("scene_depth", MaterialTexture::frame(FOG_DEPTH, SamplerState::point_clamp()));
+        let mut pass = ShaderPass::wgsl(vertex, Some(fragment), &[TextureKind::D2; 5])
+            .entry(ENTRY).layout(position_layout().id()).state(composite_state(true))
+            .texture("coverage", MaterialTexture::frame(FOG_COVERAGE, SamplerState::point_clamp()));
         for name in PAGE_NAMES {
             pass = pass.texture(name, black.clone());
         }
         let pages = Arc::clone(&maps);
         let passes = pass.draw_values(DRAW_FIELDS, Arc::new(move |draw, slots| {
             let Some(frame) = draw.frame.game.halo1().and_then(|view| view.weather.fog_screen.as_ref()) else { return };
-            slots.set(0, UniformValue::Rows(&fog_rows(draw.view, frame)));
+            slots.set(0, UniformValue::Rows(&fog_rows(frame)));
             for layer in 0..frame.layers {
                 if let Some(page) = pages.get(frame.map_index).and_then(|maps| maps.get(frame.bitmaps[layer])) {
                     slots.texture(1 + layer, page.clone());
@@ -183,14 +231,93 @@ impl CeFogScreen {
         Ok(Some(Self { assembly: Arc::clone(&level.assembly), maps, instance: Some(instance) }))
     }
 
-    fn draw(view: View, instance: u32) -> StageDesc {
+    fn draw(view: View, instance: u32, multipass: bool) -> StageDesc {
         StageDesc {
             targets: TargetSet { color: vec![TargetRef::Ldr], ..TargetSet::default() },
-            reads: vec![(FOG_DEPTH, Read::Material)],
+            reads: vec![(FOG_COVERAGE, Read::Material)],
             view: Some(Arc::new(StageView {
                 view, visible: Some(VisibleSet { instances: vec![(instance, 1.0)], ..VisibleSet::default() }), viewport: None,
             })),
-            ..StageDesc::draw(StageId::FogScreen, DrawStage { entry: ENTRY, select: Select { tags: DrawableTags::SCREEN, ..Select::default() }, ..DrawStage::default() })
+            ..StageDesc::draw(StageId::FogScreen, DrawStage {
+                entry: ENTRY,
+                select: Select { tags: DrawableTags::SCREEN, ..Select::default() },
+                state_override: (!multipass).then(|| composite_state(false)),
+                ..DrawStage::default()
+            })
+        }
+    }
+
+    fn stages_of(cx: &FrameContext<'_>, instance: u32, warm: bool, out: &mut StageList<Halo1Game>) {
+        let Some(view) = cx.game.halo1() else { return };
+        let frame = view.weather.fog_screen.as_ref();
+        if !warm && frame.is_none() {
+            return;
+        }
+        let objects = if warm || cx.input.layers.shown(Layer::Objects) {
+            model_groups(cx, frame.map_or(0.0, |fog| fog.gradient[1]), warm)
+        } else {
+            VisibleSet::default()
+        };
+        let structure = view.surfaces.as_ref().filter(|_| warm || cx.input.layers.shown(Layer::Structure));
+        let water = structure.is_some_and(|runs| runs.water) && cx.input.layers.shown(Layer::Water);
+        let redraw = if warm {
+            Redraw { environment: true, models: true, clear_depth: false }
+        } else if let Some(frame) = frame {
+            Redraw::of(frame, !objects.instances.is_empty(), water)
+        } else {
+            return;
+        };
+        let multipass = redraw.multipass();
+        let mut push = |stage| out.push(Halo1Slot::FogScreen, stage);
+        if multipass {
+            // Sapien mutates scene depth here. Keep that work in the fog
+            // target so later modern stages still see the picture's depth.
+            if redraw.clear_depth {
+                push(StageDesc {
+                    targets: TargetSet { depth: Some(FOG_DEPTH), ..TargetSet::default() },
+                    clear: Some(ClearValues { depth: Some(DEPTH_CLEAR), ..ClearValues::default() }),
+                    ..StageDesc::clear(StageId::CeFogScreenDepth)
+                });
+            } else {
+                push(StageDesc::copy(StageId::CeFogScreenDepth, TargetRef::Depth, FOG_DEPTH));
+            }
+        }
+        push(StageDesc {
+            targets: TargetSet { color: vec![FOG_COVERAGE], ..TargetSet::default() },
+            clear: Some(ClearValues { color: Some([0.0; 4]), ..ClearValues::default() }),
+            ..StageDesc::clear(StageId::CeFogScreenCoverage)
+        });
+        let models = redraw.models.then(|| Arc::new(StageView { view: cx.input.view, visible: Some(objects), viewport: None }));
+        let surfaces = structure.filter(|_| redraw.environment).map(|runs| runs.indices(FOG_SCREEN_DEPTH));
+        for (id, entry) in [
+            (StageId::CeFogScreenDepth, FOG_SCREEN_DEPTH),
+            (StageId::CeFogScreenCoverage, FOG_SCREEN_COVERAGE),
+        ] {
+            if let Some(models) = &models {
+                push(Self::redraw(id, entry, DrawableTags::OBJECT, Some(Arc::clone(models)), None));
+            }
+            if let Some(indices) = &surfaces {
+                push(Self::redraw(id, entry, DrawableTags::STRUCTURE, None, Some(Arc::clone(indices))));
+            }
+        }
+        push(Self::draw(cx.input.view, instance, multipass));
+        // Sapien 0x505690 calls 0x62ADB0 for both local passes. Without a
+        // geometry redraw both calls use RGB, ONE / SRCALPHA. With a redraw,
+        // the intermediate destination alpha is represented by FOG_COVERAGE.
+        if warm || !multipass {
+            push(Self::draw(cx.input.view, instance, false));
+        }
+    }
+
+    fn redraw(id: StageId, entry: EntryName, tags: DrawableTags, view: Option<Arc<StageView>>, indices: Option<Arc<ViewIndices>>) -> StageDesc {
+        StageDesc {
+            targets: TargetSet { color: vec![FOG_COVERAGE], depth: Some(FOG_DEPTH), ..TargetSet::default() },
+            view,
+            depth_read_only: entry == FOG_SCREEN_COVERAGE,
+            ..StageDesc::draw(id, DrawStage {
+                entry, select: Select { tags, pass: PassFilter::Opaque }, order: DrawOrder::AsListed, indices,
+                ..DrawStage::default()
+            })
         }
     }
 }
@@ -226,23 +353,20 @@ impl FrameFeature<Halo1Game> for CeFogScreen {
 
     fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
         if self.instance.is_some() {
-            out.push(TargetDesc::full(TargetId::WaterDepth, wgpu::TextureFormat::Depth32Float));
+            out.push(TargetDesc::full(TargetId::CeFogScreenDepth, wgpu::TextureFormat::Depth32Float));
+            out.push(TargetDesc::full(TargetId::CeFogScreenCoverage, LDR_FORMAT));
         }
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
-        if let Some(instance) = self.instance
-            && cx.game.halo1().is_some_and(|view| view.weather.fog_screen.is_some())
-        {
-            out.push(Halo1Slot::FrameCopy, StageDesc::copy(StageId::WaterDepthCopy, TargetRef::Depth, FOG_DEPTH));
-            out.push(Halo1Slot::FogScreen, Self::draw(cx.input.view, instance));
+        if let Some(instance) = self.instance {
+            Self::stages_of(cx, instance, false, out);
         }
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
         if let Some(instance) = self.instance {
-            out.push(Halo1Slot::FrameCopy, StageDesc::copy(StageId::WaterDepthCopy, TargetRef::Depth, FOG_DEPTH));
-            out.push(Halo1Slot::FogScreen, Self::draw(cx.input.view, instance));
+            Self::stages_of(cx, instance, true, out);
         }
     }
 
@@ -257,16 +381,70 @@ impl FrameFeature<Halo1Game> for CeFogScreen {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_fog_screen_block_only_weighs_active_layers() {
-        let frame = FogScreenFrame {
+    fn frame() -> FogScreenFrame {
+        FogScreenFrame {
             map_index: 1, xform_x: [[1.0; 4]; 4], xform_y: [[2.0; 4]; 4], weights: [[0.2, 0.3, 0.4]; 4],
             bitmaps: [0; 4], layers: 2, color: [0.5; 3], gradient: [2.0, 6.0, 0.5], texture_falloff: true,
-        };
-        let view = View::default();
-        let rows = fog_rows(&view, &frame);
-        assert_eq!(rows[0..2], [view.depth_to_distance(), [2.0, 0.25, 0.5, 1.0]]);
-        assert_eq!(rows[10..14], [[0.2, 0.3, 0.4, 0.0], [0.2, 0.3, 0.4, 0.0], [0.0; 4], [0.0; 4]]);
-        assert_eq!(rows[14], [0.5, 0.5, 0.5, 1.0]);
+            no_environment_multipass: false, no_model_multipass: false, equal_densities: false,
+        }
+    }
+
+    #[test]
+    fn the_fog_screen_block_only_weighs_active_layers() {
+        let rows = fog_rows(&frame());
+        assert_eq!(rows[..4], [[1.0; 4]; 4]);
+        assert_eq!(rows[4..8], [[2.0; 4]; 4]);
+        assert_eq!(rows[8..12], [[0.2, 0.3, 0.4, 0.0], [0.2, 0.3, 0.4, 0.0], [0.0; 4], [0.0; 4]]);
+        assert_eq!(rows[12], [0.5, 0.5, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn a_large_model_can_straddle_the_cutoff_without_contributing_coverage() {
+        let frame = frame();
+        let view = View { position: [2.0, 0.0, 0.0], forward: [1.0, 0.0, 0.0], ..View::default() };
+        let camera = view_frame_of(&view);
+        let far = frame.gradient[1];
+        assert!(model_in_ramp(camera, [7.99, 10.0, 0.0], far));
+        assert!(!model_in_ramp(camera, [8.0, 0.0, 0.0], far));
+        assert!(!model_in_ramp(camera, [8.01, 0.0, 0.0], far));
+
+        // A submitted fragment here, whether model or BSP, is halfway up
+        // the ramp. An omitted model does not write it even if it spans here.
+        let [x, y, z, w] = frame.gradient_plane(&view);
+        assert_eq!(dot([x, y, z], [6.0, 0.0, 0.0]) + w, 0.5);
+    }
+
+    #[test]
+    fn sapien_multipass_flags_choose_geometry_and_whether_to_clear_depth() {
+        let mut frame = frame();
+        let plan = |environment, models, clear_depth| Redraw { environment, models, clear_depth };
+        assert_eq!(Redraw::of(&frame, true, false), plan(true, true, false));
+        assert_eq!(Redraw::of(&frame, true, true), plan(true, true, true));
+        frame.no_model_multipass = true;
+        assert_eq!(Redraw::of(&frame, true, false), plan(true, false, true));
+        assert_eq!(Redraw::of(&frame, false, false), plan(true, false, false));
+        frame.no_environment_multipass = true;
+        assert_eq!(Redraw::of(&frame, true, true), plan(false, false, false));
+        frame.no_model_multipass = false;
+        assert_eq!(Redraw::of(&frame, true, false), plan(false, true, true));
+        assert_eq!(Redraw::of(&frame, false, false), plan(false, false, false));
+        frame.no_environment_multipass = false;
+        frame.equal_densities = true;
+        assert_eq!(Redraw::of(&frame, true, true), plan(false, false, false));
+    }
+
+    #[test]
+    fn the_coverage_redraw_tests_the_fog_depth_without_writing_it() {
+        let depth = CeFogScreen::redraw(StageId::CeFogScreenDepth, FOG_SCREEN_DEPTH, DrawableTags::OBJECT, None, None);
+        let coverage = CeFogScreen::redraw(StageId::CeFogScreenCoverage, FOG_SCREEN_COVERAGE, DrawableTags::OBJECT, None, None);
+        assert_eq!(depth.targets, coverage.targets);
+        assert_eq!(coverage.targets.depth, Some(FOG_DEPTH));
+        assert_eq!(coverage.targets.color, [FOG_COVERAGE]);
+        assert!(!depth.depth_read_only);
+        assert!(coverage.depth_read_only);
+
+        let picture = CeFogScreen::draw(View::default(), 0, true);
+        assert_eq!(picture.targets.depth, None);
+        assert_eq!(picture.reads, [(FOG_COVERAGE, Read::Material)]);
     }
 }
