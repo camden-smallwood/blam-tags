@@ -35,7 +35,7 @@ mod test_support;
 pub use banks::SoundBanks;
 pub use wwise::wwise_languages;
 pub use classic::{
-    decode_opus, decode_pcm, decode_xbox_adpcm, encode_opus, encode_opus_chunks, encode_pcm,
+    decode_opus, decode_opus_into, decode_pcm, decode_xbox_adpcm, encode_opus, encode_opus_chunks, encode_pcm,
     encode_xbox_adpcm, H2_OPUS_CHUNK_PCM_BYTES, H2_OPUS_FRAME_SAMPLES,
 };
 pub use fsb5::{
@@ -47,6 +47,35 @@ pub use vorbis::{
 };
 
 use std::path::{Path, PathBuf};
+
+/// Provisional interleaved PCM, in playback channel order. A late codec
+/// failure can invalidate earlier blocks: publish only after success. A
+/// fallback decoder must reset the entire recording before replacing it.
+pub trait PcmSink {
+    /// Optional hint for sinks retaining the recording. Streaming consumers
+    /// can ignore it. Never treat the hint as a count of valid samples.
+    fn reserve_samples(&mut self, _count: usize) -> Result<(), String> {
+        Ok(())
+    }
+    fn write(&mut self, samples: &[i16]) -> Result<(), String>;
+    fn reset(&mut self) -> Result<(), String>;
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+impl PcmSink for Vec<i16> {
+    fn write(&mut self, samples: &[i16]) -> Result<(), String> {
+        self.try_reserve(samples.len()).map_err(|e| e.to_string())?;
+        self.extend_from_slice(samples);
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        self.clear();
+        Ok(())
+    }
+}
 
 /// Resolve the primary FMOD SFX bank path from a tags root: the banks live
 /// beside the `tags/` tree at `<game>/fmod/pc/sfx.fsb`. Prefer

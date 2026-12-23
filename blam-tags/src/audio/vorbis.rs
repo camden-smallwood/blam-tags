@@ -132,6 +132,24 @@ pub fn decode_subsound(
     setup_hash: u32,
     num_samples: u32,
 ) -> Result<DecodedPcm, String> {
+    let mut samples = Vec::new();
+    let (channels, sample_rate) =
+        decode_subsound_into(data, channels, sample_rate, setup_hash, num_samples, &mut samples)?;
+    Ok(DecodedPcm { samples, channels, sample_rate })
+}
+
+/// Emit whole WAVE-order frames as each FMOD packet is decoded.
+pub(super) fn decode_subsound_into(
+    data: &[u8],
+    channels: u32,
+    sample_rate: u32,
+    setup_hash: u32,
+    num_samples: u32,
+    sink: &mut dyn super::PcmSink,
+) -> Result<(u16, u32), String> {
+    if sink.cancelled() {
+        return Err("FMOD decode cancelled".into());
+    }
     let channels = channels.clamp(1, 8) as u8;
 
     let setup_bytes = *books()
@@ -144,12 +162,17 @@ pub fn decode_subsound(
         .map_err(|e| format!("setup 0x{setup_hash:08x}: {e:?}"))?;
 
     let mut pwr = PreviousWindowRight::new();
-    let mut out: Vec<i16> = Vec::new();
+    let mut interleaved = Vec::new();
+    let mut frames_left = if num_samples == 0 { u64::MAX } else { u64::from(num_samples) };
+    let mut wrote_pcm = false;
     let mut pos = 0usize;
     let mut packet_index = 0u64;
     let mut failed_packets = 0u64;
 
     while let Ok(plen) = u16_at(data, pos, Le) {
+        if sink.cancelled() {
+            return Err("FMOD decode cancelled".into());
+        }
         let plen = plen as usize;
         pos += 2;
         if plen == 0 {
@@ -168,7 +191,21 @@ pub fn decode_subsound(
             return Err(format!("vorbis packet {packet_index} could not be decoded"));
         };
         match decoded {
-            Ok(chans) => interleave_into(&mut out, &chans, channels as usize),
+            Ok(chans) if frames_left > 0 => {
+                let stride = usize::from(channels);
+                interleaved.clear();
+                interleave_into(&mut interleaved, &chans, stride);
+                let frames = frames_left.min((interleaved.len() / stride) as u64);
+                if frames > 0 {
+                    interleaved.truncate(frames as usize * stride);
+                    vorbis_to_wave_order(&mut interleaved, stride);
+                    sink.write(&interleaved)?;
+                    frames_left -= frames;
+                    wrote_pcm = true;
+                }
+            }
+            // Keep decoding after the cap so trailing packet errors are reported.
+            Ok(_) => {}
             Err(e) => {
                 // The very first packet sometimes yields no usable output;
                 // tolerate sporadic errors rather than aborting the line,
@@ -185,19 +222,55 @@ pub fn decode_subsound(
         log::warn!("[audio] vorbis: {failed_packets} of {packet_index} packets failed to decode; the sound has gaps");
     }
 
-    if out.is_empty() {
+    if sink.cancelled() {
+        return Err("FMOD decode cancelled".into());
+    }
+    if !wrote_pcm {
         return Err("decoded zero PCM samples".into());
     }
-    if num_samples > 0 {
-        out.truncate(num_samples as usize * usize::from(channels));
-    }
-    vorbis_to_wave_order(&mut out, usize::from(channels));
 
-    Ok(DecodedPcm {
-        samples: out,
-        channels: channels as u16,
-        sample_rate,
-    })
+    Ok((u16::from(channels), sample_rate))
+}
+
+#[cfg(test)]
+mod fmod_decode_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Chunks(Vec<Vec<i16>>);
+
+    impl crate::audio::PcmSink for Chunks {
+        fn write(&mut self, samples: &[i16]) -> Result<(), String> {
+            self.0.push(samples.to_vec());
+            Ok(())
+        }
+
+        fn reset(&mut self) -> Result<(), String> {
+            self.0.clear();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fmod_emits_whole_packets_with_a_frame_exact_cap() {
+        let setup_hash = books()
+            .iter()
+            .find_map(|(&hash, &setup)| read_header_setup(setup, 2, (8, 11)).ok().map(|_| hash))
+            .expect("a bundled setup that accepts stereo");
+        // An audio packet in mode zero with both channel floors unused.
+        let mut data = [4, 0, 0, 0, 0, 0].repeat(16);
+        data.extend_from_slice(&[4, 0, 0]); // An incomplete trailing packet.
+        let full = decode_subsound(&data, 2, 48_000, setup_hash, 0).unwrap();
+        let mut chunks = Chunks::default();
+        let format = decode_subsound_into(&data, 2, 48_000, setup_hash, 1025, &mut chunks).unwrap();
+
+        assert_eq!(format, (2, 48_000));
+        assert!(chunks.0.len() > 1);
+        assert!(chunks.0.iter().all(|chunk| !chunk.is_empty() && chunk.len() % 2 == 0));
+        assert_eq!(chunks.0.last().unwrap().len(), 2, "the cap cuts the last packet to one frame");
+        assert!(full.frame_count() > 1025);
+        assert_eq!(chunks.0.concat().as_slice(), &full.samples[..2050]);
+    }
 }
 
 /// Interleave per-channel sample columns onto the end of `out`.
@@ -499,7 +572,7 @@ impl VorbisLap {
 pub struct VorbisChain {
     /// Every stream's PCM in order, each cut to its final granule, WAVE
     /// order; the first frames of every stream after the first carry the
-    /// overlap.
+    /// overlap. [`decode_ogg_vorbis_chain_into`] leaves the samples empty.
     pub pcm: DecodedPcm,
     /// Joins that were crosslapped.
     pub lapped_joins: usize,
@@ -534,45 +607,60 @@ struct LappedStream {
 /// [`VorbisChain::plain_joins`]). Streams whose channel count or rate
 /// differ are an error.
 pub fn decode_ogg_vorbis_chain(pieces: &[&[u8]]) -> Result<VorbisChain, String> {
-    let mut streams = Vec::with_capacity(pieces.len());
-    for (index, piece) in pieces.iter().enumerate() {
-        streams.push(decode_lapped(piece).map_err(|error| format!("stream {index}: {error}"))?);
-    }
-    let first = streams.first().ok_or("no streams to decode")?;
-    let (channels, sample_rate, head_half_short) = (first.channels, first.sample_rate, first.half_short);
+    let mut samples = Vec::new();
+    let mut chain = decode_ogg_vorbis_chain_into(pieces, &mut samples)?;
+    chain.pcm.samples = samples;
+    Ok(chain)
+}
+
+/// Decode and crosslap a Halo CE chain, writing interleaved WAVE-order PCM
+/// in blocks. The returned chain contains metadata and lap state, with empty
+/// `pcm.samples`. On error, the sink may hold a prefix.
+pub fn decode_ogg_vorbis_chain_into(
+    pieces: &[&[u8]],
+    sink: &mut dyn super::PcmSink,
+) -> Result<VorbisChain, String> {
+    let (first, rest) = pieces.split_first().ok_or("no streams to decode")?;
+    let mut stream = decode_lapped(first, sink).map_err(|error| format!("stream 0: {error}"))?;
+    let (channels, sample_rate, head_half_short) = (stream.channels, stream.sample_rate, stream.half_short);
     let mut lapped_joins = 0usize;
     let mut plain_joins = Vec::new();
-    for index in 1..streams.len() {
-        let (before, after) = streams.split_at_mut(index);
-        let (Some(outgoing), Some(incoming)) = (before.last(), after.first_mut()) else { continue };
-        if incoming.channels != channels || incoming.sample_rate != sample_rate {
+    let mut block = Vec::new();
+    let mut rest = rest.iter().enumerate();
+    loop {
+        write_lapped_stream(&stream, &mut block, sink)?;
+        let Some((index, piece)) = rest.next() else { break };
+        let index = index + 1;
+        let outgoing_tail = stream.tail.take();
+        let outgoing_half_short = stream.half_short;
+        drop(stream);
+        stream = decode_lapped(piece, sink).map_err(|error| format!("stream {index}: {error}"))?;
+        if stream.channels != channels || stream.sample_rate != sample_rate {
             return Err(format!(
                 "stream {index} is {} ch at {} Hz, the first is {channels} ch at {sample_rate} Hz",
-                incoming.channels, incoming.sample_rate
+                stream.channels, stream.sample_rate
             ));
         }
-        match &outgoing.tail {
+        match outgoing_tail {
             Some(tail) => {
-                splice(&mut incoming.planes, tail, outgoing.half_short, incoming.half_short);
+                splice(&mut stream.planes, &tail, outgoing_half_short, stream.half_short);
                 lapped_joins += 1;
             }
             None => plain_joins.push(format!("join {index}: the outgoing stream's lap-out could not be read (decoded by libvorbis, or its setup modes did not parse)")),
         }
     }
-    let width = usize::from(channels.max(1));
-    let mut samples = Vec::with_capacity(streams.iter().map(|s| s.planes.first().map_or(0, Vec::len) * width).sum());
-    for stream in &streams {
-        interleave_planes_into(&mut samples, &stream.planes, width, stream.libvorbis);
-    }
-    vorbis_to_wave_order(&mut samples, width);
-    let last = streams.last().ok_or("no streams to decode")?;
     let lap = VorbisLap {
-        channels: last.channels,
+        channels,
         head_half_short,
-        half_short: last.half_short,
-        tail: last.tail.as_deref().map(wave_order_f32).unwrap_or_default(),
+        half_short: stream.half_short,
+        tail: stream.tail.as_deref().map(wave_order_f32).unwrap_or_default(),
     };
-    Ok(VorbisChain { pcm: DecodedPcm { samples, channels, sample_rate }, lapped_joins, plain_joins, lap })
+    Ok(VorbisChain {
+        pcm: DecodedPcm { samples: Vec::new(), channels, sample_rate },
+        lapped_joins,
+        plain_joins,
+        lap,
+    })
 }
 
 /// Crosslap the first frames of a decoded clip `head` (interleaved, WAVE
@@ -634,16 +722,47 @@ fn vorbis_window_slope(n: usize) -> Vec<f32> {
 /// Append planes to `out` as interleaved `i16`: Lewton's conversion
 /// (truncation, as [`decode_ogg_vorbis`] gets from Lewton) or the libvorbis
 /// path's rounding.
-fn interleave_planes_into(out: &mut Vec<i16>, planes: &[Vec<f32>], width: usize, rounded: bool) {
+fn interleave_planes_into(
+    out: &mut Vec<i16>,
+    planes: &[Vec<f32>],
+    frames: std::ops::Range<usize>,
+    width: usize,
+    rounded: bool,
+) {
     use lewton::samples::Sample;
-    let frames = planes.first().map_or(0, Vec::len);
-    out.reserve(frames * width);
-    for frame in 0..frames {
+    out.reserve(frames.len() * width);
+    for frame in frames {
         for channel in 0..width {
             let value = planes.get(channel).and_then(|plane| plane.get(frame)).copied().unwrap_or(0.0);
             out.push(if rounded { (value * 32768.0).round().clamp(-32768.0, 32767.0) as i16 } else { <i16 as Sample>::from_float(value) });
         }
     }
+}
+
+fn write_lapped_stream(
+    stream: &LappedStream,
+    block: &mut Vec<i16>,
+    sink: &mut dyn super::PcmSink,
+) -> Result<(), String> {
+    const BLOCK_FRAMES: usize = 4096;
+    let width = usize::from(stream.channels.max(1));
+    let frames = stream.planes.first().map_or(0, Vec::len);
+    for start in (0..frames).step_by(BLOCK_FRAMES) {
+        check_chain_cancelled(sink.cancelled())?;
+        let end = start + (frames - start).min(BLOCK_FRAMES);
+        block.clear();
+        interleave_planes_into(block, &stream.planes, start..end, width, stream.libvorbis);
+        vorbis_to_wave_order(block, width);
+        sink.write(block)?;
+    }
+    check_chain_cancelled(sink.cancelled())
+}
+
+fn check_chain_cancelled(cancelled: bool) -> Result<(), String> {
+    if cancelled {
+        return Err("PCM decode cancelled".to_owned());
+    }
+    Ok(())
 }
 
 /// Vorbis-order planes as interleaved WAVE-order `f32`.
@@ -663,23 +782,42 @@ fn wave_order_f32(planes: &[Vec<f32>]) -> Vec<f32> {
 
 /// Decode one complete Ogg Vorbis stream with its lap state: Lewton over
 /// the stream's packets, else libvorbis (no tail).
-fn decode_lapped(bytes: &[u8]) -> Result<LappedStream, String> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_lapped_with_lewton(bytes))) {
+fn decode_lapped(bytes: &[u8], sink: &dyn super::PcmSink) -> Result<LappedStream, String> {
+    let mut cancelled = false;
+    let mut check_cancelled = || {
+        cancelled |= sink.cancelled();
+        check_chain_cancelled(cancelled)
+    };
+    check_cancelled()?;
+    let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_lapped_with_lewton(bytes, &mut check_cancelled)
+    }));
+    // A cancelled Lewton decode must not start the libvorbis fallback.
+    check_cancelled()?;
+    match decoded {
         Ok(Ok(stream)) => Ok(stream),
         lewton => {
             let lewton = match lewton {
                 Ok(Err(error)) => error,
                 _ => "Lewton panicked".to_owned(),
             };
-            decode_planes_with_libvorbis(bytes).map_err(|libvorbis| format!("{lewton}; {libvorbis}"))
+            let decoded = decode_planes_with_libvorbis(bytes, &mut check_cancelled);
+            check_cancelled()?;
+            decoded.map_err(|libvorbis| format!("{lewton}; {libvorbis}"))
         }
     }
 }
 
 /// Lewton's packet API over the stream's packets with one overlap state,
 /// cut to the final granule, plus the lap-out tail.
-fn decode_lapped_with_lewton(bytes: &[u8]) -> Result<LappedStream, String> {
-    let packets = ogg_stream_packets(bytes)?;
+fn decode_lapped_with_lewton(
+    bytes: &[u8],
+    check_cancelled: &mut impl FnMut() -> Result<(), String>,
+) -> Result<LappedStream, String> {
+    let packets = ogg_stream_packets(bytes, check_cancelled)?;
+    if packets.is_empty() {
+        return Err("no Ogg packets".to_owned());
+    }
     let (Some(ident_packet), Some(setup_packet)) = (packets.first(), packets.get(2)) else {
         return Err("an Ogg Vorbis stream needs its three header packets".to_owned());
     };
@@ -691,6 +829,7 @@ fn decode_lapped_with_lewton(bytes: &[u8]) -> Result<LappedStream, String> {
     let mut window = PreviousWindowRight::new();
     let mut last_audio: Option<&[u8]> = None;
     for (index, packet) in packets.iter().enumerate().skip(3) {
+        check_cancelled()?;
         // libvorbis skips an empty packet (`vorbis_synthesis` reads no audio
         // flag from it).
         if packet.is_empty() {
@@ -859,12 +998,16 @@ fn setup_mode_blockflags(setup: &[u8]) -> Option<Vec<bool>> {
 
 /// The packets of an Ogg stream's first logical bitstream (segment lacing
 /// across pages). Stops at the first page that is not whole.
-fn ogg_stream_packets(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+fn ogg_stream_packets(
+    bytes: &[u8],
+    check_cancelled: &mut impl FnMut() -> Result<(), String>,
+) -> Result<Vec<Vec<u8>>, String> {
     let mut packets = Vec::new();
     let mut current = Vec::new();
     let mut serial = None;
     let mut at = 0usize;
     'pages: while let Some(header) = bytes.get(at..at + 27) {
+        check_cancelled()?;
         if header.get(..4) != Some(&b"OggS"[..]) {
             break;
         }
@@ -885,27 +1028,28 @@ fn ogg_stream_packets(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         }
         at = body;
     }
-    if packets.is_empty() {
-        return Err("no Ogg packets".to_owned());
-    }
     Ok(packets)
 }
 
 /// libvorbis (through `vorbis_rs`), as planes: it cuts the end to the
 /// granule itself. Its lap-out is not exposed, so the stream has no tail.
-fn decode_planes_with_libvorbis(bytes: &[u8]) -> Result<LappedStream, String> {
+fn decode_planes_with_libvorbis(
+    bytes: &[u8],
+    check_cancelled: &mut impl FnMut() -> Result<(), String>,
+) -> Result<LappedStream, String> {
     let mut decoder = vorbis_rs::VorbisDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| format!("libvorbis: {e}"))?;
     let channels = decoder.channels().get();
     let sample_rate = decoder.sampling_frequency().get();
     let mut planes: Vec<Vec<f32>> = vec![Vec::new(); usize::from(channels)];
     while let Some(block) = decoder.decode_audio_block().map_err(|e| format!("libvorbis: {e}"))? {
+        check_cancelled()?;
         for (plane, part) in planes.iter_mut().zip(block.samples()) {
             plane.extend_from_slice(part);
         }
     }
     // The identification header's blocksize byte (offset 28: short in the
     // low nibble).
-    let packets = ogg_stream_packets(bytes).unwrap_or_default();
+    let packets = ogg_stream_packets(bytes, check_cancelled)?;
     let exponent = packets.first().and_then(|ident| ident.get(28)).map_or(8, |b| b & 0x0F);
     Ok(LappedStream {
         planes,
@@ -1297,7 +1441,7 @@ mod crosslap_tests {
     #[test]
     fn setup_modes_are_read_from_the_end() {
         let ogg = tone(20_000, 440.0, 8_000.0);
-        let packets = ogg_stream_packets(&ogg).expect("packets");
+        let packets = ogg_stream_packets(&ogg, &mut || Ok(())).expect("packets");
         let modes = setup_mode_blockflags(&packets[2]).expect("modes");
         assert_eq!(modes, vec![false, true]);
         let ident = read_header_ident(&packets[0]).unwrap();
@@ -1330,6 +1474,59 @@ mod crosslap_tests {
         assert_ne!(&chain.pcm.samples[split..split + lap], &alone_b.samples[..lap], "the overlap changes the join");
         assert_eq!(chain.lap.tail.len(), chain.lap.half_short * 2);
         assert!(chain.lap.tail.iter().any(|&s| s != 0.0), "a tone's lap-out is not silence");
+    }
+
+    #[test]
+    fn chain_sink_writes_bounded_blocks_and_preserves_lap_metadata() {
+        #[derive(Default)]
+        struct Blocks {
+            samples: Vec<i16>,
+            writes: usize,
+            cancel_after_first_write: bool,
+        }
+
+        impl super::super::PcmSink for Blocks {
+            fn write(&mut self, samples: &[i16]) -> Result<(), String> {
+                assert!(!samples.is_empty());
+                assert!(samples.len() <= 4096 * 2);
+                assert_eq!(samples.len() % 2, 0);
+                self.samples.extend_from_slice(samples);
+                self.writes += 1;
+                Ok(())
+            }
+
+            fn reset(&mut self) -> Result<(), String> {
+                self.samples.clear();
+                self.writes = 0;
+                Ok(())
+            }
+
+            fn cancelled(&self) -> bool {
+                self.cancel_after_first_write && self.writes > 0
+            }
+        }
+
+        let a = tone(12_345, 300.0, 9_000.0);
+        let b = tone(10_000, 500.0, 6_000.0);
+        let pieces = [a.as_slice(), b.as_slice()];
+        let expected = decode_ogg_vorbis_chain(&pieces).expect("collect chain");
+        let mut blocks = Blocks::default();
+        let actual = decode_ogg_vorbis_chain_into(&pieces, &mut blocks).expect("emit chain");
+        assert!(blocks.writes > pieces.len());
+        assert_eq!(blocks.samples, expected.pcm.samples);
+        assert!(actual.pcm.samples.is_empty());
+        assert_eq!(actual.pcm.channels, expected.pcm.channels);
+        assert_eq!(actual.pcm.sample_rate, expected.pcm.sample_rate);
+        assert_eq!(actual.lapped_joins, 1);
+        assert_eq!(actual.plain_joins, expected.plain_joins);
+        assert_eq!(actual.lap, expected.lap);
+
+        let mut cancelled = Blocks { cancel_after_first_write: true, ..Blocks::default() };
+        let pieces = [a.as_slice(), b"not ogg".as_slice()];
+        let error = decode_ogg_vorbis_chain_into(&pieces, &mut cancelled).expect_err("cancelled");
+        assert!(error.contains("cancelled"), "{error}");
+        assert_eq!(cancelled.writes, 1);
+        assert_eq!(cancelled.samples, expected.pcm.samples[..cancelled.samples.len()]);
     }
 
     /// The blend on a decoded clip (a queued continuation) matches the

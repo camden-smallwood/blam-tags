@@ -36,4 +36,4 @@ pub use bnk::{BankIndex, Bnk, DidxEntry};
 pub use fnv::hash_name;
 pub use hirc::{HircIndex, SoundSource};
 pub use pck::{Pck, PckEntry, PckExternal, external_key, external_name_key};
-pub use wem::decode_wem;
+pub use wem::{decode_wem, decode_wem_media_into};

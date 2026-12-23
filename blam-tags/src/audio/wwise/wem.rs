@@ -20,6 +20,7 @@
 use super::super::vorbis::{vorbis_to_wave_order, DecodedPcm};
 use super::ww_vorbis::{FrameCount, RebuiltVorbis, WwiseVorbis};
 
+use crate::audio::PcmSink;
 use crate::io::slice::{bytes, u16_at, u32_at, u8_at};
 use crate::io::Endian::Le;
 
@@ -78,15 +79,18 @@ fn find_chunks(wem: &[u8]) -> Result<WemChunks, String> {
 /// A decoded `.wem` with what playback needs beside the PCM.
 pub struct DecodedWem {
     /// The one-shot PCM, WAVE channel order, cut to [`Self::valid_frames`]
-    /// when that is known. Never padded.
+    /// when that is known. Never padded. With [`decode_wem_media_into`],
+    /// only the format is returned here; the samples went to the sink.
     pub pcm: DecodedPcm,
+    /// Whole one-shot frames produced, including when samples went to a sink.
+    pub decoded_frames: u64,
     /// The declared length the PCM was cut to, when the WEM declares a
     /// usable one (Wwise Vorbis); `None` when it is missing or more than the
     /// packets can produce, and for PCM, whose length is its data.
     pub valid_frames: Option<u64>,
     /// The length the WEM declares, whether or not the decode reached it:
     /// Wwise Vorbis's `vorb` sample count (`None` when zero), PCM's `data`
-    /// chunk size over the frame size. A [`Self::pcm`] shorter than this is a
+    /// chunk size over the frame size. A decode shorter than this is a
     /// short read (h3-stream-retirement.md: a short read must not become a
     /// reusable ready entry without an explicit valid extent; see
     /// [`Self::short_of_declared`]).
@@ -117,7 +121,7 @@ impl DecodedWem {
     /// declared length ([`Self::declared_frames`]); `None` when it reached it
     /// or nothing is declared.
     pub fn short_of_declared(&self) -> Option<(u64, u64)> {
-        let decoded = self.pcm.frame_count() as u64;
+        let decoded = self.decoded_frames;
         self.declared_frames.filter(|&declared| decoded < declared).map(|declared| (decoded, declared))
     }
 }
@@ -135,6 +139,17 @@ pub fn decode_wem(wem: &[u8]) -> Result<DecodedPcm, String> {
 /// Decode a `.wem`'s bytes: the one-shot PCM, its validated length, the
 /// `smpl` loop span and any diagnostics.
 pub fn decode_wem_media(wem: &[u8]) -> Result<DecodedWem, String> {
+    let mut samples = Vec::new();
+    let mut decoded = decode_wem_media_into(wem, &mut samples)?;
+    decoded.pcm.samples = samples;
+    Ok(decoded)
+}
+
+/// Decode a one-shot WEM into a sink in interleaved WAVE order. The returned
+/// metadata has an empty `pcm.samples`. A Vorbis fallback can reset the
+/// sink and replace samples already written. On error, discard the output.
+pub fn decode_wem_media_into(wem: &[u8], sink: &mut dyn PcmSink) -> Result<DecodedWem, String> {
+    check_cancelled(sink)?;
     let chunks = find_chunks(wem)?;
     let (fmt_start, fmt_end) = chunks.fmt;
     let fmt = wem.get(fmt_start..fmt_end).ok_or("fmt chunk out of range")?;
@@ -165,7 +180,7 @@ pub fn decode_wem_media(wem: &[u8]) -> Result<DecodedWem, String> {
     let mut notes = Vec::new();
     let seek_anchors;
     let declared;
-    let (pcm, valid_frames) = match codec {
+    let (decoded_frames, valid_frames) = match codec {
         0xFFFF => {
             // Wwise-Vorbis. H4 has no separate `vorb` chunk; the vorb fields
             // live inside the 0x42-byte fmt at fmt+0x18 (ww2ogg "fake it out").
@@ -201,11 +216,10 @@ pub fn decode_wem_media(wem: &[u8]) -> Result<DecodedWem, String> {
                 blocksize_1_pow,
                 mod_packets,
             }
-            .rebuild(u64::from(declared_frames), true)?;
+            .rebuild(u64::from(declared_frames), true);
+            check_cancelled(sink)?;
             // `channels` was checked to be 1..=255 above.
-            let channels = channels as u16;
-            let (samples, valid) = decode_rebuilt_vorbis(&rebuilt, channels, &mut notes)?;
-            (DecodedPcm { samples, channels, sample_rate }, valid)
+            decode_rebuilt_vorbis(&rebuilt?, channels as u16, sink, &mut notes)?
         }
         0xFFFE => {
             // WAVEFORMATEXTENSIBLE PCM. bits==0 → assume 16-bit.
@@ -213,17 +227,20 @@ pub fn decode_wem_media(wem: &[u8]) -> Result<DecodedWem, String> {
             if bits != 0 && bits != 16 {
                 return Err(format!("unsupported PCM bit depth {bits}"));
             }
-            let mut samples = Vec::with_capacity(data.len() / 2);
-            for s in data.as_chunks::<2>().0.iter() {
-                samples.push(i16::from_le_bytes(*s));
+            let width = channels as usize;
+            sink.reserve_samples(data.len() / 2)?;
+            let block_samples = 4096 / width * width;
+            let mut samples = Vec::with_capacity(block_samples.min(data.len() / 2));
+            for block in data.chunks(block_samples * 2) {
+                check_cancelled(sink)?;
+                samples.clear();
+                samples.extend(block.as_chunks::<2>().0.iter().copied().map(i16::from_le_bytes));
+                if !samples.is_empty() {
+                    sink.write(&samples)?;
+                }
             }
-            let pcm = DecodedPcm {
-                samples,
-                channels: channels as u16,
-                sample_rate,
-            };
             seek_anchors = Some(Vec::new());
-            let frame_bytes = usize::from(pcm.channels.max(1)) * 2;
+            let frame_bytes = width * 2;
             declared = Some((chunks.data_declared / frame_bytes) as u64);
             if chunks.data_declared > data.len() {
                 notes.push(format!(
@@ -232,7 +249,7 @@ pub fn decode_wem_media(wem: &[u8]) -> Result<DecodedWem, String> {
                     data.len()
                 ));
             }
-            (pcm, None)
+            ((data.len() / frame_bytes) as u64, None)
         }
         other => return Err(format!("unsupported .wem codec 0x{other:04x}")),
     };
@@ -240,12 +257,14 @@ pub fn decode_wem_media(wem: &[u8]) -> Result<DecodedWem, String> {
     let loop_span = chunks
         .smpl
         .and_then(|(start, end)| wem.get(start..end))
-        .and_then(|smpl| loop_within(smpl, pcm.frame_count() as u64, &mut notes));
+        .and_then(|smpl| loop_within(smpl, decoded_frames, &mut notes));
 
     let markers = chunks.cue.and_then(|(start, end)| wem.get(start..end)).map(cue_positions).unwrap_or_default();
 
+    check_cancelled(sink)?;
     Ok(DecodedWem {
-        pcm,
+        pcm: DecodedPcm { samples: Vec::new(), channels: channels as u16, sample_rate },
+        decoded_frames,
         valid_frames,
         declared_frames: declared,
         loop_span,
@@ -253,6 +272,13 @@ pub fn decode_wem_media(wem: &[u8]) -> Result<DecodedWem, String> {
         markers,
         notes,
     })
+}
+
+fn check_cancelled(sink: &dyn PcmSink) -> Result<(), String> {
+    if sink.cancelled() {
+        return Err("WEM decode cancelled".to_owned());
+    }
+    Ok(())
 }
 
 /// A Wwise Vorbis source's seek anchors: the table fills the `data` chunk
@@ -359,9 +385,10 @@ fn loop_within(smpl: &[u8], frames: u64, notes: &mut Vec<String>) -> Option<(u64
 fn decode_rebuilt_vorbis(
     rebuilt: &RebuiltVorbis,
     channels: u16,
+    sink: &mut dyn PcmSink,
     notes: &mut Vec<String>,
-) -> Result<(Vec<i16>, Option<u64>), String> {
-    let width = usize::from(channels.max(1));
+) -> Result<(u64, Option<u64>), String> {
+    let width = usize::from(channels);
     match rebuilt.frame_count {
         FrameCount::Valid(_) => {}
         FrameCount::Missing => {
@@ -376,39 +403,45 @@ fn decode_rebuilt_vorbis(
         )),
     }
     let valid = rebuilt.frame_count.frames();
-    let frames = |samples: &[i16]| (samples.len() / width) as u64;
-    let enough = |samples: &[i16]| valid.is_none_or(|valid| frames(samples) >= valid);
+    let sample_limit = valid.and_then(|frames| usize::try_from(frames).ok()?.checked_mul(width)).map(|n| n as u64);
+    if let Some(limit) = sample_limit {
+        sink.reserve_samples(limit as usize)?;
+    }
+    let mut output = VorbisOutput { sink, width, sample_limit, samples: 0 };
+    let frames = |samples: u64| samples / width as u64;
+    let enough = |samples| valid.is_none_or(|valid| frames(samples) >= valid);
 
     let skip_lewton = rebuilt.first_window_long_to_short;
+    let decode_lewton = |output: &mut VorbisOutput<'_>| decode_packets_with_lewton(rebuilt, channels, output);
     let lewton = if skip_lewton {
         Err("the first window is long and the next short, which Lewton starts late".to_owned())
     } else {
-        decode_packets_with_lewton(rebuilt, channels)
+        output.attempt(decode_lewton)?
     };
-    let mut samples = match lewton {
-        Ok(samples) if enough(&samples) => samples,
+    let samples = match lewton {
+        Ok(samples) if enough(samples) => samples,
         lewton => {
             let why = match &lewton {
-                Ok(samples) => format!("Lewton returned {} frames", frames(samples)),
+                Ok(samples) => format!("Lewton returned {} frames", frames(*samples)),
                 Err(reason) => reason.clone(),
             };
-            match decode_ogg_with_libvorbis(&rebuilt.ogg, channels) {
-                Ok(libvorbis) if enough(&libvorbis) || lewton.is_err() => {
+            match output.attempt(|output| decode_ogg_with_libvorbis(&rebuilt.ogg, channels, output))? {
+                Ok(libvorbis) if enough(libvorbis) || lewton.is_err() => {
                     notes.push(format!("decoded with libvorbis: {why}"));
                     libvorbis
                 }
                 Ok(libvorbis) => {
-                    // Both short: keep the longer, and say so below.
+                    // Both short: keep the longer, replaying Lewton if it won.
                     match lewton {
-                        Ok(lewton) if lewton.len() >= libvorbis.len() => lewton,
+                        Ok(lewton) if lewton >= libvorbis => output.attempt(decode_lewton)??,
                         _ => libvorbis,
                     }
                 }
                 Err(libvorbis) => match lewton {
-                    Ok(lewton) => lewton,
+                    Ok(_) => output.attempt(decode_lewton)??,
                     // Lewton was only skipped; late audio beats none.
                     Err(_) if skip_lewton => {
-                        let lewton = decode_packets_with_lewton(rebuilt, channels)
+                        let lewton = output.attempt(decode_lewton)?
                             .map_err(|lewton| format!("{lewton}; {libvorbis}"))?;
                         notes.push(format!(
                             "{libvorbis}; decoded with Lewton, which starts a long-then-short first window late"
@@ -422,90 +455,232 @@ fn decode_rebuilt_vorbis(
     };
 
     if let Some(valid) = valid {
-        let decoded = frames(&samples);
+        let decoded = frames(samples);
         if decoded < valid {
             notes.push(format!("decoded {decoded} frames of the {valid} declared; nothing is padded"));
-        } else if let Some(keep) = usize::try_from(valid).ok().and_then(|v| v.checked_mul(width)) {
-            samples.truncate(keep);
         }
     }
-    vorbis_to_wave_order(&mut samples, width);
-    Ok((samples, valid))
+    Ok((frames(samples.min(sample_limit.unwrap_or(u64::MAX))), valid))
+}
+
+enum VorbisError {
+    Codec(String),
+    Sink(String),
+}
+
+struct VorbisOutput<'a> {
+    sink: &'a mut dyn PcmSink,
+    width: usize,
+    sample_limit: Option<u64>,
+    /// Count even trimmed samples so fallback compares the full decodes.
+    samples: u64,
+}
+
+impl VorbisOutput<'_> {
+    /// Only codec failures may choose a fallback; a sink error or
+    /// cancellation aborts the whole decode.
+    fn attempt(&mut self, decode: impl FnOnce(&mut Self) -> Result<(), VorbisError>) -> Result<Result<u64, String>, String> {
+        check_cancelled(self.sink)?;
+        if self.samples != 0 {
+            self.sink.reset()?;
+            self.samples = 0;
+            check_cancelled(self.sink)?;
+        }
+        let result = match decode(self) {
+            Ok(()) => Ok(self.samples),
+            Err(VorbisError::Codec(reason)) => Err(reason),
+            Err(VorbisError::Sink(reason)) => return Err(reason),
+        };
+        check_cancelled(self.sink)?;
+        Ok(result)
+    }
+
+    fn check_cancelled(&self) -> Result<(), VorbisError> {
+        check_cancelled(self.sink).map_err(VorbisError::Sink)
+    }
+
+    fn write(&mut self, block: &mut [i16]) -> Result<(), VorbisError> {
+        // Keep decoding past the cut: a later codec error can still replace
+        // the selected output, and a short decode is measured before clipping.
+        let remaining = self.sample_limit.unwrap_or(u64::MAX).saturating_sub(self.samples);
+        self.samples += block.len() as u64;
+        let keep = (block.len() as u64).min(remaining) as usize;
+        if keep != 0 {
+            let (kept, _) = block.split_at_mut(keep);
+            vorbis_to_wave_order(kept, self.width);
+            self.sink.write(kept).map_err(VorbisError::Sink)?;
+        }
+        Ok(())
+    }
 }
 
 /// Lewton's packet API over the rebuilt packets, with one overlap state for
-/// the whole stream. Returns Vorbis-order interleaved samples, untrimmed.
-fn decode_packets_with_lewton(rebuilt: &RebuiltVorbis, channels: u16) -> Result<Vec<i16>, String> {
+/// the whole stream.
+fn decode_packets_with_lewton(rebuilt: &RebuiltVorbis, channels: u16, output: &mut VorbisOutput<'_>) -> Result<(), VorbisError> {
     let packet = |index: usize| {
         rebuilt
             .packets
             .get(index)
-            .ok_or_else(|| format!("rebuilt stream lacks packet {index}"))
+            .ok_or_else(|| VorbisError::Codec(format!("rebuilt stream lacks packet {index}")))
     };
-    let ident = read_header_ident(packet(0)?).map_err(|e| format!("ident: {e:?}"))?;
+    let ident = read_header_ident(packet(0)?).map_err(|e| VorbisError::Codec(format!("ident: {e:?}")))?;
     if u16::from(ident.audio_channels) != channels {
-        return Err(format!(
+        return Err(VorbisError::Codec(format!(
             "rebuilt ident header has {} channels, the WEM {channels}",
             ident.audio_channels
-        ));
+        )));
     }
     let setup = read_header_setup(packet(2)?, ident.audio_channels, (ident.blocksize_0, ident.blocksize_1))
-        .map_err(|e| format!("setup: {e:?}"))?;
+        .map_err(|e| VorbisError::Codec(format!("setup: {e:?}")))?;
 
     let width = usize::from(channels);
     let audio = rebuilt.packets.get(rebuilt.header_packets..).unwrap_or_default();
     let mut window = PreviousWindowRight::new();
-    let mut out: Vec<i16> = Vec::new();
+    let mut samples = Vec::new();
     for (index, data) in audio.iter().enumerate() {
+        output.check_cancelled()?;
         // Lewton panics on a few malformed packets (an overlap whose channel
         // count disagrees); that is an error here, not the end of the process.
         let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             read_audio_packet(&ident, &setup, data, &mut window)
         }))
-        .map_err(|_| format!("Lewton panicked on audio packet {index}"))?
-        .map_err(|e| format!("Lewton audio packet {index}: {e:?}"))?;
+        .map_err(|_| VorbisError::Codec(format!("Lewton panicked on audio packet {index}")))?
+        .map_err(|e| VorbisError::Codec(format!("Lewton audio packet {index}: {e:?}")))?;
         let Some(first) = decoded.first() else { continue };
         if decoded.len() != width || decoded.iter().any(|plane| plane.len() != first.len()) {
-            return Err(format!("Lewton audio packet {index} returned mismatched channel planes"));
+            return Err(VorbisError::Codec(format!("Lewton audio packet {index} returned mismatched channel planes")));
         }
-        out.reserve(first.len() * width);
+        samples.clear();
+        samples.reserve(first.len() * width);
         for frame in 0..first.len() {
             for plane in &decoded {
-                out.push(plane.get(frame).copied().unwrap_or(0));
+                samples.push(plane.get(frame).copied().unwrap_or(0));
             }
         }
+        output.write(&mut samples)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// libvorbis (through `vorbis_rs`) over the timed Ogg: the reference decoder,
-/// which trims the end to the last page's granule position itself. Returns
-/// Vorbis-order interleaved samples.
-fn decode_ogg_with_libvorbis(ogg: &[u8], channels: u16) -> Result<Vec<i16>, String> {
+/// which trims the end to the last page's granule position itself.
+fn decode_ogg_with_libvorbis(ogg: &[u8], channels: u16, output: &mut VorbisOutput<'_>) -> Result<(), VorbisError> {
     let mut decoder =
-        vorbis_rs::VorbisDecoder::new(std::io::Cursor::new(ogg)).map_err(|e| format!("libvorbis: {e}"))?;
+        vorbis_rs::VorbisDecoder::new(std::io::Cursor::new(ogg)).map_err(|e| VorbisError::Codec(format!("libvorbis: {e}")))?;
     if u16::from(decoder.channels().get()) != channels {
-        return Err(format!("libvorbis: the rebuilt stream has {} channels", decoder.channels().get()));
+        return Err(VorbisError::Codec(format!("libvorbis: the rebuilt stream has {} channels", decoder.channels().get())));
     }
     let mut samples = Vec::new();
-    while let Some(block) = decoder.decode_audio_block().map_err(|e| format!("libvorbis: {e}"))? {
+    loop {
+        output.check_cancelled()?;
+        let Some(block) = decoder.decode_audio_block().map_err(|e| VorbisError::Codec(format!("libvorbis: {e}")))? else {
+            return Ok(());
+        };
         let planes = block.samples();
         let frames = planes.first().map_or(0, |plane| plane.len());
+        samples.clear();
+        samples.reserve(frames * usize::from(channels));
         for frame in 0..frames {
             for plane in planes {
                 let sample = plane.get(frame).copied().unwrap_or(0.0);
                 samples.push((sample * 32768.0).round().clamp(-32768.0, 32767.0) as i16);
             }
         }
+        output.write(&mut samples)?;
     }
-    Ok(samples)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::test_support::{extracted_file, h4_sfx_pck};
+    use crate::audio::test_support::{extracted_file, h4_sfx_pck, ogg_packets};
     use std::path::PathBuf;
+
+    #[derive(Default)]
+    struct RecordingSink {
+        samples: Vec<i16>,
+        writes: usize,
+        resets: usize,
+        cancel_after_write: bool,
+        reject_write: bool,
+    }
+
+    impl PcmSink for RecordingSink {
+        fn write(&mut self, samples: &[i16]) -> Result<(), String> {
+            if self.reject_write {
+                return Err("sink rejected PCM".to_owned());
+            }
+            self.writes += 1;
+            self.samples.extend_from_slice(samples);
+            Ok(())
+        }
+
+        fn reset(&mut self) -> Result<(), String> {
+            self.resets += 1;
+            self.samples.clear();
+            Ok(())
+        }
+
+        fn cancelled(&self) -> bool {
+            self.cancel_after_write && self.writes != 0
+        }
+    }
+
+    #[test]
+    fn pcm_wem_emits_multiple_blocks_and_keeps_short_read_metadata() {
+        let samples: Vec<i16> = (-2048..=2048).collect();
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let wem = riff(&[("fmt ", 16, &pcm_fmt(2)), ("data", 8200, &data)]);
+        let mut sink = RecordingSink::default();
+
+        let decoded = decode_wem_media_into(&wem, &mut sink).expect("decodes");
+
+        assert_eq!(sink.writes, 2);
+        assert_eq!(sink.samples, samples, "the last partial PCM frame is preserved");
+        assert!(decoded.pcm.samples.is_empty());
+        assert_eq!((decoded.pcm.channels, decoded.pcm.sample_rate), (2, 48_000));
+        assert_eq!(decoded.decoded_frames, 2048);
+        assert_eq!(decoded.short_of_declared(), Some((2048, 2050)));
+    }
+
+    #[test]
+    fn late_vorbis_failure_replaces_pcm_but_sink_failures_abort() {
+        let frames = 4096;
+        let input: Vec<i16> = (0..frames).map(|i| if i % 64 < 32 { 12000 } else { -12000 }).collect();
+        let ogg = crate::audio::encode_ogg_vorbis(&input, 1, 48_000).expect("encodes");
+        let mut packets = ogg_packets(&ogg);
+        packets.push(vec![1]); // A header marker where Lewton expects audio.
+        let mut rebuilt = RebuiltVorbis {
+            audio_packets: packets.len() - 3,
+            packets,
+            ogg,
+            header_packets: 3,
+            codec_frames: frames,
+            last_packet_start: 0,
+            frame_count: FrameCount::Valid(frames),
+            final_granule: frames,
+            first_window_long_to_short: false,
+        };
+        let mut notes = Vec::new();
+        let mut sink = RecordingSink::default();
+
+        assert_eq!(decode_rebuilt_vorbis(&rebuilt, 1, &mut sink, &mut notes), Ok((frames, Some(frames))));
+        assert_eq!(sink.resets, 1);
+        assert!(notes.iter().any(|note| note.starts_with("decoded with libvorbis: Lewton audio packet")));
+
+        for (mut sink, reason) in [
+            (RecordingSink { cancel_after_write: true, ..Default::default() }, "WEM decode cancelled"),
+            (RecordingSink { reject_write: true, ..Default::default() }, "sink rejected PCM"),
+        ] {
+            assert_eq!(decode_rebuilt_vorbis(&rebuilt, 1, &mut sink, &mut Vec::new()), Err(reason.to_owned()));
+            assert_eq!(sink.resets, 0);
+        }
+
+        rebuilt.first_window_long_to_short = true; // Select libvorbis from the start.
+        let mut reference = Vec::new();
+        decode_rebuilt_vorbis(&rebuilt, 1, &mut reference, &mut Vec::new()).expect("libvorbis decodes");
+        assert_eq!(sink.samples, reference);
+    }
 
     /// Set `BLAM_TEST_WEM=/path/to/file.wem` (extract with the pck/bnk readers
     /// or dump from a .pck). Optionally `BLAM_TEST_WEM_REF=/path/ref.wav` (a

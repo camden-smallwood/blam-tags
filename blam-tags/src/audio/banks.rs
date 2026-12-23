@@ -290,10 +290,21 @@ impl SoundBanks {
     /// [`resolve`](Self::resolve) or [`resolve_by_id`](Self::resolve_by_id);
     /// one past either list is an error, not a panic.
     pub fn decode(&self, bank: usize, sub: usize) -> Result<super::DecodedPcm, String> {
+        let mut samples = Vec::new();
+        let (channels, sample_rate) = self.decode_into(bank, sub, &mut samples)?;
+        Ok(super::DecodedPcm { samples, channels, sample_rate })
+    }
+
+    /// Emit a subsound's interleaved WAVE-order PCM and return its (channels,
+    /// sample rate). A decode error may leave a partial recording in the sink.
+    pub fn decode_into(&self, bank: usize, sub: usize, sink: &mut dyn super::PcmSink) -> Result<(u16, u32), String> {
         let fsb = self.banks.get(bank).ok_or_else(|| format!("no bank {bank}"))?;
         let subsound = fsb.subsounds.get(sub).ok_or_else(|| format!("bank {bank} has no subsound {sub}"))?;
+        if sink.cancelled() {
+            return Err("FMOD decode cancelled".into());
+        }
         let data = fsb.read_subsound_data(sub)?;
-        super::decode_subsound(&data, subsound.channels, subsound.frequency, subsound.setup_hash, subsound.num_samples)
+        super::vorbis::decode_subsound_into(&data, subsound.channels, subsound.frequency, subsound.setup_hash, subsound.num_samples, sink)
     }
 }
 

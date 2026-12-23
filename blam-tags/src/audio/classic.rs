@@ -41,7 +41,22 @@ fn opus_channels(channels: u16) -> Result<(opus::Channels, usize), String> {
 /// libopus refuses is an error naming the packet, so a stream corrupt partway
 /// through is never returned as a silently shorter sound.
 pub fn decode_opus(bytes: &[u8], channels: u16) -> Result<DecodedPcm, String> {
+    let mut samples = Vec::new();
+    let (channels, sample_rate) = decode_opus_into(bytes, channels, &mut samples)?;
+    Ok(DecodedPcm { samples, channels, sample_rate })
+}
+
+/// Decode a raw H2 Opus stream into the sink, one packet at a time, and return
+/// its channel count and sample rate. On error, the sink may hold a prefix.
+pub fn decode_opus_into(
+    bytes: &[u8],
+    channels: u16,
+    sink: &mut dyn super::PcmSink,
+) -> Result<(u16, u32), String> {
     use opus::Decoder;
+    if sink.cancelled() {
+        return Err("PCM decode cancelled".to_owned());
+    }
     // An Opus packet carries its own mono/stereo flag and a stereo decoder
     // reads both, so a tag claiming more channels (quad) still decodes as
     // stereo rather than failing.
@@ -49,7 +64,7 @@ pub fn decode_opus(bytes: &[u8], channels: u16) -> Result<DecodedPcm, String> {
     let mut decoder =
         Decoder::new(OPUS_SAMPLE_RATE, opus_channels).map_err(|e| format!("opus init: {e}"))?;
 
-    let mut samples = Vec::new();
+    let mut wrote_samples = false;
     let mut frame = vec![0i16; OPUS_MAX_FRAME * nch];
     let mut pos = 0usize;
     let mut packet = 0usize;
@@ -70,18 +85,20 @@ pub fn decode_opus(bytes: &[u8], channels: u16) -> Result<DecodedPcm, String> {
         let decoded = frame
             .get(..decoded * nch)
             .ok_or_else(|| format!("opus packet {packet} decoded {decoded} frames, past the buffer"))?;
-        samples.extend_from_slice(decoded);
+        if !decoded.is_empty() {
+            sink.write(decoded)?;
+            wrote_samples = true;
+        }
+        if sink.cancelled() {
+            return Err("PCM decode cancelled".to_owned());
+        }
         pos += len;
         packet += 1;
     }
-    if samples.is_empty() {
+    if !wrote_samples {
         return Err("no opus packets decoded".to_owned());
     }
-    Ok(DecodedPcm {
-        samples,
-        channels: nch as u16,
-        sample_rate: OPUS_SAMPLE_RATE,
-    })
+    Ok((nch as u16, OPUS_SAMPLE_RATE))
 }
 
 // Standard IMA/DVI ADPCM tables.
@@ -792,6 +809,41 @@ mod tests {
         corrupt.extend_from_slice(&encoded[2 + first..]);
         let Err(error) = decode_opus(&corrupt, 1) else { panic!("the bad packet must surface") };
         assert!(error.contains("packet 1"), "{error}");
+    }
+
+    #[test]
+    fn opus_sink_can_cancel_after_one_packet() {
+        #[derive(Default)]
+        struct FirstPacket(Vec<i16>);
+
+        impl super::super::PcmSink for FirstPacket {
+            fn write(&mut self, samples: &[i16]) -> Result<(), String> {
+                assert!(self.0.is_empty());
+                self.0.extend_from_slice(samples);
+                Ok(())
+            }
+
+            fn reset(&mut self) -> Result<(), String> {
+                self.0.clear();
+                Ok(())
+            }
+
+            fn cancelled(&self) -> bool {
+                !self.0.is_empty()
+            }
+        }
+
+        let input: Vec<i16> = (0..9_600)
+            .map(|i| ((i as f64 * 0.05).sin() * 8000.0) as i16)
+            .collect();
+        let encoded = encode_opus(&input, 1).expect("encode");
+        let mut sink = FirstPacket::default();
+        let error = decode_opus_into(&encoded, 1, &mut sink).expect_err("cancelled after writing");
+        assert!(error.contains("cancelled"), "{error}");
+        let pcm = decode_opus(&encoded, 1).expect("decode");
+        assert!(!sink.0.is_empty());
+        assert!(sink.0.len() < pcm.samples.len());
+        assert_eq!(sink.0, pcm.samples[..sink.0.len()]);
     }
 
     #[test]
