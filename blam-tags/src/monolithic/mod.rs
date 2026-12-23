@@ -51,7 +51,7 @@ mod chunk;
 mod heap;
 mod index;
 
-pub use cache::{MonolithicCache, SessionGuid};
+pub use cache::{MonolithicCache, MonolithicTagMetadata, SessionGuid};
 pub use control::{ControlReadError, ControlReadTally, read_struct_into};
 pub use chunk::MonolithicChunk;
 pub use heap::{

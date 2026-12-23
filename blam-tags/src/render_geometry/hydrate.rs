@@ -15,9 +15,9 @@
 //! origin.
 
 use crate::tag_files::read_plan::{ReadPlan, Reads, Want};
-use crate::tag_files::tag_groups::{TagStruct, TagStructMut};
+use crate::tag_files::tag_groups::{TagResource, TagStruct, TagStructMut};
 use crate::tag_files::tag_fields::TagFieldData;
-use crate::monolithic::FixupAddress;
+use crate::monolithic::{FixupAddress, XSyncState};
 use crate::render_geometry::{
     decode_vertex_buffer, MeshVertexType, RenderGeometryResource, VertexIn,
 };
@@ -123,6 +123,46 @@ pub(crate) fn geometry_struct_paths(group_tag: u32) -> &'static [&'static str] {
 /// geometry structs.  Tags without a matching geometry struct, or
 /// whose resources are MCC-native (no xsync state), return `Ok(0)`.
 pub fn hydrate(tag: &mut TagFile, cache_bytes: &[u8]) -> Result<usize, HydrateError> {
+    hydrate_with(tag, GeometryPayload::Block(cache_bytes))
+}
+
+/// The full cache reader already holds each hydrated resource's bytes. Its
+/// primary region is the suffix after any optional bytes.
+pub(crate) fn hydrate_from_resources(tag: &mut TagFile, block_size: u64) -> Result<usize, HydrateError> {
+    hydrate_with(tag, GeometryPayload::Hydrated(block_size))
+}
+
+#[derive(Clone, Copy)]
+enum GeometryPayload<'a> {
+    Block(&'a [u8]),
+    Hydrated(u64),
+}
+
+impl GeometryPayload<'_> {
+    fn primary<'a>(&'a self, resource: TagResource<'a>, state: &XSyncState) -> Result<&'a [u8], HydrateError> {
+        let offset = state.header.cache_location_offset as usize;
+        let size = state.header.cache_location_size as usize;
+        let (available, bytes) = match self {
+            Self::Block(bytes) => (bytes.len(), slice_range(bytes, offset, size)),
+            Self::Hydrated(block_size) => {
+                let available = usize::try_from(*block_size).unwrap_or(usize::MAX);
+                let primary = resource.exploded_payload().and_then(|bytes| {
+                    let start = bytes.len().checked_sub(size)?;
+                    bytes.get(start..)
+                });
+                (available, primary)
+            }
+        };
+        bytes.filter(|_| offset.checked_add(size).is_some_and(|end| end <= available))
+            .ok_or(HydrateError::OutOfRangeBuffer { which: "primary", offset, size, available })
+    }
+}
+
+fn slice_range(bytes: &[u8], offset: usize, size: usize) -> Option<&[u8]> {
+    bytes.get(offset..offset.checked_add(size)?)
+}
+
+fn hydrate_with(tag: &mut TagFile, payload: GeometryPayload<'_>) -> Result<usize, HydrateError> {
     let group_tag = tag.header.group_tag;
     let paths = geometry_struct_paths(group_tag);
     if paths.is_empty() {
@@ -133,7 +173,7 @@ pub fn hydrate(tag: &mut TagFile, cache_bytes: &[u8]) -> Result<usize, HydrateEr
     // the same tag, so they can't share borrows.
     let mut plans: Vec<GeometryPlan> = Vec::new();
     for path in paths {
-        if let Some(plan) = build_plan(tag, path, cache_bytes)? {
+        if let Some(plan) = build_plan(tag, path, &payload)? {
             plans.push(plan);
         }
     }
@@ -199,13 +239,13 @@ pub fn author_geometry_populated(tag: &TagFile) -> Option<bool> {
 }
 
 /// What says which buffers a mesh has and how to read them.
-struct MeshFields;
+pub(super) struct MeshFields;
 
 impl MeshFields {
     const VERTEX_BUFFERS: usize = 0;
     const INDEX_BUFFER: usize = 1;
-    const INDEX_KIND: usize = 2;
-    const VERTEX_TYPE: usize = 3;
+    pub(super) const INDEX_KIND: usize = 2;
+    pub(super) const VERTEX_TYPE: usize = 3;
 }
 
 impl Reads for MeshFields {
@@ -236,16 +276,16 @@ struct MeshPlanItem {
 fn build_plan(
     tag: &TagFile,
     path: &'static str,
-    cache_bytes: &[u8],
+    payload: &GeometryPayload<'_>,
 ) -> Result<Option<GeometryPlan>, HydrateError> {
     let root = tag.root();
     let Some(rg) = root.field_path(path).and_then(|f| f.as_struct()) else {
         return Ok(None);
     };
-    let xsync = rg.field("api resource")
-        .and_then(|f| f.as_resource())
-        .and_then(|r| r.xsync_state());
-    let Some(state) = xsync else {
+    let Some(api_resource) = rg.field(API_RESOURCE_FIELD).and_then(|f| f.as_resource()) else {
+        return Ok(None);
+    };
+    let Some(state) = api_resource.xsync_state() else {
         return Ok(None);
     };
 
@@ -255,21 +295,7 @@ fn build_plan(
         return Ok(None);
     };
 
-    // The GPU buffers are the resource's `cache_location` region: its own
-    // offset with its own size. A geometry resource has no `optional_location`
-    // -- that is the slot a bitmap keeps its high-resolution level in -- so the
-    // two offsets are both zero here and the distinction only shows up on
-    // bitmaps. See [`crate::monolithic::XSyncStateHeader`].
-    let primary_offset = state.header.cache_location_offset as usize;
-    let primary_size = state.header.cache_location_size as usize;
-    let primary = cache_bytes
-        .get(primary_offset..primary_offset + primary_size)
-        .ok_or(HydrateError::OutOfRangeBuffer {
-            which: "primary",
-            offset: primary_offset,
-            size: primary_size,
-            available: cache_bytes.len(),
-        })?;
+    let primary = payload.primary(api_resource, state)?;
 
     let Some(meshes) = rg.field("meshes").and_then(|f| f.as_block()) else {
         return Ok(Some(GeometryPlan { path, meshes: Vec::new() }));
@@ -297,10 +323,7 @@ fn decode_mesh(
 ) -> Result<MeshPlanItem, HydrateError> {
     let option = |field| Some(mesh.planned(fields, field)?.enum_option()?.to_owned());
     let vbi0 = first_vertex_buffer(mesh, fields);
-    let ibi = mesh
-        .planned(fields, MeshFields::INDEX_BUFFER)
-        .and_then(|field| field.value()?.int_any())
-        .unwrap_or(-1) as i64;
+    let ibi = index_buffer(mesh, fields);
 
     // Mesh has no primary vertex buffer — empty mesh / instance
     // imposter / etc. Soft skip without checking vertex type.
@@ -336,22 +359,14 @@ fn decode_mesh(
     })?;
     let vbo = vb.data_address.offset() as usize;
     let vbsz = vb.data_size as usize;
-    let vbytes = primary
-        .get(vbo..vbo + vbsz)
+    let vbytes = slice_range(primary, vbo, vbsz)
         .ok_or(HydrateError::OutOfRangeBuffer {
             which: "vertex",
             offset: vbo,
             size: vbsz,
             available: primary.len(),
         })?;
-    let vertices = decode_vertex_buffer(vertex_type, vb.vertex_count, vb.stride, vbytes)
-        .map_err(|e| HydrateError::VertexDecodeFailed {
-            vertex_type,
-            stride: vb.stride,
-            count: vb.vertex_count,
-            available: vbytes.len(),
-            reason: e.to_string(),
-        })?;
+    let vertices = decode_vertices(vertex_type, vb, vbytes)?;
 
     let (indices, is_index32) = if ibi < 0 {
         (Vec::new(), false)
@@ -366,19 +381,14 @@ fn decode_mesh(
             })?;
         let ibo = ib.data_address.offset() as usize;
         let ibsz = ib.data_size as usize;
-        let ibytes = primary
-            .get(ibo..ibo + ibsz)
+        let ibytes = slice_range(primary, ibo, ibsz)
             .ok_or(HydrateError::OutOfRangeBuffer {
                 which: "index",
                 offset: ibo,
                 size: ibsz,
                 available: primary.len(),
             })?;
-        let raw = if ib.is_index32 {
-            decode_u32_be(ibytes)
-        } else {
-            decode_u16_be(ibytes)
-        };
+        let raw = decode_indices(ib, ibytes);
         // Pass indices through verbatim. The mesh's `index buffer
         // type` field tells the JMS exporter how to interpret them —
         // running strip→list here would double-convert when the
@@ -394,8 +404,33 @@ fn decode_mesh(
     })
 }
 
+pub(super) fn decode_vertices(
+    vertex_type: MeshVertexType,
+    descriptor: &super::VertexBufferDescriptor,
+    bytes: &[u8],
+) -> Result<Vec<VertexIn>, HydrateError> {
+    decode_vertex_buffer(vertex_type, descriptor.vertex_count, descriptor.stride, bytes)
+        .map_err(|error| HydrateError::VertexDecodeFailed {
+            vertex_type,
+            stride: descriptor.stride,
+            count: descriptor.vertex_count,
+            available: bytes.len(),
+            reason: error.to_string(),
+        })
+}
+
+pub(super) fn decode_indices(descriptor: &super::IndexBufferDescriptor, bytes: &[u8]) -> Vec<u32> {
+    if descriptor.is_index32 { decode_u32_be(bytes) } else { decode_u16_be(bytes) }
+}
+
+pub(super) fn index_buffer(mesh: &TagStruct<'_>, fields: &ReadPlan) -> i64 {
+    mesh.planned(fields, MeshFields::INDEX_BUFFER)
+        .and_then(|field| field.value()?.int_any())
+        .unwrap_or(-1) as i64
+}
+
 /// The mesh's main vertex buffer; -1: none.
-fn first_vertex_buffer(mesh: &TagStruct<'_>, fields: &ReadPlan) -> i64 {
+pub(super) fn first_vertex_buffer(mesh: &TagStruct<'_>, fields: &ReadPlan) -> i64 {
     let first = mesh
         .planned(fields, MeshFields::VERTEX_BUFFERS)
         .and_then(|field| field.as_array()?.element(0)?.read_int_any("vertex buffer index"));

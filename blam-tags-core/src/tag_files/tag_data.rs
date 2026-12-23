@@ -1128,13 +1128,20 @@ impl<T: Read + Seek> ReadSeek for T {}
 
 impl FileWindow<'_> {
     const PIECE: usize = 64 * 1024;
+    const PROBE: usize = 4096;
 
     /// The bytes `range` of the file, which must be within it.
     fn view(&mut self, range: Range<usize>) -> Result<&[u8], TagReadError> {
         let from = match self.held(&range) {
             Some(held) => held.start,
             None => {
-                let size = range.len().max(Self::PIECE).min(self.size - range.start);
+                // After a skipped payload the next records are often just a
+                // few headers before another payload. Start small there, but
+                // keep full read-ahead when walking consecutive records.
+                let sequential = !self.bytes.is_empty() && range.start >= self.start
+                    && range.start <= self.start + self.bytes.len();
+                let ahead = if sequential { Self::PIECE } else { Self::PROBE };
+                let size = range.len().max(ahead).min(self.size - range.start);
                 let mut piece = std::mem::take(&mut self.bytes);
                 piece.resize(size, 0);
                 self.input.seek(SeekFrom::Start(range.start as u64))?;
@@ -1163,6 +1170,21 @@ impl FileWindow<'_> {
         let held = from..from + range.len();
         (held.end <= self.bytes.len()).then_some(held)
     }
+}
+
+#[test]
+fn sparse_tag_headers_do_not_pull_in_the_next_payload() {
+    let data: Vec<_> = (0..300_000).map(|i| (i % 251) as u8).collect();
+    let mut input = std::io::Cursor::new(&data);
+    let mut window = FileWindow { input: &mut input, size: data.len(), bytes: Vec::new(), start: 0 };
+    for start in [64, 70_000, 145_000] {
+        assert_eq!(window.view(start..start + 12).unwrap(), &data[start..start + 12]);
+        assert_eq!(window.bytes.len(), FileWindow::PROBE);
+    }
+    let across = 145_000 + FileWindow::PROBE - 4;
+    assert_eq!(window.view(across..across + 12).unwrap(), &data[across..across + 12]);
+    assert_eq!(window.bytes.len(), FileWindow::PIECE);
+    assert_eq!(window.view(299_988..300_000).unwrap(), &data[299_988..]);
 }
 
 /// Consume any empty (size 0) `tgst` chunks at the reader's position as

@@ -118,7 +118,8 @@ pub fn decode_vertex_buffer(
     stride: u16,
     bytes: &[u8],
 ) -> Result<Vec<VertexIn>, VertexDecodeError> {
-    let need = (vertex_count as usize) * (stride as usize);
+    let need = (vertex_count as usize).checked_mul(stride as usize)
+        .ok_or(VertexDecodeError::TruncatedBuffer { needed: usize::MAX, available: bytes.len() })?;
     if bytes.len() < need {
         return Err(VertexDecodeError::TruncatedBuffer {
             needed: need,

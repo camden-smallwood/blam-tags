@@ -38,6 +38,8 @@ use crate::text::TagNameIndex;
 use crate::TagFile;
 
 pub mod single_tag_file_backend;
+#[cfg(feature = "test-kits")]
+pub mod read_stats;
 pub mod tag_files_scan;
 #[cfg(feature = "iostore")]
 pub mod tag_files_iostore;
@@ -380,6 +382,8 @@ impl TagSource {
         (|| {
             let metadata = stamped.then(|| std::fs::metadata(&path)).transpose()?;
             let bytes = std::fs::read(&path)?;
+            #[cfg(feature = "test-kits")]
+            read_stats::whole(bytes.len());
             let stamp = metadata.map(|metadata| TagFileStamp::of(&metadata, &bytes));
             let parsed =
                 single_tag_file_backend::parse_loose_tag_vec(bytes, tag.group_tag, Some(&tag.group_name), game, definitions_root)?;

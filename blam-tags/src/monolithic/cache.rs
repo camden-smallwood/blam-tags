@@ -9,6 +9,8 @@
 //! - [`MonolithicCache::find_tag`] — lookup by `(group_tag, name)`.
 //! - [`MonolithicCache::read_tag_bytes`] — raw on-disk bytes for one
 //!   tag, sliced out of a `tags_N` partition.
+//! - [`MonolithicCache::read_tag_metadata`] — parsed tag and embedded layout
+//!   with pageable resources still on disk.
 //! - [`MonolithicCache::read_tag`] — fully parsed [`TagFile`].
 //!
 //! Pageable-resource payloads come from the `cache_N` partitions:
@@ -16,7 +18,7 @@
 //! loose-tag shape. The `mreg` / `mtdp` chunks are not read.
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -26,6 +28,8 @@ use crate::error::TagReadError;
 use crate::io::limits::{Depth, MAX_CHUNK_NESTING};
 use crate::io::slice::{self, Cursor};
 use crate::io::Endian;
+use crate::render_geometry::{CompiledMesh, CompiledMeshError};
+use crate::render_geometry::hydrate::{API_RESOURCE_FIELD, geometry_struct_paths};
 use crate::tag_files::single_tag_file::TagFile;
 use crate::tag_files::tag_data::{TagBlockData, TagResourceChunk, TagStructData, TagSubChunkContent};
 use crate::tag_files::tag_files_sync::TagFileStamp;
@@ -40,6 +44,120 @@ use super::index::{TagFileEntry, TagFileIndex};
 /// 16-byte session GUID at the start of `blob_index.dat`.
 pub type SessionGuid = [u8; 16];
 
+/// A parsed, unhydrated tag tied to the mounted source that supplied it.
+pub struct MonolithicTagMetadata<'a> {
+    cache: &'a MonolithicCache,
+    tag_block: PartitionBlock,
+    cache_block: Option<PartitionBlock>,
+    tag: TagFile,
+}
+
+impl MonolithicTagMetadata<'_> {
+    /// Inspect the tag's inline fields and embedded layout. Pageable
+    /// resources are still `tgxc`; their payloads have not been read.
+    pub fn tag(&self) -> &TagFile {
+        &self.tag
+    }
+
+    /// Keep the read-only tag after releasing its link to the mount.
+    pub fn into_tag(self) -> TagFile {
+        self.tag
+    }
+
+    /// The index generation for this mount. Partition files are expected to
+    /// belong to that index and stay immutable while the build is mounted.
+    pub fn mount_id(&self) -> MountId {
+        self.cache.mount_id()
+    }
+
+    /// Decode a single mesh's primary Xenon buffers. `geometry_field` is the
+    /// root struct field (usually `render geometry`), and `mesh_index` is
+    /// its zero-based `meshes` row. Only the selected vertex and index bytes
+    /// are requested. `Ok(None)` means there is no matching pageable mesh;
+    /// see [`CompiledMeshError`] for cases that need a full-reader fallback.
+    pub fn read_geometry_mesh(
+        &mut self,
+        geometry_field: &str,
+        mesh_index: usize,
+    ) -> Result<Option<CompiledMesh>, CompiledMeshError> {
+        if self.tag.endian != Endian::Be || !geometry_struct_paths(self.tag.header.group_tag).contains(&geometry_field) {
+            return Ok(None);
+        }
+        let Some(state) = geometry_xsync(&mut self.tag, geometry_field)? else {
+            return Ok(None);
+        };
+        let Some(geometry) = self.tag.root().field(geometry_field).and_then(|field| field.as_struct()) else {
+            return Ok(None);
+        };
+        let cache = self.cache;
+        let block = self.cache_block.ok_or(CompiledMeshError::Unsupported("tag has no cache block"))?;
+        let tags = PartitionKey::Tags(self.tag_block.file_index);
+        let payloads = PartitionKey::Cache(block.file_index);
+        cache.check_index()?;
+        cache.check_partition(tags)?;
+        let mesh = crate::render_geometry::compiled::read_mesh(geometry, mesh_index, &state, block.size, |vertices, indices| {
+            cache.check_partition(payloads)?;
+            let bytes = read_mesh_ranges(vertices, indices, |range| cache.read_cache_range(block, range))?;
+            cache.check_partition(payloads)?;
+            Ok(bytes)
+        })?;
+        cache.check_partition(tags)?;
+        cache.check_index()?;
+        Ok(mesh)
+    }
+}
+
+/// Read the raw resource chunk's version alongside its bytes. The tag view
+/// resolves field names (including layout aliases); the chunk tree supplies
+/// the `tgxc` version the field view does not expose.
+fn geometry_xsync(tag: &mut TagFile, geometry_field: &str) -> Result<Option<XSyncState>, TagReadError> {
+    let Some(field) = tag.root().field(geometry_field) else {
+        return Ok(None);
+    };
+    let Some(api_resource) = field.as_struct().and_then(|geometry| geometry.field(API_RESOURCE_FIELD)) else {
+        return Ok(None);
+    };
+    let (geometry_index, resource_index) = (field.field_index(), api_resource.field_index());
+    let root = tag.main_stream_mut().data.elements.first();
+    let Some(TagSubChunkContent::Struct(geometry)) = root.and_then(|root| field_chunk(root, geometry_index)) else {
+        return Ok(None);
+    };
+    let Some(TagSubChunkContent::Resource(resource)) = field_chunk(geometry, resource_index) else {
+        return Ok(None);
+    };
+    match &**resource {
+        TagResourceChunk::Xsync { version, payload } => XSyncState::parse(payload.as_slice(), *version).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn field_chunk(data: &TagStructData, index: usize) -> Option<&TagSubChunkContent> {
+    let index = u32::try_from(index).ok()?;
+    data.sub_chunks.iter().find(|entry| entry.field_index == Some(index)).map(|entry| &entry.content)
+}
+
+/// Combine touching or overlapping streams into one I/O request. Splitting
+/// the result uses shared byte ranges; no page padding or gap is retained.
+fn read_mesh_ranges(
+    vertices: Range<u64>,
+    indices: Option<Range<u64>>,
+    mut read: impl FnMut(Range<u64>) -> Result<TagBytes, TagReadError>,
+) -> Result<(TagBytes, Option<TagBytes>), TagReadError> {
+    if let Some(indices) = &indices {
+        let start = vertices.start.min(indices.start);
+        let end = vertices.end.max(indices.end);
+        if vertices.end >= indices.start && indices.end >= vertices.start && end - start <= u64::from(u32::MAX) {
+            let bytes = read(start..end)?;
+            let part = |range: &Range<u64>| {
+                bytes.part((range.start - start) as usize..(range.end - start) as usize)
+                    .ok_or_else(|| TagReadError::from(std::io::Error::from(ErrorKind::UnexpectedEof)))
+            };
+            return Ok((part(&vertices)?, Some(part(indices)?)));
+        }
+    }
+    Ok((read(vertices)?, indices.map(read).transpose()?))
+}
+
 /// An opened monolithic tag cache. Holds the parsed `blob_index.dat`
 /// and lazily opens partition blob files (`tags_N` / `cache_N`) on
 /// demand.
@@ -53,6 +171,7 @@ pub struct MonolithicCache {
     root: PathBuf,
     /// The index file as it was opened.
     mount: MountId,
+    index_stamp: FileGeneration,
     /// 16-byte GUID identifying this build's session.
     pub session_guid: SessionGuid,
     /// All tag entries, in original index order.
@@ -83,6 +202,31 @@ struct Partition {
     file: Mutex<File>,
     /// Its length, which a cache file does not change while it is open.
     len: u64,
+    stamp: FileGeneration,
+}
+
+/// The source stamp plus file identity, so an atomic replacement preserving
+/// the original modification time still invalidates an open mount on Unix.
+#[derive(PartialEq, Eq)]
+struct FileGeneration {
+    stamp: TagFileStamp,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileGeneration {
+    fn of(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            // Only metadata is available here; the empty bytes set the same
+            // hash on every stamp so equality compares length and mtime.
+            stamp: TagFileStamp::of(metadata, &[]),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,10 +242,15 @@ impl MonolithicCache {
     pub fn open(tag_cache_dir: impl AsRef<Path>) -> Result<Self, TagReadError> {
         let root = tag_cache_dir.as_ref().to_path_buf();
         let index_path = root.join("blob_index.dat");
-        // Stamped before it is read: an index replaced in between is then
-        // another mount the next time it is opened.
-        let mount = MountId::of(&index_path, &TagFileStamp::of_file(&index_path)?);
+        // A cache that is being replaced must not combine an old index with
+        // newly opened partitions.
+        let metadata = std::fs::metadata(&index_path)?;
+        let index_stamp = FileGeneration::of(&metadata);
         let bytes = std::fs::read(&index_path)?;
+        if FileGeneration::of(&std::fs::metadata(&index_path)?) != index_stamp {
+            return Err(stale_source("blob_index.dat"));
+        }
+        let mount = MountId::of(&index_path, &TagFileStamp::of(&metadata, &bytes));
         let mut input = Cursor::new(&bytes, 0, Endian::Be);
 
         let session_guid: SessionGuid = input.array()?;
@@ -151,6 +300,7 @@ impl MonolithicCache {
         Ok(Self {
             root,
             mount,
+            index_stamp,
             session_guid,
             tag_index,
             tag_blocks,
@@ -219,13 +369,19 @@ impl MonolithicCache {
     /// the entry has no tag-heap block, or the partition blob can't
     /// be opened.
     pub fn read_tag_bytes(&self, entry: &TagFileEntry) -> Result<Vec<u8>, TagReadError> {
-        let block = self.resolve_tag_block(entry).ok_or_else(|| {
+        self.read_tag_block_bytes(self.tag_block(entry)?)
+    }
+
+    fn tag_block(&self, entry: &TagFileEntry) -> Result<PartitionBlock, TagReadError> {
+        self.resolve_tag_block(entry).ok_or_else(|| {
             TagReadError::TagHasNoDataInCache {
                 name: entry.name.clone(),
                 group: entry.group_tag.to_be_bytes(),
             }
-        })?;
+        })
+    }
 
+    fn read_tag_block_bytes(&self, block: PartitionBlock) -> Result<Vec<u8>, TagReadError> {
         let mut bytes = self.read_partition_bytes(
             PartitionKey::Tags(block.file_index),
             block.offset,
@@ -236,16 +392,48 @@ impl MonolithicCache {
         Ok(bytes)
     }
 
+    /// Parse the `tags_N` data and embedded layout without opening `cache_N`
+    /// or reconstructing author geometry. Inline data is still read. The
+    /// result is read-only and keeps the tag parser's normal warnings.
+    ///
+    /// Use [`Self::read_tag`] for consumers that expect author vertices or
+    /// exploded pageable resources.
+    pub fn read_tag_metadata(&self, entry: &TagFileEntry) -> Result<MonolithicTagMetadata<'_>, TagReadError> {
+        let index_entry = self.find_tag(entry.group_tag, &entry.name);
+        if !index_entry.is_some_and(|current| {
+            current.name == entry.name
+                && current.id == entry.id
+                && current.wide_block_index == entry.wide_block_index
+        }) {
+            return Err(stale_source("tag index entry"));
+        }
+        self.check_index()?;
+        let tag_block = self.tag_block(entry)?;
+        let mut tag = TagFile::read_from_vec(self.read_tag_block_bytes(tag_block)?)?;
+        self.check_partition(PartitionKey::Tags(tag_block.file_index))?;
+        self.check_index()?;
+        if tag.header.group_tag != entry.group_tag {
+            return Err(stale_source("tag group does not match the index"));
+        }
+        tag.mark_monolithic(Vec::new());
+        Ok(MonolithicTagMetadata {
+            cache: self,
+            tag_block,
+            cache_block: self.resolve_cache_block(entry),
+            tag,
+        })
+    }
+
     /// Parse the tag fully — same shape as [`TagFile::read`] from a
     /// standalone file, just sliced out of a monolithic partition.
     ///
     /// After parsing, performs a **resource-hydration** pass: every
     /// pageable-resource field whose payload is an inline `tgxc`
     /// xsync state is rewritten to a regular
-    /// `TagResourceChunk::Exploded` with the primary data slurped
-    /// from this tag's `cache_N` partition block. Consumers (bitmap,
-    /// render-geometry, etc.) then read the resource bytes via the
-    /// same API surface they use for MCC's inline-`Exploded` form.
+    /// `TagResourceChunk::Exploded` using its declared ranges in the tag's
+    /// `cache_N` partition block. Consumers (bitmap, render-geometry, etc.)
+    /// then read the resource bytes via the same API surface they use for
+    /// MCC's inline-`Exploded` form.
     pub fn read_tag(&self, entry: &TagFileEntry) -> Result<TagFile, TagReadError> {
         let mut tag = TagFile::read_from_vec(self.read_tag_bytes(entry)?)?;
         let warning = self.hydrate_resources(entry, &mut tag)?;
@@ -270,13 +458,10 @@ impl MonolithicCache {
             return Ok(None); // tag has no cache data — nothing to hydrate
         };
 
-        // The whole cache block, read once. Each resource is a region of it
-        // (`cache_location_offset..size`) and shares its bytes.
-        let cache_bytes = TagBytes::of(self.read_cache_bytes(cache_block)?);
-
         // Hydrate the `tag!` stream (the only stream that carries
         // pageable resources — `want`/`info`/`assd` don't).
-        hydrate_block(&mut tag.main_stream_mut().data, &cache_bytes)?;
+        let mut payloads = CachePayloads::new(self, cache_block);
+        hydrate_block(&mut tag.main_stream_mut().data, &mut payloads)?;
 
         // For render-geometry-carrying tags, walk meshes and rebuild
         // author-format `per mesh temporary[i]` blocks from the
@@ -291,7 +476,9 @@ impl MonolithicCache {
         // the tag exactly as it was: the same empty author blocks any
         // un-hydrated 360 tag has. The failure is kept as a read warning, so
         // whoever opens the tag is told why its geometry is missing.
-        Ok(hydrate_warning(crate::render_geometry::hydrate(tag, &cache_bytes)))
+        Ok(hydrate_warning(crate::render_geometry::hydrate::hydrate_from_resources(
+            tag, cache_block.size,
+        )))
     }
 
     /// Convenience: look up by `(group, name)` and parse in one step.
@@ -317,12 +504,49 @@ impl MonolithicCache {
         self.read_partition_bytes(PartitionKey::Cache(block.file_index), block.offset, block.size)
     }
 
+    fn read_cache_range(&self, block: PartitionBlock, range: Range<u64>) -> Result<TagBytes, TagReadError> {
+        if range.start > range.end || range.end > block.size {
+            return Err(TagReadError::SizeExceedsInput { chunk: "cache resource", size: range.end, available: block.size });
+        }
+        if range.is_empty() {
+            return Ok(TagBytes::of(Vec::new()));
+        }
+        let key = self.check_cache_block(block)?;
+        let bytes = self.read_partition_bytes(key, block.offset + range.start, range.end - range.start)?;
+        Ok(TagBytes::of(bytes))
+    }
+
+    fn check_cache_block(&self, block: PartitionBlock) -> Result<PartitionKey, TagReadError> {
+        let key = PartitionKey::Cache(block.file_index);
+        let available = self.partition(key)?.len.saturating_sub(block.offset);
+        if block.size > available {
+            return Err(TagReadError::SizeExceedsInput { chunk: "partition block", size: block.size, available });
+        }
+        Ok(key)
+    }
+
     fn partition_path(&self, key: PartitionKey) -> PathBuf {
         let blobs = self.root.join("blobs");
         match key {
             PartitionKey::Tags(i) => blobs.join(format!("tags_{i}")),
             PartitionKey::Cache(i) => blobs.join(format!("cache_{i}")),
         }
+    }
+
+    fn check_index(&self) -> Result<(), TagReadError> {
+        if FileGeneration::of(&std::fs::metadata(self.root.join("blob_index.dat"))?) != self.index_stamp {
+            return Err(stale_source("blob_index.dat"));
+        }
+        Ok(())
+    }
+
+    fn check_partition(&self, key: PartitionKey) -> Result<(), TagReadError> {
+        let partition = self.partition(key)?;
+        let path = self.partition_path(key);
+        if FileGeneration::of(&std::fs::metadata(&path)?) != partition.stamp {
+            return Err(stale_source(&path.display().to_string()));
+        }
+        Ok(())
     }
 
     fn read_partition_bytes(
@@ -339,7 +563,9 @@ impl MonolithicCache {
         if size > available {
             return Err(too_large());
         }
-        let mut bytes = Vec::with_capacity(usize::try_from(size).map_err(|_| too_large())?);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(usize::try_from(size).map_err(|_| too_large())?)
+            .map_err(|error| std::io::Error::new(ErrorKind::OutOfMemory, error))?;
         // A panic while another read held the lock leaves the file as it was;
         // each read seeks before it reads.
         let mut file = partition.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -364,11 +590,17 @@ impl MonolithicCache {
         let file = File::open(&path).map_err(|error| {
             std::io::Error::new(error.kind(), format!("partition {}: {error}", path.display()))
         })?;
-        let len = file.metadata()?.len();
-        let partition = Arc::new(Partition { file: Mutex::new(file), len });
+        let metadata = file.metadata()?;
+        let stamp = FileGeneration::of(&metadata);
+        let len = metadata.len();
+        let partition = Arc::new(Partition { file: Mutex::new(file), len, stamp });
         partitions.insert(key, Arc::clone(&partition));
         Ok(partition)
     }
+}
+
+fn stale_source(context: &str) -> TagReadError {
+    std::io::Error::new(ErrorKind::InvalidData, format!("monolithic source changed: {context}")).into()
 }
 
 /// What a tag's reader is told when its geometry would not hydrate; `None`
@@ -463,42 +695,79 @@ fn chunk_end(bytes: &[u8], offset: usize, size: usize) -> Result<usize, TagReadE
 // Resource hydration walkers
 //================================================================================
 
+struct CachePayloads<'a> {
+    cache: &'a MonolithicCache,
+    block: PartitionBlock,
+    partition: Option<PartitionKey>,
+    /// Reuse a region named by multiple resources during this load.
+    read: HashMap<Range<u64>, TagBytes>,
+}
+
+impl<'a> CachePayloads<'a> {
+    fn new(cache: &'a MonolithicCache, block: PartitionBlock) -> Self {
+        Self { cache, block, partition: None, read: HashMap::new() }
+    }
+
+    fn open(&mut self) -> Result<PartitionKey, TagReadError> {
+        if let Some(key) = self.partition {
+            return Ok(key);
+        }
+        let key = self.cache.check_cache_block(self.block)?;
+        self.partition = Some(key);
+        Ok(key)
+    }
+
+    fn read(&mut self, range: Range<u64>) -> Result<TagBytes, TagReadError> {
+        if range.is_empty() {
+            return Ok(TagBytes::of(Vec::new()));
+        }
+        if let Some(bytes) = self.read.get(&range) {
+            return Ok(bytes.clone());
+        }
+        let key = self.open()?;
+        // `hydrate_resource_chunk` checks the resource envelope; `open`
+        // checks that the partition holds the entire block.
+        let bytes = TagBytes::of(self.cache.read_partition_bytes(
+            key, self.block.offset + range.start, range.end - range.start,
+        )?);
+        self.read.insert(range, bytes.clone());
+        Ok(bytes)
+    }
+}
+
 /// Walk every element of a `tgbl` (`TagBlockData`) and hydrate any
 /// xsync resources inside.
-fn hydrate_block(
-    block: &mut TagBlockData,
-    cache_bytes: &TagBytes,
-) -> Result<(), TagReadError> {
+fn hydrate_block(block: &mut TagBlockData, payloads: &mut CachePayloads<'_>) -> Result<(), TagReadError> {
     for element in block.elements.stored_mut() {
-        hydrate_struct(element, cache_bytes)?;
+        hydrate_struct(element, payloads)?;
     }
     Ok(())
 }
 
 /// Walk every sub-chunk of a `tgst` (`TagStructData`) and hydrate
 /// any xsync resources inside.
-fn hydrate_struct(
-    struct_data: &mut TagStructData,
-    cache_bytes: &TagBytes,
-) -> Result<(), TagReadError> {
+fn hydrate_struct(struct_data: &mut TagStructData, payloads: &mut CachePayloads<'_>) -> Result<(), TagReadError> {
     for entry in &mut struct_data.sub_chunks {
         match &mut entry.content {
-            TagSubChunkContent::Struct(nested) => hydrate_struct(nested, cache_bytes)?,
+            TagSubChunkContent::Struct(nested) => hydrate_struct(nested, payloads)?,
             // A tag just parsed holds its blocks alone: nothing is copied.
             TagSubChunkContent::Block(nested_block) => {
-                hydrate_block(Arc::make_mut(nested_block), cache_bytes)?;
+                hydrate_block(Arc::make_mut(nested_block), payloads)?;
             }
             TagSubChunkContent::Array(elements) => {
                 for elem in elements.iter_mut() {
-                    hydrate_struct(elem, cache_bytes)?;
+                    hydrate_struct(elem, payloads)?;
                 }
             }
             TagSubChunkContent::Resource(chunk) => {
-                hydrate_resource_chunk(chunk, cache_bytes)?;
+                if matches!(&**chunk, TagResourceChunk::Xsync { .. }) {
+                    payloads.open()?;
+                }
+                hydrate_resource_chunk(chunk, payloads.block.size, |range| payloads.read(range))?;
                 // After hydration the resource may have its own
                 // nested struct_data to recurse into.
                 if let TagResourceChunk::Exploded { struct_data, .. } = &mut **chunk {
-                    hydrate_struct(struct_data, cache_bytes)?;
+                    hydrate_struct(struct_data, payloads)?;
                 }
             }
             TagSubChunkContent::EmptyBlock { .. }
@@ -516,7 +785,7 @@ fn hydrate_struct(
 /// Hydrate a single resource chunk. No-op for variants other than
 /// `Xsync`. Replaces `Xsync { payload }` with `Exploded { ... }`
 /// where `exploded` is the optional buffer followed by the primary
-/// buffer, both regions of `cache_bytes` at the offsets declared in the
+/// buffer, both regions of the cache block at the offsets declared in the
 /// xsync state header.
 ///
 /// The optional-first ordering matches how Halo 4 bitmaps store
@@ -526,7 +795,8 @@ fn hydrate_struct(
 /// mip-0-first order.
 fn hydrate_resource_chunk(
     chunk: &mut TagResourceChunk,
-    cache_bytes: &TagBytes,
+    cache_block_size: u64,
+    mut read: impl FnMut(Range<u64>) -> Result<TagBytes, TagReadError>,
 ) -> Result<(), TagReadError> {
     let state = match chunk {
         TagResourceChunk::Xsync { version, payload } => XSyncState::parse(payload.as_slice(), *version)?,
@@ -548,12 +818,12 @@ fn hydrate_resource_chunk(
     // which is invisible on a bitmap with no mips (optional_location is then
     // 0/0) and scrambles every level of one that has them.
     let primary = region(
-        cache_bytes,
+        cache_block_size,
         state.header.cache_location_offset,
         state.header.cache_location_size,
     );
     let secondary = region(
-        cache_bytes,
+        cache_block_size,
         state.header.optional_location_offset,
         state.header.optional_location_size,
     );
@@ -567,15 +837,20 @@ fn hydrate_resource_chunk(
 
     // `secondary + primary`, so consumers walking the payload in mip-0-first
     // order (e.g. [`crate::Bitmap`] for X360 bitmaps) read the high-res
-    // buffer first, then the mip chain. A region alone stays where it is in
-    // the cache block.
+    // buffer first, then the mip chain. A region alone owns only what it reads.
     let exploded = if secondary.is_empty() {
-        TagPayload::of_file(cache_bytes, primary)
+        TagPayload::Shared(read(primary)?)
+    } else if primary.is_empty() {
+        TagPayload::Shared(read(secondary)?)
     } else {
-        let mut both = Vec::with_capacity(secondary.len() + primary.len());
-        for range in [secondary, primary] {
-            both.extend_from_slice(cache_bytes.get(range).unwrap_or_default());
-        }
+        let secondary = read(secondary)?;
+        let primary = read(primary)?;
+        let size = secondary.len().checked_add(primary.len())
+            .ok_or_else(|| std::io::Error::from(ErrorKind::OutOfMemory))?;
+        let mut both = Vec::new();
+        both.try_reserve_exact(size).map_err(|error| std::io::Error::new(ErrorKind::OutOfMemory, error))?;
+        both.extend_from_slice(&secondary);
+        both.extend_from_slice(&primary);
         TagPayload::Own(both)
     };
 
@@ -601,13 +876,13 @@ fn hydrate_resource_chunk(
 /// The `size` bytes at `offset` of the cache block, if it holds them. A size
 /// of 0 is an empty region wherever it points (a resource with no optional
 /// buffer).
-fn region(cache_bytes: &[u8], offset: u32, size: u32) -> Option<Range<usize>> {
+fn region(cache_block_size: u64, offset: u32, size: u32) -> Option<Range<u64>> {
     if size == 0 {
         return Some(0..0);
     }
-    let start = offset as usize;
-    let end = start.checked_add(size as usize)?;
-    (end <= cache_bytes.len()).then_some(start..end)
+    let start = u64::from(offset);
+    let end = start + u64::from(size);
+    (end <= cache_block_size).then_some(start..end)
 }
 
 /// The four chunks the `tgin` walk collects, each `None` until found.
@@ -644,15 +919,19 @@ mod malformed {
     //! Synthetic `blob_index.dat` files (the format is big-endian
     //! throughout). The module had no tests; each case below was a panic,
     //! an abort or a misleading error.
-    use super::{MonolithicCache, PartitionKey};
+    use super::{CachePayloads, MonolithicCache, PartitionBlock, PartitionKey};
     use crate::error::TagReadError;
 
     const BANG: u32 = 0x2140_2324; // `!@#$`
     const DFT: u32 = 0x6440_6674; // `d@ft`
 
     fn chunk(signature: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        versioned_chunk(signature, 0, payload)
+    }
+
+    fn versioned_chunk(signature: [u8; 4], version: u32, payload: &[u8]) -> Vec<u8> {
         let mut out = signature.to_vec();
-        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&version.to_be_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         out.extend_from_slice(payload);
         out
@@ -709,6 +988,104 @@ mod malformed {
         std::fs::create_dir_all(dir.join("blobs")).unwrap();
         std::fs::write(dir.join("blob_index.dat"), bytes).unwrap();
         (MonolithicCache::open(&dir), dir)
+    }
+
+    /// A minimal BE tag with a single pageable field. Keep this independent
+    /// of the LE writer so opening without `cache_N` is exercised end to end.
+    fn pageable_tag(group: u32) -> Vec<u8> {
+        let strings = b"\0root\0pixels\0pageable resource\0terminator X\0";
+        let offset = |name: &[u8]| strings.windows(name.len()).position(|window| window == name).unwrap() as u32;
+        let root = offset(b"root");
+        let field_types = be(&[offset(b"pageable resource"), 8, 1, offset(b"terminator"), 0, 0]);
+        let fields = be(&[offset(b"pixels"), 0, 0, 0, 1, 0, 0, 1, 0]);
+        let mut structure = vec![0; 16];
+        structure.extend_from_slice(&be(&[root, 0]));
+        structure.extend([1; 16]); // the resource's own definition
+        structure.extend_from_slice(&be(&[offset(b"pixels"), 2]));
+        let mut sections = chunk(*b"str*", strings);
+        for signature in [*b"sz+x", *b"sz[]", *b"csbn", *b"dtnm", *b"arr!"] {
+            sections.extend(chunk(signature, &[]));
+        }
+        for (signature, bytes) in [
+            (*b"tgft", field_types),
+            (*b"gras", fields),
+            (*b"blv2", be(&[root, 1, 0])),
+            (*b"rcv2", be(&[offset(b"pixels"), 0, 1])),
+            (*b"stv2", structure),
+        ] {
+            sections.extend(chunk(signature, &bytes));
+        }
+        let mut layout = vec![0; 20]; // build number and GUID
+        layout.extend(be(&[2, 0, strings.len() as u32, 0, 0, 0, 0, 0, 2, 3, 2, 1, 1]));
+        layout.extend(versioned_chunk(*b"tgly", 2, &sections));
+        let mut stream = versioned_chunk(*b"blay", 2, &layout);
+        let mut block = be(&[1, 0, 0, 0]); // one complex row, 8 inline bytes
+        let state = versioned_chunk(*b"tgxc", 0, &be(&[10, 2, 70, 1, 0, 0, 0, 0, 0]));
+        block.extend(versioned_chunk(*b"tgst", state.len() as u32, &state));
+        stream.extend(versioned_chunk(*b"bdat", 1, &chunk(*b"tgbl", &block)));
+        let mut tag = vec![0; 64];
+        tag[48..52].copy_from_slice(&group.to_be_bytes());
+        tag[60..64].copy_from_slice(b"BLAM");
+        tag.extend(chunk(*b"tag!", &stream));
+        tag
+    }
+
+    fn single_tag_cache(group: u32, tag: &[u8]) -> (MonolithicCache, crate::test_kits::TempDir) {
+        let pages = tag.len().div_ceil(512);
+        let name = b"sample\0";
+        let mut entry = be(&[group, 0, 0, 0, 0, 1, 0]);
+        entry.extend(name);
+        let hpls = chunk(*b"hpls", &be(&[1, 1, 0, 0]));
+        let heap = |signature, file_index, pages| {
+            let mut part = be(&[file_index]);
+            part.extend([0; 60]);
+            part.extend(array(1, 1));
+            part.extend(be(&[0, 0, pages, 0, 0, 0, 0, BANG, DFT]));
+            chunk(signature, &[hpls.clone(), chunk(*b"part", &part)].concat())
+        };
+        let mut blocks = vec![0; 48];
+        blocks.extend(array(1, 1));
+        blocks.extend(be(&[0]));
+        blocks.extend(array(1, 1));
+        blocks.extend(be(&[0, 0, 0, 0, 0, BANG, DFT, BANG, DFT]));
+        blocks.extend(b"load");
+        let index = blob_index(&[
+            indx(1, name.len() as i32, &entry),
+            heap(*b"tags", 0, pages as u32),
+            heap(*b"cash", 0, 1),
+            chunk(*b"blok", &blocks),
+        ]);
+        let (cache, dir) = open("metadata", &index);
+        let mut data = tag.to_vec();
+        data.resize(pages * 512, 0);
+        std::fs::write(dir.join("blobs/tags_0"), data).unwrap();
+        (cache.unwrap(), dir)
+    }
+
+    #[test]
+    fn metadata_works_without_the_pageable_partition_and_full_reads_its_payload() {
+        let group = u32::from_be_bytes(*b"bitm");
+        let (cache, dir) = single_tag_cache(group, &pageable_tag(group));
+        let entry = cache.find_tag(group, "SAMPLE").unwrap();
+        let metadata = cache.read_tag_metadata(entry).unwrap();
+        assert!(metadata.tag().is_from_monolithic_build());
+        assert!(metadata.tag().unsaveable_reason().is_some());
+        assert!(metadata.tag().read_warnings().is_empty());
+        let raw = metadata.tag().root().field("pixels").unwrap().as_resource().unwrap();
+        assert!(raw.xsync_payload().is_some() && raw.exploded_payload().is_none());
+        assert!(matches!(cache.read_tag(entry), Err(TagReadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound));
+
+        let mut data = [0; 512];
+        data[10..12].copy_from_slice(&[0x11, 0x22]);
+        data[70] = 0x33;
+        std::fs::write(dir.join("blobs/cache_0"), data).unwrap();
+        let full = cache.read_tag(entry).unwrap();
+        let hydrated = full.root().field("pixels").unwrap().as_resource().unwrap();
+        assert_eq!(hydrated.exploded_payload(), Some(&[0x33, 0x11, 0x22][..]));
+        assert!(hydrated.xsync_state().is_some());
+
+        std::fs::OpenOptions::new().write(true).open(dir.join("blob_index.dat")).unwrap().set_len(0).unwrap();
+        assert!(matches!(cache.read_tag_metadata(entry), Err(TagReadError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData));
     }
 
     #[test]
@@ -834,12 +1211,9 @@ mod malformed {
     /// would land on nothing; the tag sits one page into its blob, so one
     /// that ignored the page index would read zeros.
     ///
-    /// The tag itself is only the big-endian chunk skeleton a monolithic
-    /// build stores — header, `tag!` and a trailing `want` — not a
-    /// parseable tag. This crate writes tags little-endian only
-    /// (`TagFile::write_to_bytes` ignores `TagFile::endian`), so a real
-    /// big-endian tag cannot be produced here, and `read_tag`'s parse and
-    /// resource hydration still need a real cache.
+    /// This fixture uses just the big-endian chunk skeleton — header,
+    /// `tag!` and a trailing `want` — to test sizing and index resolution.
+    /// `pageable_tag` above supplies a parseable tag for hydration tests.
     #[test]
     fn a_synthetic_cache_resolves_its_one_tag_to_its_bytes() {
         // 64-byte header (`BLAM` big-endian at 60), a `tag!` chunk, a
@@ -931,6 +1305,23 @@ mod malformed {
         assert!(matches!(huge, Err(TagReadError::SizeExceedsInput { .. })), "{:?}", huge.err());
         assert_eq!(fits.expect("in range").len(), 32);
     }
+
+    #[test]
+    fn a_resource_read_is_bounded_by_its_block_and_reuses_identical_ranges() {
+        let (cache, dir) = open("selective", &blob_index(&minimal()));
+        let cache = cache.unwrap();
+        let data: Vec<_> = (0..=255u8).collect();
+        std::fs::write(dir.join("blobs/cache_2"), &data).unwrap();
+        let block = PartitionBlock { file_index: 2, offset: 16, size: 64 };
+        let outside = cache.read_cache_range(block, 63..65);
+        assert!(matches!(outside, Err(TagReadError::SizeExceedsInput { chunk: "cache resource", .. })));
+        let mut payloads = CachePayloads::new(&cache, block);
+        let first = payloads.read(8..12).unwrap();
+        let second = payloads.read(8..12).unwrap();
+        assert_eq!(&*first, &[24, 25, 26, 27]);
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert_eq!(payloads.read.len(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -1013,7 +1404,8 @@ mod hydrate_warning_tests {
 
 #[cfg(test)]
 mod hydrate_resource_tests {
-    use super::hydrate_resource_chunk;
+    use super::{hydrate_resource_chunk, read_mesh_ranges};
+    use std::ops::Range;
     use crate::tag_files::tag_data::TagResourceChunk;
     use crate::tag_files::tag_payload::{TagBytes, TagPayload};
 
@@ -1032,6 +1424,10 @@ mod hydrate_resource_tests {
         TagBytes::of((0..=255u8).collect())
     }
 
+    fn read_region(bytes: &TagBytes, range: Range<u64>) -> TagBytes {
+        bytes.part(range.start as usize..range.end as usize).unwrap()
+    }
+
     /// The exploded buffer is the secondary region then the primary one, each
     /// read with its own offset and its own size. Pairing an offset with the
     /// other region's size, which this once did, fails here.
@@ -1039,7 +1435,12 @@ mod hydrate_resource_tests {
     fn a_two_region_resource_explodes_secondary_then_primary() {
         let bytes = cache_block();
         let mut chunk = xsync(0, 100, 128, 50);
-        hydrate_resource_chunk(&mut chunk, &bytes).unwrap();
+        let mut requested = Vec::new();
+        hydrate_resource_chunk(&mut chunk, bytes.len() as u64, |range| {
+            requested.push(range.clone());
+            Ok(read_region(&bytes, range))
+        }).unwrap();
+        assert_eq!(requested, [128..178, 0..100]);
         let TagResourceChunk::Exploded { exploded, xsync_state, .. } = &chunk else {
             panic!("the resource stayed unhydrated");
         };
@@ -1058,7 +1459,9 @@ mod hydrate_resource_tests {
             TagResourceChunk::Xsync { payload, .. } => payload.as_slice().to_vec(),
             _ => unreachable!(),
         };
-        hydrate_resource_chunk(&mut chunk, &bytes).unwrap();
+        hydrate_resource_chunk(&mut chunk, bytes.len() as u64, |_| {
+            panic!("an invalid resource must not read its valid half");
+        }).unwrap();
         assert!(
             matches!(&chunk, TagResourceChunk::Xsync { version: 3, payload } if payload.as_slice() == before),
             "an out-of-range region must not explode"
@@ -1070,7 +1473,29 @@ mod hydrate_resource_tests {
     fn a_one_region_resource_explodes_to_its_primary_bytes() {
         let bytes = cache_block();
         let mut chunk = xsync(16, 32, 0, 0);
-        hydrate_resource_chunk(&mut chunk, &bytes).unwrap();
+        hydrate_resource_chunk(&mut chunk, bytes.len() as u64, |range| {
+            assert_eq!(range, 16..48);
+            Ok(read_region(&bytes, range))
+        }).unwrap();
         assert!(matches!(&chunk, TagResourceChunk::Exploded { exploded, .. } if *exploded.as_slice() == bytes[16..48]));
+    }
+
+    #[test]
+    fn selected_streams_share_touching_ranges_and_do_not_read_across_gaps() {
+        let bytes = cache_block();
+        for (vertices, indices, expected_reads) in [
+            (20..50, 10..20, std::iter::once(10..50).collect()),
+            (10..30, 20..50, std::iter::once(10..50).collect()),
+            (10..20, 30..50, vec![10..20, 30..50]),
+        ] {
+            let mut requested = Vec::new();
+            let (vb, ib) = read_mesh_ranges(vertices.clone(), Some(indices.clone()), |range| {
+                requested.push(range.clone());
+                Ok(read_region(&bytes, range))
+            }).unwrap();
+            assert_eq!(requested, expected_reads);
+            assert_eq!(&*vb, &*read_region(&bytes, vertices));
+            assert_eq!(&*ib.unwrap(), &*read_region(&bytes, indices));
+        }
     }
 }

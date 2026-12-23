@@ -23,6 +23,7 @@
 //! table so it's robust to per-build index shuffling.
 
 pub mod buffer;
+pub(crate) mod compiled;
 pub mod convert;
 pub mod decode;
 pub mod hydrate;
@@ -35,6 +36,7 @@ pub mod vertex_layout;
 pub mod vertex_type;
 
 pub use buffer::{BufferId, GeometryBuffer, IndexFormat, IndexRange, VertexRange};
+pub use compiled::{CompiledMesh, CompiledMeshError};
 pub use convert::{
     build_render_geometry, gen3_mesh_reader, halo2_section_reader, halo2_section_reader_with_info, skinned_bytes, MeshFault, MeshPlan, MeshReader,
     MeshWriter, ReadPayload, VertexRepair,

@@ -132,7 +132,10 @@ pub fn read_tag_at_path(
     group_tag: u32,
     halo5_definitions_root: &Path,
 ) -> Result<TagFile> {
-    read_tag_from_vec(std::fs::read(path)?, game, definitions_root, group_tag, halo5_definitions_root)
+    let bytes = std::fs::read(path)?;
+    #[cfg(feature = "test-kits")]
+    super::read_stats::whole(bytes.len());
+    read_tag_from_vec(bytes, game, definitions_root, group_tag, halo5_definitions_root)
 }
 
 /// Re-parse in-memory tag bytes, honoring classic (Halo CE / Halo 2) format.
@@ -305,14 +308,29 @@ pub fn skim_loose_tag(
     game: Option<GameId>,
     definitions_root: &Path,
 ) -> Result<SkimmedFile> {
-    if is_self_describing(path)? {
-        let mut skimmed = skim_tag_file(path)?;
-        if let Some(names) = old_names(game, Some(definitions_root)) {
-            skimmed.use_old_names(&names);
+    // Probe and parse the same open file. A replacement between two opens
+    // could otherwise choose the parser from a different version.
+    let mut file = File::open(path)?;
+    let mut header = [0u8; 64];
+    let mut bytes = Vec::new();
+    let len = file.metadata()?.len();
+    if len >= 64 {
+        file.read_exact(&mut header)?;
+        if matches!(TagFileHeader::kind_of(&header), Some(TagFileKind::Mcc { .. })) {
+            // The stream reader seeks to the end for length, then to zero.
+            let mut skimmed = skim_open_file(file)?;
+            if let Some(names) = old_names(game, Some(definitions_root)) {
+                skimmed.use_old_names(&names);
+            }
+            return Ok(skimmed);
         }
-        return Ok(skimmed);
+        bytes.try_reserve_exact(usize::try_from(len)?)?;
+        bytes.extend_from_slice(&header);
     }
-    let tag = parse_loose_tag_vec(std::fs::read(path)?, group_tag, group_name, game, definitions_root)?;
+    file.read_to_end(&mut bytes)?;
+    #[cfg(feature = "test-kits")]
+    super::read_stats::whole(bytes.len());
+    let tag = parse_loose_tag_vec(bytes, group_tag, group_name, game, definitions_root)?;
     Ok(if tag.classic_engine().is_some() {
         SkimmedFile::without_payloads(tag)
     } else {
@@ -322,18 +340,13 @@ pub fn skim_loose_tag(
 
 /// The self-describing tag file at `path` without its big payloads.
 pub fn skim_tag_file(path: &Path) -> Result<SkimmedFile> {
-    Ok(SkimmedFile::read(File::open(path)?)?)
+    skim_open_file(File::open(path)?)
 }
 
-/// Whether the file at `path` starts as a self-describing tag file.
-fn is_self_describing(path: &Path) -> Result<bool> {
-    let file = File::open(path)?;
-    if file.metadata()?.len() < 64 {
-        return Ok(false);
-    }
-    let mut header = [0u8; 64];
-    (&file).read_exact(&mut header)?;
-    Ok(matches!(TagFileHeader::kind_of(&header), Some(TagFileKind::Mcc { .. })))
+fn skim_open_file(file: File) -> Result<SkimmedFile> {
+    #[cfg(feature = "test-kits")]
+    let file = super::read_stats::Skim::new(file);
+    Ok(SkimmedFile::read(file)?)
 }
 
 /// The bytes `range` of the file at `path`, which is closed again before this
@@ -351,6 +364,8 @@ pub fn read_file_range(path: &Path, range: Range<u64>) -> std::io::Result<Vec<u8
     bytes.resize(len, 0u8);
     file.seek(SeekFrom::Start(range.start))?;
     file.read_exact(&mut bytes)?;
+    #[cfg(feature = "test-kits")]
+    super::read_stats::range(bytes.len());
     Ok(bytes)
 }
 

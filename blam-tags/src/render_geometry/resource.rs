@@ -86,6 +86,30 @@ pub struct RenderGeometryResource {
 }
 
 impl RenderGeometryResource {
+    /// Resolve only the Xenon descriptors named by one mesh. The PC lists
+    /// and the other meshes' descriptor bodies are not consulted.
+    pub(super) fn xenon_mesh_buffers(
+        control: &[u8],
+        root: FixupAddress,
+        vertex: usize,
+        index: Option<usize>,
+    ) -> Option<(VertexBufferDescriptor, Option<IndexBufferDescriptor>)> {
+        if root.tier() != FixupTier::Control {
+            return None;
+        }
+        let root = root.offset() as usize;
+        let vertices = read_tag_block(control, root + 24)?;
+        let vertex = read_xenon_vertex_buffer(control, select_wrapper(control, vertices, vertex)?)?;
+        let index = match index {
+            Some(index) => {
+                let indices = read_tag_block(control, root + 36)?;
+                Some(read_xenon_index_buffer(control, select_wrapper(control, indices, index)?)?)
+            }
+            None => None,
+        };
+        Some((vertex, index))
+    }
+
     /// Parse the resource definition starting at
     /// `root_address.offset` inside the fixed-up control data.
     /// Returns `None` if any of the structural reads run past the
@@ -142,6 +166,16 @@ impl RenderGeometryResource {
 fn read_tag_block(bytes: &[u8], at: usize) -> Option<(u32, FixupAddress)> {
     let block = slice::bytes(bytes, at, 12).ok()?;
     Some((read_be_u32(block, 0)?, FixupAddress(read_be_u32(block, 4)?)))
+}
+
+fn select_wrapper(control: &[u8], (count, address): (u32, FixupAddress), index: usize) -> Option<usize> {
+    if address.tier() != FixupTier::Control || index >= count as usize {
+        return None;
+    }
+    let start = address.offset() as usize;
+    let size = (count as usize).checked_mul(12)?;
+    slice::bytes(control, start, size).ok()?;
+    Some(start + index * 12)
 }
 
 /// PC vertex buffers — each element is the schema's
@@ -233,22 +267,23 @@ fn read_xenon_vertex_buffers(
     control: &[u8],
     (count, addr): (u32, FixupAddress),
 ) -> Option<Vec<VertexBufferDescriptor>> {
-    read_elements(control, (count, addr), 12, |off| {
-        let desc_addr = FixupAddress(read_be_u32(control, off)?);
-        if desc_addr.tier() != FixupTier::Control {
-            // Meshes name these buffers by position, so one that cannot
-            // be read still holds its place: an empty buffer, rather than
-            // every later mesh landing on its neighbour's.
-            return Some(VertexBufferDescriptor {
-                vertex_count: 0,
-                declaration: 0,
-                stride: 0,
-                data_size: 0,
-                data_address: FixupAddress(0),
-            });
-        }
-        parse_vertex_descriptor(control, desc_addr.offset() as usize)
-    })
+    read_elements(control, (count, addr), 12, |off| read_xenon_vertex_buffer(control, off))
+}
+
+fn read_xenon_vertex_buffer(control: &[u8], off: usize) -> Option<VertexBufferDescriptor> {
+    let desc_addr = FixupAddress(read_be_u32(control, off)?);
+    if desc_addr.tier() != FixupTier::Control {
+        // Meshes name these buffers by position, so one that cannot be
+        // read still holds its place as an empty buffer.
+        return Some(VertexBufferDescriptor {
+            vertex_count: 0,
+            declaration: 0,
+            stride: 0,
+            data_size: 0,
+            data_address: FixupAddress(0),
+        });
+    }
+    parse_vertex_descriptor(control, desc_addr.offset() as usize)
 }
 
 /// Xenon index buffers — same wrapper shape as vertex buffers,
@@ -258,21 +293,21 @@ fn read_xenon_index_buffers(
     control: &[u8],
     (count, addr): (u32, FixupAddress),
 ) -> Option<Vec<IndexBufferDescriptor>> {
-    read_elements(control, (count, addr), 12, |off| {
-        let desc_addr = FixupAddress(read_be_u32(control, off)?);
-        if desc_addr.tier() != FixupTier::Control {
-            // Meshes name these buffers by position, so one that cannot
-            // be read still holds its place: an empty buffer, rather than
-            // every later mesh landing on its neighbour's.
-            return Some(IndexBufferDescriptor {
-                primitive_type: 0,
-                is_index32: false,
-                data_size: 0,
-                data_address: FixupAddress(0),
-            });
-        }
-        parse_index_descriptor(control, desc_addr.offset() as usize)
-    })
+    read_elements(control, (count, addr), 12, |off| read_xenon_index_buffer(control, off))
+}
+
+fn read_xenon_index_buffer(control: &[u8], off: usize) -> Option<IndexBufferDescriptor> {
+    let desc_addr = FixupAddress(read_be_u32(control, off)?);
+    if desc_addr.tier() != FixupTier::Control {
+        // Preserve the slot as for vertex buffers.
+        return Some(IndexBufferDescriptor {
+            primitive_type: 0,
+            is_index32: false,
+            data_size: 0,
+            data_address: FixupAddress(0),
+        });
+    }
+    parse_index_descriptor(control, desc_addr.offset() as usize)
 }
 
 /// Parse the 28-byte vertex-buffer descriptor at `at`. Schema
