@@ -62,7 +62,7 @@ static TRACE_RESIDENCY: std::sync::LazyLock<bool> =
 fn image_event(frame: u64, action: &str, key: &TextureKey, bytes: u64) {
     #[cfg(feature = "test-support")]
     if *TRACE_IMAGES {
-        eprintln!("image_event frame={frame} action={action} key={} bytes={bytes}", key.hash);
+        println!("image_event frame={frame} action={action} key={} bytes={bytes}", key.hash);
     }
     #[cfg(not(feature = "test-support"))]
     let _ = (frame, action, key, bytes);
@@ -306,6 +306,38 @@ pub struct CachedTexture {
     /// The same texture for a binding of another kind, made when one asks:
     /// see [`Self::bound_as`].
     other: OnceLock<Arc<CachedTexture>>,
+    // An alternate view keeps the backing and original view, never the
+    // parent CachedTexture (which itself owns this alternate).
+    original: Option<(TextureKind, Arc<GpuTexture>)>,
+}
+
+/// Either view can outlive eviction in an already prepared bind group.
+/// Both links here are weak, and the original GPU allocation is charged
+/// in full even when it was recovered via a single-layer view.
+struct BoundBacking {
+    root: std::sync::Weak<CachedTexture>,
+    alternate: std::sync::Weak<CachedTexture>,
+}
+
+impl BoundBacking {
+    fn of(root: &Arc<CachedTexture>) -> Self {
+        Self { root: Arc::downgrade(root), alternate: root.other.get().map(Arc::downgrade).unwrap_or_default() }
+    }
+
+    fn live(&self) -> bool {
+        self.root.strong_count() != 0 || self.alternate.strong_count() != 0
+    }
+
+    fn recover(&self) -> Option<Arc<CachedTexture>> {
+        if let Some(root) = self.root.upgrade() {
+            return Some(root);
+        }
+        let alternate = self.alternate.upgrade()?;
+        let (kind, texture) = alternate.original.clone()?;
+        Some(Arc::new(CachedTexture {
+            texture, kind, filterable: alternate.filterable, other: OnceLock::from(alternate), original: None,
+        }))
+    }
 }
 
 impl CachedTexture {
@@ -342,7 +374,10 @@ impl CachedTexture {
         });
         let [width, height, _] = whole.size;
         let texture = GpuTexture { texture: whole.texture.clone(), view, format: whole.format, size: [width, height, 1], mips: whole.mips };
-        Self { texture: Arc::new(texture), kind, filterable: self.filterable, other: OnceLock::new() }
+        Self {
+            texture: Arc::new(texture), kind, filterable: self.filterable, other: OnceLock::new(),
+            original: Some((self.kind, Arc::clone(whole))),
+        }
     }
 
     fn lookup(self: &Arc<Self>, kind: TextureKind) -> TextureLookup {
@@ -371,7 +406,9 @@ pub(super) fn texture_bytes(format: wgpu::TextureFormat, [width, height, layers]
 }
 
 /// Reads, decodes and makes the texture of `source`. Any thread.
-fn make(gpu: &Gpu, source: &dyn TextureSource, wanted: impl FnOnce() -> bool) -> Result<CachedTexture, TextureFault> {
+fn make(gpu: &Gpu, key: &TextureKey, source: &dyn TextureSource, wanted: impl FnOnce() -> bool) -> Result<CachedTexture, TextureFault> {
+    #[cfg(not(feature = "test-support"))]
+    let _ = key;
     let made = catch_unwind(AssertUnwindSafe(|| -> Result<CachedTexture, TextureFault> {
         let levels = source.load()?;
         // Dropping a GPU result does not undo Queue::write_texture: wgpu can
@@ -381,9 +418,27 @@ fn make(gpu: &Gpu, source: &dyn TextureSource, wanted: impl FnOnce() -> bool) ->
             return Err(TextureFault::Cancelled);
         }
         let texture = create_texture(gpu, &levels)?;
+        #[cfg(feature = "test-support")]
+        if *TRACE_IMAGES {
+            // Logical payload, excluding driver padding. A successful write
+            // may still be cancelled or declined before cache publication.
+            let [w, h, d] = texture.size;
+            let layers = if levels.shape == TextureShape::D3 { 1 } else { d };
+            let mut content = DefaultHasher::new();
+            for range in &levels.parts {
+                if let Some(bytes) = levels.bytes.get(range.clone()) {
+                    bytes.hash(&mut content);
+                }
+            }
+            let name = key.tag().map_or("generated", |tag| tag.name.as_str());
+            println!(
+                "image_upload key={} bytes={} format={:?} source={:?} shape={:?} size={w}x{h}x{d} mips={} parts={} content={} name={name:?}",
+                key.hash, gpu_bytes(&texture), texture.format, levels.format, levels.shape, texture.mips, layers * texture.mips, content.finish(),
+            );
+        }
         match texture.format.sample_type(None, Some(gpu.features)) {
             Some(wgpu::TextureSampleType::Float { filterable }) => {
-                Ok(CachedTexture { texture: Arc::new(texture), kind: levels.shape.kind(), filterable, other: OnceLock::new() })
+                Ok(CachedTexture { texture: Arc::new(texture), kind: levels.shape.kind(), filterable, other: OnceLock::new(), original: None })
             }
             other => Err(TextureFault::Unreadable(format!("{:?} samples as {other:?}, and shaders read floats", texture.format))),
         }
@@ -542,7 +597,7 @@ impl Shared {
                 }
             };
             let Job { key, generation, source, .. } = job;
-            let made = make(gpu, &*source, || {
+            let made = make(gpu, &key, &*source, || {
                 let work = lock(&self.work);
                 !work.closed && work.running.get(&generation).is_some_and(|running| running.wanted)
             });
@@ -719,7 +774,7 @@ pub struct TextureCache {
     held: LruStore<TextureKey, Arc<CachedTexture>>,
     /// Only weak references, local to the device. Material groups can
     /// outlive an LRU entry; avoid duplicating their GPU allocation.
-    bound: HashMap<TextureKey, std::sync::Weak<CachedTexture>>,
+    bound: HashMap<TextureKey, BoundBacking>,
     opening: HashMap<TextureKey, u32>,
     opening_visible: Option<u64>,
     waiting: HashMap<TextureKey, Waiting>,
@@ -785,7 +840,7 @@ impl TextureCache {
         if self.app_frame.replace(app_frame) != Some(app_frame) {
             self.held.begin_frame();
             if app_frame.is_multiple_of(32) && !self.bound.is_empty() {
-                self.bound.retain(|_, weak| weak.strong_count() != 0);
+                self.bound.retain(|_, backing| backing.live());
             }
             if self.opening_visible.is_some_and(|first| app_frame.saturating_sub(first) >= 120) {
                 self.opening_visible = None;
@@ -834,7 +889,7 @@ impl TextureCache {
         #[cfg(feature = "test-support")]
         if *TRACE_RESIDENCY {
             for (key, rank) in &selected {
-                eprintln!("opening key={} rank={rank}", key.hash);
+                println!("opening key={} rank={rank}", key.hash);
             }
         }
         self.opening = selected;
@@ -872,10 +927,10 @@ impl TextureCache {
     }
 
     fn restore(&mut self, key: &TextureKey, kind: TextureKind, need: Need) -> Option<TextureLookup> {
-        let texture = self.bound.remove(key)?.upgrade()?;
+        let texture = self.bound.remove(key)?.recover()?;
         let bytes = gpu_bytes(&texture.texture);
         if need == Need::Warm && !self.fits(bytes) {
-            self.bound.insert(key.clone(), Arc::downgrade(&texture));
+            self.bound.insert(key.clone(), BoundBacking::of(&texture));
             return Some(TextureLookup::Deferred);
         }
         let mut owners = Owners::default();
@@ -957,7 +1012,7 @@ impl TextureCache {
     fn make_here(&mut self, gpu: &Gpu, texture: &MaterialTexture, kind: TextureKind, tries: u32, need: Need) -> TextureLookup {
         let mut owners = self.forget(&texture.key);
         owners.note(self.owner);
-        let made = make(gpu, &*texture.source, || true);
+        let made = make(gpu, &texture.key, &*texture.source, || true);
         self.settle(texture.key.clone(), made, owners, tries, need);
         if let Some(held) = self.held.lookup(&texture.key, need == Need::Visible) {
             return held.lookup(kind);
@@ -1231,8 +1286,10 @@ impl TextureCache {
         };
         let released = self.held.free_observing(bytes, prefer, |key, value, size| {
             image_event(now, "evict", &key, size);
-            if Arc::strong_count(value) > 1 && self.bound.len() < JOBS_AT_WORK {
-                self.bound.insert(key, Arc::downgrade(value));
+            if self.bound.len() < JOBS_AT_WORK && (Arc::strong_count(value) > 1
+                || value.other.get().is_some_and(|view| Arc::strong_count(view) > 1))
+            {
+                self.bound.insert(key, BoundBacking::of(value));
             }
         });
         self.trims += u64::from(released.entries != 0);
@@ -1273,7 +1330,7 @@ impl TextureCache {
     /// failures, and its requests, those not begun never read.
     pub fn release(&mut self, owner: OwnerId) -> Released {
         self.opening.clear();
-        self.bound.retain(|_, weak| weak.strong_count() > 0);
+        self.bound.retain(|_, backing| backing.live());
         let mut cancelled = Vec::new();
         self.waiting.retain(|_, waiting| {
             let gone = waiting.owners.release(owner);
@@ -1340,7 +1397,7 @@ fn zero_texture(gpu: &Gpu, kind: TextureKind) -> CachedTexture {
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor { label: Some("zero"), dimension: Some(view_dimension(shape)), ..Default::default() });
     let texture = GpuTexture { texture, view, format, size: [1, 1, layers], mips: 1 };
-    CachedTexture { texture: Arc::new(texture), kind, filterable: true, other: OnceLock::new() }
+    CachedTexture { texture: Arc::new(texture), kind, filterable: true, other: OnceLock::new(), original: None }
 }
 
 #[cfg(test)]
@@ -1581,7 +1638,7 @@ mod tests {
         for (generation, need) in [(1, Need::Warm), (2, Need::Visible)] {
             workers.ask(job(generation, 1), need);
             let started = lock(&workers.shared.work).next_job().unwrap();
-            let made = make(gpu, &*started.source, || true);
+            let made = make(gpu, &started.key, &*started.source, || true);
             assert!(made.is_ok());
             assert!(lock(&workers.shared.work).finish(started.key, started.generation, made));
         }
@@ -1598,8 +1655,9 @@ mod tests {
     fn cancelled_decodes_do_not_reach_gpu_creation() {
         let Some(gpu) = gpu_for("cancelled_decodes_do_not_reach_gpu_creation") else { return };
         let invalid = Layers { shape: TextureShape::D2, colors: vec![RED, BLUE] };
-        assert!(matches!(make(gpu, &invalid, || false), Err(TextureFault::Cancelled)));
-        assert!(matches!(make(gpu, &invalid, || true), Err(TextureFault::Unreadable(_))));
+        let key = TextureKey::of_made("invalid", 0);
+        assert!(matches!(make(gpu, &key, &invalid, || false), Err(TextureFault::Cancelled)));
+        assert!(matches!(make(gpu, &key, &invalid, || true), Err(TextureFault::Unreadable(_))));
     }
 
     /// Ends every load with the same fault, and counts them.
@@ -1894,6 +1952,26 @@ mod tests {
         cache.opening_shown();
         cache.begin_frame(122);
         assert!(cache.opening.is_empty());
+    }
+
+    #[test]
+    fn an_alternate_view_alone_restores_the_whole_array_without_a_new_upload() {
+        let Some(gpu) = gpu_for("recover_array") else { return };
+        let mut cache = TextureCache::new(gpu, 0);
+        let array = texture(1, Layers { shape: TextureShape::D2Array, colors: vec![RED, BLUE] });
+        cache.begin_frame(1);
+        let TextureLookup::Ready(first) = cache.get(&array, TextureKind::D2, Need::Visible) else { panic!("missing") };
+        cache.begin_frame(2);
+        assert_eq!(cache.free_down_to(0).bytes, 128);
+        assert_eq!(cache.bound[&array.key].root.strong_count(), 0);
+        let TextureLookup::Ready(all) = cache.get(&array, TextureKind::D2Array, Need::Visible) else { panic!("missing") };
+        assert_eq!(first.texture.texture, all.texture.texture);
+        assert_eq!(cache.held_bytes(), 128);
+        assert_eq!(all.texture.size, [4, 4, 2]);
+        assert!(Arc::ptr_eq(&first, &all.bound_as(TextureKind::D2).unwrap()));
+        let weak = Arc::downgrade(&all.texture);
+        drop((all, first, cache));
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

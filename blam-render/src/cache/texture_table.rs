@@ -22,7 +22,9 @@ use blam_sim::bitmaps::bitmap_rules::MissingBitmap;
 use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
 use blam_sim::tag_files::{TagKit, TagLoadError, Tags};
 use blam_tags::bitmap::xbox360::{TextureType, XenonTiling, interleaved_level_data, level_data};
-use blam_tags::bitmap::{BitmapCurve, BitmapFault, BitmapFormat, BitmapHeader, BitmapType, PixelEncoding, StoredLevel, decode_level};
+use blam_tags::bitmap::{
+    BitmapCurve, BitmapFault, BitmapFormat, BitmapHeader, BitmapType, PixelEncoding, StoredLevel, decode_level, decode_linear_layer_into,
+};
 use blam_tags::game::GameId;
 use blam_tags::{TagBytes, TagDataAt, TagKey};
 use blam_tags_definitions::runtime::TagReference;
@@ -257,7 +259,16 @@ impl TextureTable {
             tags.note(format!("{name}.bitmap, image {index}: {}", fault_text(fault)));
             return slot.color(WHITE);
         }
-        self.stored(tag, header, index, TextureView { kind: slot.kind, signed: slot.signed, layer }, slot.sampler)
+        // A flat bitmap requested as a one-slice array has the exact same
+        // upload. Cache the native picture once; CachedTexture::bound_as
+        // supplies the shader's requested dimension. Keep actual arrays
+        // and face-only reads distinct, including their payload ranges.
+        let kind = if stored == BitmapType::TwoDimensional && slot.kind == TextureKind::D2Array {
+            TextureKind::D2
+        } else {
+            slot.kind
+        };
+        self.stored(tag, header, index, TextureView { kind, signed: slot.signed, layer }, slot.sampler)
     }
 
     fn stored(&self, tag: &TagKey, header: &Arc<BitmapHeader>, image: u32, view: TextureView, sampler: SamplerState) -> MaterialTexture {
@@ -548,9 +559,17 @@ impl StoredBitmap {
             let buffer = buffer.as_deref().unwrap_or_default();
             for (index, &layer) in layers.iter().enumerate() {
                 let linear = untile_layer(tiling, buffer, level.level, layer).map_err(unreadable)?;
-                let pixels = if decoded { decoded_layer(level, &linear, format, black)? } else { linear };
-                out.put(index * levels.len() + number, pixels);
+                let part = index * levels.len() + number;
+                if decoded {
+                    out.decode(part, level, &linear, format, black)?;
+                } else {
+                    out.put(part, linear);
+                }
             }
+        }
+        #[cfg(feature = "test-support")]
+        if decoded {
+            out.trace_direct_decode(format);
         }
         Ok((format, TextureBytes::Owned(out.bytes), out.parts))
     }
@@ -573,8 +592,10 @@ impl StoredBitmap {
         let mut out = Packed::new(count, levels.iter().cycle().take(count).map(rgba_bytes))?;
         for (index, (place, level)) in wanted.into_iter().zip(levels.iter().cycle()).enumerate() {
             let stored = bytes.get(place).ok_or_else(|| unreadable(fault_text(BitmapFault::TooShort)))?;
-            out.put(index, decoded_layer(level, stored, format, black)?);
+            out.decode(index, level, stored, format, black)?;
         }
+        #[cfg(feature = "test-support")]
+        out.trace_direct_decode(format);
         Ok((format, TextureBytes::Owned(out.bytes), out.parts))
     }
 }
@@ -582,10 +603,14 @@ impl StoredBitmap {
 fn decoded_layer(level: &StoredLevel, stored: &[u8], format: wgpu::TextureFormat, black: bool) -> Result<Vec<u8>, TextureFault> {
     let one = StoredLevel { encoding: PixelEncoding::Plain, layers: 1, ..level.clone() };
     let mut rgba = decode_level(&one, stored).map_err(decode_fault)?.rgba;
+    adjust_alpha_rgb(level, &mut rgba, black);
+    Ok(pack_rgba8(rgba, format))
+}
+
+fn adjust_alpha_rgb(level: &StoredLevel, rgba: &mut [u8], black: bool) {
     if black && level.format == BitmapFormat::A8 {
         rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|texel| texel[..3].fill(0));
     }
-    Ok(pack_rgba8(rgba, format))
 }
 
 /// Like `XenonTiling::linear_level`, but with one PC layer selected.
@@ -624,6 +649,41 @@ impl Packed {
             self.bytes.extend_from_slice(&pixels);
         }
         self.parts[index] = start..self.bytes.len();
+    }
+
+    fn decodes_directly(&self, format: wgpu::TextureFormat) -> bool {
+        use wgpu::TextureFormat as F;
+        self.parts.len() > 1 && matches!(format, F::Rgba8Unorm | F::Rgba8UnormSrgb | F::Rgba8Snorm)
+    }
+
+    fn decode(&mut self, index: usize, level: &StoredLevel, stored: &[u8], format: wgpu::TextureFormat, black: bool) -> Result<(), TextureFault> {
+        // A single decoder allocation is already the backing. Narrower
+        // formats must still go through RGBA8 before channel packing.
+        if !self.decodes_directly(format) {
+            self.put(index, decoded_layer(level, stored, format, black)?);
+            return Ok(());
+        }
+        let start = self.bytes.len();
+        let end = start.checked_add(rgba_bytes(level)).ok_or(TextureFault::OutOfMemory)?;
+        self.bytes.resize(end, 0);
+        let rgba = &mut self.bytes[start..end];
+        decode_linear_layer_into(level.format, [level.width, level.height, level.depth], stored, level.palette, rgba).map_err(decode_fault)?;
+        adjust_alpha_rgb(level, rgba, black);
+        if format == wgpu::TextureFormat::Rgba8Snorm {
+            for byte in rgba {
+                *byte = byte.wrapping_sub(128);
+            }
+        }
+        self.parts[index] = start..end;
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    fn trace_direct_decode(&self, format: wgpu::TextureFormat) {
+        static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("BLAM_TRACE_WAITING_IMAGES").is_some_and(|value| value == "1"));
+        if self.decodes_directly(format) && *TRACE {
+            println!("image_direct bytes={}", self.bytes.len());
+        }
     }
 }
 
@@ -863,6 +923,25 @@ mod tests {
         &levels.bytes[levels.parts[index].clone()]
     }
 
+    fn test_level(format: BitmapFormat, side: u32) -> StoredLevel {
+        use blam_tags::bitmap::P8Palette;
+        use blam_tags::tag_files::{single_tag_file::TagFile, tag_fields::TagFieldData};
+        let mut tag = TagFile::new(blam_tags::test_kits::definitions_root().join("halo3_mcc/bitmap.json")).unwrap();
+        tag.root_mut().field_mut("processed pixel data").unwrap().set(TagFieldData::Data(vec![0])).unwrap();
+        StoredLevel {
+            at: tag.root().field("processed pixel data").unwrap().data_at().unwrap(),
+            encoding: PixelEncoding::Plain,
+            format,
+            curve: BitmapCurve::Linear,
+            level: 0,
+            width: side,
+            height: side,
+            depth: 1,
+            layers: 1,
+            palette: P8Palette::Halo2,
+        }
+    }
+
     /// Where a level of a layer lies, for the three ways tags store them:
     /// `dxt1` cubes level by level, arrays layer by layer, volumes whole.
     #[test]
@@ -982,6 +1061,33 @@ mod tests {
     }
 
     #[test]
+    fn packed_decode_preserves_alpha_and_signed_packing() {
+        use wgpu::TextureFormat as F;
+        let alpha = test_level(BitmapFormat::A8, 1);
+        let signed = StoredLevel { format: BitmapFormat::Q8w8v8u8, ..alpha.clone() };
+        for (level, format, stored, black, expected) in [
+            (&alpha, F::Rgba8Unorm, &[39][..], false, &[255, 255, 255, 39][..]),
+            (&alpha, F::Rgba8UnormSrgb, &[39][..], true, &[0, 0, 0, 39][..]),
+            (&alpha, F::Rgba8Snorm, &[39][..], true, &[128, 128, 128, 167][..]),
+            (&signed, F::Rgba8Snorm, &[128, 255, 0, 127][..], false, &[128, 255, 0, 127][..]),
+            (&signed, F::Rg8Unorm, &[128, 255, 0, 127][..], false, &[0, 127][..]),
+            (&signed, F::Rg8Snorm, &[128, 255, 0, 127][..], false, &[128, 255][..]),
+        ] {
+            let mut out = Packed::new(2, [4, 4].into_iter()).unwrap();
+            let ptr = out.bytes.as_ptr();
+            out.decode(0, level, stored, format, black).unwrap();
+            out.decode(1, level, stored, format, black).unwrap();
+            assert_eq!(out.bytes.as_ptr(), ptr);
+            assert_eq!(out.parts, [0..expected.len(), expected.len()..2 * expected.len()]);
+            assert_eq!(&out.bytes[out.parts[0].clone()], expected);
+            assert_eq!(&out.bytes[out.parts[1].clone()], expected);
+            let mut short = Packed::new(2, [4, 4].into_iter()).unwrap();
+            assert!(matches!(short.decode(0, level, &[], format, black), Err(TextureFault::Unreadable(_))));
+            assert_eq!(short.parts[0], 0..0);
+        }
+    }
+
+    #[test]
     fn tiled_selection_preserves_gpu_cube_order_and_reuses_the_chain_allocation() {
         use blam_tags::bitmap::xbox360::{EndianSwap, SurfaceDef};
         let surface = SurfaceDef {
@@ -994,21 +1100,35 @@ mod tests {
         let tail = vec![7; 0xc000];
         let mut packed = Packed::new(12, [1024; 6].into_iter().chain([256; 6])).unwrap();
         let ptr = packed.bytes.as_ptr();
+        let largest = test_level(BitmapFormat::A8, 32);
+        let smaller = StoredLevel { width: 16, height: 16, level: 1, ..largest.clone() };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut decoded = Packed::new(12, [4096; 6].into_iter().chain([1024; 6])).unwrap();
+        let decoded_ptr = decoded.bytes.as_ptr();
         for (mip, buffer) in [&base[..], &tail[..]].into_iter().enumerate() {
+            let level = [&largest, &smaller][mip];
             let reference = tiling.linear_level(buffer, mip as u32).unwrap();
             let one = reference.len() / 6;
             for (face, layer) in CUBE_FACES.into_iter().enumerate() {
                 let layer_bytes = untile_layer(&tiling, buffer, mip as u32, layer).unwrap();
                 let start = layer as usize * one;
                 assert_eq!(layer_bytes, &reference[start..start + one]);
+                decoded.decode(face * 2 + mip, level, &layer_bytes, format, true).unwrap();
                 packed.put(face * 2 + mip, layer_bytes);
             }
         }
         assert_eq!(packed.bytes.as_ptr(), ptr);
+        assert_eq!(decoded.bytes.as_ptr(), decoded_ptr);
         for face in 0..6 {
             assert_eq!(packed.parts[face * 2], face * 1024..(face + 1) * 1024);
             assert_eq!(packed.parts[face * 2 + 1], 6144 + face * 256..6144 + (face + 1) * 256);
             assert_eq!(packed.bytes[packed.parts[face * 2].start], face as u8);
+        }
+        for (stored, rgba) in packed.parts.into_iter().zip(decoded.parts) {
+            assert_eq!(rgba, stored.start * 4..stored.end * 4);
+            for (&alpha, texel) in packed.bytes[stored].iter().zip(decoded.bytes[rgba].as_chunks::<4>().0) {
+                assert_eq!(texel, &[0, 0, 0, alpha]);
+            }
         }
     }
 

@@ -2640,7 +2640,7 @@ impl Binder<'_> {
                             #[cfg(feature = "test-support")]
                             if *TRACE_WAITING_IMAGES {
                                 let stage = self.work.stage(drawn.stage).id;
-                                eprintln!("waiting image: frame {} {:?} {}: {:?}", self.work.now, self.need, stage.name(), texture.key);
+                                println!("waiting image: frame {} {:?} {}: {:?}", self.work.now, self.need, stage.name(), texture.key);
                             }
                         }
                         continue;

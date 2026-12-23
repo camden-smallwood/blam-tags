@@ -209,6 +209,17 @@ pub(crate) fn create_texture(gpu: &Gpu, levels: &TextureLevels) -> Result<GpuTex
         })
     })
     .map_err(fault)?;
+    #[cfg(feature = "test-support")]
+    {
+        static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("BLAM_TRACE_WAITING_IMAGES").is_some_and(|value| value == "1")
+        });
+        if *TRACE {
+            let written: usize = copies.iter().map(|copy| copy.bytes.len()).sum();
+            let parts = if levels.shape == TextureShape::D3 { mips } else { mips * levels.layers };
+            println!("image_writes bytes={written} parts={parts} calls={}", copies.len());
+        }
+    }
     Ok(GpuTexture { texture, view, format, size: [levels.width, levels.height, levels.layers], mips })
 }
 
@@ -245,23 +256,39 @@ fn copies(levels: &TextureLevels, mips: u32) -> Result<Vec<LevelCopy<'_>>, Textu
         .ok_or_else(|| TextureFault::Unreadable(format!("{:?} has no single texel size", levels.format)))?;
     let layers = if levels.shape == TextureShape::D3 { 1 } else { levels.layers };
     let mut copies = Vec::with_capacity((layers * mips) as usize);
-    for layer in 0..layers {
-        for level in 0..mips {
-            // A block format's small levels are written at their physical,
-            // block-rounded size.
-            let width = mip_extent(levels.width, level).next_multiple_of(bw);
-            let height = mip_extent(levels.height, level).next_multiple_of(bh);
-            let depth = slices(levels, level);
-            let (row, rows) = (width / bw * block, height / bh);
-            let size = row as usize * rows as usize * depth as usize;
+    for level in 0..mips {
+        // A block format's small levels are written at their physical,
+        // block-rounded size.
+        let width = mip_extent(levels.width, level).next_multiple_of(bw);
+        let height = mip_extent(levels.height, level).next_multiple_of(bh);
+        let depth = slices(levels, level);
+        let (row, rows) = (width / bw * block, height / bh);
+        let size = row as usize * rows as usize * depth as usize;
+        let mut layer = 0;
+        while layer < layers {
+            // Combine adjacent layers in GPU order, without gathering
+            // bytes. Mip chains between layers, padding or permuted cube
+            // faces break the run. A volume is already a single part.
+            let start = part_range(levels, layer, level, size)?.start;
+            let mut end = start + size;
+            let mut next = layer + 1;
+            while next < layers {
+                let range = part_range(levels, next, level, size)?;
+                if range.start != end {
+                    break;
+                }
+                end = range.end;
+                next += 1;
+            }
             copies.push(LevelCopy {
                 level,
                 layer,
-                bytes: Cow::Borrowed(part(levels, layer, level, size)?),
+                bytes: Cow::Borrowed(&levels.bytes[start..end]),
                 row,
                 rows,
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: depth },
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: depth * (next - layer) },
             });
+            layer = next;
         }
     }
     Ok(copies)
@@ -277,11 +304,15 @@ fn slices(levels: &TextureLevels, level: u32) -> u32 {
 
 /// The first `size` bytes of a subresource.
 fn part(levels: &TextureLevels, layer: u32, level: u32, size: usize) -> Result<&[u8], TextureFault> {
+    Ok(&levels.bytes[part_range(levels, layer, level, size)?])
+}
+
+fn part_range(levels: &TextureLevels, layer: u32, level: u32, size: usize) -> Result<std::ops::Range<usize>, TextureFault> {
     levels
         .parts
         .get((layer * levels.mips.max(1) + level) as usize)
-        .and_then(|part| levels.bytes.get(part.clone()))
-        .and_then(|bytes| bytes.get(..size))
+        .filter(|part| part.end <= levels.bytes.len() && part.len() >= size && part.start <= part.end)
+        .map(|part| part.start..part.start + size)
         .ok_or_else(|| TextureFault::Unreadable(format!("layer {layer}, level {level} is shorter than its {size} bytes")))
 }
 
@@ -464,6 +495,21 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_layers_share_a_write_but_not_across_padding_or_reordered_faces() {
+        let mut array = levels(wgpu::TextureFormat::Bc3RgbaUnorm, TextureShape::D2Array, [4, 4, 3], &[16, 16, 16]);
+        let runs = |image: &TextureLevels| copies(image, 1).unwrap().iter()
+            .map(|copy| (copy.layer, copy.size.depth_or_array_layers, copy.bytes.len())).collect::<Vec<_>>();
+        assert_eq!(runs(&array), [(0, 3, 48)]);
+        array.parts.swap(1, 2);
+        assert_eq!(runs(&array), [(0, 1, 16), (1, 1, 16), (2, 1, 16)]);
+        array.bytes = TextureBytes::Owned(vec![0; 52]);
+        array.parts = vec![0..20, 20..36, 36..52];
+        assert_eq!(runs(&array), [(0, 1, 16), (1, 2, 32)]);
+        array.parts[2] = 36..51;
+        assert!(copies(&array, 1).is_err());
+    }
+
+    #[test]
     fn fallback_reads_every_array_layer_and_mip_from_its_own_range() {
         let mut array = levels(wgpu::TextureFormat::Rg16Snorm, TextureShape::D2Array, [2, 2, 3], &[16, 16, 16, 4, 4, 4]);
         // Storage is mip-major and the ranges used for upload are layer-major.
@@ -478,12 +524,16 @@ mod tests {
         let borrowed = copies(&array, 2).unwrap();
         let (format, decoded) = decoded_copies(&array, 2).unwrap();
         assert_eq!(format, wgpu::TextureFormat::Rg8Snorm);
-        for (index, (copy, original)) in decoded.iter().zip(&borrowed).enumerate() {
+        assert_eq!(borrowed.len(), 2);
+        for (index, copy) in decoded.iter().enumerate() {
             let level = (index % 2) as u32;
             let side = 2 - level;
             assert_eq!((copy.layer, copy.level, copy.row, copy.rows), ((index / 2) as u32, level, 2 * side, side));
             assert_eq!(&*copy.bytes, &[index as u8, 255 - index as u8].repeat((side * side) as usize));
-            assert_eq!(original.bytes.as_ptr(), array.bytes[array.parts[index].clone()].as_ptr());
+            let original = &borrowed[level as usize];
+            assert_eq!(original.size.depth_or_array_layers, 3);
+            let at = index / 2 * (side * side * 4) as usize;
+            assert_eq!(original.bytes[at..].as_ptr(), array.bytes[array.parts[index].clone()].as_ptr());
         }
         assert_eq!(decoded.len(), 6);
         assert_eq!(decoded_copies(&array, 1).unwrap().1.len(), 3);
