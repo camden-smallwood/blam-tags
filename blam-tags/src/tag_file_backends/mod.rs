@@ -381,6 +381,9 @@ impl TagSource {
         let path = self.tag_file_to_read(tag)?;
         (|| {
             let metadata = stamped.then(|| std::fs::metadata(&path)).transpose()?;
+            #[cfg(feature = "test-kits")]
+            let bytes = single_tag_file_backend::read_observed_file(&path, Some(tag.group_tag))?;
+            #[cfg(not(feature = "test-kits"))]
             let bytes = std::fs::read(&path)?;
             #[cfg(feature = "test-kits")]
             read_stats::whole(bytes.len());
@@ -447,7 +450,13 @@ impl TagFilesBackend for TagSource {
             }
             TagSource::SingleFile { .. } => {
                 let path = self.tag_file_to_read(tag)?;
-                TagFile::read(&path).map(Arc::new).map_err(|error| {
+                #[cfg(feature = "test-kits")]
+                let parsed = single_tag_file_backend::read_observed_file(&path, Some(tag.group_tag))
+                    .map_err(crate::TagReadError::Io)
+                    .and_then(TagFile::read_from_vec);
+                #[cfg(not(feature = "test-kits"))]
+                let parsed = TagFile::read(&path);
+                parsed.map(Arc::new).map_err(|error| {
                     let missing = matches!(&error, crate::TagReadError::Io(io) if single_tag_file_backend::is_absent(io));
                     let boxed = format!("read {} failed: {error}", path.display()).into();
                     if missing { TagFilesError::NotFound(boxed) } else { TagFilesError::Unreadable(boxed) }
@@ -555,7 +564,7 @@ impl TagFilesBackend for TagSource {
         match self {
             TagSource::LooseFolder { .. } | TagSource::SingleFile { .. } => {
                 Some(self.tag_file_to_read(tag).and_then(|path| {
-                    single_tag_file_backend::read_file_range(&path, range)
+                    single_tag_file_backend::read_range_at_path(&path, range, #[cfg(feature = "test-kits")] Some(tag.group_tag))
                         .map(TagBytes::of)
                         .map_err(|error| backend_error(anyhow::Error::new(error).context(format!("read {} failed", path.display()))))
                 }))
@@ -580,7 +589,7 @@ impl TagFilesBackend for TagSource {
             }
             TagSource::SingleFile { .. } => {
                 let path = self.tag_file_to_read(tag)?;
-                single_tag_file_backend::skim_tag_file(&path)
+                single_tag_file_backend::skim_file_at_path(&path, #[cfg(feature = "test-kits")] Some(tag.group_tag))
                     .map_err(|error| backend_error(error.context(format!("read {} failed", path.display()))))
             }
             // A cached tag's resources are put together from other blocks of

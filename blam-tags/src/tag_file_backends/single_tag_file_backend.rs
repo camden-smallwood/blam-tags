@@ -132,6 +132,9 @@ pub fn read_tag_at_path(
     group_tag: u32,
     halo5_definitions_root: &Path,
 ) -> Result<TagFile> {
+    #[cfg(feature = "test-kits")]
+    let bytes = read_observed_file(path, Some(group_tag))?;
+    #[cfg(not(feature = "test-kits"))]
     let bytes = std::fs::read(path)?;
     #[cfg(feature = "test-kits")]
     super::read_stats::whole(bytes.len());
@@ -308,10 +311,14 @@ pub fn skim_loose_tag(
 ) -> Result<SkimmedFile> {
     // Probe and parse the same open file. A replacement between two opens
     // could otherwise choose the parser from a different version.
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let mut header = [0u8; 64];
     let mut bytes = Vec::new();
     let len = file.metadata()?.len();
+    #[cfg(feature = "test-kits")]
+    let mut file = super::read_stats::ObservedFile::new(file, path, Some(group_tag));
+    #[cfg(not(feature = "test-kits"))]
+    let mut file = file;
     if len >= 64 {
         file.read_exact(&mut header)?;
         if matches!(TagFileHeader::kind_of(&header), Some(TagFileKind::Mcc { .. })) {
@@ -372,10 +379,17 @@ pub fn skim_loose_tag(
 
 /// The self-describing tag file at `path` without its big payloads.
 pub fn skim_tag_file(path: &Path) -> Result<SkimmedFile> {
-    skim_open_file(File::open(path)?)
+    skim_file_at_path(path, #[cfg(feature = "test-kits")] None)
 }
 
-fn skim_open_file(file: File) -> Result<SkimmedFile> {
+pub(super) fn skim_file_at_path(path: &Path, #[cfg(feature = "test-kits")] group_tag: Option<u32>) -> Result<SkimmedFile> {
+    let file = File::open(path)?;
+    #[cfg(feature = "test-kits")]
+    let file = super::read_stats::ObservedFile::new(file, path, group_tag);
+    skim_open_file(file)
+}
+
+fn skim_open_file(file: impl Read + Seek) -> Result<SkimmedFile> {
     #[cfg(feature = "test-kits")]
     let file = super::read_stats::Skim::new(file);
     Ok(SkimmedFile::read(file)?)
@@ -385,7 +399,13 @@ fn skim_open_file(file: File) -> Result<SkimmedFile> {
 /// returns: the kit's tools write to the same files. A range that is not within
 /// the file is an error.
 pub fn read_file_range(path: &Path, range: Range<u64>) -> std::io::Result<Vec<u8>> {
-    let mut file = File::open(path)?;
+    read_range_at_path(path, range, #[cfg(feature = "test-kits")] None)
+}
+
+pub(super) fn read_range_at_path(
+    path: &Path, range: Range<u64>, #[cfg(feature = "test-kits")] group_tag: Option<u32>,
+) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
     let size = file.metadata()?.len();
     // Checked before anything is reserved: a file somebody cut short must not
     // cost the memory the old one took.
@@ -394,10 +414,22 @@ pub fn read_file_range(path: &Path, range: Range<u64>) -> std::io::Result<Vec<u8
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(len).map_err(std::io::Error::other)?;
     bytes.resize(len, 0u8);
+    #[cfg(feature = "test-kits")]
+    let mut file = super::read_stats::ObservedFile::new(file, path, group_tag);
+    #[cfg(not(feature = "test-kits"))]
+    let mut file = file;
     file.seek(SeekFrom::Start(range.start))?;
     file.read_exact(&mut bytes)?;
     #[cfg(feature = "test-kits")]
     super::read_stats::range(bytes.len());
+    Ok(bytes)
+}
+
+#[cfg(feature = "test-kits")]
+pub(super) fn read_observed_file(path: &Path, group_tag: Option<u32>) -> std::io::Result<Vec<u8>> {
+    let mut file = super::read_stats::ObservedFile::new(File::open(path)?, path, group_tag);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -435,7 +467,11 @@ pub fn loose_tag_version(tags: &Path, name: &str, extension: &str) -> TagVersion
 /// with the definitions under `halo5_definitions_root`). A classic tag is
 /// refused: which game it is for, and so its layout, is unknown.
 pub fn read_non_classic_tag(path: &Path, halo5_definitions_root: &Path) -> Result<TagFile> {
-    parse_non_classic_tag(path, std::fs::read(path)?, halo5_definitions_root)
+    #[cfg(feature = "test-kits")]
+    let bytes = read_observed_file(path, None)?;
+    #[cfg(not(feature = "test-kits"))]
+    let bytes = std::fs::read(path)?;
+    parse_non_classic_tag(path, bytes, halo5_definitions_root)
 }
 
 /// Consume the same allocation a host has already read and stamped.
