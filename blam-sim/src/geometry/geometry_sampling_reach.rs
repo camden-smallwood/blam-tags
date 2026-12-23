@@ -44,7 +44,7 @@ pub struct ReachBspSampling {
     pub direction: Option<StoredTexels>,
     pub intensity: Option<StoredTexels>,
     pub scale: f32,
-    pub lighting: ReachBspLighting,
+    pub lighting: Arc<ReachBspLighting>,
     /// Holds the air probes.
     lightmap: Option<Arc<LightmapBsp>>,
 }
@@ -96,7 +96,11 @@ pub fn reach_sampling_load(bsps: Vec<SampledBsp>, tags: &Tags) -> ReachSampling 
 }
 
 fn bsp_sampling(bsp: SampledBsp, tags: &Tags) -> ReachBspSampling {
-    let lighting = reach_bsp_lighting(bsp.index, bsp.lightmap.as_deref(), bsp.structure.instances.len());
+    let (index, lightmap, instances) = (bsp.index, bsp.lightmap.as_deref(), bsp.structure.instances.len());
+    let lighting = match &bsp.reach_lighting {
+        Some(shared) => shared.get(index, lightmap, instances, tags),
+        None => Arc::new(reach_bsp_lighting(index, lightmap, instances)),
+    };
     let (direction, intensity, scale) = match &lighting.per_pixel {
         Some((direction, intensity, scale)) => (StoredTexels::load(tags, direction, 0), StoredTexels::load(tags, intensity, 0), *scale),
         None => (None, None, 0.0),

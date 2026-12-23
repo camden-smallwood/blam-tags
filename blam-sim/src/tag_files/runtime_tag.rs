@@ -260,7 +260,12 @@ impl RuntimeTags {
                 return Err(TagLoadError::Cancelled);
             }
             let (answers, changes) = self.0.answers(&key);
-            let served = answers.iter().rev().find_map(|answer| {
+            if answers.latest.is_some() && answers.older.is_empty()
+                && let Some(counters) = &tags.job.counters
+            {
+                counters.single_state_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            let served = answers.newest_first().find_map(|answer| {
                 let form = answer.form::<T>()?;
                 answer.trace.holds(tags).then_some((answer, form))
             });
@@ -369,7 +374,7 @@ impl RuntimeTags {
     /// around `form`.
     fn old_if_same<T: RuntimeTag>(&self, key: &FormKey, form: T) -> Arc<T> {
         let (answers, _) = self.0.answers(key);
-        let old = answers.iter().rev().filter_map(|answer| answer.form::<T>()?.ok()).find(|old| form.same(old));
+        let old = answers.newest_first().filter_map(|answer| answer.form::<T>()?.ok()).find(|old| form.same(old));
         match old {
             Some(old) => {
                 self.0.rebuilt_same.fetch_add(1, Ordering::Relaxed);
@@ -586,12 +591,28 @@ impl Shared {
         lock(&self.table)
     }
 
-    /// The states of `key`, the oldest first, and how often they have changed.
-    fn answers(&self, key: &FormKey) -> (Vec<Answer>, u64) {
+    /// Clone the answers before validating their traces outside the lock.
+    /// The common single saved state needs no heap-allocated list.
+    fn answers(&self, key: &FormKey) -> (Answers, u64) {
         match self.lock().slots.get(key) {
-            Some(slot) => (slot.states.iter().map(|state| state.answer.clone()).collect(), slot.changes),
-            None => (Vec::new(), 0),
+            Some(slot) => {
+                let mut states = slot.states.iter().rev().map(|state| state.answer.clone());
+                (Answers { latest: states.next(), older: states.collect() }, slot.changes)
+            }
+            None => (Answers::default(), 0),
         }
+    }
+}
+
+#[derive(Default)]
+struct Answers {
+    latest: Option<Answer>,
+    older: Vec<Answer>,
+}
+
+impl Answers {
+    fn newest_first(&self) -> impl Iterator<Item = &Answer> {
+        self.latest.iter().chain(&self.older)
     }
 }
 
@@ -701,6 +722,19 @@ impl Table {
         let Some(slot) = self.slots.get_mut(key) else {
             return;
         };
+        // On a hit the budget already holds this exact value. Move its
+        // existing order entry; no temporary eviction, key clone or charge.
+        if let Some(state) = slot.states.iter_mut().find(|state| state.answer.trace.id == id)
+            && let Some(kept) = &mut state.kept
+            && Arc::ptr_eq(&kept.form, &form)
+        {
+            if kept.used != self.clock && let Some(entry) = self.order.remove(&kept.used) {
+                self.clock += 1;
+                kept.used = self.clock;
+                self.order.insert(kept.used, entry);
+            }
+            return;
+        }
         for state in &mut slot.states {
             if let Some(kept) = state.kept.take_if(|kept| Arc::ptr_eq(&kept.form, &form)) {
                 self.kept_bytes -= state.bytes;
@@ -905,6 +939,7 @@ mod tests {
         assert_eq!(stats.skim_requests, 1);
         assert_eq!(stats.forms_built, 2);
         assert_eq!(stats.forms_served, 1);
+        assert_eq!(stats.single_state_reads, 1);
         assert_eq!(stats.form_bytes_estimated, (size_of::<Over>() + size_of::<Beside>()) as u64);
         assert!(kit.tags().load_stats().is_none());
         assert_eq!(kit.tags_with_load_stats().load_stats().unwrap(), Default::default());

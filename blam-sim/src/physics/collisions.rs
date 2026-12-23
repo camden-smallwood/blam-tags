@@ -21,7 +21,6 @@ use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_parts::StructurePartContext;
 use crate::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, StructurePrefabMerge};
-use crate::structures::structures::StructureBspModel;
 use crate::tag_files::Tags;
 
 /// Finds the cluster holding a point.
@@ -118,11 +117,10 @@ fn halo4_add_prefab_havok(instances: &mut InstancedGeometry, merge: &StructurePr
             continue;
         }
         let place = *places.entry(prefab_bsp).or_insert_with(|| {
-            let bsp = &merge.prefab_bsps.get(usize::from(prefab_bsp))?.bsp;
-            let form = tags.noted(tags.runtime::<StructureBspModel>(bsp, &()))?;
-            let shapes = &form.parts.collision.instances;
+            let prefab = merge.prefab_bsps.get(usize::from(prefab_bsp))?;
+            let shapes = &prefab.form.parts.collision.instances;
             if let Some(error) = &shapes.havok_error {
-                tags.note(format!("{}: {error}", bsp.path));
+                tags.note(format!("{}: {error}", prefab.bsp.path));
             }
             prefabs.push(Arc::clone(&shapes.havok.compounds));
             Some(prefabs.len() - 1)

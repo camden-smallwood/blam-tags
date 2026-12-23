@@ -15,10 +15,17 @@ pub struct TagLoadStats {
     pub payload_bytes_returned: u64,
     pub forms_built: u64,
     pub forms_served: u64,
+    /// Form lookups with exactly one candidate, held inline during validation.
+    pub single_state_reads: u64,
     /// Form sizes and heap estimates summed over successful builds, even when
     /// the cache finds an identical old form. Shared storage may be counted
     /// more than once.
     pub form_bytes_estimated: u64,
+    pub reach_bsp_lighting_builds: u64,
+    pub reach_bsp_lighting_reuses: u64,
+    /// Logical table and packed probe bytes a reuse did not rebuild. Summed
+    /// per consumer, including across zone handoffs; not a footprint reading.
+    pub reach_bsp_lighting_bytes_avoided: u64,
 }
 
 #[derive(Default)]
@@ -29,7 +36,11 @@ pub(super) struct Counters {
     pub payload_bytes_returned: AtomicU64,
     pub forms_built: AtomicU64,
     pub forms_served: AtomicU64,
+    pub single_state_reads: AtomicU64,
     pub form_bytes_estimated: AtomicU64,
+    pub reach_bsp_lighting_builds: AtomicU64,
+    pub reach_bsp_lighting_reuses: AtomicU64,
+    pub reach_bsp_lighting_bytes_avoided: AtomicU64,
 }
 
 impl Counters {
@@ -44,7 +55,11 @@ impl Counters {
             payload_bytes_returned: read(&self.payload_bytes_returned),
             forms_built: read(&self.forms_built),
             forms_served: read(&self.forms_served),
+            single_state_reads: read(&self.single_state_reads),
             form_bytes_estimated: read(&self.form_bytes_estimated),
+            reach_bsp_lighting_builds: read(&self.reach_bsp_lighting_builds),
+            reach_bsp_lighting_reuses: read(&self.reach_bsp_lighting_reuses),
+            reach_bsp_lighting_bytes_avoided: read(&self.reach_bsp_lighting_bytes_avoided),
         }
     }
 }

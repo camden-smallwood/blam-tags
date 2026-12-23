@@ -209,7 +209,7 @@ impl Textures<'_> {
     fn load(&self, bitmap: &TagKey) -> Option<(StoredTexels, BitmapCurve)> {
         let header = self.tags.noted(self.tags.runtime::<BitmapHeader>(bitmap, &()))?;
         let level = header.levels(0).into_iter().next()?;
-        Some((StoredTexels::load_level(self.tags, bitmap, &level)?, level.curve))
+        Some((StoredTexels::load_mip(self.tags, bitmap, 0, 0)?, level.curve))
     }
 }
 

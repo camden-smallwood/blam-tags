@@ -270,6 +270,17 @@ impl Tags {
         self.job.counters.as_deref().map(load_stats::Counters::snapshot)
     }
 
+    pub(crate) fn note_reach_bsp_lighting(&self, built: bool, payload_bytes: impl FnOnce() -> usize) {
+        if let Some(counters) = &self.job.counters {
+            if built {
+                counters.reach_bsp_lighting_builds.fetch_add(1, Ordering::Relaxed);
+            } else {
+                counters.reach_bsp_lighting_reuses.fetch_add(1, Ordering::Relaxed);
+                counters.reach_bsp_lighting_bytes_avoided.fetch_add(payload_bytes() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub fn game(&self) -> Option<GameId> {
         self.kit().game()
     }

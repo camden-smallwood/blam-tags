@@ -34,6 +34,7 @@ use blam_sim::decorators::decorator_tag_definitions::DecoratorSetDefinition;
 use blam_sim::effects::effect_world::EffectWorld;
 use blam_sim::effects::effects::definition::RunnableDefinitions;
 use blam_sim::effects::effects::started::StartedEffects;
+use blam_sim::effects::surroundings::StructureGround;
 use blam_sim::models::models::LoadedObject;
 use blam_sim::objects::object_attachments::CarriedThings;
 use blam_sim::objects::object_definitions::{ObjectDefinition, ObjectModel};
@@ -51,7 +52,7 @@ use blam_tags::{ChangedParts, TagChange, TagKey, TagLoadError, TagReadList};
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::main::load_pool::Cancel;
-use crate::main::preview_load::{Job, LoadError, LoadedPreview, PreviewLoad, level_surroundings};
+use crate::main::preview_load::{Job, LoadError, LoadedPreview, PreviewLoad};
 use crate::render::render_instance::InstanceTable;
 use crate::render::render_layer_filter::{AvailableLayers, Layer};
 use crate::render::render_scene_patch::{EditRefused, EditView, ReplacedObjects, WorldEdit, WorldEditor};
@@ -613,7 +614,7 @@ impl<'a> Refreshing<'a> {
         let mut edit = editor.prepare(&self.base.view(self.assets.clone()), change, &self.job.tags)?;
         self.job.cancel.check()?;
         if edit.objects.is_some() || !Arc::ptr_eq(&change.level.objects, &before.objects) {
-            edit.objects = Some(self.replaced_objects(before, change, &edit)?);
+            edit.objects = Some(self.replaced_objects(before, change, &mut edit)?);
         }
         self.edits.push(edit);
         Ok(())
@@ -621,12 +622,10 @@ impl<'a> Refreshing<'a> {
 
     /// The new table of objects and what their effects need, all read here: the
     /// UI thread, which starts those effects, finds every form in the store.
-    fn replaced_objects(&self, before: &LoadedLevel, change: &ScenarioChange, edit: &WorldEdit) -> Result<ReplacedObjects, Ends> {
+    fn replaced_objects(&self, before: &LoadedLevel, change: &ScenarioChange, edit: &mut WorldEdit) -> Result<ReplacedObjects, Ends> {
         let tags = &self.job.tags;
         let objects = &change.level.objects;
-        let (family, prepared) = if let Some(placed) = &edit.objects {
-            (placed.family.clone(), placed.prepared.clone())
-        } else {
+        let replaced = edit.objects.take().unwrap_or_else(|| {
             let made = change.placements.iter().filter(|placed| match placed.kind {
                 PlacedKind::Added | PlacedKind::Rebuilt(_) => true,
                 PlacedKind::Moved | PlacedKind::Scaled | PlacedKind::Gone | PlacedKind::Data => false,
@@ -634,16 +633,10 @@ impl<'a> Refreshing<'a> {
             let family: BTreeSet<ObjectIndex> = made.filter_map(|placed| objects.of_placement(placed.slot.0)).flat_map(|object| objects.family(object)).collect();
             let family: Vec<ObjectIndex> = family.into_iter().collect();
             let mut prepared = PreparedObjectRows::new(objects, &family, &ObjectClips::new(tags));
-            let ground = level_surroundings(&change.level, &self.base.objects, tags);
-            prepared.settle(objects, ground.as_ref());
-            (family, prepared)
-        };
-        let mut states = ObjectStates::clone(&self.base.objects);
-        states.replace_prepared(Arc::clone(objects), &family, prepared.clone());
-        for (object, state) in &edit.states {
-            states.apply(*object, state.clone());
-        }
-        let around = level_surroundings(&change.level, &states, tags);
+            let ground = StructureGround::of_level(&change.level.level, tags.game());
+            prepared.settle(objects, &ground);
+            ReplacedObjects::new(&change.level, &self.base.objects, family, prepared, &edit.states, tags)
+        });
 
         if self.base.game_look {
             self.job.cancel.check()?;
@@ -651,16 +644,16 @@ impl<'a> Refreshing<'a> {
             // Materials and sheets are made at the load, each for one
             // definition: what an effect of the new objects lacks there would
             // not be drawn.
-            let carried = CarriedThings::of(objects, &family, tags);
+            let carried = CarriedThings::of(objects, &replaced.family, tags);
             let sheets = carried.cloths.iter().all(|sheet| is_worn(&before.objects, |old| &old.cloths, &sheet.definition));
             let widgets = carried.widgets.iter().all(|widget| is_worn(&before.objects, |old| &old.widgets, &widget.definition));
-            let effects = EffectWorld::new(objects, carried, &[], Arc::clone(&around), tags);
+            let effects = EffectWorld::new(objects, carried, &[], Arc::clone(&replaced.around), tags);
             if !sheets || !widgets || !has_looks(&self.base.looks, effects.runnable()) {
                 return Err(Ends::Reload("an effect that this level has no material for".to_owned()));
             }
         }
         self.job.cancel.check()?;
-        Ok(ReplacedObjects { objects: Arc::clone(objects), family, around, tags: tags.clone(), prepared })
+        Ok(replaced)
     }
 }
 

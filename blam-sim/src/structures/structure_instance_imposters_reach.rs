@@ -129,7 +129,7 @@ use blam_tags_definitions::runtime::TagReference;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::LoadedBsp;
 use crate::structures::structure_instance_groups_halo4::{InstanceGroup, group_sphere};
-use crate::structures::structure_prefabs_halo4::StructurePrefabMerge;
+use crate::structures::structure_prefabs_halo4::StructurePrefabReport;
 use crate::structures::structures::StructureBspModel;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::tag_files::{TagLoadError, Tags};
@@ -744,14 +744,14 @@ pub struct BspInstanceImposters {
 /// `prefabs` has, for each of them, what its reference overrode; an instance
 /// that came with a prefab has no checksum of its own, so only its position can
 /// match it.
-fn instance_inputs<'a>(structure: &'a StructureBspModel, prefabs: Option<&StructurePrefabMerge>) -> Vec<ImposterInstanceInput<'a>> {
+fn instance_inputs<'a>(structure: &'a StructureBspModel, prefabs: Option<&StructurePrefabReport>) -> Vec<ImposterInstanceInput<'a>> {
     let own_count = prefabs.map_or(usize::MAX, |merge| merge.own.instances);
     structure
         .instances
         .iter()
         .enumerate()
         .map(|(index, instance)| {
-            let extra = prefabs.and_then(|merge| merge.instance_extras.get(index));
+            let extra = prefabs.and_then(|merge| merge.imposter_inputs.get(index));
             let bounds = instance.compression_index.and_then(|index| structure.compression.get(usize::from(index)));
             ImposterInstanceInput {
                 name: &instance.name,
@@ -759,13 +759,12 @@ fn instance_inputs<'a>(structure: &'a StructureBspModel, prefabs: Option<&Struct
                 matrix: instance.transform,
                 world_center: point(instance.world_sphere_center),
                 world_radius: instance.world_sphere_radius,
-                brightness: extra.map_or(instance.imposter_brightness, |extra| extra.imposter_brightness),
+                brightness: extra.map_or(instance.imposter_brightness, |extra| extra.brightness),
                 bounds: bounds.map(|bounds| bounds.position),
-                stored_policy: extra.map_or(instance.imposter_policy.stored() as i8, |extra| extra.imposter_policy),
+                stored_policy: extra.map_or(instance.imposter_policy.stored() as i8, |extra| extra.policy),
                 // The group build has written its default over the instance's
                 // own by now; the merge kept what was authored.
-                stored_transition_distance: extra
-                    .map_or(instance.imposter_transition_distance, |extra| extra.authored_imposter_transition_distance),
+                stored_transition_distance: extra.map_or(instance.imposter_transition_distance, |extra| extra.transition_distance),
             }
         })
         .collect()
@@ -997,7 +996,7 @@ mod tests {
     /// merged structure; the imposters still follow what was authored.
     #[test]
     fn a_merged_structure_keeps_its_authored_distances() {
-        use crate::structures::structure_prefabs_halo4::InstanceExtra;
+        use crate::structures::structure_prefabs_halo4::{InstanceExtra, StructurePrefabMerge};
         use crate::structures::structures::InstanceInfo;
 
         let mut definition = definition();
@@ -1012,12 +1011,19 @@ mod tests {
             ..Default::default()
         });
         let merged = |authored: f32| StructurePrefabMerge {
-            instance_extras: vec![InstanceExtra { authored_imposter_transition_distance: authored, ..Default::default() }],
+            instance_extras: vec![InstanceExtra {
+                imposter_policy: 1,
+                authored_imposter_transition_distance: authored,
+                imposter_brightness: 0.75,
+                ..Default::default()
+            }],
             ..Default::default()
-        };
-        let distances = |merge: &StructurePrefabMerge| {
+        }.into_report().0;
+        let distances = |merge: &StructurePrefabReport| {
             let inputs = instance_inputs(&structure, Some(merge));
             assert_eq!(inputs[0].checksum, 0, "it came with a prefab");
+            assert_eq!(inputs[0].brightness, 0.75, "the prefab can override the source brightness");
+            assert_eq!(inputs[0].stored_policy, 1, "the prefab can override the source policy");
             let built = build_instance_imposters(ImposterRule::Halo4, &inputs, &[group(&[0])], &definition);
             (built.transition_distances[0], built.groups[0].maximum_imposter_distance, built.imposters[0].transition_distance)
         };

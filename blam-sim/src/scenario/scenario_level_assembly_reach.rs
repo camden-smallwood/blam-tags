@@ -24,7 +24,7 @@ use crate::scenario::par_map::par_map;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_layers::reference;
 use crate::scenario::scenario_level_assembly::AssemblyJob;
-use crate::scenario::scenario_lightmap_reach::{DIRECTION_LUT, ReachBspLighting, ReachSkyLighting, direction_lut_read, reach_bsp_lighting, reach_sky_lighting};
+use crate::scenario::scenario_lightmap_reach::{DIRECTION_LUT, ReachBspLighting, ReachSkyLighting, direction_lut_read, reach_sky_lighting};
 use crate::scenario::scenario_zone_state::{BspLightingInfo, Level, LevelError, LoadedBsp};
 use crate::sky_atm::atmosphere_fog_reach::{ReachAtmosphere, reach_atmosphere_load};
 use crate::sky_atm::patchy_fog::{PatchyFogGlobals, PlanarFog, planar_fogs};
@@ -57,7 +57,7 @@ pub struct ReachBspAssembly {
     /// Per sbsp instance: its `cubemap sample 0`.
     pub instance_cubemaps: Vec<Option<ReachCubemapSample>>,
     /// The dual-vMF lightmap's draw bindings.
-    pub lighting: ReachBspLighting,
+    pub lighting: Arc<ReachBspLighting>,
     pub water: Vec<WaterPart>,
     /// Its lighting info, whose uber lights the lightmap names.
     pub uber_lights: Option<Arc<StructureLightingInfo>>,
@@ -99,12 +99,14 @@ impl ReachLevelAssembly {
 
 impl ReachBspAssembly {
     /// All but the water, which is read for the level at once.
-    fn build(level: &Level, bsp: &LoadedBsp, cubemaps: Arc<ReachClusterCubemaps>) -> Self {
+    fn build(level: &Level, bsp: &LoadedBsp, cubemaps: Arc<ReachClusterCubemaps>, tags: &Tags) -> Self {
+        let lighting = bsp.reach_lighting.as_ref().expect("Reach BSP")
+            .get(bsp.index, bsp.lightmap.as_deref(), bsp.structure.instances.len(), tags);
         Self {
             index: bsp.index,
             instance_cubemaps: instance_cubemap_samples(level, bsp, &cubemaps),
             cubemaps,
-            lighting: reach_bsp_lighting(bsp.index, bsp.lightmap.as_deref(), bsp.structure.instances.len()),
+            lighting,
             water: Vec::new(),
             uber_lights: match &bsp.lighting_info {
                 BspLightingInfo::Reach(info) => Some(Arc::clone(info)),
@@ -140,7 +142,7 @@ pub(super) fn reach_level_assembly(job: &mut AssemblyJob<'_>, cubemaps: &[Option
     let mut bsps = par_map(&inputs, job.threads, |&(index, bsp)| {
         let lists = cubemaps.get(index).and_then(Option::as_ref).and_then(|cubemaps| cubemaps.reach.clone())
             .unwrap_or_else(|| Arc::new(ReachClusterCubemaps::build(level, bsp, tags)));
-        ReachBspAssembly::build(level, bsp, lists)
+        ReachBspAssembly::build(level, bsp, lists, tags)
     });
     job.done("cubemaps and lightmap bindings")?;
 
@@ -166,8 +168,12 @@ mod tests {
     use blam_tags::{TagFieldData, TagFile, TagReferenceData};
 
     use super::*;
+    use crate::geometry::geometry_sampling::sampled_bsps;
+    use crate::geometry::geometry_sampling_reach::reach_sampling_load;
+    use crate::scenario::scenario_zone_sets::BspSelection;
+    use crate::scenario::scenario_zone_state::{LevelInputs, LoadedLevel};
     use crate::structures::structure_lighting_info_reach::SKY_ANALYTICAL_LIGHT;
-    use crate::tag_files::test_kits::{definitions_root, documents};
+    use crate::tag_files::test_kits::{definitions_root, documents, kit};
 
     #[test]
     fn sky_lighting_uses_the_render_models_inline_light() {
@@ -204,5 +210,36 @@ mod tests {
         assert_eq!(level.analytical_light(0), None);
         assert_eq!(level.analytical_light(0x0100_0000), None);
         assert_eq!(ReachLevelAssembly::default().analytical_light(SKY_ANALYTICAL_LIGHT as i32), None);
+    }
+
+    #[test]
+    fn reach_lighting_is_shared_with_sampling_and_the_next_zone() {
+        let Some(kit) = kit(GameId::HaloReach) else { return };
+        let inputs = LevelInputs {
+            scenario: r"levels\multi\forge_halo\forge_halo",
+            selection: None,
+            creation: Default::default(),
+            previous: None,
+            threads: 1,
+        };
+        let tags = kit.tags_with_load_stats();
+        let first = LoadedLevel::load(&tags, &inputs).unwrap();
+        let drawn = first.assembly.reach().unwrap();
+        let lit = drawn.bsps.iter().find(|bsp| bsp.lighting.per_vertex.is_some()).expect("a BSP with packed probes");
+        let sampling = reach_sampling_load(sampled_bsps(&first), &tags);
+        assert!(Arc::ptr_eq(&lit.lighting, &sampling.bsp(lit.index).unwrap().lighting));
+        let stats = tags.load_stats().unwrap();
+        assert_eq!(stats.reach_bsp_lighting_builds, first.bsps.len() as u64);
+        assert!(stats.reach_bsp_lighting_bytes_avoided > 0);
+
+        let tags = kit.tags_with_load_stats();
+        let next = LoadedLevel::load(
+            &tags,
+            &LevelInputs { selection: Some(BspSelection::SingleBsp(lit.index)), previous: Some(&first), ..inputs },
+        )
+        .unwrap();
+        let next_lighting = &next.assembly.reach().unwrap().bsp(lit.index).unwrap().lighting;
+        assert!(Arc::ptr_eq(&lit.lighting, next_lighting));
+        assert_eq!(tags.load_stats().unwrap().reach_bsp_lighting_builds, 0);
     }
 }

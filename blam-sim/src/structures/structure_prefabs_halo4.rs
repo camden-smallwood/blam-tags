@@ -26,7 +26,7 @@
 //! simulation matched 186,198 of 186,198 lightmap instance records over 217
 //! BSPs), so its validity checks 3–6 hold only after it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use blam_tags::TagStruct;
@@ -116,9 +116,7 @@ pub struct PrefabReference {
 #[derive(Debug, Clone)]
 pub struct PrefabBsp {
     pub bsp: TagReference,
-    /// The prefab's own structure. Held as long as the level is: its Havok
-    /// shapes are asked for next, and many BSPs of a level place the same
-    /// prefabs.
+    /// The prefab's own structure, held through the merge and Havok assembly.
     pub form: Arc<StructureBspModel>,
     /// Its mesh `m` is merged mesh `first_mesh + m`, compression info
     /// `first_compression + m` and instance definition `first_definition +
@@ -159,6 +157,70 @@ pub struct StructurePrefabMerge {
     pub mesh_budgets: Vec<MeshBudget>,
     /// What was left out, and why.
     pub warnings: Vec<String>,
+}
+
+/// Where a prefab's data went in the loaded BSP. The source structure is
+/// needed only while assembling the BSP.
+#[derive(Debug, Clone)]
+pub struct MergedPrefabBsp {
+    pub bsp: TagReference,
+    pub first_mesh: u16,
+    pub first_compression: u16,
+    pub first_definition: u16,
+    pub mesh_count: u16,
+    pub material_remap: Vec<u16>,
+}
+
+/// The prefab merge report kept by a loaded BSP.
+#[derive(Debug, Clone, Default)]
+pub struct StructurePrefabReport {
+    pub ran: bool,
+    pub own: OwnCounts,
+    /// In traversal order, including references that were skipped.
+    pub references: Vec<PrefabReference>,
+    /// In first-reference order; indexed by [`PrefabReferenceOutcome::Merged`].
+    pub prefab_bsps: Vec<MergedPrefabBsp>,
+    pub warnings: Vec<String>,
+    /// Only the authored fields needed if the BSP's imposters are read again.
+    pub(crate) imposter_inputs: Box<[PrefabImposterInput]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PrefabImposterInput {
+    pub policy: i8,
+    pub transition_distance: f32,
+    pub brightness: f32,
+}
+
+impl StructurePrefabMerge {
+    /// The source forms are kept separately until all BSP jobs have finished:
+    /// another BSP may still use the same prefab.
+    pub(crate) fn into_report(self) -> (StructurePrefabReport, Vec<Arc<StructureBspModel>>) {
+        let (prefab_bsps, forms) = self.prefab_bsps.into_iter().map(|prefab| {
+            (MergedPrefabBsp {
+                bsp: prefab.bsp,
+                first_mesh: prefab.first_mesh,
+                first_compression: prefab.first_compression,
+                first_definition: prefab.first_definition,
+                mesh_count: prefab.mesh_count,
+                material_remap: prefab.material_remap,
+            }, prefab.form)
+        }).unzip();
+        let imposter_inputs = self.instance_extras.into_iter().map(|extra| PrefabImposterInput {
+            policy: extra.imposter_policy,
+            transition_distance: extra.authored_imposter_transition_distance,
+            brightness: extra.imposter_brightness,
+        }).collect();
+        let report = StructurePrefabReport {
+            ran: self.ran,
+            own: self.own,
+            references: self.references,
+            prefab_bsps,
+            warnings: self.warnings,
+            imposter_inputs,
+        };
+        (report, forms)
+    }
 }
 
 /// What a merge reads of a structure tag beyond its [`StructureBspModel`]: as
@@ -353,6 +415,16 @@ pub fn structure_prefab_merge_halo4(
     model: &StructureBspModel,
     collision: &BspCollision,
 ) -> Option<(StructureBspModel, StructurePrefabMerge)> {
+    structure_prefab_merge_halo4_with_dependencies(tags, model, collision, None)
+}
+
+/// Also collects the tags consulted, including named tags that did not load.
+pub(crate) fn structure_prefab_merge_halo4_with_dependencies(
+    tags: &Tags,
+    model: &StructureBspModel,
+    collision: &BspCollision,
+    dependencies: Option<&mut Vec<TagReference>>,
+) -> Option<(StructureBspModel, StructurePrefabMerge)> {
     match model.game {
         GameId::Halo4 | GameId::Halo2Amp => {}
         GameId::HaloCe
@@ -388,7 +460,16 @@ pub fn structure_prefab_merge_halo4(
     merged.merge_inputs = Arc::default();
     let mut imported_materials = inputs.imported_materials.clone();
     imported_materials.resize(merged.materials.len(), -1);
-    let mut builder = Builder { tags, model: merged, collision, merge, imported_materials, palette: HashMap::new() };
+    let mut builder = Builder {
+        tags,
+        model: merged,
+        collision,
+        merge,
+        imported_materials,
+        palette: HashMap::new(),
+        dependencies,
+        seen_dependencies: HashSet::new(),
+    };
     builder.add_references(&inputs.references, &IDENTITY, 0, None);
     let Builder { model: mut merged, merge, .. } = builder;
     merged.instance_geometry_tag_instance_count = Some(merged.instances.len() as i32);
@@ -407,6 +488,8 @@ struct Builder<'a> {
     imported_materials: Vec<i32>,
     /// Distinct prefab BSPs by lower-case path: their [`PrefabBsp`] index.
     palette: HashMap<String, u16>,
+    dependencies: Option<&'a mut Vec<TagReference>>,
+    seen_dependencies: HashSet<TagReference>,
 }
 
 impl Builder<'_> {
@@ -456,13 +539,16 @@ impl Builder<'_> {
         let known = self.palette.get(&bsp.path.to_ascii_lowercase()).copied();
         let form = match known {
             Some(prefab_bsp) => Arc::clone(&self.merge.prefab_bsps[usize::from(prefab_bsp)].form),
-            None => match self.tags.runtime::<StructureBspModel>(&bsp, &()) {
-                Ok(form) => form,
-                Err(error) => {
-                    self.warn(reference, &error);
-                    return Err(PrefabReferenceOutcome::NoBsp);
+            None => {
+                self.depend_on(&bsp);
+                match self.tags.runtime::<StructureBspModel>(&bsp, &()) {
+                    Ok(form) => form,
+                    Err(error) => {
+                        self.warn(reference, &error);
+                        return Err(PrefabReferenceOutcome::NoBsp);
+                    }
                 }
-            },
+            }
         };
         if self.model.meshes.len() + form.meshes.len() >= MAXIMUM_STRUCTURE_MESHES {
             let (more, held) = (form.meshes.len(), self.model.meshes.len());
@@ -486,6 +572,7 @@ impl Builder<'_> {
     /// The BSP of the prefab that `reference` names.
     fn bsp_of(&mut self, reference: &ExternalReference) -> Result<TagReference, PrefabReferenceOutcome> {
         let prefab = reference.prefab.as_ref().ok_or(PrefabReferenceOutcome::NoPrefab)?;
+        self.depend_on(prefab);
         let tag = match self.tags.tag(prefab) {
             Ok(tag) => tag,
             Err(error) => {
@@ -494,6 +581,14 @@ impl Builder<'_> {
             }
         };
         tag.root().reference("bsp reference").map(owned).ok_or(PrefabReferenceOutcome::NoBsp)
+    }
+
+    fn depend_on(&mut self, tag: &TagReference) {
+        if let Some(dependencies) = &mut self.dependencies
+            && self.seen_dependencies.insert(tag.clone())
+        {
+            dependencies.push(tag.clone());
+        }
     }
 
     fn warn(&mut self, reference: &ExternalReference, error: &TagLoadError) {
@@ -695,5 +790,36 @@ mod tests {
         let side = |lower, upper| RealBounds { lower, upper };
         let out = transform_bounds(&turned(2.0, [1.0, 0.0, 0.0]), &[side(0.0, 1.0), side(0.0, 4.0), side(-1.0, 1.0)]);
         assert_eq!(out, [side(-7.0, 1.0), side(0.0, 2.0), side(-2.0, 2.0)]);
+    }
+
+    #[test]
+    fn the_report_does_not_pin_a_prefabs_source_form() {
+        let form = Arc::new(StructureBspModel::empty(GameId::Halo4, 0));
+        let source = Arc::downgrade(&form);
+        let merge = StructurePrefabMerge {
+            ran: true,
+            own: OwnCounts { external_references: 1, ..Default::default() },
+            prefab_bsps: vec![PrefabBsp {
+                bsp: TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: "prefab body".into() },
+                form,
+                first_mesh: 4,
+                first_compression: 5,
+                first_definition: 6,
+                mesh_count: 1,
+                material_remap: vec![2],
+            }],
+            ..Default::default()
+        };
+
+        let (report, forms) = merge.into_report();
+        assert!(source.upgrade().is_some(), "other BSP jobs can reuse the source form");
+        drop(forms);
+        assert!(source.upgrade().is_none(), "the loaded BSP's report does not hold it");
+        assert!(report.ran);
+        assert_eq!(report.own.external_references, 1);
+        let prefab = &report.prefab_bsps[0];
+        assert_eq!(prefab.bsp.path, "prefab body");
+        assert_eq!((prefab.first_mesh, prefab.first_compression, prefab.first_definition, prefab.mesh_count), (4, 5, 6, 1));
+        assert_eq!(prefab.material_remap, [2]);
     }
 }

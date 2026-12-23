@@ -16,12 +16,12 @@ use crate::objects::light_locations::{LightListing, LightSearch};
 use crate::objects::object_placement::{ObjectIndex, ObjectKinds};
 use crate::objects::object_states::ObjectLight;
 use crate::physics::collision_bsp::CollisionTestFlags;
-use crate::physics::collisions::{LevelCollision, LevelHit, ObjectColliders, ObjectHit, level_unobstructed_point};
+use crate::physics::collisions::{LeafLocator, LevelCollision, LevelHit, ObjectColliders, ObjectHit, level_unobstructed_point};
 use crate::physics::havok_environment_halo4::LAYER_PARTICLE;
 use crate::physics::point_physics::Medium;
 use crate::physics::water_physics::WaterVolumes;
 use crate::render::render_objects_static_lighting::studio_light;
-use crate::scenario::scenario_constants::BspIndex;
+use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_zone_state::Level;
 use crate::sky_atm::weather_shelter::WeatherShelter;
 use crate::structures::structure_bsp_constants::ClusterReference;
@@ -204,6 +204,45 @@ impl CastRules {
     }
 }
 
+/// The active BSPs and their instanced geometry, borrowed for suspension
+/// casts. No water, object colliders, or effect state is needed.
+pub struct StructureGround<'a> {
+    collision: &'a LevelCollision,
+    active: BspMask,
+    casts: CastRules,
+}
+
+impl<'a> StructureGround<'a> {
+    pub(crate) fn new(collision: &'a LevelCollision, active: BspMask, game: Option<GameId>) -> Self {
+        Self { collision, active, casts: CastRules::of(game) }
+    }
+
+    pub fn of_level(level: &'a Level, game: Option<GameId>) -> Self {
+        Self::new(&level.collision, level.active, game)
+    }
+
+    pub(crate) fn hit_point(&self, from: [f32; 3], step: [f32; 3]) -> Option<[f32; 3]> {
+        self.cast(from, step, None, false).map(|hit| hit.point.to_array())
+    }
+
+    pub(crate) fn cluster(&self, [x, y, z]: [f32; 3]) -> Option<ClusterReference> {
+        self.collision.cluster_at(self.active, RealPoint3d { x, y, z })
+    }
+
+    fn cast(&self, from: [f32; 3], step: [f32; 3], layer: Option<u8>, two_sided: bool) -> Option<LevelHit> {
+        let back = if two_sided { CollisionTestFlags::BACK_FACING } else { 0 };
+        // Only where the level's collision is Havok's does a ray have a layer.
+        let layer = self.collision.havok_filter.is_some().then(|| layer.unwrap_or(LAYER_PARTICLE));
+        self.collision.test_vector_layer(
+            self.active,
+            RealPoint3d { x: from[0], y: from[1], z: from[2] },
+            RealVector3d { i: step[0], j: step[1], k: step[2] },
+            CollisionTestFlags::new(self.casts.flags | back),
+            layer,
+        )
+    }
+}
+
 /// A level's surroundings. Everything is shared: a clone is a few counts.
 #[derive(Clone)]
 pub struct LevelSurroundings {
@@ -259,16 +298,8 @@ impl LevelSurroundings {
     }
 
     fn structure_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit> {
-        let back = if test.two_sided { CollisionTestFlags::BACK_FACING } else { 0 };
-        // Only where the level's collision is Havok's does a ray have a layer.
-        let layer = self.collision.havok_filter.is_some().then(|| test.layer.unwrap_or(LAYER_PARTICLE));
-        let hit = self.collision.test_vector_layer(
-            self.level.active,
-            RealPoint3d { x: from[0], y: from[1], z: from[2] },
-            RealVector3d { i: step[0], j: step[1], k: step[2] },
-            CollisionTestFlags::new(self.casts.flags | back),
-            layer,
-        )?;
+        let ground = StructureGround { collision: &self.collision, active: self.level.active, casts: self.casts };
+        let hit = ground.cast(from, step, test.layer, test.two_sided)?;
         let found = SurfaceHit::from(&hit);
         Some(SurfaceHit { material: found.material.or_else(|| self.material_of(&hit)), ..found })
     }
@@ -460,6 +491,25 @@ mod tests {
         assert_eq!(grid.first_hit([0.0, 0.0, 1.0], [0.0, 0.0, -4.0], &SurfaceTest { structure: false, ..STRUCTURE }), None);
         let below = grid.first_hit([0.0, 0.0, -2.0], [0.0, 0.0, -1.0], &STRUCTURE);
         assert_eq!(below.map(|hit| hit.point), Some([0.0, 0.0, -2.0]));
+    }
+
+    #[test]
+    fn structure_ground_preserves_the_games_facing_and_visibility_rules() {
+        use crate::physics::collision_bsp::{CollisionSurface, tests::floor};
+        use crate::physics::collisions::BspCollision;
+
+        let mut floor = floor();
+        floor.surfaces[0].flags |= CollisionSurface::INVISIBLE;
+        let mut collision = LevelCollision::new();
+        collision.insert(0, Arc::new(BspCollision { structure: Arc::new(floor), ..BspCollision::default() }));
+        let active = BspMask::EMPTY.with(0);
+        let halo2 = StructureGround::new(&collision, active, Some(GameId::Halo2));
+        let halo3 = StructureGround::new(&collision, active, Some(GameId::Halo3));
+        let from = [0.5, 0.5, 1.0];
+        let down = [0.0, 0.0, -2.0];
+        assert_eq!(halo2.hit_point(from, down), Some([0.5, 0.5, 0.0]));
+        assert_eq!(halo3.hit_point(from, down), None);
+        assert_eq!(halo2.hit_point([0.5, 0.5, -1.0], [0.0, 0.0, 2.0]), None);
     }
 
     /// The nearer hit counts, the level's at the same distance.

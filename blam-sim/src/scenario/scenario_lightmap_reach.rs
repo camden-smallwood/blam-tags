@@ -25,6 +25,9 @@
 //! gives the Halo 3 shape of these functions; Reach's own bodies (the reports'
 //! X / M reads) are what is ported.
 
+use std::mem::size_of_val;
+use std::sync::{Arc, OnceLock};
+
 use blam_tags::TagStruct;
 use blam_tags::bitmap::BitmapHeader;
 use blam_tags::math::floating_point_tools::{f32_to_half, half_to_f32};
@@ -392,6 +395,35 @@ impl ReachBspLighting {
         }
         n
     }
+
+    /// Logical table and packed probe bytes, excluding spare capacity.
+    fn payload_bytes(&self) -> usize {
+        size_of_val(self.clusters.as_slice())
+            + size_of_val(self.instances.as_slice())
+            + self.per_vertex.as_ref().map_or(0, |light| {
+                light.data.bytes().len() + size_of_val(&*light.starts) + size_of_val(&*light.hdr_scales)
+            })
+    }
+}
+
+/// The draw bindings and CPU sampler use the same immutable tables and packed
+/// probes. This slot belongs to the version-checked BSP, not to the tag alone:
+/// the scenario can remap its light IDs and the structure supplies its count.
+#[derive(Default)]
+pub(crate) struct ReachBspLightingCache(OnceLock<Arc<ReachBspLighting>>);
+
+impl ReachBspLightingCache {
+    pub(crate) fn get(
+        &self, bsp: BspIndex, lightmap: Option<&LightmapBsp>, instance_count: usize, tags: &Tags,
+    ) -> Arc<ReachBspLighting> {
+        let mut built = false;
+        let lighting = self.0.get_or_init(|| {
+            built = true;
+            Arc::new(reach_bsp_lighting(bsp, lightmap, instance_count))
+        });
+        tags.note_reach_bsp_lighting(built, || lighting.payload_bytes());
+        Arc::clone(lighting)
+    }
 }
 
 /// The draw bindings of a BSP whose structure has `instance_count`
@@ -477,6 +509,7 @@ pub fn reach_sky_lighting(render_model: &TagStruct<'_>) -> ReachSkyLighting {
 
 #[cfg(test)]
 mod tests {
+    use blam_tags::game::GameId;
     use blam_tags::render_geometry::{
         GeometryMeshFlags, GeometryParams, LevelVertexLayout, MeshFault, MeshLighting, MeshPlan, MeshReader, MeshWriter, TexcoordRounding, VertexIn,
         build_render_geometry,
@@ -485,6 +518,7 @@ mod tests {
 
     use super::*;
     use crate::scenario::scenario_lightmap::{AirProbe, ObjectProbe};
+    use crate::tag_files::test_kits::documents;
 
     #[test]
     fn a_structure_probe_uses_its_own_analytical_light_and_baked_mask() {
@@ -564,6 +598,55 @@ mod tests {
     fn lightmap(per_vertex: Vec<PerVertexBlock>) -> LightmapBsp {
         let kind = LightmapKind::ReachDualVmf { a: TagReference::default(), b: TagReference::default(), scale: 1.0 };
         LightmapBsp { per_vertex, ..LightmapBsp::empty(kind) }
+    }
+
+    #[test]
+    fn concurrent_consumers_share_exact_reach_lighting() {
+        let tags = documents(GameId::HaloReach, Vec::new()).tags_with_load_stats();
+        let record = LightmapRecord {
+            pervertex_block: Some(0),
+            analytical_light_index: build_max_light_unique_id(1, 1),
+            ..LightmapRecord::default()
+        };
+        let source = LightmapBsp {
+            clusters: vec![record.clone()],
+            instances: vec![record],
+            ..lightmap(vec![converted_block(3, 0.5)])
+        };
+        let mut remap = std::array::from_fn(|index| index as BspIndex);
+        remap[1] = 2;
+        let remapped = UberLightBsps(remap).lightmap(&source);
+        let cache = ReachBspLightingCache::default();
+        let get = || cache.get(2, Some(&remapped), 2, &tags);
+        let (assembly, sampling) = std::thread::scope(|scope| {
+            let assembly = scope.spawn(get);
+            let sampling = get();
+            (assembly.join().unwrap(), sampling)
+        });
+        assert!(Arc::ptr_eq(&assembly, &sampling));
+
+        let original = reach_bsp_lighting(2, Some(&remapped), 2);
+        assert_eq!(sampling.clusters, original.clusters);
+        assert_eq!(sampling.instances, original.instances);
+        assert_eq!(sampling.instances[0].1, build_max_light_unique_id(2, 1));
+        let packed = sampling.per_vertex.as_ref().unwrap();
+        let expected = original.per_vertex.as_ref().unwrap();
+        assert_eq!(packed.data.bytes(), expected.data.bytes());
+        assert_eq!(packed.starts, expected.starts);
+        assert_eq!(packed.hdr_scales, expected.hdr_scales);
+        let stats = tags.load_stats().unwrap();
+        assert_eq!(stats.reach_bsp_lighting_builds, 1);
+        assert_eq!(stats.reach_bsp_lighting_reuses, 1);
+        // Three probes plus padding, two starts and one scale.
+        let expected_bytes = 24 + 12 + size_of_val(sampling.clusters.as_slice()) + size_of_val(sampling.instances.as_slice());
+        assert_eq!(stats.reach_bsp_lighting_bytes_avoided, expected_bytes as u64);
+
+        let lifetime = packed.data.lifetime();
+        drop(cache);
+        drop(assembly);
+        assert!(!lifetime.expired());
+        drop(sampling);
+        assert!(lifetime.expired());
     }
 
     /// `fetch_stream` (kit HLSL `templated/lightmap_sampling`; 3-reach §4.4)

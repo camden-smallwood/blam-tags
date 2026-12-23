@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use blam_sim::animations::clip_poses::ObjectClips;
-use blam_sim::effects::surroundings::Surroundings;
+use blam_sim::effects::surroundings::{StructureGround, Surroundings};
 use blam_sim::objects::carried::CarriedThings;
 use blam_sim::objects::object_definitions::{FarModelKind, ObjectModel};
 use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin, placed_object_transform};
@@ -96,9 +96,8 @@ pub struct WorldEdit {
     /// What changed, by placement, for the app's selection and for features.
     pub placements: Vec<PlacementSlot>,
     /// The level's objects after the change, when objects were added or made
-    /// again. The editor carries the prepared object rows; the load driver
-    /// supplies the surroundings of the final transforms before the edit is applied.
-    /// Without it an added object would have no row and no effects.
+    /// again, with the prepared rows and the surroundings of their final
+    /// transforms. Without it an added object would have no row and no effects.
     pub objects: Option<ReplacedObjects>,
     pub notes: Vec<String>,
 }
@@ -113,6 +112,28 @@ pub struct ReplacedObjects {
     pub tags: Tags,
     /// Rest stacks decoded and suspension settled by the edit worker.
     pub prepared: PreparedObjectRows,
+}
+
+impl ReplacedObjects {
+    /// Build the colliders once, from the same prepared rows and state edits
+    /// the renderer will apply to the shown objects.
+    pub(crate) fn new(
+        level: &LoadedLevel,
+        before: &ObjectStates,
+        family: Vec<ObjectIndex>,
+        prepared: PreparedObjectRows,
+        edits: &[(ObjectIndex, ObjectStateEdit)],
+        tags: &Tags,
+    ) -> Self {
+        let objects = Arc::clone(&level.objects);
+        let mut states = before.clone();
+        states.replace_prepared(Arc::clone(&objects), &family, prepared.clone());
+        for (object, state) in edits {
+            states.apply(*object, state.clone());
+        }
+        let around = level_surroundings(level, &states, tags);
+        Self { objects, family, around, tags: tags.clone(), prepared }
+    }
 }
 
 pub enum RowEdit {
@@ -207,6 +228,8 @@ pub trait WorldEditor: Send + Sync {
     /// lightmap, skies), and the caller reloads. Every object that was moved,
     /// scaled, made again or added gets the light of its final place, in every
     /// game: that is the light the saved scenario shows after a load.
+    /// If the edit supplies replacement objects, their surroundings include
+    /// the final poses from the edit's state changes.
     fn prepare(&self, world: &EditView, change: &ScenarioChange, tags: &Tags) -> Result<WorldEdit, EditRefused>;
 
     /// For an object page, after its first whole picture: the meshes and
@@ -559,7 +582,7 @@ struct Plan {
     found: Vec<Found>,
     /// Objects of deleted placements.
     gone: Vec<ObjectIndex>,
-    replacement: Option<ReplacedObjects>,
+    replacement: Option<(Vec<ObjectIndex>, PreparedObjectRows)>,
 }
 
 impl Plan {
@@ -645,12 +668,10 @@ impl<R: ModelRules> LevelEditor<R> {
         let mut prepared_rows = None;
         if !family.is_empty() {
             let mut prepared = PreparedObjectRows::new(objects, &family, &ObjectClips::new(tags));
-            // Suspension casts hit the edited level's structure, without
-            // querying other objects. Effects need the final posed colliders.
-            let around = level_surroundings(&change.level, &world.objects, tags);
-            prepared.settle(objects, around.as_ref());
+            let ground = StructureGround::of_level(&change.level.level, tags.game());
+            prepared.settle(objects, &ground);
             states.replace_prepared(Arc::clone(objects), &family, prepared.clone());
-            prepared_rows = Some((prepared, around));
+            prepared_rows = Some(prepared);
             let tops = made_places(objects, &states, &family, &seats);
             seats.extend(seat_made(world, &mut states, &family, &tops));
             seats.sort_unstable_by_key(|seat| seat.object);
@@ -673,9 +694,7 @@ impl<R: ModelRules> LevelEditor<R> {
         } else {
             shown.iter().map(|(object, _)| object).filter(|object| nearest_placed(*object).is_some_and(|placed| gone.contains(&placed))).collect()
         };
-        let replacement = prepared_rows.map(|(prepared, around)| ReplacedObjects {
-            objects: Arc::clone(objects), family, prepared, around, tags: tags.clone(),
-        });
+        let replacement = prepared_rows.map(|prepared| (family, prepared));
         Plan { objects: Arc::clone(objects), states, named, seats, found, gone, replacement }
     }
 
@@ -1189,7 +1208,11 @@ impl<R: ModelRules> WorldEditor for LevelEditor<R> {
         let Making { mut edit, next } = making;
         self.give(base, &mut edit, next);
         self.note_offsets(&job);
-        edit.objects = job.plan.replacement.take();
+        let replacement = job.plan.replacement.take();
+        drop(job);
+        edit.objects = replacement.map(|(family, prepared)| {
+            ReplacedObjects::new(after, &world.objects, family, prepared, &edit.states, tags)
+        });
         Ok(edit)
     }
 

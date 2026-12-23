@@ -32,10 +32,9 @@ use blam_tags::math::matrix_math::{transform_point, transform_vector};
 use blam_tags::math::real_math::{dot, unit_or_unchanged};
 
 use crate::animations::model_animations::{AnimationGraphChain, ClipRef};
-use crate::effects::surroundings::{SurfaceTest, Surroundings};
+use crate::effects::surroundings::StructureGround;
 use crate::objects::object_definitions::ObjectModel;
 use crate::objects::object_functions::names::FunctionName;
-use crate::objects::object_placement::ObjectKinds;
 use crate::objects::object_rest_pose::{OverlayDrive, RestOverlay, resolved_rows};
 
 /// The six of a vehicle at rest and the ratio each plays at.
@@ -87,25 +86,24 @@ fn suspensions(chain: &AnimationGraphChain) -> Vec<(ClipRef, &GraphSuspension)> 
 /// Ratio of each wheel on the ground under a vehicle placed by `transform`,
 /// for the [`OverlayDrive::Fixed`] of the same clip. `model` has the markers
 /// the rays start at, in the default pose.
-pub fn rest_suspension(chain: &AnimationGraphChain, model: &ObjectModel, transform: &[f32; 12], around: &dyn Surroundings) -> Vec<(ClipRef, f32)> {
-    suspensions(chain).into_iter().map(|(clip, suspension)| (clip, wheel_ratio(suspension, model, transform, around))).collect()
+pub fn rest_suspension(chain: &AnimationGraphChain, model: &ObjectModel, transform: &[f32; 12], ground: &StructureGround<'_>) -> Vec<(ClipRef, f32)> {
+    suspensions(chain).into_iter().map(|(clip, suspension)| (clip, wheel_ratio(suspension, model, transform, ground))).collect()
 }
 
 /// One wheel (Halo 2 S `0xA369A0`): the ray starts at the first marker of its
 /// name, moved along the vehicle's up by the mass point offset, and goes down
 /// the full extension. A model without the marker keeps `vehicle_new`'s 0.
-fn wheel_ratio(suspension: &GraphSuspension, model: &ObjectModel, transform: &[f32; 12], around: &dyn Surroundings) -> f32 {
+fn wheel_ratio(suspension: &GraphSuspension, model: &ObjectModel, transform: &[f32; 12], ground: &StructureGround<'_>) -> f32 {
     let marker = model.markers.iter().find(|marker| !suspension.marker.is_empty() && marker.group.eq_ignore_ascii_case(&suspension.marker));
     let Some(marker) = marker else { return 0.0 };
     let up = unit_or_unchanged(transform_vector(transform, [0.0, 0.0, 1.0]));
     let at = transform_point(transform, [marker.frame[9], marker.frame[10], marker.frame[11]]);
     let start: [f32; 3] = std::array::from_fn(|axis| at[axis] + up[axis] * suspension.mass_point_offset);
     let step = up.map(|axis| -axis * suspension.full_extension);
-    let ground = SurfaceTest { structure: true, media: false, objects: ObjectKinds::NONE, layer: None, ignore: None, two_sided: false };
-    let ratio = match around.first_hit(start, step, &ground) {
-        Some(hit) => {
+    let ratio = match ground.hit_point(start, step) {
+        Some(point) => {
             let length_squared = dot(step, step);
-            let along = dot(std::array::from_fn(|axis| hit.point[axis] - start[axis]), step);
+            let along = dot(std::array::from_fn(|axis| point[axis] - start[axis]), step);
             pressed_in(if length_squared > 0.0 { along / length_squared } else { 0.0 }, suspension.full_extension, suspension.full_compression)
         }
         // A ray that starts inside the structure meets nothing and reads as
@@ -113,7 +111,7 @@ fn wheel_ratio(suspension: &GraphSuspension, model: &ObjectModel, transform: &[f
         // start is in no cluster, where the vehicle itself is in one.
         None => {
             let origin = [transform[9], transform[10], transform[11]];
-            let inside = around.cluster(start).is_none() && around.cluster(origin).is_some();
+            let inside = ground.cluster(start).is_none() && ground.cluster(origin).is_some();
             if inside { 1.0 } else { 0.0 }
         }
     };
@@ -139,11 +137,16 @@ fn as_byte(ratio: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use blam_tags::animation::graph::AnimationId;
+    use blam_tags::game::GameId;
 
     use super::*;
-    use crate::effects::surroundings::GridSurroundings;
     use crate::objects::object_definitions::ModelMarker;
+    use crate::physics::collision_bsp::tests::floor;
+    use crate::physics::collisions::{BspCollision, LevelCollision};
+    use crate::scenario::scenario_constants::BspMask;
 
     /// A hit at the full compression reads 1, at the full extension 0,
     /// halfway between 0.5; past either end it stops.
@@ -163,7 +166,7 @@ mod tests {
     /// model lacks and a floor out of reach read 0.
     #[test]
     fn a_wheels_ray_starts_at_its_marker() {
-        let frame = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 0.0];
+        let frame = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.25, 0.25, 0.125];
         let marker = ModelMarker { group: "lf_wheel".to_owned(), region: None, permutation: None, node: 0, frame, local: frame };
         let model = ObjectModel { markers: vec![marker], ..ObjectModel::default() };
         let wheel = |marker: &str| GraphSuspension {
@@ -172,15 +175,28 @@ mod tests {
             function: String::new(),
             marker: marker.to_owned(),
             contact_marker: String::new(),
-            mass_point_offset: 0.5,
+            mass_point_offset: 0.25,
             full_extension: 1.0,
             full_compression: 0.0,
         };
-        // Moved to (10, 0, 5), not turned: the ray runs from height 5.5 to 4.5.
-        let transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 5.0];
-        let floor = GridSurroundings { floor: 5.0 };
-        assert_eq!(wheel_ratio(&wheel("LF_WHEEL"), &model, &transform, &floor), 127.0 / 255.0);
-        assert_eq!(wheel_ratio(&wheel("no_marker"), &model, &transform, &floor), 0.0);
-        assert_eq!(wheel_ratio(&wheel("lf_wheel"), &model, &transform, &GridSurroundings { floor: 0.0 }), 0.0);
+        let mut collision = LevelCollision::new();
+        collision.insert(2, Arc::new(BspCollision { structure: Arc::new(floor()), leaf_clusters: Arc::from([0]), ..BspCollision::default() }));
+        let ground = StructureGround::new(&collision, BspMask::EMPTY.with(2), Some(GameId::Halo2));
+
+        // At (0.25, 0.25, 0.125), the marker and offset put the
+        // start at (0.5, 0.5, 0.5), halfway up the wheel's travel.
+        let mut transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.25, 0.25, 0.125];
+        assert_eq!(wheel_ratio(&wheel("LF_WHEEL"), &model, &transform, &ground), 127.0 / 255.0);
+        assert_eq!(wheel_ratio(&wheel("no_marker"), &model, &transform, &ground), 0.0);
+        let inactive = StructureGround::new(&collision, BspMask::EMPTY, Some(GameId::Halo2));
+        assert_eq!(wheel_ratio(&wheel("lf_wheel"), &model, &transform, &inactive), 0.0);
+        transform[11] = 1.0;
+        assert_eq!(wheel_ratio(&wheel("lf_wheel"), &model, &transform, &ground), 0.0);
+
+        // The vehicle is in a cluster but the wheel starts inside solid.
+        transform[11] = 0.125;
+        let inside = GraphSuspension { mass_point_offset: -0.5, ..wheel("lf_wheel") };
+        assert_eq!(wheel_ratio(&inside, &model, &transform, &ground), 1.0);
+        assert_eq!(wheel_ratio(&inside, &model, &transform, &inactive), 0.0);
     }
 }

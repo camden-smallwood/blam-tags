@@ -55,8 +55,10 @@ use crate::render_methods::render_method_types::Gen3Value;
 use crate::scenario::scenario::ScenarioModel;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_lightmap::{AirProbe, LightmapBsp, LightmapKind, LightmapRecordKind, PerVertexBlock, PerVertexEncoding};
+use crate::scenario::scenario_lightmap_reach::ReachBspLightingCache;
 use crate::scenario::scenario_zone_state::{BspLightingInfo, Level};
 use crate::structures::structures::{LightmappingPolicy, StructureBspModel};
+use crate::tag_files::runtime_tag::{BuildContext, Keep, RuntimeTag, layer};
 use crate::tag_files::{TagAddress, TagLoadError, Tags};
 
 // ---------------------------------------------------------------- lighting state
@@ -242,10 +244,35 @@ pub struct StoredTexels {
     pub height: u32,
     /// Layers of an array, slices of a volume, else 1.
     pub layers: u32,
+    level: Arc<StoredTexelLevel>,
+}
+
+#[derive(Debug)]
+struct StoredTexelLevel {
+    format: BitmapFormat,
+    size: [u32; 3],
     /// The level of each layer, one after another.
     bytes: TagBytes,
     layer_bytes: usize,
     palette: P8Palette,
+}
+
+impl RuntimeTag for StoredTexelLevel {
+    /// Resolved image index and exact mip of the whole image.
+    type Params = (u32, u32);
+    const LAYER: u8 = layer::CHAIN;
+    const KEEP: Keep = Keep::WhileHeld;
+
+    fn build(cx: &BuildContext<'_>, &(image, mip): &Self::Params) -> Result<Self, TagLoadError> {
+        let header = cx.runtime::<BitmapHeader>(cx.key(), &())?;
+        let levels = header.levels(image);
+        let level = levels.get(mip as usize).ok_or(TagLoadError::NoReference)?;
+        Self::read(cx, cx.key(), level)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.bytes.len()
+    }
 }
 
 impl StoredTexels {
@@ -255,18 +282,33 @@ impl StoredTexels {
         let bitmap = tags.noted(tags.key(bitmap))?;
         let header = tags.noted(tags.runtime::<BitmapHeader>(&bitmap, &()))?;
         let (image, _) = header.image(number, tags.rules().bitmaps.past_end)?;
-        Self::load_level(tags, &bitmap, header.levels(image).first()?)
+        Self::load_mip(tags, &bitmap, image, 0)
     }
 
-    /// One level of `bitmap`; its bytes alone are read.
+    /// One exact mip of a resolved image, including every layer.
+    pub(crate) fn load_mip(tags: &Tags, bitmap: &TagKey, image: u32, mip: u32) -> Option<Self> {
+        let level = tags.noted(tags.runtime::<StoredTexelLevel>(bitmap, &(image, mip)))?;
+        Some(Self::from_level(level))
+    }
+
+    /// A caller-selected span, which can be only the first face, layer or slice.
     pub(crate) fn load_level(tags: &Tags, bitmap: &TagKey, level: &StoredLevel) -> Option<StoredTexels> {
-        let texels = tags.read_data(&level.at).and_then(|bytes| {
-            Self::of_level(level, bytes).map_err(|why| TagLoadError::NotUsable { file: format!("{}.bitmap", bitmap.name), why: why.into() })
-        });
-        tags.noted(texels)
+        tags.noted(StoredTexelLevel::read(tags, bitmap, level)).map(|level| Self::from_level(Arc::new(level)))
     }
 
-    fn of_level(level: &StoredLevel, bytes: TagBytes) -> Result<StoredTexels, String> {
+    fn from_level(level: Arc<StoredTexelLevel>) -> Self {
+        let [width, height, layers] = level.size;
+        Self { format: level.format, width, height, layers, level }
+    }
+}
+
+impl StoredTexelLevel {
+    fn read(tags: &Tags, bitmap: &TagKey, level: &StoredLevel) -> Result<Self, TagLoadError> {
+        let bytes = tags.read_data(&level.at)?;
+        Self::of_level(level, bytes).map_err(|why| TagLoadError::NotUsable { file: format!("{}.bitmap", bitmap.name), why: why.into() })
+    }
+
+    fn of_level(level: &StoredLevel, bytes: TagBytes) -> Result<Self, String> {
         const TOO_SHORT: &str = "a level has fewer bytes than its size asks for";
         let (width, height, palette) = (level.width, level.height, level.palette);
         let layers = level.layers.max(1).saturating_mul(level.depth.max(1));
@@ -290,12 +332,15 @@ impl StoredTexels {
     }
 
     /// `None`: a format without blocks to read, or too few bytes.
-    fn of_bytes(format: BitmapFormat, [width, height, layers]: [u32; 3], bytes: TagBytes, palette: P8Palette) -> Option<StoredTexels> {
+    fn of_bytes(format: BitmapFormat, size: [u32; 3], bytes: TagBytes, palette: P8Palette) -> Option<Self> {
         format.block_dims_and_size()?;
+        let [width, height, layers] = size;
         let layer_bytes = format.level_bytes(width, height) as usize;
-        (bytes.len() >= layer_bytes.checked_mul(layers as usize)?).then_some(StoredTexels { format, width, height, layers, bytes, layer_bytes, palette })
+        (bytes.len() >= layer_bytes.checked_mul(layers as usize)?).then_some(Self { format, size, bytes, layer_bytes, palette })
     }
+}
 
+impl StoredTexels {
     /// Texel `(x, y)` of `layer`, RGBA in `[0, 1]`.
     pub fn texel(&self, layer: u32, x: u32, y: u32) -> Option<[f32; 4]> {
         Some(self.texel_rgba8(layer, x, y, self.format)?.map(|v| f32::from(v) / 255.0))
@@ -343,12 +388,12 @@ impl StoredTexels {
         let (bw, bh, bb) = self.format.block_dims_and_size()?;
         let blocks_x = self.width.div_ceil(bw) as usize;
         let block = (y / bh) as usize * blocks_x + (x / bw) as usize;
-        let start = layer as usize * self.layer_bytes + block * bb as usize;
-        let raw = self.bytes.get(start..start + bb as usize)?;
+        let start = layer as usize * self.level.layer_bytes + block * bb as usize;
+        let raw = self.level.bytes.get(start..start + bb as usize)?;
         // A probe can make thousands of these single-texel queries. One
         // decoded block fits on the stack, including both BC5 variants.
         let mut rgba = [0; 64];
-        decode_block_rgba8(format, raw, self.palette, &mut rgba).ok()?;
+        decode_block_rgba8(format, raw, self.level.palette, &mut rgba).ok()?;
         let at = (((y % bh) * bw + (x % bw)) * 4) as usize;
         let p = rgba.get(at..at + 4)?;
         Some([p[0], p[1], p[2], p[3]])
@@ -369,7 +414,8 @@ impl StoredTexels {
     /// Stored texels from raw level-0 bytes, `layers` layers one after
     /// another (tests build blocks by hand with it).
     pub fn from_raw(format: BitmapFormat, width: u32, height: u32, layers: u32, bytes: Vec<u8>) -> Option<StoredTexels> {
-        Self::of_bytes(format, [width, height, layers], TagBytes::of(bytes), P8Palette::Halo2)
+        StoredTexelLevel::of_bytes(format, [width, height, layers], TagBytes::of(bytes), P8Palette::Halo2)
+            .map(|level| Self::from_level(Arc::new(level)))
     }
 
     /// The one texel under `uv` (point sampling: the texel whose square holds
@@ -414,6 +460,7 @@ pub struct SampledBsp {
     /// Its collision in the level, with the shapes of merged prefabs.
     pub(crate) collision: Option<Arc<BspCollision>>,
     pub(crate) lighting_info: BspLightingInfo,
+    pub(crate) reach_lighting: Option<Arc<ReachBspLightingCache>>,
 }
 
 impl std::fmt::Debug for SampledBsp {
@@ -435,6 +482,7 @@ pub fn sampled_bsps(level: &Level) -> Vec<SampledBsp> {
             scenario: Arc::clone(&level.scenario),
             collision: level.collision.bsp(bsp.index).cloned(),
             lighting_info: bsp.lighting_info.clone(),
+            reach_lighting: bsp.reach_lighting.clone(),
         })
         .collect()
 }
@@ -1552,6 +1600,99 @@ pub fn sample_air_probes(level: &Level, zone_set_bsps: BspMask, point: RealPoint
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags::{OpenTag, OpenTags, TagFieldData, TagFile, TagVersion};
+
+    fn signed_mipped_array(pixels: Vec<u8>) -> TagFile {
+        let mut tag = TagFile::new(blam_tags::test_kits::definition("halo3_mcc/bitmap.json")).unwrap();
+        {
+            let mut root = tag.root_mut();
+            root.field_mut("processed pixel data").unwrap().set(TagFieldData::Data(pixels)).unwrap();
+            let mut field = root.field_mut("bitmaps").unwrap();
+            let mut images = field.as_block_mut().unwrap();
+            let i = images.add_element();
+            let mut image = images.element_mut(i).unwrap();
+            for (name, value) in [
+                ("type", TagFieldData::ShortEnum { value: 3, name: None }), // array
+                ("format", TagFieldData::ShortEnum { value: 22, name: None }), // v8u8
+                ("width", TagFieldData::ShortInteger(2)),
+                ("height", TagFieldData::ShortInteger(1)),
+                ("depth", TagFieldData::CharInteger(2)),
+                ("mipmap count", TagFieldData::CharInteger(1)),
+            ] {
+                image.field_mut(name).unwrap().set(value).unwrap();
+            }
+        }
+        tag
+    }
+
+    #[test]
+    fn cpu_texels_share_a_resolved_mip_while_held() {
+        // Two 2×1 layers, each followed by its own 1×1 mip.
+        let pixels = vec![129, 0, 129, 0, 0, 127, 127, 0, 127, 0, 0, 129];
+        let name = (b"bitm", "sample");
+        let kit = crate::tag_files::test_kits::documents(GameId::Halo3, vec![(name.0, name.1, signed_mipped_array(pixels))]);
+        let first = kit.tags_with_load_stats();
+        let key = first.key(name).unwrap();
+        let top = StoredTexels::load(&first, &key, 0).unwrap();
+        assert_eq!(first.load_stats().unwrap().payload_requests, 1);
+
+        let second = kit.tags_with_load_stats();
+        let alias = StoredTexels::load(&second, &key, u32::MAX).unwrap(); // PastEnd::Last
+        assert!(Arc::ptr_eq(&top.level, &alias.level));
+        assert_eq!(second.load_stats().unwrap().payload_requests, 0);
+        assert!(second.finish().get(&key).is_some());
+        assert_eq!((top.format, top.width, top.height, top.layers), (BitmapFormat::V8u8, 2, 1, 2));
+        assert_eq!(&top.texel_signed(0, 0, 0).unwrap()[..2], &[-1.0, 0.0]);
+        assert_eq!(&alias.texel_signed(1, 0, 0).unwrap()[..2], &[1.0, 0.0]);
+
+        let mip = StoredTexels::load_mip(&first, &key, 0, 1).unwrap();
+        assert!(!Arc::ptr_eq(&top.level, &mip.level));
+        assert_eq!((mip.width, mip.height, mip.layers), (1, 1, 2));
+        assert_eq!(&mip.texel_signed(0, 0, 0).unwrap()[..2], &[0.0, 1.0]);
+        assert_eq!(&mip.texel_signed(1, 0, 0).unwrap()[..2], &[0.0, -1.0]);
+        let header = first.runtime::<BitmapHeader>(&key, &()).unwrap();
+        let first_layer = header.first_part_of_level(0, 1).unwrap();
+        let part = StoredTexels::load_level(&first, &key, &first_layer).unwrap();
+        assert_eq!(part.layers, 1);
+        assert_eq!(part.texel_signed(0, 0, 0), mip.texel_signed(0, 0, 0));
+        assert_eq!(part.texel_signed(1, 0, 0), None);
+
+        let held = Arc::downgrade(&top.level);
+        drop((top, alias));
+        assert!(held.upgrade().is_none());
+        let again = kit.tags_with_load_stats();
+        assert!(StoredTexels::load(&again, &key, 0).is_some());
+        assert_eq!(again.load_stats().unwrap().payload_requests, 1);
+    }
+
+    #[test]
+    fn cpu_texels_rebuild_for_document_revisions_and_reject_truncation() {
+        let open = OpenTags::default();
+        let kit = crate::tag_files::test_kits::documents_in(GameId::Halo3, &open);
+        let key = kit.tags().key((b"bitm", "edited")).unwrap();
+        let replace = |revision, bytes| {
+            let version = TagVersion::Document { id: 1, revision };
+            let tag = Arc::new(signed_mipped_array(bytes));
+            open.set(key.clone(), OpenTag { version, tag });
+        };
+
+        replace(0, vec![129; 12]);
+        let before = StoredTexels::load(&kit.tags(), &key, 0).unwrap();
+        replace(1, vec![127; 11]);
+        assert!(StoredTexels::load(&kit.tags(), &key, 0).is_none());
+        replace(2, vec![127; 12]);
+        let tags = kit.tags();
+        let after = StoredTexels::load(&tags, &key, 0).unwrap();
+        assert!(!Arc::ptr_eq(&before.level, &after.level));
+        assert_eq!(&before.texel_signed(0, 0, 0).unwrap()[..2], &[-1.0, -1.0]);
+        assert_eq!(&after.texel_signed(0, 0, 0).unwrap()[..2], &[1.0, 1.0]);
+        assert!(tags.finish().get(&key).is_some_and(|version| matches!(version, TagVersion::Document { revision: 2, .. })));
+
+        let cancelled = kit.tags_with_load_stats();
+        cancelled.view().cancel();
+        assert!(StoredTexels::load(&cancelled, &key, 0).is_none());
+        assert_eq!(cancelled.load_stats().unwrap().payload_requests, 0);
+    }
 
     #[test]
     fn reach_ground_tint_uses_each_slots_transform_and_keeps_blend_alpha_linear() {

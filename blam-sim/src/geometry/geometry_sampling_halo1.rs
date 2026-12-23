@@ -65,7 +65,7 @@ impl MipTexels {
         let levels = header.levels(image);
         let count = levels.len().checked_sub(1)?;
         let mip = if lod >= 1.0 { 0 } else { (((1.0 - lod) * count as f32) as usize).min(count) };
-        Some(StoredTexels::load_level(tags, bitmap, levels.get(mip)?)?.into())
+        Some(StoredTexels::load_mip(tags, bitmap, image, mip as u32)?.into())
     }
 
     /// The texel under `uv`, RGB in `[0, 1]`: `int(size × uv − 0.5)`, masked

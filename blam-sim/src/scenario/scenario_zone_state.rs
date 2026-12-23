@@ -58,7 +58,7 @@ use crate::scenario::scenario_constants::{BspIndex, BspMask, PlacementSlot};
 use crate::scenario::scenario_layers::ScenarioLayers;
 use crate::scenario::scenario_level_assembly::LevelAssembly;
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapValidity, lightmap_bsp_validity};
-use crate::scenario::scenario_lightmap_reach::UberLightBsps;
+use crate::scenario::scenario_lightmap_reach::{ReachBspLightingCache, UberLightBsps};
 use crate::scenario::scenario_pvs::scenario_zone_set_pvs_repair;
 use crate::scenario::scenario_rules::PlacementBounds;
 use crate::scenario::scenario_sky::ScenarioSky;
@@ -68,7 +68,7 @@ use crate::structures::structure_instance_groups_halo4::{InstanceGroups, structu
 use crate::structures::structure_instance_imposters_reach::BspInstanceImposters;
 use crate::structures::structure_lighting_info_halo4::Halo4LightingInfo;
 use crate::structures::structure_lighting_info_reach::StructureLightingInfo;
-use crate::structures::structure_prefabs_halo4::{StructurePrefabMerge, structure_prefab_merge_halo4};
+use crate::structures::structure_prefabs_halo4::{StructurePrefabReport, structure_prefab_merge_halo4_with_dependencies};
 use crate::structures::structure_seams::SeamMap;
 use crate::structures::structures::{StructureBspModel, StructureError, remap_surfaces};
 use crate::tag_files::Tags;
@@ -139,9 +139,12 @@ pub struct LoadedBsp {
     /// Finished water from the selected loose Reach lightmap, when read
     /// successfully with its geometry. The skim is released before this BSP.
     reach_water: Option<Box<[WaterPart]>>,
+    /// Built from this BSP's selected, remapped lightmap and instance count.
+    /// Unchanged BSPs carry it across zone handoffs.
+    pub(crate) reach_lighting: Option<Arc<ReachBspLightingCache>>,
     /// Halo 4 and Halo 2 Anniversary: what the prefab merge did. `structure`
     /// already holds the merged instances, meshes and materials.
-    pub prefabs: Option<Arc<StructurePrefabMerge>>,
+    pub prefabs: Option<Arc<StructurePrefabReport>>,
     /// Halo 4 and Halo 2 Anniversary: made over the merged instances, for the
     /// loose tag's own are stale; without a merge, and in Reach, the stored
     /// ones (`structure.instance_groups`).
@@ -181,7 +184,7 @@ impl BspLightingInfo {
 
 /// What a [`LoadedBsp`] was made from. The same key, the same content: the
 /// versions of the `sbsp`, of its lightmap, lighting info and imposters and of
-/// its prefabs in merge order, the BSP's index and the game.
+/// the prefab tags and BSPs the merge consulted, the BSP's index and the game.
 #[derive(Clone, Debug)]
 pub(crate) struct BspKey {
     game: GameId,
@@ -487,7 +490,7 @@ fn read_level(tags: &Tags, inputs: &LevelInputs<'_>, clock: &mut Clock, assemble
     let mut bsps = Vec::with_capacity(indices.len());
     let mut collision = LevelCollision::default();
     for bsp in read_bsps {
-        let Some((bsp, bsp_collision)) = bsp? else { continue };
+        let Some((bsp, bsp_collision, _prefab_forms)) = bsp? else { continue };
         collision.insert(bsp.index, bsp_collision);
         bsps.push(bsp);
     }
@@ -598,8 +601,8 @@ fn havok_group_filter(tags: &Tags) -> Option<HavokGroupFilter> {
 // ---------------------------------------------------------------------------
 // One BSP
 
-/// A BSP and its collision, which the level keeps in a table of its own.
-type ReadBsp = (Arc<LoadedBsp>, Arc<BspCollision>);
+/// A BSP, its collision, and prefab forms shared by the BSP jobs until they join.
+type ReadBsp = (Arc<LoadedBsp>, Arc<BspCollision>, Vec<Arc<StructureBspModel>>);
 
 /// One active BSP: the one on show while its tags are the same, else read.
 /// `None`, with a note: the scenario names none, or its tag cannot be read.
@@ -643,8 +646,10 @@ fn read_bsp(
     let mut collision = Arc::clone(&structure.parts.collision);
     let mut instance_groups = structure.instance_groups.clone();
     let mut prefabs = None;
+    let mut prefab_dependencies = Vec::new();
     if merges_prefabs(scenario.game)
-        && let Some((mut merged, merge)) = structure_prefab_merge_halo4(tags, &structure, &collision)
+        && let Some((mut merged, merge)) =
+            structure_prefab_merge_halo4_with_dependencies(tags, &structure, &collision, Some(&mut prefab_dependencies))
     {
         for warning in &merge.warnings {
             tags.note(format!("bsp {index} prefabs: {warning}"));
@@ -654,16 +659,16 @@ fn read_bsp(
         }
         collision = Arc::new(collision.with_prefab_havok(&merge, tags));
         structure = merged;
-        prefabs = Some(Arc::new(merge));
+        prefabs = Some(merge);
     }
     go_on(tags)?;
 
     let sets = sets.get_or_init(|| lightmap_sets(tags, scenario)).as_ref();
-    // Reach and Halo 4 select the candidate by position. Share its skim
-    // while building the lightmap form, meshes and, in Reach, water parts.
-    let rule = tags.rules().scenario.lightmap;
+    // Share only the first per-pixel candidate while assembling this BSP.
+    // H3/ODST still check the BSP field and can pick a different tag or
+    // fall back to per-vertex: a different key bypasses this one-entry slot.
     let shared = sets
-        .filter(|_| matches!(scenario.game, GameId::HaloReach | GameId::Halo4) && !rule.by_bsp_field && !rule.falls_back_to_per_vertex)
+        .filter(|_| range_geometry)
         .and_then(|sets| sets.per_pixel.get(usize::from(index)))
         .and_then(Option::as_ref);
     let mut assemble = |tags: &Tags| -> Result<_, LevelError> {
@@ -676,7 +681,7 @@ fn read_bsp(
         }
         go_on(tags)?;
         let drawn = lightmap.as_ref().map(|(tag, _, validity)| (tag, validity));
-        let geometry = level_geometry(tags, &sbsp, &structure, drawn, prefabs.as_deref())?;
+        let geometry = level_geometry(tags, &sbsp, &structure, drawn, prefabs.as_ref())?;
         let water = if assemble_water
             && scenario.game == GameId::HaloReach
             && geometry.source == GeometrySource::LightmapCopy
@@ -700,12 +705,19 @@ fn read_bsp(
     drop(held);
     go_on(tags)?;
 
+    let (prefabs, prefab_forms) = match prefabs {
+        Some(merge) => {
+            let (report, forms) = merge.into_report();
+            (Some(Arc::new(report)), forms)
+        }
+        None => (None, Vec::new()),
+    };
     let lighting_info = lighting_info_of(tags, scenario, index, &structure);
     let mut made_from = vec![named.clone()];
     made_from.extend(lightmap_tags(tags, scenario, index, lightmap.as_ref().map(|(tag, form, _)| (tag, form.as_ref())), sets));
     made_from.extend(lighting_info_tag(scenario, index, &structure).cloned());
     made_from.extend(structure.instance_imposters.clone());
-    made_from.extend(prefabs.iter().flat_map(|merge| merge.prefab_bsps.iter().map(|prefab| prefab.bsp.clone())));
+    made_from.extend(prefab_dependencies);
     let (lightmap_tag, lightmap, lightmap_validity, unmapped_lightmap) = match lightmap {
         Some((tag, lightmap, validity)) => {
             if let Some(map) = sets.and_then(|sets| sets.uber_light_bsps) {
@@ -728,13 +740,14 @@ fn read_bsp(
         unmapped_lightmap,
         lightmap_validity,
         reach_water,
+        reach_lighting: (scenario.game == GameId::HaloReach).then(Arc::default),
         prefabs,
         instance_groups,
         lighting_info,
         imposters: None,
     };
     bsp.imposters = BspInstanceImposters::read(&bsp, tags).map(Arc::new);
-    Ok(Some((Arc::new(bsp), collision)))
+    Ok(Some((Arc::new(bsp), collision, prefab_forms)))
 }
 
 /// The BSP `index` of the level on show, while this job would read the same
@@ -757,7 +770,7 @@ fn taken_over(tags: &Tags, scenario: &ScenarioModel, index: BspIndex, previous: 
         (Some(_), None) | (None, Some(_)) => false,
     };
     let same = lightmap && lighting_info_of(tags, scenario, index, &bsp.structure).is(&bsp.lighting_info);
-    same.then(|| (Arc::clone(bsp), Arc::clone(collision)))
+    same.then(|| (Arc::clone(bsp), Arc::clone(collision), Vec::new()))
 }
 
 /// The tag of a BSP's lighting info: the scenario's row names it. Without one
@@ -1013,6 +1026,60 @@ mod tests {
         assert_ne!(key(1, TagVersion::Missing), key(1, edited(2)));
         let unknown = key(1, TagVersion::File(TagFileStamp::unknown()));
         assert_ne!(unknown, unknown.clone(), "a disk that did not answer says nothing");
+    }
+
+    #[test]
+    fn prefab_dependencies_survive_publication_even_when_missing() {
+        use blam_tags::TagReferenceData;
+        use crate::structures::structure_prefabs_halo4::PrefabReferenceOutcome;
+
+        let open = OpenTags::default();
+        let kit = documents_in(GameId::Halo4, &open);
+        let tag = |file| TagFile::new(definitions_root().join("halo4_mcc").join(file)).unwrap();
+        let named = |group: &[u8; 4], name: &str| {
+            TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*group), name.into())) })
+        };
+        let bsp = |prefab: &str| {
+            let mut bsp = tag("scenario_structure_bsp.json");
+            let mut root = bsp.root_mut();
+            let mut flags = root.field_mut("flags").unwrap();
+            flags.set(flags.as_ref().value().unwrap().with_int(1).unwrap()).unwrap();
+            root.field_mut("external references").unwrap().as_block_mut().unwrap().add_element();
+            root.field_path_mut("external references[0]/prefab reference").unwrap().set(named(b"prfb", prefab)).unwrap();
+            bsp
+        };
+        let prefab = |body: &str| {
+            let mut prefab = tag("prefab.json");
+            prefab.root_mut().field_mut("bsp reference").unwrap().set(named(b"sbsp", body)).unwrap();
+            prefab
+        };
+        open_document(&kit, &open, *b"scnr", "map", tag("scenario.json"));
+        open_document(&kit, &open, *b"sbsp", "structure", bsp("outer"));
+        open_document(&kit, &open, *b"prfb", "outer", prefab("outer body"));
+        open_document(&kit, &open, *b"sbsp", "outer body", bsp("nested"));
+        let mut scenario = ScenarioModel::load(&kit.tags(), "map").unwrap();
+        let structure = TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: "structure".into() };
+        Arc::make_mut(&mut scenario.bsps).push(ScenarioBsp { structure: Some(structure), ..Default::default() });
+        let read = || read_bsp(&kit.tags(), &scenario, 0, None, &OnceLock::new(), false).unwrap().unwrap().0;
+
+        let missing_prefab = read();
+        let report = missing_prefab.prefabs.as_ref().unwrap();
+        assert_eq!(report.references[1].outcome, PrefabReferenceOutcome::NoPrefab);
+        assert!(missing_prefab.key.is_current(&scenario, &kit.tags()));
+        open_document(&kit, &open, *b"prfb", "nested", prefab("nested body"));
+        assert!(!missing_prefab.key.is_current(&scenario, &kit.tags()));
+
+        let missing_body = read();
+        assert_eq!(missing_body.prefabs.as_ref().unwrap().references[1].outcome, PrefabReferenceOutcome::NoBsp);
+        assert!(missing_body.key.is_current(&scenario, &kit.tags()));
+        open_document(&kit, &open, *b"sbsp", "nested body", tag("scenario_structure_bsp.json"));
+        assert!(!missing_body.key.is_current(&scenario, &kit.tags()));
+
+        let merged = read();
+        assert_eq!(merged.prefabs.as_ref().unwrap().prefab_bsps.len(), 2);
+        assert!(merged.key.is_current(&scenario, &kit.tags()));
+        open_document(&kit, &open, *b"prfb", "outer", prefab("nested body"));
+        assert!(!merged.key.is_current(&scenario, &kit.tags()), "retargeting just the outer prefab must rebuild the BSP");
     }
 
     #[test]

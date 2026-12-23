@@ -32,7 +32,7 @@ use blam_sim::decorators::decorator_set_patch::{
 use blam_sim::effects::effect_world::EffectWorld;
 use blam_sim::effects::effects::started::PlacedEffect;
 use blam_sim::effects::screen_effect::ScreenEffectDefinition;
-use blam_sim::effects::surroundings::{GridSurroundings, LevelSurroundings, Surroundings};
+use blam_sim::effects::surroundings::{GridSurroundings, LevelSurroundings, StructureGround, Surroundings};
 use blam_sim::models::models::{LoadedObject, LoadedRenderModel};
 use blam_sim::objects::object_attachments::{CarriedThings, carried};
 use blam_sim::objects::object_definitions::ObjectModel;
@@ -397,11 +397,8 @@ impl Job {
     pub(super) fn run<T>(services: LoadServices, work: impl FnOnce(&mut Self) -> Result<T, LoadError>) -> Result<T, LoadError> {
         let LoadServices { kit, shaders, sink, cancel, progress, pool } = services;
         cancel.check()?;
-        let tags = if cfg!(feature = "test-support") && std::env::var_os("BABOON_RESIDENCY").is_some() {
-            kit.tags_with_load_stats()
-        } else {
-            kit.tags()
-        };
+        let residency = cfg!(feature = "test-support") && std::env::var_os("BABOON_RESIDENCY").is_some();
+        let tags = if residency { kit.tags_with_load_stats() } else { kit.tags() };
         let watching = cancel.watch_while(tags.view());
         progress.watch(&shaders);
         let mut job = Self {
@@ -414,10 +411,21 @@ impl Job {
             steps: Steps { since: Instant::now(), done: Vec::new() },
             _watching: watching,
         };
+        #[cfg(feature = "test-support")]
+        if residency {
+            job.sink.track_hints();
+        }
         let result = guarded(|| work(&mut job));
         #[cfg(feature = "test-support")]
         if let Some(stats) = job.tags.load_stats() {
             eprintln!("load_activity success={} {stats:?}", result.is_ok());
+            if let Some((grants, peak)) = job.pool.worker_stats() {
+                let threads = job.pool.threads();
+                eprintln!(r#"load_workers {{"threads":{threads},"grants":{grants},"peak":{peak}}}"#);
+            }
+            if let Some(hints) = job.sink.hint_stats() {
+                eprintln!("load_hints {}", serde_json::json!(hints));
+            }
         }
         job.progress.end();
         job.cancel.check()?;
@@ -522,8 +530,8 @@ impl Job {
                             }
                         }
                     }
-                    let around = level_surroundings(level, &states, tags);
-                    states.prepare_suspension(around.as_ref(), None);
+                    let ground = StructureGround::of_level(&level.level, tags.game());
+                    states.prepare_suspension(&ground, None);
                     level.lighter.light_all(&mut states);
                     states
                 };

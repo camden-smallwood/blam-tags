@@ -426,7 +426,7 @@ fn collect_placements<'a>(
     let index = bsp.index;
     let assembled = level.assembly.bsp(index);
     let reach = level.assembly.reach().and_then(|reach| reach.bsp(index));
-    let reach_lighting = reach.map(|bsp| &bsp.lighting);
+    let reach_lighting = reach.map(|bsp| bsp.lighting.as_ref());
     let halo4 = level.assembly.halo4().and_then(|halo4| halo4.bsp(index));
     let halo4_samples = halo4.map(|h4| blam_sim::cubemaps::cubemap_reach::instance_cubemap_samples(level, bsp, &h4.cubemaps));
     let find_mesh = |mesh: u16| bsp.geometry.mesh(usize::from(mesh));

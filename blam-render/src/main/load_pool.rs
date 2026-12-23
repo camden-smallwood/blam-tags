@@ -3,7 +3,8 @@
 //! stages take to the GPU while it still runs ([`RequestSink`]).
 
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::{size_of, size_of_val};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
@@ -12,10 +13,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::Scope;
 
 use blam_shade::interface::TextureKind;
-use blam_shade::stage::ShaderStage;
+use blam_shade::stage::{ShaderId, ShaderStage};
 use blam_tags::TagView;
 use blam_tags::render_geometry::{IndexRange, VertexRange};
 
+use crate::cache::texture_cache::TextureKey;
 use crate::main::preview_load::LoadError;
 use crate::render::render_mesh::{MeshDesc, StreamDesc};
 use crate::render::views::render_view_frame::OwnerId;
@@ -57,6 +59,18 @@ struct Threads {
     /// How many more may run now. Below 0 for a moment when a waiting caller
     /// goes on while its place is still taken.
     spare: AtomicIsize,
+    #[cfg(feature = "test-support")]
+    workers: Option<Mutex<WorkerStats>>,
+}
+
+/// Counts outstanding `Place` guards, including those using a lent place.
+/// An `Away` guard changes capacity but is not itself a grant.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct WorkerStats {
+    grants: usize,
+    current: usize,
+    peak: usize,
 }
 
 /// A thread's place among the pool's, free again when dropped.
@@ -64,6 +78,12 @@ pub(super) struct Place(Arc<Threads>);
 
 impl Drop for Place {
     fn drop(&mut self) {
+        #[cfg(feature = "test-support")]
+        let mut workers = self.0.workers.as_ref().map(lock);
+        #[cfg(feature = "test-support")]
+        if let Some(stats) = workers.as_mut() {
+            stats.current -= 1;
+        }
         self.0.spare.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -80,6 +100,13 @@ impl Drop for Away {
 impl LoadPool {
     /// All cores but one for the UI and one for the pipeline workers.
     pub fn for_app() -> Self {
+        #[cfg(feature = "test-support")]
+        if std::env::var_os("BABOON_RESIDENCY").is_some()
+            && let Some(threads) = std::env::var("BABOON_LOAD_THREADS").ok().and_then(|value| value.parse::<isize>().ok())
+            && threads > 0
+        {
+            return Self::with_threads(threads as usize);
+        }
         let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
         Self::with_threads(cores.saturating_sub(2))
     }
@@ -91,19 +118,43 @@ impl LoadPool {
 
     pub(crate) fn with_threads(threads: usize) -> Self {
         let all = threads.max(1);
-        Self(Arc::new(Threads { all, spare: AtomicIsize::new(all as isize - 1) }))
+        Self(Arc::new(Threads {
+            all,
+            spare: AtomicIsize::new(all as isize - 1),
+            #[cfg(feature = "test-support")]
+            workers: std::env::var_os("BABOON_RESIDENCY").map(|_| Mutex::default()),
+        }))
     }
 
     pub fn threads(&self) -> usize {
         self.0.all
     }
 
+    /// Total grants and peak outstanding grants across the pool and its clones.
+    #[cfg(feature = "test-support")]
+    pub(super) fn worker_stats(&self) -> Option<(usize, usize)> {
+        let stats = lock(self.0.workers.as_ref()?);
+        Some((stats.grants, stats.peak))
+    }
+
     /// A place for one more thread, if one is free.
     pub(super) fn place(&self) -> Option<Place> {
         let mut spare = self.0.spare.load(Ordering::Acquire);
+        // Serialize grants and returns while measuring so a return cannot
+        // hide a concurrent grant before it updates the peak.
+        #[cfg(feature = "test-support")]
+        let mut workers = self.0.workers.as_ref().filter(|_| spare > 0).map(lock);
         while spare > 0 {
             match self.0.spare.compare_exchange_weak(spare, spare - 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Place(Arc::clone(&self.0))),
+                Ok(_) => {
+                    #[cfg(feature = "test-support")]
+                    if let Some(stats) = workers.as_mut() {
+                        stats.grants += 1;
+                        stats.current += 1;
+                        stats.peak = stats.peak.max(stats.current);
+                    }
+                    return Some(Place(Arc::clone(&self.0)));
+                }
                 Err(now) => spare = now,
             }
         }
@@ -393,10 +444,107 @@ fn same_mesh_upload(left: &MeshDesc, right: &MeshDesc) -> bool {
         })
 }
 
+/// Room for a burst of distinct hints while the viewport is between frames.
+/// This bounds queued descriptors; decode and pipeline work have other limits.
+const RESOURCE_HINTS: usize = 16_384;
+const HINT_SHARDS: usize = 64;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ResourceHint {
+    Stage(ShaderId),
+    Texture(TextureKey, TextureKind),
+}
+
+type HintKey = (OwnerId, ResourceHint);
+
+/// One FIFO for both resource types; shard only the pending key index so
+/// concurrent producers offering unrelated hints rarely contend.
+struct ResourceHints {
+    // Reserve before sending so the channel grows only with actual work.
+    // A fixed-size ring would preallocate thousands of mesh-sized Requests.
+    to: Sender<(HintKey, Request)>,
+    remaining: AtomicUsize,
+    pending: [Mutex<HashSet<HintKey>>; HINT_SHARDS],
+}
+
+impl ResourceHints {
+    fn shard(&self, key: &HintKey) -> &Mutex<HashSet<HintKey>> {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        &self.pending[hasher.finish() as usize % HINT_SHARDS]
+    }
+
+    fn offer(&self, key: HintKey, request: impl FnOnce() -> Request) -> HintAdmission {
+        let Ok(mut pending) = self.shard(&key).try_lock() else { return HintAdmission::Busy };
+        if pending.contains(&key) {
+            return HintAdmission::Coalesced;
+        }
+        if self.remaining.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+            return HintAdmission::Full;
+        }
+        match self.to.send((key.clone(), request())) {
+            Ok(()) => {
+                // The receiver takes the same shard before releasing this
+                // key, even if it got the message before this insert.
+                pending.insert(key);
+                HintAdmission::Accepted
+            }
+            Err(_) => {
+                self.remaining.fetch_add(1, Ordering::Relaxed);
+                HintAdmission::Disconnected
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HintAdmission {
+    Accepted,
+    Coalesced,
+    Full,
+    Busy,
+    Disconnected,
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct HintCounters {
+    accepted: AtomicUsize,
+    coalesced: AtomicUsize,
+    full: AtomicUsize,
+    busy: AtomicUsize,
+    disconnected: AtomicUsize,
+}
+
+#[cfg(feature = "test-support")]
+impl HintCounters {
+    fn record(&self, admission: HintAdmission) {
+        let count = match admission {
+            HintAdmission::Accepted => &self.accepted,
+            HintAdmission::Coalesced => &self.coalesced,
+            HintAdmission::Full => &self.full,
+            HintAdmission::Busy => &self.busy,
+            HintAdmission::Disconnected => &self.disconnected,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[derive(serde::Serialize)]
+pub(super) struct HintStats {
+    accepted: usize,
+    coalesced: usize,
+    full: usize,
+    busy: usize,
+    disconnected: usize,
+}
+
 /// Where the caches' owner takes requests from. Stages and textures retain
 /// their send order and take precedence over speculative mesh uploads.
 pub(crate) struct RequestQueue {
-    from: Mutex<Receiver<(OwnerId, Request)>>,
+    from: Mutex<Receiver<(HintKey, Request)>>,
+    resources: Arc<ResourceHints>,
     meshes: Arc<Mutex<MeshHints>>,
 }
 
@@ -416,11 +564,14 @@ impl RequestQueue {
     /// handoff even if producers refill it during the drain.
     pub(crate) fn take(&mut self) -> impl Iterator<Item = (OwnerId, Request)> + '_ {
         let from = self.from.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let resources = &self.resources;
         let meshes = &self.meshes;
         let mut remaining = MESH_HINTS;
         std::iter::from_fn(move || {
-            if let Ok(request) = from.try_recv() {
-                return Some(request);
+            if let Ok((key, request)) = from.try_recv() {
+                lock(resources.shard(&key)).remove(&key);
+                resources.remaining.fetch_add(1, Ordering::Relaxed);
+                return Some((key.0, request));
             }
             if remaining == 0 {
                 return None;
@@ -437,33 +588,51 @@ impl RequestQueue {
 /// once the device it was made for is gone.
 #[derive(Clone)]
 pub struct RequestSink {
-    to: Option<Sender<(OwnerId, Request)>>,
+    resources: Weak<ResourceHints>,
     meshes: Weak<Mutex<MeshHints>>,
     owner: OwnerId,
+    #[cfg(feature = "test-support")]
+    counters: Option<Arc<HintCounters>>,
 }
 
 impl RequestSink {
     /// The two ends for the owner of the caches. [`Self::owned_by`] makes the
     /// sink of one tab from the first.
     pub(crate) fn channel() -> (Self, RequestQueue) {
+        Self::with_resource_capacity(RESOURCE_HINTS)
+    }
+
+    fn with_resource_capacity(capacity: usize) -> (Self, RequestQueue) {
         let (to, from) = channel();
+        let resources = Arc::new(ResourceHints { to, remaining: AtomicUsize::new(capacity), pending: std::array::from_fn(|_| Mutex::default()) });
         let meshes = Arc::new(Mutex::new(MeshHints::default()));
-        let sink = Self { to: Some(to), meshes: Arc::downgrade(&meshes), owner: OwnerId(0) };
-        (sink, RequestQueue { from: Mutex::new(from), meshes })
+        let sink = Self {
+            resources: Arc::downgrade(&resources),
+            meshes: Arc::downgrade(&meshes),
+            ..Self::none()
+        };
+        (sink, RequestQueue { from: Mutex::new(from), resources, meshes })
     }
 
     /// The same way, for `owner`.
     pub(crate) fn owned_by(&self, owner: OwnerId) -> Self {
-        Self { to: self.to.clone(), meshes: self.meshes.clone(), owner }
+        Self { owner, ..self.clone() }
     }
 
     /// Swallows everything.
     pub(crate) fn none() -> Self {
-        Self { to: None, meshes: Weak::new(), owner: OwnerId(0) }
+        Self {
+            resources: Weak::new(),
+            meshes: Weak::new(),
+            owner: OwnerId(0),
+            #[cfg(feature = "test-support")]
+            counters: None,
+        }
     }
 
+    /// Best-effort texture warming; a visible draw asks with its own binding.
     pub fn texture(&self, texture: &MaterialTexture, kind: TextureKind) {
-        self.send(|| Request::Texture { texture: texture.clone(), kind });
+        self.offer(|| ResourceHint::Texture(texture.key.clone(), kind), || Request::Texture { texture: texture.clone(), kind });
     }
 
     /// Best-effort load-ahead. A frame that needs the mesh uses the scene's
@@ -476,24 +645,64 @@ impl RequestSink {
         }
     }
 
-    /// Pipelines this stage was drawn with before (the recorded list on disk)
-    /// start to build as soon as all of their stages have arrived.
+    /// Best-effort replay of pipelines from the recorded list. Draws can
+    /// request their pipelines directly even if a stage hint was skipped.
     pub fn stage(&self, stage: &Arc<ShaderStage>) {
-        self.send(|| Request::Stage(Arc::clone(stage)));
+        self.offer(|| ResourceHint::Stage(stage.id()), || Request::Stage(Arc::clone(stage)));
     }
 
-    fn send(&self, request: impl FnOnce() -> Request) {
-        if let Some(to) = &self.to {
-            // Nobody listens any more: the device is lost. The frames of the
-            // next one ask for themselves.
-            let _ = to.send((self.owner, request()));
+    fn offer(&self, key: impl FnOnce() -> ResourceHint, request: impl FnOnce() -> Request) {
+        let _admission = self.resources.upgrade()
+            .map_or(HintAdmission::Disconnected, |hints| hints.offer((self.owner, key()), request));
+        #[cfg(feature = "test-support")]
+        if let Some(counters) = &self.counters {
+            counters.record(_admission);
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn track_hints(&mut self) {
+        self.counters = Some(Arc::default());
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn hint_stats(&self) -> Option<HintStats> {
+        let counts = self.counters.as_deref()?;
+        Some(HintStats {
+            accepted: counts.accepted.load(Ordering::Relaxed),
+            coalesced: counts.coalesced.load(Ordering::Relaxed),
+            full: counts.full.load(Ordering::Relaxed),
+            busy: counts.busy.load(Ordering::Relaxed),
+            disconnected: counts.disconnected.load(Ordering::Relaxed),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn worker_stats_count_only_grants_and_track_their_overlap() {
+        let mut pool = LoadPool::with_threads(2);
+        Arc::get_mut(&mut pool.0).unwrap().workers = Some(Mutex::default());
+        let clone = pool.clone();
+        assert_eq!(pool.worker_stats(), Some((0, 0)));
+
+        let first = pool.place().unwrap();
+        assert!(clone.place().is_none());
+        let away = pool.away();
+        assert_eq!(pool.worker_stats(), Some((1, 1)));
+        let second = clone.place().unwrap();
+        assert_eq!(pool.worker_stats(), Some((2, 2)));
+        drop(away);
+        drop(first);
+        drop(second);
+
+        let _next = pool.place().unwrap();
+        assert_eq!(clone.worker_stats(), Some((3, 2)));
+    }
 
     #[test]
     fn results_keep_the_order_of_the_items() {
@@ -668,6 +877,106 @@ mod tests {
         RequestSink::none().mesh(&mesh);
         drop(mesh);
         assert!(backing.expired());
+    }
+
+    #[test]
+    fn resource_hints_coalesce_by_owner_and_identity_in_fifo_order() {
+        use crate::cache::texture_table::TextureTable;
+        use crate::rasterizer::SamplerState;
+
+        let (sink, mut queue) = RequestSink::channel();
+        let first = sink.owned_by(OwnerId(1));
+        let second = sink.owned_by(OwnerId(2));
+        let stage = ShaderStage::wgsl("first", "@vertex fn vs() {}", "vs");
+        let same_stage = ShaderStage::wgsl("duplicate", "@vertex fn vs() {}", "vs");
+        let texture = TextureTable::constant(TextureKind::D2, [0; 4], SamplerState::wrap());
+        let other_texture = TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::wrap());
+
+        first.stage(&stage);
+        first.texture(&texture, TextureKind::D2);
+        first.stage(&same_stage);
+        first.texture(&texture, TextureKind::D2);
+        first.texture(&texture, TextureKind::D2Array);
+        second.texture(&texture, TextureKind::D2);
+        second.stage(&same_stage);
+        first.texture(&other_texture, TextureKind::D2);
+
+        let mut requests = queue.take();
+        assert!(matches!(requests.next(), Some((OwnerId(1), Request::Stage(sent))) if Arc::ptr_eq(&sent, &stage)));
+        assert!(matches!(requests.next(), Some((OwnerId(1), Request::Texture { texture: sent, kind: TextureKind::D2 })) if sent.key == texture.key));
+        assert!(matches!(requests.next(), Some((OwnerId(1), Request::Texture { texture: sent, kind: TextureKind::D2Array })) if sent.key == texture.key));
+        assert!(matches!(requests.next(), Some((OwnerId(2), Request::Texture { texture: sent, kind: TextureKind::D2 })) if sent.key == texture.key));
+        assert!(matches!(requests.next(), Some((OwnerId(2), Request::Stage(sent))) if Arc::ptr_eq(&sent, &same_stage)));
+        assert!(matches!(requests.next(), Some((OwnerId(1), Request::Texture { texture: sent, kind: TextureKind::D2 })) if sent.key == other_texture.key));
+        assert!(requests.next().is_none());
+    }
+
+    #[test]
+    fn full_resource_ingress_keeps_order_and_allows_retry_after_drain() {
+        let (sink, mut queue) = RequestSink::with_resource_capacity(2);
+        let stage = ShaderStage::wgsl("test", "@vertex fn vs() {}", "vs");
+        let first = sink.owned_by(OwnerId(1));
+        let second = sink.owned_by(OwnerId(2));
+        let third = sink.owned_by(OwnerId(3));
+        first.stage(&stage);
+        first.stage(&stage);
+        second.stage(&stage);
+        third.stage(&stage);
+
+        let mut requests = queue.take();
+        assert!(matches!(requests.next(), Some((OwnerId(1), Request::Stage(_)))));
+        third.stage(&stage);
+        assert!(matches!(requests.next(), Some((OwnerId(2), Request::Stage(_)))));
+        assert!(matches!(requests.next(), Some((OwnerId(3), Request::Stage(_)))));
+        assert!(requests.next().is_none());
+        first.stage(&stage);
+        assert!(matches!(requests.next(), Some((OwnerId(1), Request::Stage(_)))));
+    }
+
+    #[test]
+    fn dropping_the_resource_queue_releases_undrained_payloads() {
+        use crate::cache::texture_table::TextureTable;
+        use crate::rasterizer::SamplerState;
+
+        let (sink, queue) = RequestSink::channel();
+        let stage = ShaderStage::wgsl("test", "@vertex fn vs() {}", "vs");
+        let texture = TextureTable::constant(TextureKind::D2, [0; 4], SamplerState::wrap());
+        let stage_ref = Arc::downgrade(&stage);
+        let source_ref = Arc::downgrade(&texture.source);
+        sink.stage(&stage);
+        sink.texture(&texture, TextureKind::D2);
+        drop(stage);
+        drop(texture);
+        assert!(stage_ref.upgrade().is_some());
+        assert!(source_ref.upgrade().is_some());
+
+        drop(queue);
+        assert!(stage_ref.upgrade().is_none());
+        assert!(source_ref.upgrade().is_none());
+        assert!(sink.resources.upgrade().is_none());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn resource_hint_counters_include_nonblocking_admission_outcomes() {
+        let (mut sink, queue) = RequestSink::with_resource_capacity(1);
+        sink.track_hints();
+        let first = sink.owned_by(OwnerId(1));
+        let second = sink.owned_by(OwnerId(2));
+        let stage = ShaderStage::wgsl("test", "@vertex fn vs() {}", "vs");
+        {
+            let key = (first.owner, ResourceHint::Stage(stage.id()));
+            let _busy = lock(queue.resources.shard(&key));
+            first.stage(&stage);
+        }
+        first.stage(&stage);
+        first.stage(&stage);
+        second.stage(&stage);
+        drop(queue);
+        second.stage(&stage);
+
+        let stats = sink.hint_stats().unwrap();
+        assert_eq!((stats.accepted, stats.coalesced, stats.full, stats.busy, stats.disconnected), (1, 1, 1, 1, 1));
     }
 
     #[test]

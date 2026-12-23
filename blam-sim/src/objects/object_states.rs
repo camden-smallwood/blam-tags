@@ -16,7 +16,7 @@ use crate::animations::facial_animation::FacialSample;
 use crate::animations::model_animations::{AnimationGraphChain, ClipRef};
 use crate::devices::devices::{DeviceDefinition, DeviceRest, GearRates};
 use crate::effects::effect_world::CarriedNow;
-use crate::effects::surroundings::Surroundings;
+use crate::effects::surroundings::StructureGround;
 use crate::game::game_rules::GameRules;
 use crate::game::game_time::AUTHORED_TICK_RATE;
 use crate::game::world_clock::Step;
@@ -841,7 +841,7 @@ impl ObjectStates {
     }
 
     /// Settles suspension against the level once its structure is available.
-    pub fn prepare_suspension(&mut self, around: &dyn Surroundings, family: Option<&[ObjectIndex]>) {
+    pub fn prepare_suspension(&mut self, ground: &StructureGround<'_>, family: Option<&[ObjectIndex]>) {
         let rows = Arc::make_mut(&mut self.rows);
         for (index, object) in self.objects.iter() {
             if object.kind != ObjectType::Vehicle || !matches!(object.origin, ObjectOrigin::Placed { .. } | ObjectOrigin::VariantChild { .. })
@@ -851,7 +851,7 @@ impl ObjectStates {
             }
             let row = &mut rows[index.at()];
             let Some(animator) = &row.animator else { continue };
-            let ratios = rest_suspension(&animator.chain, &animator.model, &row.transform, around);
+            let ratios = rest_suspension(&animator.chain, &animator.model, &row.transform, ground);
             if row.suspension.as_ref() != ratios.as_slice() {
                 row.suspension = ratios.into();
                 row.edited = true;
@@ -911,10 +911,10 @@ impl PreparedObjectRows {
     }
 
     /// The same ground samples used to build the worker's posed placements.
-    pub fn settle(&mut self, objects: &LevelObjects, around: &dyn Surroundings) {
+    pub fn settle(&mut self, objects: &LevelObjects, ground: &StructureGround<'_>) {
         for (index, object) in objects.iter().filter(|(_, object)| object.kind == ObjectType::Vehicle) {
             let Some(animator) = self.animators.get(&index) else { continue };
-            let suspension = rest_suspension(&animator.chain, &animator.model, &object.transform, around);
+            let suspension = rest_suspension(&animator.chain, &animator.model, &object.transform, ground);
             if !suspension.is_empty() {
                 self.suspension.insert(index, suspension.into());
             }
