@@ -29,8 +29,7 @@ struct Run {
     owners: usize,
     media: usize,
     starts: usize,
-    /// Voices the session's Wwise runtime started (its latest post
-    /// reports): a Wwise title's sounds start no world pieces.
+    /// Distinct Wwise starts observed over the run. Recent reports rotate.
     wwise_voices: usize,
     peak: f32,
     rms: f32,
@@ -70,6 +69,8 @@ fn run(game: GameId, scenario: &str, seconds: u64) -> Option<Run> {
     let block = blam_audio::BLOCK_FRAMES;
     let mut buffer = vec![0.0f32; block * channels];
     let mut feedback = Vec::new();
+    let mut voices = std::collections::HashSet::new();
+    let mut unsupported = std::collections::HashSet::new();
     let (mut sum, mut count) = (0.0f64, 0u64);
     let ticks_per_block = (f64::from(clock.tick_rate()) * block as f64 / f64::from(blam_audio::MIX_RATE)).max(1.0) as u64;
     let blocks = seconds * u64::from(blam_audio::MIX_RATE) / block as u64;
@@ -90,6 +91,16 @@ fn run(game: GameId, scenario: &str, seconds: u64) -> Option<Run> {
         session.submit(batch).unwrap_or_else(|_| panic!("{scenario}: the session refused a batch"));
         session.service(session.frame() * 1000 / u64::from(blam_audio::MIX_RATE));
         session.render_into(&mut buffer);
+        // Repeated posts can displace the reports of voices that started
+        // earlier and are still audible, particularly on H2A Relic.
+        if matches!(game, GameId::Halo4 | GameId::Halo2Amp) {
+            for report in session.wwise_reports(world.id()) {
+                voices.extend(report.voices.iter().map(|&(voice, _, _)| (report.playing, voice)));
+                if report.ended == Some(SilenceReason::UnsupportedCodec) {
+                    unsupported.insert(report.event_name);
+                }
+            }
+        }
         for s in &buffer {
             out.peak = out.peak.max(s.abs());
             sum += f64::from(*s) * f64::from(*s);
@@ -110,10 +121,10 @@ fn run(game: GameId, scenario: &str, seconds: u64) -> Option<Run> {
         }
     }
     out.rms = (sum / count.max(1) as f64).sqrt() as f32;
-    // Wwise voices play inside the session and report no piece starts to
-    // the world: count them from the session's post reports (the latest
-    // posts it keeps).
-    out.wwise_voices = session.worlds().into_iter().flat_map(|w| session.wwise_reports(w)).map(|r| r.voices.len()).sum();
+    out.wwise_voices = voices.len();
+    if !unsupported.is_empty() {
+        eprintln!("{scenario}: unsupported Wwise post sources: {unsupported:?}");
+    }
     if out.starts == 0 && out.wwise_voices == 0 {
         // Why nothing played: the world's latest recorded outcomes.
         for o in world.snapshot().recent.iter().rev().take(12) {

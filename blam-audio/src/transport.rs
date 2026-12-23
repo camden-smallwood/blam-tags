@@ -1164,4 +1164,136 @@ mod tests {
         let session = control.shutdown();
         assert!(session.is_some_and(|s| s.frame() >= 2 * BLOCK_FRAMES as u64));
     }
+
+    /// Run with `cargo test --release -p blam-audio bench_primed_render_transport -- --ignored --nocapture`.
+    /// Measures primed render/consume throughput, including the test driver's waits and checks.
+    /// The synthetic clip is decoded in memory; this does not measure disk streaming or
+    /// real-time underruns on a sound device.
+    #[test]
+    #[ignore = "opt-in render transport benchmark"]
+    fn bench_primed_render_transport() {
+        use blam_sim::game::world_clock::{Discontinuity, Tick, TickTime};
+        use blam_sim::sound::sound_commands::{Piece, PieceKind, SoundOp, VoiceParams};
+        use blam_sim::sound::sound_ids::{OwnerId, ProducerKind, QueueGeneration, RequestId, RoleId};
+        use blam_sim::sound::sound_media::{MediaRef, PlannedMedia};
+
+        use crate::MIX_RATE;
+
+        const CLIP_SECONDS: u64 = 60;
+        const BLOCKS_PER_PHASE: u64 = 512;
+
+        let world = WorldId { slot: 1, generation: 0 };
+        let tone = Arc::new(MediaRef::synthetic("transport bench tone", CLIP_SECONDS * u64::from(MIX_RATE), 1, MIX_RATE, 440.0));
+        let piece = Piece {
+            seq: 0,
+            media: tone.id,
+            kind: PieceKind::Loop,
+            gain_db: 0.0,
+            pitch_cents: 0.0,
+            fade_in_ms: 0.0,
+            overlap_ms: 0.0,
+            start_frame: 0,
+            choice: Default::default(),
+        };
+        let mut initial = SoundBatch::new(world);
+        initial.sequence = 1;
+        initial.from = Tick(60);
+        initial.to = Tick(61);
+        initial.push(SoundOp::RegisterMedia(PlannedMedia { media: tone, localized: None }));
+        initial.push(SoundOp::Start {
+            request: RequestId { world, serial: 1 },
+            role: RoleId { owner: OwnerId { world, slot: 1, generation: 0 }, producer: ProducerKind::Attachment, ordinal: 0, part: 0 },
+            at: TickTime::at(initial.from),
+            voice: VoiceParams { persistent: true, ..VoiceParams::default() },
+            generation: QueueGeneration(0),
+            pieces: vec![piece],
+        });
+        let mut session = AudioSession::new(crate::session::SessionConfig::default(), crate::media::MediaService::deterministic());
+        assert!(session.submit(initial).is_ok());
+
+        let config = TransportConfig::default();
+        let block_frames = config.block_frames;
+        let ready_samples = config.ready_blocks * block_frames * MIX_CHANNELS;
+        let capacity_samples = config.capacity_blocks * block_frames * MAX_MIX_CHANNELS;
+        let (control, output) = spawn_render_thread(session, config);
+        assert_eq!(output.channels(), MIX_CHANNELS);
+        assert_eq!(output.ring.capacity(), capacity_samples);
+        let worker = control.worker.as_ref().expect("render worker");
+        let prime = || {
+            let started = Instant::now();
+            loop {
+                // This thread is the sole consumer, so the read position stays
+                // fixed here. Check raw occupancy: available() clamps to capacity.
+                let queued = output.ring.written().wrapping_sub(output.ring.read_position());
+                assert!(queued <= capacity_samples);
+                assert!(queued <= ready_samples);
+                if queued == ready_samples {
+                    break;
+                }
+                assert!(!worker.is_finished(), "render worker stopped before priming the ring");
+                assert!(started.elapsed() < Duration::from_secs(10), "ring stalled at {queued}/{ready_samples} samples");
+                thread::yield_now();
+            }
+        };
+        let mut out = vec![0.0; block_frames * MIX_CHANNELS];
+        // Keep startup, scheduled latency and the synthetic decode out of the timings.
+        for _ in 0..8 {
+            prime();
+            assert_eq!(output.read(&mut out), out.len());
+        }
+
+        let measure = |label: &str, out: &mut [f32]| {
+            let before = control.progress();
+            let started = Instant::now();
+            for _ in 0..BLOCKS_PER_PHASE {
+                prime();
+                assert_eq!(output.read(out), out.len());
+                assert!(out.iter().all(|sample| sample.is_finite()));
+                assert!(out.iter().any(|&sample| sample != 0.0), "{label}: expected sustained audio");
+            }
+            let elapsed = started.elapsed();
+            let after = control.progress();
+            let frames = after.consumed_frames - before.consumed_frames;
+            let underruns = after.underruns - before.underruns;
+            let underrun_frames = after.underrun_frames - before.underrun_frames;
+            assert_eq!(frames, BLOCKS_PER_PHASE * block_frames as u64);
+            assert_eq!((underruns, underrun_frames), (0, 0), "{label}");
+            eprintln!("{label}: {frames} frames ({:.2} s of audio) in {elapsed:?}; {underruns} underruns, {underrun_frames} missing frames", frames as f64 / f64::from(MIX_RATE));
+        };
+        eprintln!("synthetic {CLIP_SECONDS} s mono clip; stereo ring primes to {ready_samples} samples (capacity {capacity_samples} sample slots at widest layout)");
+
+        measure("steady", &mut out);
+        let mut seek = SoundBatch::new(world);
+        seek.sequence = 2;
+        seek.to = Tick(1);
+        seek.discontinuity = Some(Discontinuity::Seek);
+        assert!(control.submit(seek).is_ok());
+        measure("after seek submission", &mut out);
+
+        prime();
+        let before = control.progress();
+        assert_eq!(control.device_changed(), before.endpoint + 1);
+        // The callback discards through its sampled write position and cannot
+        // read newer samples on this call, even if the worker refills immediately.
+        assert_eq!(output.read(&mut out), 0);
+        assert!(out.iter().all(|&sample| sample == 0.0));
+        let reset = control.progress();
+        assert_eq!(reset.flushed_samples - before.flushed_samples, ready_samples as u64);
+        assert_eq!(reset.consumed_frames, before.consumed_frames);
+        let underruns = reset.underruns - before.underruns;
+        let underrun_frames = reset.underrun_frames - before.underrun_frames;
+        assert_eq!((underruns, underrun_frames), (1, block_frames as u64));
+        eprintln!("endpoint reset: flushed {} samples; {underruns} expected underrun, {underrun_frames} missing frames", reset.flushed_samples - before.flushed_samples);
+        measure("after reset", &mut out);
+        let recovered = control.progress();
+        let rewinds = recovered.rewinds - before.rewinds;
+        let skipped = recovered.rewinds_skipped - before.rewinds_skipped;
+        assert_eq!(rewinds + skipped, 1);
+        eprintln!("endpoint recovery: {rewinds} rewinds, {skipped} skipped rewinds");
+
+        assert!(control.retire_world(world, 0.0));
+        let session = control.shutdown().expect("the worker returned its session");
+        assert!(session.worlds().is_empty());
+        assert!(session.log().iter().any(|event| event.world == world && event.decision == "discontinuity: seek"));
+    }
 }

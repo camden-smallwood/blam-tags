@@ -2423,6 +2423,124 @@ mod tests {
     }
 
     #[test]
+    fn a_wwise_loop_seam_preserves_active_pitch_and_filter_ramps() {
+        let loop_start = 300;
+        let source = samples_clip(
+            (0..900).map(|i| (i * 37 % 101) as f32 / 101.0 - 0.5).collect(),
+            32_000,
+            1,
+        );
+        // The reference is the same PCM with one lap appended in place.
+        let mut unrolled = source.samples.to_vec();
+        unrolled.extend_from_slice(&source.samples[loop_start as usize..]);
+        let unrolled = Arc::new(Clip {
+            frames: unrolled.len() as u64,
+            samples: unrolled.into(),
+            ..(*source).clone()
+        });
+        let make_voice = |piece: &Piece, clip: Arc<Clip>| {
+            let mut voice = Voice::new(piece, QueueGeneration(0), clip);
+            voice.set_pitch_limits(PitchLimits::WWISE);
+            voice.set_lowpass_control(Some(10.0));
+            voice.set_dry_lowpass_control(Some(20.0));
+            voice
+        };
+        let mut reference = make_voice(&piece(), unrolled);
+        let mut first = make_voice(&Piece { kind: PieceKind::Loop, ..piece() }, Arc::clone(&source));
+        assert!(first.set_continuation(Arc::clone(&source), loop_start, QueueGeneration(0), 1));
+
+        let mut steady = controls();
+        steady.spatial.wet = 0.5;
+        let mut down = steady;
+        down.spatial.pitch_cents = -200.0;
+        let width = BLOCK_FRAMES * MIX_CHANNELS;
+        let (mut expected, mut expected_send) = (vec![0.0; width], vec![0.0; width]);
+        for voice in [&mut reference, &mut first] {
+            expected.fill(0.0);
+            expected_send.fill(0.0);
+            let p = voice.render(&mut expected, &mut expected_send, BLOCK_FRAMES, [&steady, &steady], true, 0);
+            assert_eq!(p, VoiceProgress { frames: BLOCK_FRAMES, finished: false });
+            voice.set_lowpass_control(Some(70.0));
+            voice.set_dry_lowpass_control(Some(80.0));
+        }
+        expected.fill(0.0);
+        expected_send.fill(0.0);
+
+        let block_start = BLOCK_FRAMES as u64;
+        let p = reference.render(&mut expected, &mut expected_send, BLOCK_FRAMES, [&down, &down], true, block_start);
+        assert_eq!(p, VoiceProgress { frames: BLOCK_FRAMES, finished: false });
+        let (mut actual, mut actual_send) = (vec![0.0; width], vec![0.0; width]);
+        let p = first.render(&mut actual, &mut actual_send, BLOCK_FRAMES, [&down, &down], true, block_start);
+        assert!(p.finished && (1..BLOCK_FRAMES).contains(&p.frames));
+        assert_ne!(first.overshoot().fraction, 0.0);
+
+        let mut next = make_voice(&Piece { seq: 1, start_frame: loop_start, ..piece() }, Arc::clone(&source));
+        next.set_lowpass_control(Some(70.0));
+        next.set_dry_lowpass_control(Some(80.0));
+        next.continue_from(&source, first.end(), first.overshoot());
+        next.continue_render_state(&first);
+        let offset = p.frames * MIX_CHANNELS;
+        let remaining = BLOCK_FRAMES - p.frames;
+        let q = next.render(&mut actual[offset..], &mut actual_send[offset..], remaining, [&down, &down], true, block_start + p.frames as u64);
+        assert_eq!(q, VoiceProgress { frames: remaining, finished: false });
+        assert_eq!(to_fixed(next.phase()) + ((source.frames - loop_start) << 16), to_fixed(reference.phase()));
+        assert_eq!(actual, expected);
+        assert_eq!(actual_send, expected_send);
+    }
+
+    #[test]
+    fn a_wwise_stop_cancels_loop_lookahead_before_the_seam() {
+        let source = clip(8, MIX_RATE / 2);
+        let mut voice = Voice::new(&Piece { start_frame: 5, ..piece() }, QueueGeneration(0), Arc::clone(&source));
+        voice.set_pitch_limits(PitchLimits::WWISE);
+        assert!(voice.set_continuation(Arc::clone(&source), 2, QueueGeneration(0), 1));
+        assert!(voice.set_continuation_head(Arc::from([0.75f32; 3])));
+        assert_eq!(voice.remaining_frames(0.0), 6);
+
+        // Without loop lookahead the resampler stops at the last source
+        // sample, even though the fade would outlast the piece.
+        voice.fade_out(12);
+        assert!(voice.continuation().is_none());
+        assert!(!voice.set_continuation(source, 2, QueueGeneration(0), 2));
+        assert_eq!(voice.remaining_frames(0.0), 4);
+        let c = controls();
+        let (mut out, mut send) = ([0.0; 16], [0.0; 16]);
+        let p = voice.render(&mut out, &mut send, 8, [&c, &c], true, 0);
+        assert_eq!(p, VoiceProgress { frames: 4, finished: true });
+        assert_eq!(voice.phase(), Phase::at(7));
+        assert_eq!(out[4 * MIX_CHANNELS..], [0.0; 8]);
+    }
+
+    #[test]
+    fn a_long_virtual_advance_from_a_wwise_seek_keeps_the_fraction_on_resume() {
+        let source = clip(8_000, MIX_RATE / 2);
+        let mut voice = Voice::new(&Piece { start_frame: 17, ..piece() }, QueueGeneration(0), Arc::clone(&source));
+        voice.set_pitch_limits(PitchLimits::WWISE);
+        let mut c = controls();
+        c.spatial.wet = 0.5;
+        let mut out = [1.0; MIX_CHANNELS];
+        let mut send = [1.0; MIX_CHANNELS];
+        let p = voice.render(&mut out, &mut send, 12_001, [&c, &c], false, 0);
+        assert_eq!(p, VoiceProgress { frames: 12_001, finished: false });
+        assert_eq!(voice.phase(), Phase { frame: 6_017, fraction: 0.5 });
+        assert_eq!(out, [1.0; MIX_CHANNELS]);
+        assert_eq!(send, [1.0; MIX_CHANNELS]);
+
+        assert_eq!(voice.rewind(4_096, 0.0), 4_096);
+        assert_eq!(voice.phase(), Phase { frame: 3_969, fraction: 0.5 });
+        out.fill(0.0);
+        send.fill(0.0);
+        let p = voice.render(&mut out, &mut send, 1, [&c, &c], true, 12_001);
+        assert_eq!(p, VoiceProgress { frames: 1, finished: false });
+        let sample = (source.sample(3_969, 0) + source.sample(3_970, 0)) * 0.5;
+        let gain = pan::matrix(1, &c.spatial)[0];
+        assert!((out[0] - sample * gain).abs() < 1e-6);
+        assert_eq!(voice.phase(), Phase::at(3_970));
+        assert_eq!(voice.rewind(u64::MAX, 0.0), 7_906);
+        assert_eq!(voice.phase(), Phase::at(17));
+    }
+
+    #[test]
     fn a_wwise_rewind_moves_back_in_whole_steps() {
         let mut v = wwise_voice(clip(10_000, 32_000));
         let c = controls();
