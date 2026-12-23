@@ -341,7 +341,12 @@ impl RenderWorld {
         state.stepped = self.stepped;
 
         let world = self.parts();
-        let cx = ViewContext { world, sim: &self.sim, input, time: self.clock, dt, visible: None, exposure };
+        // Consume each completed picture once. A readback redraw of a paused
+        // picture must not animate its grain, even when another pane is busy.
+        if advanced && changed {
+            state.grain_frame = state.grain_frame.wrapping_add(1);
+        }
+        let cx = ViewContext { world, sim: &self.sim, input, time: self.clock, dt, visible: None, exposure, grain_frame: state.grain_frame };
         let mut visible = self.game.visible(&cx, &mut state.cluster, &mut state.game);
         visible.set.occluder_filter = input.into();
         let game = self.game.view(&ViewContext { visible: Some(&visible), ..cx }, &visible, &mut state.game, exposure);
@@ -453,7 +458,7 @@ impl RenderWorld {
         let visible = everything(world, state.cluster.last);
         // Trackers of its own: the pane's must not follow this frame's camera.
         let mut trackers = self.game.new_view_state();
-        let cx = ViewContext { world, sim: &self.sim, input, time: self.clock, dt: 0.0, visible: Some(&visible), exposure };
+        let cx = ViewContext { world, sim: &self.sim, input, time: self.clock, dt: 0.0, visible: Some(&visible), exposure, grain_frame: state.grain_frame };
         let game = self.game.view(&cx, &visible, &mut trackers, exposure);
 
         let mut images = Vec::new();
@@ -1085,6 +1090,34 @@ mod tests {
         let mesh = added.mesh(mesh(material.0));
         let row = Box::new(instance(mesh.0));
         WorldEdit { added, rows: vec![RowEdit::Push { row, clusters: Vec::new() }], ..WorldEdit::default() }
+    }
+
+    #[test]
+    fn grain_follows_presented_pictures_in_one_pane() {
+        use crate::render::views::render_view_frame::PreviousView;
+        let world = world();
+        let [mut one, mut other] = [1, 2].map(|pane| ViewState::new(ViewId(pane), OwnerId(0), &world));
+        let present = |state: &ViewState| {
+            let frame = state.last.as_ref().unwrap();
+            state.feedback.write(|report| {
+                report.gate.shown = true;
+                report.completed = Some((frame.world, PreviousView::of(frame)));
+            });
+        };
+        world.view_frame(&mut one, &input(1), &caps());
+        present(&one);
+        world.view_frame(&mut one, &input(100), &caps());
+        assert_eq!(one.grain_frame, 0, "paused redraw");
+        present(&one);
+        let mut moved = input(400);
+        moved.view.position[0] = 1.0;
+        world.view_frame(&mut one, &moved, &caps());
+        assert_eq!(one.grain_frame, 1);
+        moved.app_frame += 1;
+        moved.view.position[0] = 2.0;
+        world.view_frame(&mut one, &moved, &caps());
+        world.view_frame(&mut other, &moved, &caps());
+        assert_eq!((one.grain_frame, other.grain_frame), (1, 0), "no new presentation");
     }
 
     #[test]

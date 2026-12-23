@@ -334,7 +334,7 @@ impl Mirrors {
         };
         visible.set.instances = self.contents(&seen, &real.set, cx.world, cx.input);
         let input = reflected_input(cx.input, view);
-        let reflected = ViewContext { world: cx.world, sim: cx.sim, input: &input, time: cx.time, dt: 0.0, visible: None, exposure: cx.exposure };
+        let reflected = ViewContext { world: cx.world, sim: cx.sim, input: &input, time: cx.time, dt: 0.0, visible: None, exposure: cx.exposure, grain_frame: cx.grain_frame };
         let objects = objects.map(|layer| ObjectView::choose(&reflected, layer, &ObjectView::default(), &mut visible)).unwrap_or_default();
         hide_layers(&mut visible, cx.world, cx.input.layers);
         let surfaces = geometry.visible(&SurfaceFlags::of(level, &seen), None);

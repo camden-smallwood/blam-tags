@@ -15,6 +15,7 @@ pub(super) fn reflected_view(
     features: &FeatureList<Halo1Game>,
 ) -> GameView {
     let cx = ViewContext {
+        grain_frame: 0,
         world: frame.world,
         sim: frame.sim,
         input,

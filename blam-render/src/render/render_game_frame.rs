@@ -208,6 +208,8 @@ pub struct StepContext<'a> {
 
 /// While the values of one view are worked out.
 pub struct ViewContext<'a> {
+    /// Film grain follows pictures shown by this pane, independent of UI ticks.
+    pub grain_frame: u32,
     pub world: WorldRef<'a>,
     pub sim: &'a SimWorld,
     pub input: &'a ViewInput,

@@ -132,6 +132,7 @@ pub struct ViewState {
     pub(crate) last: Option<Arc<ViewFrame>>,
     /// `RenderWorld`'s sum of steps at the last frame.
     pub(crate) stepped: f64,
+    pub(crate) grain_frame: u32,
     pub(crate) warm: Option<KeptWarmFrame>,
     /// The text of a panic while a frame of this world was made: it is not
     /// tried again.
@@ -154,6 +155,7 @@ impl ViewState {
             world: world.id,
             last: None,
             stepped: 0.0,
+            grain_frame: 0,
             warm: None,
             broken: None,
             overlay: Arc::default(),

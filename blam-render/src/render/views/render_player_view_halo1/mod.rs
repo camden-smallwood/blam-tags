@@ -332,6 +332,7 @@ impl GameFrame for Halo1Frame {
         self.parts.features.list.images(cx, images);
         if self.mirrors.is_some() && cx.game.halo1().is_some_and(|game| game.mirror.is_none()) {
             let warm = ViewContext {
+                grain_frame: 0,
                 world: cx.world, sim: cx.sim, input: cx.input, time: f64::from(cx.time), dt: 0.0, visible: Some(cx.visible), exposure: cx.exposure,
             };
             let mut state = self.new_view_state();

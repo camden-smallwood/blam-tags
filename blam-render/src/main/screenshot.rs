@@ -489,6 +489,7 @@ fn recipes(
     backgrounds.iter().map(|&background| {
         let mut still = ViewState::new(state.id, state.owner, world);
         still.exposure = state.exposure.held();
+        still.grain_frame = state.grain_frame;
         still.cluster.last = state.cluster.last;
         let mut view = input.view;
         let old_aspect = view.size[0].max(1) as f32 / view.size[1].max(1) as f32;

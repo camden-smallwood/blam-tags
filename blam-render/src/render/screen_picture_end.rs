@@ -242,7 +242,7 @@ impl PictureEnd {
         screen.fxaa = self.fxaa.is_some();
         screen.motion_blur = self.motion.as_ref().map(|motion| motion.of(&cx.input.view, screen.sample.settings.suck()));
         screen.noise = (self.noise_map || matches!(self.game, GameId::Halo4 | GameId::Halo2Amp)).then(|| {
-            let number = cx.input.app_frame as u32;
+            let number = cx.grain_frame;
             let [bright, dark] = screen.sample.settings.noise();
             let random = [0, 1].map(|salt| hashed_real(number as f32, salt));
             NoiseFrame { number, params: reach_noise_params(bright, dark), offset: reach_noise_offset(number, random) }

@@ -1243,7 +1243,7 @@ mod tests {
     fn walk(world: &RenderWorld, limit: WalkLimit) -> VisibleLevel {
         let input = input(view([0.5, 0.0, 0.0]));
         let exposure = ExposureValue { value: 1.0, stops: 0.0, settled: true };
-        let cx = ViewContext { world: parts(world), sim: &world.sim, input: &input, time: 0.0, dt: 0.0, visible: None, exposure };
+        let cx = ViewContext { world: parts(world), sim: &world.sim, input: &input, time: 0.0, dt: 0.0, visible: None, exposure, grain_frame: 0 };
         // There are no leaves here: the camera stays in its last cluster.
         let visible = walk_level(&cx, &mut CameraClusterState { last: Some(at(0)) }, |start| {
             assert_eq!(start, at(0));
