@@ -311,9 +311,20 @@ impl Pages {
     const MOST: usize = 64 * 1024 * 1024;
 
     fn place(&mut self, kind: PageKind, len: usize) -> Place {
+        // Placed geometry frequently replaces the mesh's lightmap UVs
+        // with an instance's own row. Keep those sparse fallback streams
+        // independently uploadable without fragmenting vertex/index pages.
+        let most = match kind {
+            PageKind::Stream(VertexStream::LightmapUv | VertexStream::ReachLightmapUv) => 256 * 1024,
+            _ => Self::MOST,
+        };
+        self.place_with_limit(kind, len, most)
+    }
+
+    fn place_with_limit(&mut self, kind: PageKind, len: usize, most: usize) -> Place {
         let open = self.open.iter().position(|(of, _)| *of == kind);
         let page = match open.map(|at| self.open[at].1) {
-            Some(page) if self.sizes[page] + len <= Self::MOST => page,
+            Some(page) if self.sizes[page] + len <= most => page,
             _ => {
                 let page = self.sizes.len();
                 self.sizes.push(0);
@@ -2383,6 +2394,42 @@ mod tests {
             assert_eq!(piece.vertices.bytes(), bytes.repeat(3), "{layout:?}");
             assert_eq!(piece.nodes[..], if layout.is_skinned() { vec![9, 4] } else { Vec::new() }, "{layout:?}");
         }
+    }
+
+    #[test]
+    fn sparse_uvs_split_without_fragmenting_the_vertex_page() {
+        let mut pages = Pages::default();
+        let kind = PageKind::Vertices(LevelVertexLayout::Halo4World);
+        let a = pages.place(kind, 2 << 20);
+        let b = pages.place(kind, 2 << 20);
+        assert_eq!(a.page, b.page);
+        for stream in [VertexStream::LightmapUv, VertexStream::ReachLightmapUv] {
+            let kind = PageKind::Stream(stream);
+            let stride = stream.table().stride as usize;
+            let first = pages.place(kind, (256 << 10) / stride * stride);
+            let second = pages.place(kind, stride);
+            assert_ne!(first.page, second.page);
+            assert_eq!(second.start, 0);
+        }
+    }
+
+    #[test]
+    fn split_pages_keep_whole_runs_and_separate_element_types() {
+        let mut pages = Pages::default();
+        let short = PageKind::Indices(IndexFormat::U16);
+        let long = PageKind::Indices(IndexFormat::U32);
+        let a = pages.place_with_limit(short, 8, 16);
+        let b = pages.place_with_limit(long, 12, 16);
+        let c = pages.place_with_limit(short, 8, 16);
+        assert_eq!(a.page, c.page);
+        assert_eq!(c.start, 8);
+        assert_ne!(b.page, c.page);
+        let big = pages.place_with_limit(short, 20, 16);
+        let next = pages.place_with_limit(short, 4, 16);
+        assert_ne!(big.page, c.page);
+        assert_ne!(big.page, next.page);
+        assert_eq!((big.start, big.len, next.start), (0, 20, 0));
+        assert_eq!(pages.sizes, [16, 12, 20, 4]);
     }
 
     #[test]
