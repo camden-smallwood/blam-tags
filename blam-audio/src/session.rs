@@ -877,13 +877,25 @@ impl Request {
         if self.queue.is_empty() {
             return;
         }
+        self.leave_window(cx.media);
         let dropped: Vec<(QueueGeneration, u32)> = self.queue.drain(..).map(|q| (q.generation, q.piece.seq)).collect();
         report_unplayed(cx, self.id, dropped);
     }
 
-    fn prefetch(cx: &mut Cx<'_>, pieces: &[Piece]) {
-        for p in pieces {
-            let _ = cx.media.request(p.media, cx.now_ms);
+    // Queue metadata stays intact for sequence and retirement feedback.
+    // Decode only the head, seam successor and one more piece to cover
+    // an overlap. As pieces start, replenish the newly exposed position.
+    const READ_AHEAD: usize = 3;
+
+    fn fill_window(&self, cx: &mut Cx<'_>, already: usize) {
+        for q in self.queue.iter().take(Self::READ_AHEAD).skip(already) {
+            cx.media.anticipate(q.piece.media, cx.now_ms);
+        }
+    }
+
+    fn leave_window(&self, media: &mut MediaService) {
+        for q in self.queue.iter().take(Self::READ_AHEAD) {
+            media.leave(q.piece.media);
         }
     }
 
@@ -980,13 +992,14 @@ impl Request {
         }
         let keeps_head = mode == QueueMode::Append && generation == self.generation && !self.queue.is_empty();
         if generation > self.generation {
+            self.leave_window(cx.media);
             let (older, keep): (Vec<QueuedPiece>, Vec<QueuedPiece>) = self.queue.drain(..).partition(|q| q.generation < generation);
             report_unplayed(cx, self.id, older.iter().map(|q| (q.generation, q.piece.seq)));
             self.queue = keep.into();
+            self.fill_window(cx, 0);
             self.generation = generation;
             self.body_fade_at_seam = None;
         }
-        Self::prefetch(cx, &pieces);
         // Appending behind the same head leaves both prepared and already
         // rendered seams valid. A changed queue head needs a new seam.
         if !keeps_head {
@@ -994,6 +1007,12 @@ impl Request {
             self.continuation_head = None;
             if let Some(v) = self.current.as_mut() {
                 v.clear_continuation();
+            }
+            // A replacement starts a new wait, even if it uses the same
+            // media. Overlap can leave the existing queue head in place.
+            if self.queue.is_empty() || matches!(mode, QueueMode::AfterCurrent | QueueMode::Now { .. }) {
+                self.pending_media = None;
+                self.pending_since = None;
             }
         }
         match mode {
@@ -1035,7 +1054,9 @@ impl Request {
             self.starved = false;
             self.starved_since = None;
         }
+        let already = self.queue.len();
         self.queue.extend(pieces.into_iter().map(|piece| QueuedPiece { piece, generation }));
+        self.fill_window(cx, already);
     }
 
     /// Start the head of the queue as the current voice. `false` when
@@ -1060,9 +1081,11 @@ impl Request {
                 return false;
             };
             let media = front.piece.media;
-            match cx.media.request(media, cx.now_ms) {
+            match cx.media.request_queued(media, cx.now_ms) {
                 MediaState::Ready(clip) => {
                     let Some(q) = self.queue.pop_front() else { return false };
+                    cx.media.leave(media);
+                    self.fill_window(cx, Self::READ_AHEAD - 1);
                     // A clip read short of its declared length plays what
                     // was read; the short read keeps its own reason
                     // (streaming.md #3, h3-stream-retirement.md).
@@ -1176,7 +1199,7 @@ impl Request {
             return true;
         }
         match self.queue.front() {
-            Some(front) => matches!(cx.media.request(front.piece.media, cx.now_ms), MediaState::Ready(_)),
+            Some(front) => matches!(cx.media.request_queued(front.piece.media, cx.now_ms), MediaState::Ready(_)),
             None => true,
         }
     }
@@ -1193,7 +1216,7 @@ impl Request {
             return;
         }
         let Some((media, generation, seq)) = self.queue.front().map(|q| (q.piece.media, q.generation, q.piece.seq)) else { return };
-        match cx.media.request(media, cx.now_ms) {
+        match cx.media.request_queued(media, cx.now_ms) {
             MediaState::Ready(_) => {
                 self.pending_media = None;
                 self.pending_since = None;
@@ -1787,8 +1810,8 @@ impl World {
                 for p in &pieces {
                     cx.media.rearm_for_owner(p.media, cx.now_ms);
                 }
-                Request::prefetch(cx, &pieces);
                 let mut r = Request::new(request, role, voice, generation, pieces, at);
+                r.fill_window(cx, 0);
                 r.set_output(self.voice_output(false));
                 r.transmission = self.transmission;
                 r.body_fade_game = self.game.filter(|_| self.rules.body_fade && r.params.persistent);
@@ -2076,6 +2099,9 @@ impl World {
         self.wwise.runtime.retire(&mut outs);
         self.apply_wwise(cx, outs, frame);
         self.collect_wwise(cx, frame);
+        for voice in self.wwise.voices.values() {
+            voice.leave_media(cx.media);
+        }
         self.wwise.voices.clear();
         self.collect_ended();
     }
@@ -2150,6 +2176,14 @@ struct WwiseVoice {
 }
 
 impl WwiseVoice {
+    fn leave_media(&self, media: &mut MediaService) {
+        self.request.leave_window(media);
+        media.leave(self.media);
+        if let Some(outro) = self.outro {
+            media.leave(outro);
+        }
+    }
+
     fn new(start: &VoiceStart, params: &VoiceParams, frame: u64) -> Self {
         let id = RequestId { world: start.playing.world, serial: WWISE_VOICE_SERIAL | start.voice };
         let role = RoleId { owner: start.emitter, producer: ProducerKind::Audition, ordinal: start.node, part: 0 };
@@ -2228,7 +2262,7 @@ impl WwiseVoice {
         if !more(self.laps) || self.request.queue.len() >= 2 {
             return;
         }
-        let clip = match cx.media.request(self.media, cx.now_ms) {
+        let clip = match cx.media.request_queued(self.media, cx.now_ms) {
             MediaState::Ready(clip) => clip,
             MediaState::Pending => return,
             MediaState::Failed { reason, .. } => {
@@ -2768,7 +2802,7 @@ impl World {
                     let (params, post_gain) = self.wwise.posts.get(&start.playing.serial).map_or_else(|| (VoiceParams::default(), 1.0), |p| (p.params.clone(), p.control.value()));
                     for media in std::iter::once(&start.media).chain(&start.outro) {
                         self.register(cx.media, PlannedMedia { media: Arc::clone(media), localized: None });
-                        let _ = cx.media.request(media.id, cx.now_ms);
+                        cx.media.anticipate(media.id, cx.now_ms);
                     }
                     cx.note(frame, Some(start.playing), "wwise voice started", None);
                     let mut voice = WwiseVoice::new(&start, &params, frame);
@@ -2791,7 +2825,9 @@ impl World {
                     // the next refresh (h2amp-relic-emitter-refresh.md).
                     let levels = self.wwise.runtime.emitter_aux_levels(start.emitter);
                     voice.set_aux_levels(&levels, 0);
-                    self.wwise.voices.insert(start.voice, voice);
+                    if let Some(old) = self.wwise.voices.insert(start.voice, voice) {
+                        old.leave_media(cx.media);
+                    }
                     // A woken emitter's stale rows may name a bus no room
                     // holds: in the game its bus is fed from the post's
                     // first block (each bus is its own instance, made on
@@ -2956,6 +2992,7 @@ impl World {
             }
             for key in over {
                 let Some(v) = self.wwise.voices.remove(&key) else { continue };
+                v.leave_media(cx.media);
                 let reason = v.failed.or(v.request.last_outcome).unwrap_or(SilenceReason::NaturalEnd);
                 let mut outs = Vec::new();
                 self.wwise.runtime.voice_ended(key, reason, frame, &mut outs);
@@ -3960,10 +3997,16 @@ impl AudioSession {
             w.apply_wwise(&mut cx, outs, frame);
             let world_paused = w.paused;
             for v in w.wwise.voices.values_mut() {
+                if v.is_over() {
+                    continue;
+                }
                 // Waiting: a queued piece on pending media, or the first
                 // lap not yet queued because the clip is still loading.
-                let waiting = v.request.pending_media.is_some() || (v.laps == 0 && !v.request.any_started && frame >= v.at_frame);
-                if v.is_over() || !waiting {
+                let waiting_media = v.request.pending_media.or_else(|| (v.laps == 0 && !v.request.any_started && frame >= v.at_frame).then_some(v.media));
+                let Some(media) = waiting_media else { continue };
+                if !matches!(cx.media.state(media), MediaState::Pending) {
+                    v.request.pending_media = None;
+                    v.request.pending_since = None;
                     continue;
                 }
                 if world_paused || v.paused || v.held || v.request.virtual_ {
@@ -3982,6 +4025,14 @@ impl AudioSession {
             for r in w.requests.values_mut() {
                 if r.ended || r.end_reason.is_some() {
                     continue;
+                }
+                // Polling may have settled the wait since the last render.
+                // Let the queue handle the ready clip or report the media failure.
+                if let Some(media) = r.pending_media
+                    && !matches!(cx.media.state(media), MediaState::Pending)
+                {
+                    r.pending_media = None;
+                    r.pending_since = None;
                 }
                 if r.pending_media.is_none() {
                     // A queue that ran dry with nothing pending and nothing
@@ -5898,6 +5949,81 @@ mod tests {
         assert_eq!(ends(&fb, a), vec![SilenceReason::TimedOut]);
     }
 
+    #[test]
+    fn completed_media_is_not_expired_before_the_next_render() {
+        let m = media("late", 1000);
+        let a = rid(W1, 1);
+        for (persistent, kind) in [(false, PieceKind::Impulse), (true, PieceKind::Loop)] {
+            let mut s = session();
+            s.media_mut().register(planned(&m));
+            s.media_mut().hold_pending(m.id);
+            s.submit(batch(W1, 1, 0, 1, vec![start(a, role(W1, 1), 0, vec![piece(0, m.id, kind)], persistent)])).unwrap();
+            s.service(0);
+            // Advance beyond the one-shot frame budget without servicing it.
+            s.render_into(&mut vec![0.0; 16 * BLOCK_FRAMES * MIX_CHANNELS]);
+            assert_eq!(s.worlds[&W1].requests[&a.serial].pending_media, Some(m.id));
+
+            s.media_mut().release_hold(m.id);
+            assert!(matches!(s.media_mut().request(m.id, 0), MediaState::Ready(_)));
+            s.service(2001);
+            let mut fb = Vec::new();
+            s.drain_feedback(&mut fb);
+            assert!(ends(&fb, a).is_empty());
+            render(&mut s, 1, &mut fb);
+            assert!(started(&fb, a, 0).is_some());
+        }
+    }
+
+    #[test]
+    fn replacing_a_pending_head_restarts_its_stall_budget() {
+        let m = media("loop", 1000);
+        let mut s = session();
+        s.media_mut().register(planned(&m));
+        s.media_mut().hold_pending(m.id);
+        let a = rid(W1, 1);
+        s.submit(batch(W1, 1, 0, 1, vec![start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true)])).unwrap();
+        s.service(0);
+        s.render_into(&mut vec![0.0; 3 * BLOCK_FRAMES * MIX_CHANNELS]);
+        assert_eq!(s.worlds[&W1].requests[&a.serial].pending_since, Some(0));
+
+        let op = SoundOp::Queue { request: a, generation: QueueGeneration(0), mode: QueueMode::AfterCurrent, pieces: vec![piece(1, m.id, PieceKind::Loop)] };
+        s.worlds.get_mut(&W1).unwrap().schedule(s.frame as i64, s.order + 1, op);
+        s.service(2001);
+        let mut fb = Vec::new();
+        render(&mut s, 1, &mut fb);
+        s.service(4001);
+        s.drain_feedback(&mut fb);
+        assert!(ends(&fb, a).is_empty());
+        s.service(4002);
+        s.drain_feedback(&mut fb);
+        assert_eq!(ends(&fb, a), vec![SilenceReason::TimedOut]);
+    }
+
+    #[test]
+    fn completed_wwise_media_is_not_timed_out_before_the_next_render() {
+        let body = media("body", 1000);
+        let outro = media("outro", 48_000);
+        let mut s = session();
+        s.media_mut().hold_pending(body.id);
+        s.media_mut().hold_pending(outro.id);
+        wwise_outs(&mut s, vec![WwiseOutput::Start(wwise_start(1, &body, Some(&outro), LoopCount::Plays(2)))]);
+        s.service(0);
+
+        // The first wait is for the body before any lap can be queued.
+        s.media_mut().release_hold(body.id);
+        assert!(matches!(s.media_mut().request(body.id, 0), MediaState::Ready(_)));
+        s.service(2001);
+        s.render_into(&mut vec![0.0; BLOCK_FRAMES * MIX_CHANNELS]);
+        assert_eq!(s.worlds[&W1].wwise.voices[&1].request.pending_media, Some(outro.id));
+
+        // The second wait is for the outro at the head of the queue.
+        s.media_mut().release_hold(outro.id);
+        assert!(matches!(s.media_mut().request(outro.id, 2001), MediaState::Ready(_)));
+        s.service(4002);
+        s.render_into(&mut vec![0.0; BLOCK_FRAMES * MIX_CHANNELS]);
+        assert!(wwise_position(&s, 1).is_some_and(|(media, _)| media == outro.id));
+    }
+
     /// FIXES #13: consecutive pieces of a 44.1 kHz recording continue the
     /// resampler's fractional phase: two 1,000-frame pieces take
     /// `ceil(2000 / 0.91875)` = 2,177 output frames, not 2 × 1,089.
@@ -5914,6 +6040,74 @@ mod tests {
         assert_eq!(consumed(&fb, a, 0), Some(first + 1088));
         assert_eq!(started(&fb, a, 1), Some(first + 1089));
         assert_eq!(consumed(&fb, a, 1), Some(first + 2176));
+    }
+
+    #[test]
+    fn queue_window_advances_through_appends_without_changing_sample_boundaries() {
+        let clips: Vec<_> = (0..24).map(|i| media("chain", 800 + i)).collect();
+        let pieces: Vec<_> = clips.iter().enumerate().map(|(i, m)| {
+            piece(i as u32, m.id, if i + 1 == clips.len() { PieceKind::Out } else { PieceKind::Loop })
+        }).collect();
+        let id = rid(W1, 1);
+        let mut ops: Vec<_> = clips.iter().map(register).collect();
+        ops.push(start(id, role(W1, 1), 0, pieces[..4].to_vec(), true));
+        ops.push(SoundOp::Queue { request: id, generation: QueueGeneration(0), mode: QueueMode::Append, pieces: pieces[4..].to_vec() });
+        let mut s = session();
+        s.submit(batch(W1, 1, 0, 1, ops)).unwrap();
+        let mut fb = Vec::new();
+        render(&mut s, 3, &mut fb);
+        assert!(s.media().stats().ready <= Request::READ_AHEAD + 2);
+        render(&mut s, 24, &mut fb);
+        let mut next = 2048;
+        for seq in 0..24 {
+            assert_eq!(started(&fb, id, seq), Some(next));
+            next += 800 + u64::from(seq);
+            assert_eq!(consumed(&fb, id, seq), Some(next - 1));
+        }
+        assert_eq!(ends(&fb, id), [SilenceReason::NaturalEnd]);
+        assert_eq!(s.media().stats().pinned, 0);
+    }
+
+    /// Compare the former eager schedule with the bounded window. Both use
+    /// the same synchronous test decoder; the production mixer uses workers.
+    #[test]
+    #[ignore = "release audio lifecycle measurement"]
+    fn benchmark_cancelled_music_queue() {
+        use std::time::Instant;
+        let clips: Vec<_> = (0..96).map(|i| media("long queue", 96_000 + i)).collect();
+        let pieces: Vec<_> = clips.iter().enumerate().map(|(n, m)| piece(n as u32, m.id, PieceKind::Loop)).collect();
+        let mut reference = None;
+        for eager in [true, false] {
+            let mut s = session();
+            let mut ops: Vec<_> = clips.iter().map(register).collect();
+            if eager {
+                ops.extend(clips.iter().map(|m| SoundOp::Prefetch { media: m.id }));
+            }
+            for i in 1..=2 {
+                ops.push(start(rid(W1, i), role(W1, i as u32), 0, pieces.clone(), true));
+            }
+            let began = Instant::now();
+            s.submit(batch(W1, 1, 0, 1, ops)).unwrap();
+            let mut output = vec![0.0; BLOCK_FRAMES * MIX_CHANNELS * 8];
+            s.service(0);
+            s.render_into(&mut output);
+            let elapsed = began.elapsed();
+            let library = s.media().library().clone();
+            let stats = library.stats();
+            assert_eq!(stats.decodes, if eager { 96 } else { 4 });
+            assert!(output.iter().any(|sample| *sample != 0.0));
+            if let Some(original) = reference.take() {
+                assert_eq!(output, original);
+            } else {
+                reference = Some(output);
+            }
+            s.retire_world(W1, 0.0);
+            let released = library.release_inactive();
+            assert_eq!(released, stats.cached_bytes);
+            assert_eq!(library.stats().cached_bytes, 0);
+            eprintln!("queue eager={eager} owners=2 pieces=96 decodes={} bytes={} released={released} elapsed={elapsed:?}",
+                stats.decodes, stats.cached_bytes);
+        }
     }
 
     #[test]

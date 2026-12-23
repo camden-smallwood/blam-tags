@@ -151,7 +151,9 @@ fn decode_route(planned: &PlannedMedia, library: &MediaLibrary) -> Result<(Clip,
     match &media.source {
         MediaSource::InTag { samples, codec, channels, sample_rate, stored_frames } => {
             let layout = if samples.store.game() == Some(GameId::Halo2) { Pieces::Chunks } else { Pieces::Streams };
-            let clip = decode_inline(media.id, samples.read()?, layout, *codec, *channels, *sample_rate, *stored_frames, notes)?;
+            let samples = samples.read()?;
+            library.note_encoded(samples.bytes.len() as u64);
+            let clip = decode_inline(media.id, samples, layout, *codec, *channels, *sample_rate, *stored_frames, notes)?;
             let frames = clip.frames;
             Ok((clip, None, frames))
         }
@@ -214,6 +216,7 @@ fn decode_wem_source(id: MediaId, library: &MediaLibrary, dir: &Path, language: 
         // external table (external-tags.md #4-5), never the stream table.
         WemLocation::External => (packages.read_external(file_id)?, packages.external_package(file_id)),
     };
+    library.note_encoded(bytes.len() as u64);
     let decoded = decode_wem_media(&bytes).map_err(|e| (SilenceReason::CorruptData, format!("WEM {file_id}: {e}")))?;
     drop(bytes);
     let mut pcm = decoded.pcm;
@@ -495,6 +498,7 @@ fn decode_fmod(library: &MediaLibrary, request: &FmodRequest<'_>, notes: &mut Ve
         check_manifest_length(row, num_samples).map_err(|error| (SilenceReason::CorruptData, format!("`{key}` (bank {bank} subsound {sub}): {error}")))?;
     }
     let mut pcm = set.decode(bank, sub).map_err(|error| (SilenceReason::CorruptData, format!("bank {bank} subsound {sub}: {error}")))?;
+    library.note_encoded(fsb.subsounds[sub].data_len);
     let decoded = pcm.frame_count() as u64;
     // Scene playback submits only the chunks the `.fsb.info` row counts; an
     // audition plays the whole recording.

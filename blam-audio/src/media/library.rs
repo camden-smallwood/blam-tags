@@ -11,7 +11,7 @@
 //!   there is nothing to do. They never hold a lock while they read or decode.
 //! - **Clips go least recently used first** when their bytes pass the budget,
 //!   never while someone holds the clip or its samples.
-//! - **Bank and package files are opened once** and stay open until
+//! - **Bank and package files are shared** until idle cleanup or
 //!   [`MediaLibrary::files_changed`] names them. What was being read across
 //!   that change is read again, so a delayed result of the old file never
 //!   lands (readiness-reach.md #8, language-switch.md).
@@ -53,6 +53,27 @@ const CLIP_FAILURE_STANDS: Duration = Duration::from_secs(1);
 /// The same for banks. A session asks again after 100 ms of its own time at
 /// the earliest, which may run a little ahead of the clock.
 const BANKS_FAILURE_STANDS: Duration = Duration::from_millis(50);
+
+/// Best-effort calls to `prefetch` never occupy more than this many jobs,
+/// including work in progress. Actual clip and session requests bypass it.
+const MAX_PREFETCH: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MediaPressure {
+    /// Cumulative encoded recording bytes entering decoders. Excludes
+    /// metadata, tag identity reads, synthetic media and foreign decoders.
+    pub encoded_bytes: u64,
+    pub fmod_sets: usize,
+    pub package_sets: usize,
+    pub pinned_bytes: usize,
+    pub queued: usize,
+    pub running: usize,
+    pub peak_jobs: usize,
+    pub peak_bytes: usize,
+    pub cancelled: u64,
+    pub discarded: u64,
+    pub deferred: u64,
+}
 
 /// The library's threads and memory.
 #[derive(Debug, Clone)]
@@ -115,6 +136,7 @@ impl Drop for Owner {
 
 struct Shared {
     config: LibraryConfig,
+    encoded_bytes: AtomicU64,
     state: Mutex<State>,
     /// Something came into line, or the library closes.
     work: Condvar,
@@ -140,6 +162,7 @@ struct State {
     threads: usize,
     closed: bool,
     decodes: u64,
+    pressure: MediaPressure,
     /// Times files were said to have changed.
     changes: u64,
 }
@@ -149,8 +172,14 @@ enum Task {
     Banks(Arc<BankRequest>),
 }
 
+enum Dispatch {
+    Clip(u64, Work),
+    Banks(Arc<BankRequest>),
+}
+
 /// A clip to be decoded.
 struct Job {
+    abandoned: bool,
     /// Taken by the thread that does it.
     work: Option<Work>,
     /// Askers that take their question back when they no longer want the clip.
@@ -166,6 +195,8 @@ enum Asker {
     /// A session: it looks for the answer itself and says when it no longer
     /// waits ([`MediaLibrary::withdraw`]).
     Session,
+    /// Re-checking a completed session request; consumes one delivery.
+    Collect,
     /// Anybody else.
     Caller,
     /// Nobody waits.
@@ -174,14 +205,17 @@ enum Asker {
 
 impl Job {
     fn new(work: Work) -> Self {
-        Job { work: Some(work), waiting: 0, asked: false, wakes: Vec::new() }
+        Job { work: Some(work), waiting: 0, asked: false, abandoned: false, wakes: Vec::new() }
     }
 
     fn join(&mut self, asker: Asker, wake: Option<&Wake>) {
         match asker {
-            Asker::Session => self.waiting += 1,
+            Asker::Session | Asker::Collect => self.waiting += 1,
             Asker::Caller => self.asked = true,
             Asker::Prefetch => {}
+        }
+        if self.is_wanted() {
+            self.abandoned = false;
         }
         add_wake(&mut self.wakes, wake);
     }
@@ -309,10 +343,12 @@ impl MediaLibrary {
             threads: 0,
             closed: false,
             decodes: 0,
+            pressure: MediaPressure::default(),
             changes: 0,
         };
         let shared = Arc::new(Shared {
             config,
+            encoded_bytes: AtomicU64::new(0),
             state: Mutex::new(state),
             work: Condvar::new(),
             answered: AtomicU64::new(0),
@@ -338,8 +374,20 @@ impl MediaLibrary {
         self.ask(foreign_key(key), None, || Work::Read { key, read: Some(read) }, Asker::Caller, wake, false).into()
     }
 
-    /// Like [`Self::clip`], but nobody waits: behind all others.
+    /// Best effort, behind all other requests. Skip a known oversized
+    /// recording before decoding and check actual PCM at publication.
     pub fn prefetch(&self, media: &PlannedMedia) {
+        let format = match &media.media.source {
+            MediaSource::Synthetic { frames, channels, .. } => Some((*frames, *channels)),
+            MediaSource::InTag { stored_frames: Some(frames), channels, .. } => Some((*frames, *channels)),
+            _ => None,
+        };
+        if format.is_some_and(|(frames, channels)| {
+            frames.saturating_mul(u64::from(channels)).saturating_mul(2) > self.shared.config.budget as u64
+        }) {
+            self.shared.state().pressure.deferred += 1;
+            return;
+        }
         let _ = self.ask_recording(clip_key(media), media, Asker::Prefetch, None, false);
     }
 
@@ -351,6 +399,10 @@ impl MediaLibrary {
         self.ask_recording(key, media, Asker::Session, None, anew)
     }
 
+    pub(super) fn collect(&self, key: u64, media: &PlannedMedia) -> Answer {
+        self.ask_recording(key, media, Asker::Collect, None, false)
+    }
+
     fn ask_recording(&self, key: u64, media: &PlannedMedia, asker: Asker, wake: Option<&Wake>, anew: bool) -> Answer {
         self.ask(key, tag_recording(media), || Work::Decode(media.clone()), asker, wake, anew)
     }
@@ -360,18 +412,26 @@ impl MediaLibrary {
         if asker == Asker::Prefetch && state.clips.contains(key) {
             return Answer::Pending;
         }
+        if asker == Asker::Collect {
+            state.clips.acknowledge(key);
+        }
         if let Some((clip, short)) = state.clips.get(key) {
             return Answer::Ready { clip, short };
         }
-        let State { jobs, line, .. } = &mut *state;
+        let State { jobs, line, behind, .. } = &mut *state;
         if let Some(job) = jobs.get_mut(&key) {
-            // From behind the others into line; its old place is passed over.
+            // Promote a speculative request in place, retaining one job.
             let comes_forward = !job.is_wanted() && asker != Asker::Prefetch && job.work.is_some();
             job.join(asker, wake);
             if comes_forward {
+                behind.retain(|&queued| queued != key);
                 line.push_back(Task::Clip(key));
                 self.shared.work.notify_one();
             }
+            return Answer::Pending;
+        }
+        if asker == Asker::Prefetch && state.jobs.values().filter(|job| !job.is_wanted()).nth(MAX_PREFETCH - 1).is_some() {
+            state.pressure.deferred += 1;
             return Answer::Pending;
         }
         if let Some(failure) = state.failures.get_mut(&key) {
@@ -385,13 +445,14 @@ impl MediaLibrary {
         }
         if !self.has_threads(&mut state) {
             drop(state);
-            return self.decode_clip(key, work(), true);
+            return self.decode_clip(key, work(), Some(asker));
         }
         let mut job = Job::new(work());
         job.join(asker, wake);
         state.jobs.insert(key, job);
+        state.pressure.peak_jobs = state.pressure.peak_jobs.max(state.jobs.len());
         match asker {
-            Asker::Session | Asker::Caller => state.line.push_back(Task::Clip(key)),
+            Asker::Session | Asker::Collect | Asker::Caller => state.line.push_back(Task::Clip(key)),
             Asker::Prefetch => state.behind.push_back(key),
         }
         drop(state);
@@ -420,10 +481,21 @@ impl MediaLibrary {
     /// thread has begun is not decoded.
     pub(super) fn withdraw(&self, key: u64) {
         let mut state = self.shared.state();
-        let Some(job) = state.jobs.get_mut(&key) else { return };
+        let Some(job) = state.jobs.get_mut(&key) else {
+            state.clips.acknowledge(key);
+            state.clips.trim();
+            return;
+        };
         job.waiting = job.waiting.saturating_sub(1);
-        if !job.is_wanted() && job.work.is_some() {
-            state.jobs.remove(&key);
+        if !job.is_wanted() {
+            if job.work.is_some() {
+                state.jobs.remove(&key);
+                state.line.retain(|task| !matches!(task, Task::Clip(queued) if *queued == key));
+                state.behind.retain(|&queued| queued != key);
+            } else {
+                job.abandoned = true;
+            }
+            state.pressure.cancelled += 1;
         }
     }
 
@@ -449,21 +521,60 @@ impl MediaLibrary {
         self.shared.state().clips.trim();
     }
 
+    /// Call on an owner thread after the last scene has stopped, never on
+    /// the output callback. Borrowed PCM and uncollected answers survive.
+    pub fn release_inactive(&self) -> usize {
+        let mut state = self.shared.state();
+        let clips = state.clips.take_idle();
+        let now = Instant::now();
+        state.loads.retain_mut(|load| load.is_alive(now));
+        drop(state);
+        // Keep the lookup keys (notably the selected package manifest).
+        // A concurrent reader uses an Arc and cannot lose its file handles.
+        self.shared.fmod.release_idle(|banks| Arc::strong_count(banks) == 1);
+        self.shared.packages.release_idle(|open| Arc::strong_count(open) == 1 && Arc::strong_count(&open.packages) == 1);
+        clips.iter().map(|clip| clip.bytes()).sum()
+    }
+
+    pub(super) fn note_encoded(&self, bytes: u64) {
+        self.shared.encoded_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Process-wide counters; sampling walks the jobs and cached clips.
+    pub fn pressure(&self) -> MediaPressure {
+        let fmod_sets = self.shared.fmod.open_count();
+        let package_sets = self.shared.packages.open_count();
+        let state = self.shared.state();
+        let queued = state.jobs.values().filter(|job| job.work.is_some()).count();
+        MediaPressure {
+            fmod_sets, package_sets, encoded_bytes: self.shared.encoded_bytes.load(Ordering::Relaxed),
+            queued, running: state.jobs.len() - queued, pinned_bytes: state.clips.pinned_bytes(),
+            ..state.pressure
+        }
+    }
+
     /// How many of the clips `keys` names are there, and their bytes.
     pub(super) fn count(&self, keys: &HashSet<u64>) -> (usize, usize) {
         let state = self.shared.state();
         keys.iter().filter_map(|&key| state.clips.peek(key)).fold((0, 0), |(clips, bytes), clip| (clips + 1, bytes + clip.bytes()))
     }
 
-    /// Do `work` on this thread and keep its result. `here`: the asker itself
-    /// does it and gets the answer; else it is there for whoever waits.
-    fn decode_clip(&self, key: u64, mut work: Work, here: bool) -> Answer {
+    /// A synchronous asker receives the answer itself; a worker hands
+    /// the result to the remaining waiters at publication.
+    fn decode_clip(&self, key: u64, mut work: Work, synchronous: Option<Asker>) -> Answer {
+        let here = synchronous.is_some();
         let origin = work.origin();
         loop {
             let changes = self.shared.state().changes;
             let result = work.run(self);
             let mut state = self.shared.state();
             state.decodes += 1;
+            if !here && (state.closed || state.jobs.get(&key).is_some_and(|job| job.abandoned)) {
+                state.jobs.remove(&key);
+                state.pressure.discarded += 1;
+                drop(state);
+                return Answer::Pending;
+            }
             if work.follows_files() && state.changes != changes {
                 // Read while the files changed.
                 continue;
@@ -471,12 +582,21 @@ impl MediaLibrary {
             let job = state.jobs.remove(&key);
             // Nobody waits for a prefetched clip: a short one would lie there
             // unasked for, and its failure is no news to anybody.
-            let wanted = job.as_ref().is_some_and(Job::is_wanted);
+            let wanted = synchronous.map_or_else(|| job.as_ref().is_some_and(Job::is_wanted), |asker| asker != Asker::Prefetch);
             let answer = match result {
                 Ok((clip, short)) => {
                     let clip = Arc::new(clip);
+                    if !wanted && clip.bytes() > self.shared.config.budget.saturating_sub(state.clips.bytes()) {
+                        state.pressure.deferred += 1;
+                        drop(state);
+                        return Answer::Pending;
+                    }
                     if short.is_none() || (wanted && !here) {
                         state.clips.insert(key, Arc::clone(&clip), origin, short);
+                        if let Some(job) = &job {
+                            state.clips.published(key, job.waiting, job.asked);
+                        }
+                        state.pressure.peak_bytes = state.pressure.peak_bytes.max(state.clips.bytes());
                     }
                     Answer::Ready { clip, short }
                 }
@@ -509,26 +629,28 @@ impl MediaLibrary {
     /// and language, whatever scene asks.
     pub fn banks(&self, request: &Arc<BankRequest>, wake: Option<&Wake>) -> BanksState {
         let mut state = self.shared.state();
-        if let Some(at) = state.loads.iter().position(|load| load.is_of(request)) {
-            if let Some(answer) = state.loads[at].tell(request, wake) {
-                return answer;
+        // Let the matching caller take a warm answer before sweeping. A
+        // polling caller may build a fresh Arc each time it asks.
+        let answer = state.loads.iter().position(|load| load.is_of(request)).and_then(|at| {
+            let answer = state.loads[at].tell(request, wake);
+            if answer.is_none() {
+                state.loads.swap_remove(at);
             }
-            state.loads.swap_remove(at);
+            answer
+        });
+        let now = Instant::now();
+        state.loads.retain_mut(|load| load.is_alive(now));
+        if let Some(answer) = answer {
+            return answer;
         }
-        // A graph nobody plays from any more is gone; so is its row.
-        state.loads.retain(BankLoad::is_alive);
         if !self.has_threads(&mut state) {
             drop(state);
             return self.load_banks(request, true);
         }
-        state.loads.push(BankLoad {
-            request: Arc::clone(request),
-            equivalents: Vec::new(),
-            stage: BankStage::Loading(None),
-            wakes: wake.into_iter().map(Arc::clone).collect(),
-        });
+        let load = BankLoad::new(request, wake);
         // Everything else of the scene waits for its banks.
-        state.line.push_front(Task::Banks(Arc::clone(request)));
+        state.line.push_front(Task::Banks(Arc::clone(&load.request)));
+        state.loads.push(load);
         drop(state);
         self.shared.work.notify_one();
         BanksState::Loading(None)
@@ -537,6 +659,16 @@ impl MediaLibrary {
     /// Read the banks of `request` on this thread and keep the result, as
     /// [`Self::decode_clip`] does.
     fn load_banks(&self, request: &Arc<BankRequest>, here: bool) -> BanksState {
+        if !here {
+            let mut state = self.shared.state();
+            let Some(at) = state.loads.iter().position(|load| Arc::ptr_eq(&load.request, request)) else {
+                return BanksState::Loading(None);
+            };
+            if !state.loads[at].is_demanded(Instant::now()) {
+                state.loads.swap_remove(at);
+                return BanksState::Loading(None);
+            }
+        }
         loop {
             let changes = self.shared.state().changes;
             let result = guarded(|| format!("the banks of {}", request.packages.display()), || self.read_banks(request, (!here).then_some(changes)));
@@ -544,15 +676,14 @@ impl MediaLibrary {
             if state.changes != changes {
                 continue;
             }
-            let known = state.loads.iter().position(|load| load.is_of(request)).map(|at| state.loads.swap_remove(at));
+            let known = state.loads.iter().position(|load| Arc::ptr_eq(&load.request, request)).map(|at| state.loads.swap_remove(at));
+            let now = Instant::now();
+            state.loads.retain_mut(|load| load.is_alive(now));
             let (stage, answer) = match result {
                 Ok(library) => {
                     let WwiseLibrary { packages, graph } = library.clone();
-                    // Its row and the thread's task have the request; a third
-                    // is an asker's. With none left the graph would lie there
-                    // unasked for.
-                    let awaited = !here && known.as_ref().is_some_and(BankLoad::is_awaited);
-                    let stage = BankStage::Ready { packages, graph: Arc::downgrade(&graph), untold: awaited.then_some(graph) };
+                    let poll_until = (!here && !known.as_ref().is_some_and(BankLoad::is_awaited)).then(|| now + BankLoad::POLL_GRACE);
+                    let stage = BankStage::Ready { packages, graph: Arc::downgrade(&graph), untold: (!here).then_some(graph), poll_until };
                     (Some(stage), BanksState::Ready(library))
                 }
                 Err(error) => {
@@ -562,12 +693,18 @@ impl MediaLibrary {
                     (kept.then_some(BankStage::Failed(failure)), answer)
                 }
             };
-            if let Some(stage) = stage {
-                state.loads.push(BankLoad { request: Arc::clone(request), equivalents: Vec::new(), stage, wakes: Vec::new() });
+            let mut wakes = Vec::new();
+            if let Some(stage) = stage
+                && (known.is_some() || !state.loads.iter().any(|load| load.is_of(request)))
+            {
+                let mut load = known.unwrap_or_else(|| BankLoad::new(request, None));
+                wakes = std::mem::take(&mut load.wakes);
+                load.stage = stage;
+                state.loads.push(load);
             }
             self.shared.answered.fetch_add(1, Ordering::Release);
             drop(state);
-            for wake in known.into_iter().flat_map(|load| load.wakes) {
+            for wake in wakes {
                 wake();
             }
             return answer;
@@ -775,13 +912,10 @@ impl MediaLibrary {
     fn work(&self) {
         while let Some(task) = self.shared.next_task() {
             match task {
-                Task::Clip(key) => {
-                    let work = self.shared.state().jobs.get_mut(&key).and_then(|job| job.work.take());
-                    if let Some(work) = work {
-                        self.decode_clip(key, work, false);
-                    }
+                Dispatch::Clip(key, work) => {
+                    self.decode_clip(key, work, None);
                 }
-                Task::Banks(request) => {
+                Dispatch::Banks(request) => {
                     self.load_banks(&request, false);
                 }
             }
@@ -795,17 +929,24 @@ impl Shared {
     }
 
     /// Wait for the next thing to do; `None` when the library closes.
-    fn next_task(&self) -> Option<Task> {
+    fn next_task(&self) -> Option<Dispatch> {
         let mut state = self.state();
         loop {
             if state.closed {
                 return None;
             }
-            if let Some(task) = state.line.pop_front() {
-                return Some(task);
-            }
-            if let Some(key) = state.behind.pop_front() {
-                return Some(Task::Clip(key));
+            if let Some(task) = state.line.pop_front().or_else(|| state.behind.pop_front().map(Task::Clip)) {
+                match task {
+                    Task::Banks(request) => return Some(Dispatch::Banks(request)),
+                    Task::Clip(key) => {
+                        // Dequeue and claim in the same critical section:
+                        // a cancelled entry cannot take a replacement's work.
+                        if let Some(work) = state.jobs.get_mut(&key).and_then(|job| job.work.take()) {
+                            return Some(Dispatch::Clip(key, work));
+                        }
+                        continue;
+                    }
+                }
             }
             state = self.work.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
@@ -824,9 +965,10 @@ impl From<Answer> for ClipState {
 
 /// One [`BankRequest`] somebody asked for.
 struct BankLoad {
+    /// The load's own copy, shared with the worker, never with an asker.
     request: Arc<BankRequest>,
-    /// Equal requests from other callers may outlive the original caller.
-    equivalents: Vec<Weak<BankRequest>>,
+    waiters: Vec<Weak<BankRequest>>,
+    last_polled: Instant,
     stage: BankStage,
     wakes: Vec<Wake>,
 }
@@ -840,44 +982,69 @@ enum BankStage {
         graph: Weak<WwiseGraph>,
         /// The same until the first asker has it.
         untold: Option<Arc<WwiseGraph>>,
+        /// A caller may poll with temporary requests rather than hold one.
+        /// Give such callers a short handoff window across unrelated loads.
+        poll_until: Option<Instant>,
     },
     Failed(Failure),
 }
 
 impl BankLoad {
+    const POLL_GRACE: Duration = Duration::from_secs(1);
+
+    fn new(request: &Arc<BankRequest>, wake: Option<&Wake>) -> Self {
+        BankLoad {
+            request: Arc::new((**request).clone()),
+            waiters: vec![Arc::downgrade(request)],
+            last_polled: Instant::now(),
+            stage: BankStage::Loading(None),
+            wakes: wake.into_iter().cloned().collect(),
+        }
+    }
+
     fn is_of(&self, request: &Arc<BankRequest>) -> bool {
         Arc::ptr_eq(&self.request, request) || self.request == *request
     }
 
-    /// Whether there is something to tell.
-    fn is_alive(&self) -> bool {
-        match &self.stage {
-            BankStage::Loading(_) | BankStage::Failed(_) => true,
-            BankStage::Ready { graph, .. } => graph.strong_count() > 0,
-        }
+    fn is_awaited(&self) -> bool {
+        self.waiters.iter().any(|request| request.strong_count() > 0)
     }
 
-    /// The row and the worker hold the original request while it loads.
-    fn is_awaited(&self) -> bool {
-        Arc::strong_count(&self.request) > 2 || self.equivalents.iter().any(|request| request.strong_count() > 0)
+    /// A queued load may also be wanted by a callback or by a caller that
+    /// polls without keeping its request Arc alive between calls.
+    fn is_demanded(&self, now: Instant) -> bool {
+        self.is_awaited() || !self.wakes.is_empty() || now.saturating_duration_since(self.last_polled) < Self::POLL_GRACE
+    }
+
+    /// Release an unclaimed graph after its last waiter leaves. A graph
+    /// already taken by a caller can still answer through its weak reference.
+    fn is_alive(&mut self, now: Instant) -> bool {
+        self.waiters.retain(|request| request.strong_count() > 0);
+        match &mut self.stage {
+            BankStage::Loading(_) | BankStage::Failed(_) => true,
+            BankStage::Ready { graph, untold, poll_until, .. } => {
+                if self.waiters.is_empty() && poll_until.is_none_or(|until| now >= until) {
+                    *untold = None;
+                }
+                graph.strong_count() > 0
+            }
+        }
     }
 
     /// The answer to an asker; `None` when the banks have to be read again.
     fn tell(&mut self, request: &Arc<BankRequest>, wake: Option<&Wake>) -> Option<BanksState> {
         match &mut self.stage {
             BankStage::Loading(partial) => {
-                if !Arc::ptr_eq(&self.request, request) {
-                    self.equivalents.retain(|known| known.strong_count() > 0);
-                    let weak = Arc::downgrade(request);
-                    if !self.equivalents.iter().any(|known| known.ptr_eq(&weak)) {
-                        self.equivalents.push(weak);
-                    }
+                self.last_polled = Instant::now();
+                let weak = Arc::downgrade(request);
+                if !self.waiters.iter().any(|known| known.ptr_eq(&weak)) {
+                    self.waiters.push(weak);
                 }
                 let partial = partial.clone();
                 add_wake(&mut self.wakes, wake);
                 Some(BanksState::Loading(partial))
             }
-            BankStage::Ready { packages, graph, untold } => {
+            BankStage::Ready { packages, graph, untold, .. } => {
                 let graph = untold.take().or_else(|| graph.upgrade())?;
                 Some(BanksState::Ready(WwiseLibrary { packages: Arc::clone(packages), graph }))
             }
@@ -955,6 +1122,22 @@ impl<K, V> Default for Opened<K, V> {
 }
 
 impl<K: Clone + PartialEq, V: Clone> Opened<K, V> {
+    fn open_count(&self) -> usize {
+        lock(&self.kept).items.iter().filter(|(_, value)| value.is_some()).count()
+    }
+
+    fn release_idle(&self, idle: impl Fn(&V) -> bool) {
+        let mut gone = Vec::new();
+        let mut kept = lock(&self.kept);
+        for (_, slot) in &mut kept.items {
+            if let Some(value) = slot.take_if(|value| idle(value)) {
+                gone.push(value);
+            }
+        }
+        drop(kept);
+        drop(gone);
+    }
+
     fn get(&self, key: &K) -> Option<V> {
         lock(&self.kept).items.iter().find(|(known, _)| known == key).and_then(|(_, value)| value.clone())
     }
@@ -1230,6 +1413,78 @@ mod tests {
     /// never lands (`[0, 1, 3]` accepted, the old packet 2 rejected; the
     /// native control without the guard took `[0, 1, 3, 2]`).
     #[test]
+    fn an_abandoned_running_job_cannot_publish_or_evict_another_clip() {
+        let library = library(1);
+        let (begun, started) = mpsc::channel();
+        let (finish, gate) = mpsc::channel();
+        let read = Work::Bank(Box::new(move || {
+            begun.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            clip_from_pcm(MediaId(77), pcm(1024), Vec::new()).map(|clip| (clip, None))
+        }));
+        assert!(matches!(library.ask(77, None, || read, Asker::Session, None, false), Answer::Pending));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        library.withdraw(77);
+        let (notify, done) = wake();
+        let _ = library.clip(&tone("after"), Some(&notify));
+        finish.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(library.peek(77).is_none());
+        assert_eq!(library.pressure().discarded, 1);
+        assert_eq!(library.stats().ready, 1);
+    }
+
+    #[test]
+    fn speculative_pcm_cannot_push_out_demand_or_exceed_the_budget() {
+        let library = MediaLibrary::new(LibraryConfig { workers: 0, budget: 960 });
+        let current = tone("playing");
+        drop(library.clip(&current, None));
+        for frames in [100, 481] {
+            library.prefetch(&PlannedMedia {
+                media: Arc::new(MediaRef::synthetic("optional", frames, 1, 48_000, 440.0)), localized: None,
+            });
+        }
+        assert_eq!(library.pressure().deferred, 2);
+        assert_eq!(library.stats().cached_bytes, 960);
+        assert_eq!(library.stats().evictions, 0);
+        assert_eq!(library.stats().decodes, 2, "the oversized hint never decoded");
+    }
+
+    #[test]
+    fn prefetch_is_bounded_and_demand_can_join_or_bypass_it() {
+        let library = library(1);
+        let (begun, started) = mpsc::channel();
+        let (finish, gate) = mpsc::channel();
+        let _ = library.clip_from(0, Box::new(move || {
+            begun.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(pcm(32))
+        }), None);
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let recordings: Vec<_> = (0..MAX_PREFETCH + 4).map(|n| PlannedMedia {
+            media: Arc::new(MediaRef::synthetic("speculate", 32 + n as u64, 1, 48_000, 440.0)), localized: None,
+        }).collect();
+        for clip in &recordings {
+            library.prefetch(clip);
+        }
+        assert_eq!(library.pressure().queued, MAX_PREFETCH);
+        assert_eq!(library.pressure().deferred, 4);
+        let (notify, done) = wake();
+        for i in [0, MAX_PREFETCH] {
+            assert!(matches!(library.clip(&recordings[i], Some(&notify)), ClipState::Pending));
+        }
+        assert_eq!(library.pressure().queued, MAX_PREFETCH + 1);
+        assert_eq!(library.shared.state().behind.len(), MAX_PREFETCH - 1);
+        finish.send(()).unwrap();
+        for _ in 0..2 {
+            done.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        for i in [0, MAX_PREFETCH] {
+            assert_eq!(frames(library.clip(&recordings[i], None)), 32 + i as u64);
+        }
+    }
+
+    #[test]
     fn a_read_across_a_change_of_its_bank_is_done_again() {
         let library = library(1);
         let (begun, begins) = mpsc::channel();
@@ -1320,7 +1575,7 @@ mod tests {
         let request = Arc::new(BankRequest { packages: Arc::from(packages), language: None, scope, packs: None });
         let library = library(0);
         // As a thread finds it.
-        library.shared.state().loads.push(BankLoad { request: Arc::clone(&request), equivalents: Vec::new(), stage: BankStage::Loading(None), wakes: Vec::new() });
+        library.shared.state().loads.push(BankLoad::new(&request, None));
         let whole = library.read_banks(&request, Some(0)).expect("load").graph;
         let BanksState::Loading(Some(partial)) = library.banks(&request, None) else { panic!("no partial graph") };
         let (init, m10) = (hash_name("init"), hash_name(level));
@@ -1332,10 +1587,11 @@ mod tests {
 
     #[test]
     fn an_equivalent_banks_request_keeps_the_answer_after_the_first_caller_leaves() {
-        let task = Arc::new(BankRequest { packages: Arc::from(Path::new("/sound/pc")), language: None, scope: BankScope::All, packs: None });
-        let caller = Arc::new((*task).clone());
-        let mut load = BankLoad { request: task, equivalents: Vec::new(), stage: BankStage::Loading(None), wakes: Vec::new() };
+        let original = Arc::new(BankRequest { packages: Arc::from(Path::new("/sound/pc")), language: None, scope: BankScope::All, packs: None });
+        let caller = Arc::new((*original).clone());
+        let mut load = BankLoad::new(&original, None);
         let _worker = load.request.clone();
+        drop(original);
         assert!(!load.is_awaited());
         assert!(load.is_of(&caller));
         assert!(matches!(load.tell(&caller, None), Some(BanksState::Loading(None))));
@@ -1345,13 +1601,129 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_bank_load_needs_a_live_waiter_callback_or_recent_poll() {
+        let library = library(0);
+        let request = Arc::new(BankRequest { packages: Arc::from(Path::new("/sound/pc")), language: None, scope: BankScope::All, packs: None });
+        let mut load = BankLoad::new(&request, None);
+        let task = Arc::clone(&load.request);
+        drop(request);
+        assert!(load.is_demanded(load.last_polled));
+        let transient = Arc::new((*task).clone());
+        assert!(matches!(load.tell(&transient, None), Some(BanksState::Loading(None))));
+        let deadline = load.last_polled + BankLoad::POLL_GRACE;
+        assert!(load.is_demanded(deadline), "a live waiter has no deadline");
+        drop(transient);
+        assert!(!load.is_demanded(deadline));
+        let wake: Wake = Arc::new(|| {});
+        load.wakes.push(wake);
+        assert!(load.is_demanded(deadline));
+        load.wakes.clear();
+
+        load.last_polled = Instant::now() - BankLoad::POLL_GRACE;
+        library.shared.state().loads.push(load);
+        assert!(matches!(library.load_banks(&task, false), BanksState::Loading(None)));
+        assert!(library.shared.state().loads.is_empty());
+        assert_eq!(library.answered(), 0, "the abandoned bank was never read");
+    }
+
+    #[test]
+    fn bank_handoffs_follow_caller_lifetimes_and_allow_transient_polls() {
+        let dir = std::env::temp_dir().join(format!("blam-audio-bank-handoffs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("package folder");
+        let id = hash_name("init");
+        let mut bank = b"BKHD".to_vec();
+        for word in [8, H4_BANK_VERSION, id] {
+            bank.extend_from_slice(&word.to_le_bytes());
+        }
+        bank.extend_from_slice(b"HIRC");
+        // Count + type + record length + eight-byte event body.
+        for word in [17u32, 1] {
+            bank.extend_from_slice(&word.to_le_bytes());
+        }
+        bank.push(4); // Event
+        for word in [8u32, 42, 0] {
+            bank.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut package = b"AKPK".to_vec();
+        for word in [52u32, 1, 4, 24, 4, 0, 0, 1, id, 1, bank.len() as u32, 60, 0, 0] {
+            package.extend_from_slice(&word.to_le_bytes());
+        }
+        package.extend_from_slice(&bank);
+        std::fs::write(dir.join("sfxbank.pck"), package).expect("write package");
+
+        let library = library(0);
+        let request = BankRequest { packages: Arc::from(dir.clone()), language: None, scope: BankScope::All, packs: None };
+        let queue = |caller: &Arc<BankRequest>, wake: Option<&Wake>| {
+            let load = BankLoad::new(caller, wake);
+            let task = Arc::clone(&load.request);
+            library.shared.state().loads.push(load);
+            task
+        };
+        let complete = |task: &Arc<BankRequest>| {
+            let banks = match library.load_banks(task, false) {
+                BanksState::Ready(banks) => banks,
+                BanksState::Failed(reason, why) => panic!("bank failed: {reason:?}: {why}"),
+                BanksState::Loading(_) => panic!("bank still pending"),
+            };
+            Arc::downgrade(&banks.graph)
+        };
+        let unrelated = Arc::new(BankRequest { packages: Arc::from(dir.join("missing")), ..request.clone() });
+
+        let caller = Arc::new(request.clone());
+        let task = queue(&caller, None);
+        let abandoned = complete(&task);
+        // Sweeping on an unrelated ask doesn't take away the live caller's
+        // answer, even if the worker has already let go of its request.
+        drop(task);
+        let _ = library.banks(&unrelated, None);
+        assert!(abandoned.upgrade().is_some());
+        let worker = Arc::clone(&library.shared.state().loads[0].request);
+        drop(caller);
+        let _ = library.banks(&unrelated, None);
+        assert!(abandoned.upgrade().is_none(), "an internal request Arc is not a waiter");
+        drop(worker);
+
+        let wake: Wake = Arc::new(|| {});
+        let task = queue(&Arc::new(request.clone()), Some(&wake));
+        let warm = complete(&task);
+        {
+            let mut state = library.shared.state();
+            let BankStage::Ready { poll_until: Some(until), .. } = &state.loads[0].stage else { panic!("no transient handoff") };
+            let until = *until;
+            assert!(state.loads[0].is_alive(until - BankLoad::POLL_GRACE));
+            // The matching lookup still claims a warm answer before sweeping,
+            // even if the transient handoff window has already passed.
+            let BankStage::Ready { poll_until, .. } = &mut state.loads[0].stage else { unreachable!() };
+            *poll_until = Some(Instant::now());
+        }
+        let BanksState::Ready(banks) = library.banks(&Arc::new(request.clone()), None) else { panic!("warm bank was lost") };
+        assert!(Weak::ptr_eq(&warm, &Arc::downgrade(&banks.graph)));
+        let _ = library.banks(&unrelated, None);
+        assert!(warm.upgrade().is_some());
+        drop(banks);
+        assert!(warm.upgrade().is_none());
+
+        let task = queue(&Arc::new(request), Some(&wake));
+        let expired = complete(&task);
+        let mut state = library.shared.state();
+        let load = state.loads.iter_mut().find(|load| Arc::ptr_eq(&load.request, &task)).expect("completed load");
+        let BankStage::Ready { poll_until: Some(until), .. } = &load.stage else { panic!("no transient handoff") };
+        let until = *until;
+        assert!(!load.is_alive(until));
+        assert!(expired.upgrade().is_none());
+        drop(state);
+        drop(library);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_changed_package_clears_its_prefix_and_rejects_an_old_publication() {
         let library = library(0);
         let first = Arc::new(BankRequest { packages: Arc::from(Path::new("/a/sound/pc")), language: None, scope: BankScope::All, packs: None });
         let second = Arc::new(BankRequest { packages: Arc::from(Path::new("/b/sound/pc")), ..(*first).clone() });
         let prefix = || WwiseGraph::of(Vec::new());
         for request in [&first, &second] {
-            library.shared.state().loads.push(BankLoad { request: Arc::clone(request), equivalents: Vec::new(), stage: BankStage::Loading(None), wakes: Vec::new() });
+            library.shared.state().loads.push(BankLoad::new(request, None));
             library.publish(request, prefix(), 0);
         }
         library.files_changed(&[PathBuf::from("/a/sound/pc/sfxbank.pck")]);

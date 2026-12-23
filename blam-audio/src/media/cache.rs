@@ -54,6 +54,10 @@ struct Entry {
     origin: Origin,
     /// A short clip goes to one asker and is not kept.
     short: Option<ShortClipExtent>,
+    /// Session requests completed by a worker but not yet collected.
+    deliveries: u32,
+    /// A non-session worker caller may still be waking to collect this result.
+    unclaimed: bool,
     /// The cache's clock at the last use: smallest is evicted first.
     used: u64,
 }
@@ -62,7 +66,7 @@ impl Entry {
     /// Someone besides the cache has the clip, or its samples. Every clone is
     /// made under the lock the cache is behind, so a count of one stays one.
     fn is_held(&self) -> bool {
-        Arc::strong_count(&self.clip) > 1 || Arc::strong_count(&self.clip.samples) > 1
+        self.deliveries != 0 || Arc::strong_count(&self.clip) > 1 || Arc::strong_count(&self.clip.samples) > 1
     }
 }
 
@@ -92,6 +96,7 @@ impl ClipCache {
         let used = self.tick();
         let entry = self.entries.get_mut(&key)?;
         entry.used = used;
+        entry.unclaimed = false;
         if entry.short.is_none() {
             return Some((Arc::clone(&entry.clip), None));
         }
@@ -114,8 +119,37 @@ impl ClipCache {
         let used = self.tick();
         self.remove(key);
         self.bytes = self.bytes.saturating_add(clip.bytes());
-        self.entries.insert(key, Entry { clip, origin, short, used });
+        self.entries.insert(key, Entry { clip, origin, short, used, deliveries: 0, unclaimed: false });
         self.evict(Some(key));
+    }
+
+    pub(super) fn published(&mut self, key: u64, deliveries: u32, caller: bool) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.deliveries = deliveries;
+            entry.unclaimed = caller;
+        }
+    }
+
+    pub(super) fn acknowledge(&mut self, key: u64) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.deliveries = entry.deliveries.saturating_sub(1);
+        }
+    }
+
+    /// Unlike budget eviction, an idle sweep must not lose a worker reply
+    /// while an audition is still waking up to receive it.
+    pub(super) fn take_idle(&mut self) -> Vec<Arc<Clip>> {
+        let mut gone = Vec::new();
+        for (_, entry) in self.entries.extract_if(|_, entry| !entry.is_held() && !entry.unclaimed) {
+            self.bytes -= entry.clip.bytes();
+            self.evictions += 1;
+            gone.push(entry.clip);
+        }
+        gone
+    }
+
+    pub(super) fn pinned_bytes(&self) -> usize {
+        self.entries.values().filter(|entry| entry.is_held()).map(|entry| entry.clip.bytes()).sum()
     }
 
     fn remove(&mut self, key: u64) -> Option<Entry> {
@@ -320,6 +354,25 @@ mod tests {
 
     /// h3-stream-retirement.md #2: a decode short of its declared length is
     /// played by its requester but is no ready entry for a later one.
+    #[test]
+    fn delivery_survives_pressure_until_the_last_session_collects_or_withdraws() {
+        let mut cache = ClipCache::new(200);
+        keep(&mut cache, 1);
+        cache.published(1, 2, false);
+        keep(&mut cache, 2);
+        cache.acknowledge(1);
+        cache.trim();
+        assert!(cache.contains(1));
+        assert_eq!(cache.pinned_bytes(), 200);
+        assert!(cache.take_idle().is_empty());
+        cache.acknowledge(1);
+        let samples = Arc::clone(&cache.peek(1).unwrap().samples);
+        assert!(cache.take_idle().is_empty());
+        drop(samples);
+        assert_eq!(cache.take_idle().len(), 1);
+        assert_eq!((cache.bytes(), cache.held()), (0, 0));
+    }
+
     #[test]
     fn a_short_clip_goes_to_one_asker() {
         let mut cache = ClipCache::new(1 << 20);

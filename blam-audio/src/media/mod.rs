@@ -196,6 +196,11 @@ struct Registered {
     key: u64,
     /// The worlds heard that its clip is ready.
     told: bool,
+    /// Live queue positions and Wwise sources sharing this request.
+    interests: usize,
+    /// An explicit request (including a world awaiting MediaReady) must
+    /// survive cancellation of its last queued piece.
+    independent: bool,
 }
 
 /// The last decode of a recording that came back short of its declared length.
@@ -279,7 +284,9 @@ impl MediaService {
     /// Make a recording known (idempotent: the first registration of an id
     /// stays; ids hash the content, so an edit registers a new id).
     pub fn register(&mut self, media: PlannedMedia) {
-        self.registry.entry(media.media.id).or_insert_with(|| Registered { key: clip_key(&media), planned: media, told: false });
+        self.registry.entry(media.media.id).or_insert_with(|| Registered {
+            key: clip_key(&media), planned: media, told: false, interests: 0, independent: false,
+        });
     }
 
     /// The registered recording's marker chunk ends
@@ -293,6 +300,29 @@ impl MediaService {
     /// is not ready or pending (coalesced). `now_ms` is service time, for
     /// retries.
     pub fn request(&mut self, id: MediaId, now_ms: u64) -> MediaState {
+        let state = self.request_queued(id, now_ms);
+        if self.in_flight.contains_key(&id) && let Some(known) = self.registry.get_mut(&id) {
+            known.independent = true;
+        }
+        state
+    }
+
+    pub(crate) fn anticipate(&mut self, id: MediaId, now_ms: u64) {
+        if let Some(known) = self.registry.get_mut(&id) {
+            known.interests += 1;
+            let _ = self.request_queued(id, now_ms);
+        }
+    }
+
+    pub(crate) fn leave(&mut self, id: MediaId) {
+        let Some(known) = self.registry.get_mut(&id) else { return };
+        known.interests = known.interests.saturating_sub(1);
+        if known.interests == 0 && !known.independent && self.in_flight.remove(&id).is_some() {
+            self.library.withdraw(known.key);
+        }
+    }
+
+    pub(crate) fn request_queued(&mut self, id: MediaId, now_ms: u64) -> MediaState {
         #[cfg(test)]
         if self.held_back.contains(&id) {
             return MediaState::Pending;
@@ -461,13 +491,16 @@ impl MediaService {
             if self.library.is_pending(known.key) {
                 continue;
             }
-            let answer = self.library.ask_for_session(known.key, &known.planned, false);
+            let answer = self.library.collect(known.key, &known.planned);
             if matches!(answer, Answer::Pending) {
                 // The clip is gone again already: it is on its way anew.
                 self.decodes += 1;
                 continue;
             }
             self.in_flight.remove(&id);
+            if let Some(known) = self.registry.get_mut(&id) {
+                known.independent = false;
+            }
             let _ = self.settle(id, answer, now_ms, out);
         }
     }
@@ -730,6 +763,47 @@ mod tests {
         let _ = service.request(id, 2_400);
         let _ = service.request(id, 2_401);
         assert_eq!(service.stats().decodes, 5, "one attempt per re-arm");
+    }
+
+    #[test]
+    fn queued_interest_can_be_cancelled_without_losing_a_shared_or_explicit_request() {
+        let library = MediaLibrary::new(LibraryConfig { workers: 1, ..LibraryConfig::default() });
+        let (gate, blocked) = mpsc::channel();
+        let (begun, started) = mpsc::channel();
+        let read = Box::new(move || {
+            begun.send(()).unwrap();
+            blocked.recv().unwrap();
+            Ok(DecodedPcm { samples: vec![1], channels: 1, sample_rate: 48_000 })
+        });
+        assert!(matches!(library.clip_from(11, read, None), ClipState::Pending));
+        started.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let mut service = MediaService::new(library.clone());
+        let mut ids = Vec::new();
+        for n in 1..=3 {
+            let recording = tone("shared", 100 + n);
+            ids.push(recording.media.id);
+            service.register(recording);
+        }
+        for id in &ids {
+            service.anticipate(*id, 0);
+        }
+        service.anticipate(ids[1], 0);
+        assert!(matches!(service.request(ids[2], 0), MediaState::Pending));
+        for id in &ids {
+            service.leave(*id);
+        }
+        assert_eq!(library.pressure().queued, 2);
+        assert_eq!(library.pressure().cancelled, 1);
+        gate.send(()).unwrap();
+        wait(&library);
+        let mut replies = Vec::new();
+        service.poll(1, &mut replies);
+        assert_eq!(replies.len(), 2);
+        assert!(matches!(service.state(ids[0]), MediaState::Pending));
+        for id in &ids[1..] {
+            assert!(matches!(service.state(*id), MediaState::Ready(_)));
+        }
+        service.leave(ids[1]);
     }
 
     #[test]
