@@ -671,6 +671,9 @@ impl ViewportResources {
                 }
                 view.gate.note(&stats, true, settled, pending, decoding);
                 if view.gate.shown() {
+                    if packet.warm.is_some() {
+                        self.caches.textures.opening_shown();
+                    }
                     view.held = None;
                 }
                 if view.spare.as_ref().is_some_and(|spare| spare.size() != size) {

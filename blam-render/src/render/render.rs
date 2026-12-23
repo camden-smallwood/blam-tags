@@ -9,7 +9,7 @@
 //! commands ([`render_record`](crate::render::render_record)). Nothing waits: a
 //! frame that lacks something says so and is asked for again.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -901,7 +901,14 @@ impl WarmWork {
             own && stage.targets.inputs.iter().all(named)
         };
         let screens = (0u16..).zip(stages).filter(|(_, stage)| bindable(stage)).map(|(index, _)| index).collect();
-        let images = warm.images.clone();
+        let mut images = warm.images.clone();
+        let target_cost = compiled.targets.iter().map(PhysicalTarget::bytes).sum::<u64>()
+            - compiled.reuse.iter().map(|&(row, _)| compiled.targets[row].bytes()).sum::<u64>();
+        if cx.caches.textures.opening_is_tight(target_cost) && !images.is_empty() {
+            let priorities = opening_images(packet);
+            images.sort_by_cached_key(|(texture, _)| std::cmp::Reverse(priorities.get(&texture.key).copied().unwrap_or_default()));
+            cx.caches.textures.prefer_opening(priorities, &images, target_cost);
+        }
         #[cfg(feature = "test-support")]
         let images = predicted_images(packet, images);
         Some(Self {
@@ -910,6 +917,58 @@ impl WarmWork {
             draws: DrawStore::new(), uploads: UploadRing::new(),
         })
     }
+}
+
+/// The opening cluster and visible neighbors may contain objects just
+/// outside the frustum. Rank their material images by distance from the
+/// eye to the nearest instance sphere. This never changes which draws run.
+fn opening_images(packet: &FramePacket) -> HashMap<crate::cache::texture_cache::TextureKey, u32> {
+    let visible = &packet.frame.visible;
+    let eye = packet.frame.view.position;
+    let mut materials = HashMap::new();
+    let mut priorities = HashMap::new();
+    let Some(start) = visible.start else { return priorities };
+    // Traverse a wider portal frustum once, without advancing any live
+    // trackers. This covers turns through doors at either edge of the view.
+    let mut reached = vec![start];
+    reached.extend_from_slice(&visible.clusters);
+    if let Some(visibility) = &packet.assets.visibility {
+        let mut wider = packet.frame.view;
+        wider.projection[0][0] *= 0.5;
+        visibility.extend_active_clusters(&wider, &mut reached);
+    }
+    let mut seen = HashSet::new();
+    let clusters = reached.into_iter().filter(|cluster| seen.insert(*cluster));
+    let nearby = clusters.flat_map(|cluster| {
+        let loaded = packet.assets.clusters.of(cluster).iter().copied()
+            .filter(|&slot| (slot as usize) < packet.instances.len() && packet.instances.clusters_of(slot).is_none());
+        loaded.chain(packet.instances.placed_in(cluster).iter().copied())
+    });
+    let here = visible.set.instances.iter().map(|&(slot, _)| slot);
+    for slot in here.chain(nearby).take(32768) {
+        if slot as usize >= packet.instances.len() || packet.instances.resolve(packet.instances.handle(slot)).is_none() {
+            continue;
+        }
+        let sphere = packet.instances.sphere(slot);
+        let distance = sphere.center.iter().zip(eye).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt() - sphere.radius;
+        let rank = u32::MAX - distance.max(0.0).to_bits();
+        let mesh = packet.instances.get(slot).mesh;
+        let Some(entry) = packet.assets.meshes.get(mesh.0 as usize) else { continue };
+        for part in &entry.desc.parts {
+            let best = materials.entry(part.material).or_insert(0u32);
+            *best = (*best).max(rank);
+        }
+    }
+    for (id, rank) in materials {
+        let Some(material) = packet.assets.materials.get(id.0 as usize) else { continue };
+        material.passes.images(&mut |texture, _| {
+            if texture.frame_target().is_none() {
+                let best = priorities.entry(texture.key.clone()).or_insert(0);
+                *best = (*best).max(rank);
+            }
+        });
+    }
+    priorities
 }
 
 /// Measure the value of looking beyond the eye's current heading. The real

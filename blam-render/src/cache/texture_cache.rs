@@ -720,6 +720,8 @@ pub struct TextureCache {
     /// Only weak references, local to the device. Material groups can
     /// outlive an LRU entry; avoid duplicating their GPU allocation.
     bound: HashMap<TextureKey, std::sync::Weak<CachedTexture>>,
+    opening: HashMap<TextureKey, u32>,
+    opening_visible: Option<u64>,
     waiting: HashMap<TextureKey, Waiting>,
     /// `None`: a texture is made where it is first asked for.
     workers: Option<Workers>,
@@ -753,6 +755,8 @@ impl TextureCache {
             gpu: gpu.clone(),
             held: LruStore::default(),
             bound: HashMap::new(),
+            opening: HashMap::new(),
+            opening_visible: None,
             waiting: HashMap::new(),
             workers: Workers::new(gpu, workers),
             generation: 0,
@@ -783,6 +787,10 @@ impl TextureCache {
             if app_frame.is_multiple_of(32) && !self.bound.is_empty() {
                 self.bound.retain(|_, weak| weak.strong_count() != 0);
             }
+            if self.opening_visible.is_some_and(|first| app_frame.saturating_sub(first) >= 120) {
+                self.opening_visible = None;
+                self.opening = HashMap::new();
+            }
             #[cfg(feature = "test-support")]
             self.frame_uses.clear();
         }
@@ -795,6 +803,46 @@ impl TextureCache {
     fn fits(&self, bytes: u64) -> bool {
         self.reservations < JOBS_AT_WORK
             && self.reserved + u128::from(bytes) <= u128::from(self.room.saturating_sub(self.held.bytes()))
+    }
+
+    pub(crate) fn opening_is_tight(&mut self, targets: u64) -> bool {
+        self.opening = HashMap::new();
+        self.opening_visible = None;
+        !self.fits(targets)
+    }
+
+    /// The opening camera can influence speculative placement only.
+    /// Never evict a visible or pinned image to make room for a hint.
+    pub(crate) fn prefer_opening(&mut self, mut priorities: HashMap<TextureKey, u32>, images: &[(MaterialTexture, TextureKind)], targets: u64) {
+        let mut allowance = self.room.saturating_sub(targets);
+        let mut selected = HashMap::new();
+        let mut missing = 0;
+        for (image, _) in images {
+            let Some(rank) = priorities.remove(&image.key) else { continue };
+            let bytes = image.source.backing_bytes().max(1);
+            if bytes <= allowance {
+                allowance -= bytes;
+                if !self.held.contains(&image.key) && !self.waiting.contains_key(&image.key) {
+                    missing += bytes;
+                }
+                selected.insert(image.key.clone(), rank);
+            }
+            if selected.len() == JOBS_AT_WORK {
+                break;
+            }
+        }
+        #[cfg(feature = "test-support")]
+        if *TRACE_RESIDENCY {
+            for (key, rank) in &selected {
+                eprintln!("opening key={} rank={rank}", key.hash);
+            }
+        }
+        self.opening = selected;
+        if missing > 0 {
+            let reserved = self.reserved.min(u128::from(self.room)) as u64;
+            let limit = self.room.saturating_sub(reserved).saturating_sub(missing);
+            self.trim_images(limit, true);
+        }
     }
 
     fn now(&self) -> u64 {
@@ -985,7 +1033,17 @@ impl TextureCache {
     fn take_finished(&mut self, most: u64) -> bool {
         let Some(workers) = &self.workers else { return false };
         let mut new = false;
-        for Finished { key, generation, made, .. } in workers.take(most) {
+        let finished = workers.take(most);
+        if !finished.is_empty() && !self.opening.is_empty() {
+            // Geometry and frame targets can grow while workers decode.
+            // Make room once per batch, solely from unused distant hints.
+            let incoming: u64 = finished.iter().filter(|job| self.opening.contains_key(&job.key))
+                .filter_map(|job| job.made.as_ref().ok()).map(|image| gpu_bytes(&image.texture)).sum();
+            if incoming != 0 {
+                self.trim_images(self.room.saturating_sub(incoming), true);
+            }
+        }
+        for Finished { key, generation, made, .. } in finished {
             // Its tab may have closed, and the same key been asked for again,
             // while the worker was at it: a request takes its own answer only.
             let Entry::Occupied(waiting) = self.waiting.entry(key) else { continue };
@@ -1154,8 +1212,24 @@ impl TextureCache {
     /// two visible views use never goes: then more is held than the budget
     /// allows, and [`Self::held_bytes`] says so.
     pub fn free_down_to(&mut self, bytes: u64) -> Released {
+        self.trim_images(bytes, false)
+    }
+
+    pub(crate) fn opening_shown(&mut self) {
+        if !self.opening.is_empty() && self.opening_visible.is_none() {
+            self.opening_visible = Some(self.now());
+        }
+    }
+
+    fn trim_images(&mut self, bytes: u64, opening_only: bool) -> Released {
         let now = self.now();
-        let released = self.held.free_observing(bytes, |key, value, size| {
+        let prefer = |key: &TextureKey, warm: bool| {
+            if opening_only {
+                return (warm && !self.opening.contains_key(key)).then_some(0);
+            }
+            Some(if warm { self.opening.get(key).copied().unwrap_or_default() } else { 0 })
+        };
+        let released = self.held.free_observing(bytes, prefer, |key, value, size| {
             image_event(now, "evict", &key, size);
             if Arc::strong_count(value) > 1 && self.bound.len() < JOBS_AT_WORK {
                 self.bound.insert(key, Arc::downgrade(value));
@@ -1198,6 +1272,7 @@ impl TextureCache {
     /// Lets go of what only `owner` used, a closed tab: its textures, its
     /// failures, and its requests, those not begun never read.
     pub fn release(&mut self, owner: OwnerId) -> Released {
+        self.opening.clear();
         self.bound.retain(|_, weak| weak.strong_count() > 0);
         let mut cancelled = Vec::new();
         self.waiting.retain(|_, waiting| {
@@ -1796,6 +1871,29 @@ mod tests {
         assert!(cache.upload_finished(gpu));
         assert_eq!(color(gpu, &cache.get(&old, TextureKind::D2, Need::Visible)), RED);
         assert_eq!(cache.release(OwnerId(20)), Released { entries: 1, bytes: 64 });
+    }
+
+    #[test]
+    fn opening_preference_only_displaces_unused_warm_images() {
+        let Some(gpu) = gpu_for("opening_preference") else { return };
+        let mut cache = TextureCache::new(gpu, 0);
+        cache.set_room(128);
+        let (drawn, distant, near) = (flat(1, RED), flat(2, RED), flat(3, BLUE));
+        cache.begin_frame(1);
+        assert!(matches!(cache.get(&drawn, TextureKind::D2, Need::Visible), TextureLookup::Ready(_)));
+        assert!(matches!(cache.get(&distant, TextureKind::D2, Need::Warm), TextureLookup::Ready(_)));
+        cache.begin_frame(2);
+        assert!(cache.opening_is_tight(64));
+        cache.prefer_opening(HashMap::from([(near.key.clone(), 1)]), &[(near.clone(), TextureKind::D2)], 64);
+        assert!(cache.held.contains(&drawn.key));
+        assert!(!cache.held.contains(&distant.key));
+        assert!(matches!(cache.get(&near, TextureKind::D2, Need::Warm), TextureLookup::Ready(_)));
+        assert_eq!(cache.free_down_to(64).bytes, 64);
+        assert!(cache.held.contains(&drawn.key));
+        assert!(!cache.held.contains(&near.key));
+        cache.opening_shown();
+        cache.begin_frame(122);
+        assert!(cache.opening.is_empty());
     }
 
     #[test]

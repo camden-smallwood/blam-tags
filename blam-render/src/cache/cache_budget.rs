@@ -188,7 +188,6 @@ impl<K: Eq + Hash + Clone, V> LruStore<K, V> {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn contains(&self, key: &K) -> bool {
         self.entries.contains_key(key)
     }
@@ -300,19 +299,25 @@ impl<K: Eq + Hash + Clone, V> LruStore<K, V> {
     /// Evict least recently used unreferenced entries until at most `bytes`
     /// are held or none is left to evict.
     pub fn free_down_to(&mut self, bytes: u64) -> Released {
-        self.free_observing(bytes, |_, _, _| {})
+        self.free_observing(bytes, |_, _| Some(0), |_, _, _| {})
     }
 
-    pub(super) fn free_observing(&mut self, bytes: u64, mut observe: impl FnMut(K, &V, u64)) -> Released {
+    pub(super) fn free_observing(
+        &mut self, bytes: u64, preference: impl Fn(&K, bool) -> Option<u32>, mut observe: impl FnMut(K, &V, u64),
+    ) -> Released {
         let mut released = Released::default();
         if self.bytes <= bytes {
             return released;
         }
-        let mut evictable: Vec<((u64, u64), K)> = self
+        let mut evictable: Vec<_> = self
             .entries
             .iter()
             .filter(|(_, entry)| entry.pinned == 0 && entry.last_used < self.frame)
-            .map(|(key, entry)| ((entry.last_used, entry.made), key.clone()))
+            .filter_map(|(key, entry)| {
+                // Predictions break ties only between never-drawn images.
+                let rank = preference(key, entry.last_used == 0)?;
+                Some(((entry.last_used, rank, entry.made), key.clone()))
+            })
             .collect();
         evictable.sort_unstable_by_key(|(age, _)| *age);
         for (_, key) in evictable {
