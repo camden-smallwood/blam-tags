@@ -64,7 +64,8 @@ fn halo4_ass_grabbed_external_variants_render_offline() {
         let planned = external(&packages, file_id);
         let clip = decode(&planned, &library).expect("decode the selected external WEM");
         assert_eq!((clip.sample_rate, clip.frames), (48_000, frames));
-        assert!(clip.samples.iter().any(|sample| sample.unsigned_abs() > 32));
+        assert!((0..clip.samples.len()).step_by(65536).any(|start|
+            clip.samples.read(start..(start + 65536).min(clip.samples.len())).iter().any(|sample| sample.unsigned_abs() > 32)));
 
         let world = WorldId { slot: 1, generation: 0 };
         let owner = OwnerId { world, slot: 1, generation: 0 };

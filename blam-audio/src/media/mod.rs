@@ -31,6 +31,8 @@ use cache::Misses;
 use library::{Answer, clip_key};
 
 pub use library::{BanksState, ClipState, ForeignRead, LibraryConfig, MediaLibrary, Wake, WwiseLibrary};
+mod pcm;
+pub use pcm::{Pcm, PcmCursor, PcmWindow};
 
 /// A decoded recording: interleaved 16-bit frames at the recording's own
 /// rate and channel count (never resampled or folded here).
@@ -45,7 +47,7 @@ pub struct Clip {
     pub frames: u64,
     /// The decoder's sample buffer, shared without copying it.
     /// Full scale is 32,768 ([`Clip::sample`]).
-    pub samples: Arc<Vec<i16>>,
+    pub samples: Arc<Pcm>,
     /// `[start, end)` loop span from the recording, when it has one.
     pub loop_span: Option<(u64, u64)>,
     /// Where a decoder can restart (Wwise WEMs, from the Vorbis seek
@@ -87,7 +89,7 @@ impl Clip {
         }
         let ch = usize::from(self.channels.max(1));
         let i = frame as usize * ch + channel.min(ch - 1);
-        self.samples.get(i).map_or(0.0, |&sample| level(sample))
+        self.samples.sample(i).map_or(0.0, level)
     }
 
     /// The frame a decoder restarts at to reach `target` (an ordinary
@@ -145,7 +147,7 @@ impl Clip {
         }
         let ch = usize::from(self.channels.max(1));
         let frames = incoming.head_half_short.min(outgoing.half_short);
-        let mut head: Vec<f32> = self.samples.get(..(frames * ch).min(self.samples.len()))?.iter().map(|&sample| level(sample)).collect();
+        let mut head: Vec<f32> = self.samples.read(0..(frames * ch).min(self.samples.len())).iter().map(|&sample| level(sample)).collect();
         blam_tags::audio::vorbis::crosslap_interleaved(&mut head, self.channels, incoming.head_half_short, outgoing).then_some(head)
     }
 }
@@ -834,7 +836,7 @@ mod tests {
             channels: 1,
             sample_rate: 48_000,
             frames,
-            samples: Arc::new(vec![0i16; frames as usize]),
+            samples: Arc::new(vec![0i16; frames as usize].into()),
             loop_span: None,
             seek_anchors: anchors.map(Arc::from),
             markers,

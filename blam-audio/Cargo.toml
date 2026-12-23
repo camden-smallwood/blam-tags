@@ -5,6 +5,10 @@ edition = "2024"
 description = "The playback runtime for the unified sound engine: a session that plays what blam-sim's sound world asks for, decoding, mixing and rendering offline or into a bounded ring a device callback reads."
 
 [dependencies]
+arc-swap = "1.9"
+bytemuck = "1"
+crossbeam-queue = "0.3"
+tempfile = "3"
 blam-sim = { path = "../blam-sim" }
 blam-tags = { path = "../blam-tags", features = ["audio"] }
 serde = { version = "1", features = ["derive"] }

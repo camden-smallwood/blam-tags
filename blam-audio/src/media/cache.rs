@@ -77,12 +77,13 @@ pub(super) struct ClipCache {
     entries: HashMap<u64, Entry>,
     clock: u64,
     bytes: usize,
+    backing: usize,
     evictions: u64,
 }
 
 impl ClipCache {
     pub(super) fn new(budget: usize) -> Self {
-        ClipCache { budget, entries: HashMap::new(), clock: 0, bytes: 0, evictions: 0 }
+        ClipCache { budget, entries: HashMap::new(), clock: 0, bytes: 0, backing: 0, evictions: 0 }
     }
 
     fn tick(&mut self) -> u64 {
@@ -119,6 +120,7 @@ impl ClipCache {
         let used = self.tick();
         self.remove(key);
         self.bytes = self.bytes.saturating_add(clip.bytes());
+        self.backing += clip.samples.backing_bytes();
         self.entries.insert(key, Entry { clip, origin, short, used, deliveries: 0, unclaimed: false });
         self.evict(Some(key));
     }
@@ -142,6 +144,7 @@ impl ClipCache {
         let mut gone = Vec::new();
         for (_, entry) in self.entries.extract_if(|_, entry| !entry.is_held() && !entry.unclaimed) {
             self.bytes -= entry.clip.bytes();
+            self.backing -= entry.clip.samples.backing_bytes();
             self.evictions += 1;
             gone.push(entry.clip);
         }
@@ -155,6 +158,7 @@ impl ClipCache {
     fn remove(&mut self, key: u64) -> Option<Entry> {
         let entry = self.entries.remove(&key)?;
         self.bytes = self.bytes.saturating_sub(entry.clip.bytes());
+        self.backing -= entry.clip.samples.backing_bytes();
         Some(entry)
     }
 
@@ -166,8 +170,11 @@ impl ClipCache {
     /// Evict clips nobody holds, least recently used first, until the cache is
     /// within budget or only held clips (and `keep`) are left.
     fn evict(&mut self, keep: Option<u64>) {
-        while self.bytes > self.budget {
-            let victim = self.entries.iter().filter(|(key, entry)| Some(**key) != keep && !entry.is_held()).min_by_key(|(key, entry)| (entry.used, **key)).map(|(key, _)| *key);
+        while self.bytes > self.budget || self.backing > self.budget {
+            let victim = self.entries.iter()
+                .filter(|(key, entry)| Some(**key) != keep && !entry.is_held())
+                .filter(|(_, entry)| self.bytes > self.budget || entry.clip.samples.backing_bytes() > 0)
+                .min_by_key(|(key, entry)| (entry.used, **key)).map(|(key, _)| *key);
             let Some(victim) = victim else { break };
             self.remove(victim);
             self.evictions += 1;
@@ -181,6 +188,7 @@ impl ClipCache {
             let keep = !changed(&entry.origin, &entry.clip);
             if !keep {
                 freed = freed.saturating_add(entry.clip.bytes());
+                self.backing -= entry.clip.samples.backing_bytes();
             }
             keep
         });
@@ -295,7 +303,7 @@ mod tests {
             channels: 1,
             sample_rate: 48_000,
             frames: frames as u64,
-            samples: Arc::new(vec![0i16; frames]),
+            samples: Arc::new(vec![0i16; frames].into()),
             loop_span: None,
             seek_anchors: None,
             markers: Vec::new(),
@@ -316,7 +324,7 @@ mod tests {
         let mut samples = Vec::with_capacity(200);
         samples.resize(100, 0);
         let bytes = samples.capacity() * size_of::<i16>();
-        recording.samples = Arc::new(samples);
+        recording.samples = Arc::new(samples.into());
 
         let mut cache = ClipCache::new(bytes);
         cache.insert(1, Arc::new(recording), Origin::Content, None);

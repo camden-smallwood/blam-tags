@@ -48,6 +48,7 @@ use blam_tags::game::GameId;
 
 use super::Clip;
 use super::library::MediaLibrary;
+use super::pcm::{Pcm, PcmWriter};
 
 /// Why a recording could not be decoded, and the detail for the trace.
 pub type DecodeError = (SilenceReason, String);
@@ -56,28 +57,43 @@ pub type DecodeError = (SilenceReason, String);
 /// A length past it is a corrupt header, not a recording.
 const MAX_SAMPLES: u64 = 1 << 28;
 
-/// Private until validation finishes. The mixer reads the same allocation
-/// the decoder filled; there is no I/O or packet decoding on the callback.
+/// Provisional PCM, held in a bounded buffer or spilled to a private file
+/// until validation finishes.
 struct Recording<'a> {
-    samples: Vec<i16>,
+    samples: PcmWriter,
     stop: &'a dyn Fn() -> bool,
     failed: bool,
 }
 
 impl<'a> Recording<'a> {
     fn new(stop: &'a dyn Fn() -> bool) -> Self {
-        Self { samples: Vec::new(), stop, failed: false }
+        Self { samples: PcmWriter::default(), stop, failed: false }
     }
 
-    fn finish(self, channels: u16, sample_rate: u32) -> DecodedPcm {
-        DecodedPcm { samples: self.samples, channels, sample_rate }
+    fn frame_count(&self, channels: u16) -> u64 {
+        self.samples.len().checked_div(usize::from(channels)).unwrap_or(0) as u64
     }
+
+    fn finish(self, id: MediaId, channels: u16, sample_rate: u32, notes: Vec<String>) -> Result<Clip, DecodeError> {
+        let mut samples = self.samples;
+        let len = samples.len();
+        clip_from_samples(id, channels, sample_rate, len, notes, |valid| {
+            if valid != len {
+                samples.resize(valid)?;
+            }
+            samples.finish()
+        })
+    }
+}
+
+fn corrupt_pcm(detail: String) -> DecodeError {
+    (SilenceReason::CorruptData, detail)
 }
 
 impl PcmSink for Recording<'_> {
     fn reserve_samples(&mut self, count: usize) -> Result<(), String> {
         if count as u64 <= MAX_SAMPLES {
-            self.samples.try_reserve_exact(count).map_err(|e| e.to_string())?;
+            self.samples.reserve(count).inspect_err(|_| self.failed = true)?;
         }
         Ok(())
     }
@@ -90,12 +106,11 @@ impl PcmSink for Recording<'_> {
             self.failed = true;
             return Err("decoded length out of range".into());
         }
-        self.samples.write(samples).inspect_err(|_| self.failed = true)
+        self.samples.extend(samples).inspect_err(|_| self.failed = true)
     }
 
     fn reset(&mut self) -> Result<(), String> {
-        self.samples.clear();
-        Ok(())
+        self.samples.reset().inspect_err(|_| self.failed = true)
     }
 
     fn cancelled(&self) -> bool {
@@ -189,7 +204,7 @@ pub(super) fn decode_cancellable(planned: &PlannedMedia, library: &MediaLibrary,
 /// Say so when every sample is zero (h2amp-voice.md #2: a source can advance
 /// while returning silence, so cursor movement alone does not prove playback).
 fn note_silence(clip: &mut Clip, decoded: u64) {
-    if clip.samples.iter().all(|&s| s == 0) {
+    if clip.samples.is_silent() {
         clip.notes.push(format!("decoded to silence: all {decoded} frames are zero"));
     }
 }
@@ -198,7 +213,7 @@ fn note_silence(clip: &mut Clip, decoded: u64) {
 /// recording states one, and the frames decoded before any playback cut.
 fn decode_route(planned: &PlannedMedia, library: &MediaLibrary, cancelled: &dyn Fn() -> bool) -> Result<(Clip, Option<u64>, u64), DecodeError> {
     let media = &planned.media;
-    let mut notes = Vec::new();
+    let notes = Vec::new();
     match &media.source {
         MediaSource::InTag { samples, codec, channels, sample_rate, stored_frames } => {
             let layout = if samples.store.game() == Some(GameId::Halo2) { Pieces::Chunks } else { Pieces::Streams };
@@ -218,18 +233,16 @@ fn decode_route(planned: &PlannedMedia, library: &MediaLibrary, cancelled: &dyn 
                 localized: planned.localized,
                 audition: *audition,
             };
-            let fmod = decode_fmod(library, &request, &mut notes, cancelled)?;
-            let mut clip = clip_from_pcm(media.id, fmod.pcm, notes)?;
+            let FmodDecode { mut clip, declared, decoded, row } = decode_fmod(media.id, library, &request, notes, cancelled)?;
             // Only Reach's recordings have chunks of their own; for those the
             // bank's layout is the one that plays.
             if !media.reach_chunks.is_empty()
                 && !*audition
-                && let Some(row) = &fmod.row
+                && let Some(row) = &row
             {
                 clip.reach_chunks = reach_chunks(row, clip.frames);
             }
-            clip.bank = fmod.bank;
-            Ok((clip, fmod.declared, fmod.decoded))
+            Ok((clip, declared, decoded))
         }
         MediaSource::WwiseEvent { event, .. } => Err((SilenceReason::UnsupportedVersion, format!("Wwise event `{event}`: Wwise execution: see wwise-execution.md"))),
         MediaSource::Wem { packages, language, file_id, bank_id, location, looping } => decode_wem_source(media.id, library, packages, language.as_deref(), *file_id, *bank_id, *location, *looping, cancelled),
@@ -271,18 +284,18 @@ fn decode_wem_source(id: MediaId, library: &MediaLibrary, dir: &Path, language: 
     let mut out = Recording::new(cancelled);
     let decoded = decode_wem_media_into(&bytes, &mut out).map_err(|e| (SilenceReason::CorruptData, format!("WEM {file_id}: {e}")))?;
     drop(bytes);
-    let mut pcm = out.finish(decoded.pcm.channels, decoded.pcm.sample_rate);
+    let channels = decoded.pcm.channels;
     let mut notes = decoded.notes;
-    let frames = pcm.frame_count() as u64;
+    let frames = out.frame_count(channels);
     let loop_span = decoded.loop_span.filter(|&(start, end)| start < end && end <= frames);
     if looping
         && let Some((_, end)) = loop_span
         && end < frames
     {
-        pcm.samples.truncate(usize::try_from(end).unwrap_or(usize::MAX).saturating_mul(usize::from(pcm.channels)));
+        out.samples.resize(end as usize * usize::from(channels)).map_err(corrupt_pcm)?;
         notes.push(format!("looping: the clip ends at the loop end, frame {end} of {frames}"));
     }
-    let mut clip = clip_from_pcm(id, pcm, notes)?;
+    let mut clip = out.finish(id, channels, decoded.pcm.sample_rate, notes)?;
     clip.loop_span = loop_span;
     clip.seek_anchors = decoded.seek_anchors.map(Arc::from);
     clip.markers = decoded.markers;
@@ -374,15 +387,15 @@ enum Pieces {
 fn decode_inline(id: MediaId, samples: InlineSamples, layout: Pieces, codec: InlineCodec, channels: u16, sample_rate: u32, stored_frames: Option<u64>, mut notes: Vec<String>, cancelled: &dyn Fn() -> bool) -> Result<Clip, DecodeError> {
     let mut out = Recording::new(cancelled);
     if let Some(count) = stored_frames.and_then(|n| n.checked_mul(u64::from(channels))).filter(|&n| n <= MAX_SAMPLES) {
-        out.samples.try_reserve_exact(count as usize).map_err(|e| (SilenceReason::CorruptData, e.to_string()))?;
+        out.reserve_samples(count as usize).map_err(corrupt_pcm)?;
     }
-    let (mut pcm, lap) = decode_pieces(&samples, layout, codec, channels, sample_rate, &mut notes, out)?;
-    // Release compressed input before fitting the final shared buffer.
+    let (channels, sample_rate, lap) = decode_pieces(&samples, layout, codec, channels, sample_rate, &mut notes, &mut out)?;
+    // Release compressed input before fitting the final length.
     drop(samples);
     if let Some(stored) = stored_frames {
-        fit_to_stored_frames(&mut pcm, stored, &mut notes);
+        fit_to_stored_frames(&mut out.samples, channels, stored, &mut notes).map_err(corrupt_pcm)?;
     }
-    let mut clip = clip_from_pcm(id, pcm, notes)?;
+    let mut clip = out.finish(id, channels, sample_rate, notes)?;
     clip.vorbis_lap = lap.map(Arc::new);
     Ok(clip)
 }
@@ -395,7 +408,7 @@ fn decode_inline(id: MediaId, samples: InlineSamples, layout: Pieces, codec: Inl
 /// ([`decode_ogg_chain`]), with the lap state the clip keeps; if that
 /// fails the pieces are decoded one by one and joined, and the note says
 /// the joins were not crosslapped.
-fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, channels: u16, sample_rate: u32, notes: &mut Vec<String>, mut out: Recording<'_>) -> Result<(DecodedPcm, Option<VorbisLap>), DecodeError> {
+fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, channels: u16, sample_rate: u32, notes: &mut Vec<String>, out: &mut Recording<'_>) -> Result<(u16, u32, Option<VorbisLap>), DecodeError> {
     let corrupt = |detail: String| (SilenceReason::CorruptData, format!("{}: {detail}", codec.label()));
     let InlineSamples { bytes, pieces: ends } = samples;
     if bytes.is_empty() {
@@ -409,8 +422,8 @@ fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, ch
     }
     let mut chain_error = None;
     if codec == InlineCodec::OggVorbis && layout == Pieces::Streams {
-        match decode_ogg_chain(&pieces, notes, &mut out) {
-            Ok(Some((pcm, lap))) => return Ok((out.finish(pcm.channels, pcm.sample_rate), lap)),
+        match decode_ogg_chain(&pieces, notes, out) {
+            Ok(Some((pcm, lap))) => return Ok((pcm.channels, pcm.sample_rate, lap)),
             Ok(None) => {}
             Err(error) if out.cancelled() => return Err(corrupt(error)),
             Err(error) => {
@@ -424,7 +437,7 @@ fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, ch
     let mut first_error: Option<String> = None;
     for (index, piece) in pieces.iter().enumerate().filter(|(_, piece)| !piece.is_empty()) {
         let checkpoint = out.samples.len();
-        match decode_run(codec, piece, channels, sample_rate, &mut out) {
+        match decode_run(codec, piece, channels, sample_rate, out) {
             Ok((ch, hz)) => {
                 let (first_ch, first_hz) = *format.get_or_insert((ch, hz));
                 if (first_ch, first_hz) != (ch, hz) {
@@ -436,7 +449,7 @@ fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, ch
                 if out.cancelled() || layout == Pieces::Streams || pieces.len() == 1 {
                     return Err(corrupt(detail));
                 }
-                out.samples.truncate(checkpoint);
+                out.samples.resize(checkpoint).map_err(corrupt)?;
                 skipped += 1;
                 first_error.get_or_insert(detail);
             }
@@ -445,7 +458,6 @@ fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, ch
     let Some((ch, hz)) = format else {
         return Err(corrupt(first_error.unwrap_or_else(|| "no decodable data".to_owned())));
     };
-    let pcm = out.finish(ch, hz);
     if pieces.len() > 1 && codec == InlineCodec::OggVorbis && layout == Pieces::Streams {
         // ce-vorbis.md: Halo CE continues a chained permutation with
         // ov_crosslap; this fallback joins the pieces without it.
@@ -459,10 +471,10 @@ fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, ch
             n => format!("{n} chunks could not be decoded and were skipped (first: {detail})"),
         });
     }
-    if pcm.channels != channels && codec != InlineCodec::OggVorbis {
-        notes.push(format!("decoder reported {} channels, the tag {channels}", pcm.channels));
+    if ch != channels && codec != InlineCodec::OggVorbis {
+        notes.push(format!("decoder reported {ch} channels, the tag {channels}"));
     }
-    Ok((pcm, None))
+    Ok((ch, hz, None))
 }
 
 /// Halo CE's Ogg pieces as the game plays them: one chain, every join
@@ -500,9 +512,7 @@ struct FmodRequest<'a> {
 
 /// What [`decode_fmod`] produced.
 struct FmodDecode {
-    pcm: DecodedPcm,
-    /// The bank file the subsound is in.
-    bank: Option<Arc<Path>>,
+    clip: Clip,
     /// The subsound header's sample count (`None` when zero).
     declared: Option<u64>,
     /// Frames decoded, before the `.fsb.info` submission cut.
@@ -539,7 +549,7 @@ fn check_manifest_length(row: &FsbInfoRow, num_samples: u32) -> Result<(), Strin
 /// allows it and there is no ID (never in scene mode, spec §7.1).
 /// A manifest row that disagrees with the subsound's length is corrupt data
 /// ([`check_manifest_length`]).
-fn decode_fmod(library: &MediaLibrary, request: &FmodRequest<'_>, notes: &mut Vec<String>, cancelled: &dyn Fn() -> bool) -> Result<FmodDecode, DecodeError> {
+fn decode_fmod(id: MediaId, library: &MediaLibrary, request: &FmodRequest<'_>, mut notes: Vec<String>, cancelled: &dyn Fn() -> bool) -> Result<FmodDecode, DecodeError> {
     let FmodRequest { tags_root, subsound_id, key, language, allow_name_fallback, localized, audition } = *request;
     let set = library.fmod(tags_root, language).map_err(|error| (SilenceReason::BankUnavailable, error))?;
     let role = localized.map(BankRole::of_class);
@@ -575,19 +585,19 @@ fn decode_fmod(library: &MediaLibrary, request: &FmodRequest<'_>, notes: &mut Ve
     let mut out = Recording::new(cancelled);
     let count = u64::from(num_samples) * u64::from(fsb.subsounds[sub].channels);
     if count <= MAX_SAMPLES {
-        out.samples.try_reserve_exact(count as usize).map_err(|e| (SilenceReason::CorruptData, e.to_string()))?;
+        out.reserve_samples(count as usize).map_err(corrupt_pcm)?;
     }
     let (channels, rate) = set.decode_into(bank, sub, &mut out).map_err(|error| (SilenceReason::CorruptData, format!("bank {bank} subsound {sub}: {error}")))?;
-    let mut pcm = out.finish(channels, rate);
     library.note_encoded(fsb.subsounds[sub].data_len);
-    let decoded = pcm.frame_count() as u64;
+    let decoded = out.frame_count(channels);
     // Scene playback submits only the chunks the `.fsb.info` row counts; an
     // audition plays the whole recording.
     if !audition && let Some(frames) = row.and_then(|r| r.submitted_frames()) {
-        cap_frames(&mut pcm, frames, notes);
+        cap_frames(&mut out.samples, channels, frames, &mut notes).map_err(corrupt_pcm)?;
     }
-    let bank = set.bank_paths().get(bank).map(|path| Arc::from(path.as_path()));
-    Ok(FmodDecode { pcm, bank, declared: (num_samples != 0).then_some(u64::from(num_samples)), decoded, row })
+    let mut clip = out.finish(id, channels, rate, notes)?;
+    clip.bank = set.bank_paths().get(bank).map(|path| Arc::from(path.as_path()));
+    Ok(FmodDecode { clip, declared: (num_samples != 0).then_some(u64::from(num_samples)), decoded, row })
 }
 
 /// Check a decode against the length the tag stores and play exactly that
@@ -597,32 +607,33 @@ fn decode_fmod(library: &MediaLibrary, request: &FmodRequest<'_>, notes: &mut Ve
 /// cut at the count; a shorter one is padded with silence. Either mismatch
 /// is noted with both counts (audit: "validate against the permutation's
 /// stored decoded length"). A zero count is no count.
-fn fit_to_stored_frames(pcm: &mut DecodedPcm, stored: u64, notes: &mut Vec<String>) {
-    let ch = usize::from(pcm.channels.max(1));
-    let decoded = (pcm.samples.len() / ch) as u64;
+fn fit_to_stored_frames(samples: &mut PcmWriter, channels: u16, stored: u64, notes: &mut Vec<String>) -> Result<(), String> {
+    let ch = usize::from(channels.max(1));
+    let decoded = (samples.len() / ch) as u64;
     if stored == 0 || decoded == stored {
-        return;
+        return Ok(());
     }
     let Some(want) = usize::try_from(stored).ok().and_then(|f| f.checked_mul(ch)).filter(|&n| n as u64 <= MAX_SAMPLES) else {
         notes.push(format!("the tag stores {stored} frames, out of range; {decoded} decoded frames kept"));
-        return;
+        return Ok(());
     };
-    pcm.samples.resize(want, 0);
+    samples.resize(want)?;
     let what = if decoded > stored { "cut to it" } else { "the rest filled with silence, as the game does" };
     notes.push(format!("decoded {decoded} frames, the tag stores {stored}: {what}"));
+    Ok(())
 }
 
-/// Keep at most `frames` frames of `pcm` (the game's submitted length),
+/// Keep at most `frames` frames (the game's submitted length),
 /// noting the cut.
-fn cap_frames(pcm: &mut DecodedPcm, frames: u64, notes: &mut Vec<String>) {
-    let ch = usize::from(pcm.channels.max(1));
-    let decoded = (pcm.samples.len() / ch) as u64;
+fn cap_frames(samples: &mut PcmWriter, channels: u16, frames: u64, notes: &mut Vec<String>) -> Result<(), String> {
+    let ch = usize::from(channels.max(1));
+    let decoded = (samples.len() / ch) as u64;
     if frames >= decoded {
-        return;
+        return Ok(());
     }
-    let keep = usize::try_from(frames).unwrap_or(usize::MAX).saturating_mul(ch);
-    pcm.samples.truncate(keep);
+    samples.resize(frames as usize * ch)?;
     notes.push(format!("the game submits {frames} of {decoded} frames (.fsb.info end hint, {FSB_CHUNK_BYTES}-byte chunks: odst-submission.md)"));
+    Ok(())
 }
 
 fn id_text(id: Option<u32>) -> String {
@@ -632,9 +643,23 @@ fn id_text(id: Option<u32>) -> String {
     }
 }
 
-/// The clip of `pcm`: whole frames only, with its length checked.
-pub(super) fn clip_from_pcm(id: MediaId, pcm: DecodedPcm, mut notes: Vec<String>) -> Result<Clip, DecodeError> {
+/// Publish synthetic or externally decoded PCM already held in memory.
+pub(super) fn clip_from_pcm(id: MediaId, pcm: DecodedPcm, notes: Vec<String>) -> Result<Clip, DecodeError> {
     let DecodedPcm { mut samples, channels, sample_rate } = pcm;
+    clip_from_samples(id, channels, sample_rate, samples.len(), notes, |valid| {
+        samples.truncate(valid);
+        if samples.len() > super::pcm::INLINE {
+            let mut writer = PcmWriter::default();
+            writer.extend(&samples)?;
+            return writer.finish();
+        }
+        samples.shrink_to_fit();
+        Ok(Pcm::from(samples))
+    })
+}
+
+/// Validate the format and length before publishing the whole frames.
+fn clip_from_samples(id: MediaId, channels: u16, sample_rate: u32, len: usize, mut notes: Vec<String>, finish: impl FnOnce(usize) -> Result<Pcm, String>) -> Result<Clip, DecodeError> {
     if channels == 0 {
         return Err((SilenceReason::CorruptData, "decoded with no channels".to_owned()));
     }
@@ -642,7 +667,7 @@ pub(super) fn clip_from_pcm(id: MediaId, pcm: DecodedPcm, mut notes: Vec<String>
         return Err((SilenceReason::CorruptData, "decoded at a 0 Hz sample rate".to_owned()));
     }
     let ch = usize::from(channels);
-    let frames = samples.len() / ch;
+    let frames = len / ch;
     if frames == 0 {
         return Err((SilenceReason::CorruptData, "decoded to no frames".to_owned()));
     }
@@ -650,18 +675,16 @@ pub(super) fn clip_from_pcm(id: MediaId, pcm: DecodedPcm, mut notes: Vec<String>
     if valid as u64 > MAX_SAMPLES {
         return Err((SilenceReason::CorruptData, format!("decoded length out of range: {frames} frames × {ch} channels")));
     }
-    let extra = samples.len() - valid;
+    let extra = len - valid;
     if extra > 0 {
-        samples.truncate(valid);
         notes.push(format!("{extra} trailing samples past the last whole frame dropped"));
     }
-    samples.shrink_to_fit();
     Ok(Clip {
         media: id,
         channels,
         sample_rate,
         frames: frames as u64,
-        samples: Arc::new(samples),
+        samples: Arc::new(finish(valid).map_err(corrupt_pcm)?),
         loop_span: None,
         seek_anchors: None,
         markers: Vec::new(),
@@ -716,7 +739,8 @@ mod tests {
             let reference = blam_tags::audio::decode_xbox_adpcm(&bytes, channels, 44100).unwrap();
             let mut out = Recording::new(&|| false);
             decode_run(InlineCodec::XboxAdpcm, &bytes, channels, 44100, &mut out).unwrap();
-            assert_eq!(out.samples, reference.samples);
+            let samples = out.samples.finish().unwrap();
+            assert_eq!(samples.read(0..samples.len()).as_ref(), reference.samples.as_slice());
         }
     }
 
@@ -725,7 +749,7 @@ mod tests {
         let samples = vec![42; 1 << 18];
         let ptr = samples.as_ptr();
         let clip = clip_from_pcm(MediaId(1), DecodedPcm { samples, channels: 2, sample_rate: 48000 }, Vec::new()).unwrap();
-        assert_eq!(clip.samples.as_ptr(), ptr);
+        assert_eq!(clip.samples.read(0..clip.samples.len()).as_ptr(), ptr);
     }
 
     #[test]
@@ -736,7 +760,7 @@ mod tests {
         assert_eq!(a.frames, 480);
         assert_eq!(a.channels, 2);
         assert_eq!(a.samples.len(), 960);
-        assert_eq!(a.samples, b.samples);
+        assert_eq!(a.samples.read(0..a.samples.len()), b.samples.read(0..b.samples.len()));
         // A quarter period in (12 frames of a 48-frame period) is the peak.
         assert_eq!(a.sample(12, 0), 0.25);
         assert_eq!(a.sample(12, 0), a.sample(12, 1));
@@ -746,7 +770,7 @@ mod tests {
     fn zero_hertz_is_silence() {
         let clip = decode(&planned(MediaRef::synthetic("quiet", 100, 1, 48_000, 0.0)), &library()).unwrap();
         assert_eq!(clip.frames, 100);
-        assert!(clip.samples.iter().all(|&s| s == 0));
+        assert!(clip.samples.is_silent());
         assert!(clip.notes.is_empty(), "a silence that was asked for");
     }
 
@@ -755,7 +779,7 @@ mod tests {
         // Two pieces of one stereo frame each, little-endian.
         let clip = inline(PCM, Pieces::Streams, vec![1, 0, 2, 0, 3, 0, 4, 0], vec![4, 8], None).unwrap();
         assert_eq!(clip.frames, 2);
-        assert_eq!(clip.samples.as_slice(), [1, 2, 3, 4]);
+        assert_eq!(clip.samples.read(0..4).as_ref(), &[1, 2, 3, 4]);
         assert_eq!(clip.sample(0, 0), 1.0 / 32768.0);
         assert_eq!(clip.sample(1, 1), 4.0 / 32768.0);
     }
@@ -831,10 +855,11 @@ mod tests {
         // A row with no format: four bytes a frame.
         let bare = FsbInfoRow { id: 0, size: 1_000_000, channels: 0, width: 0, first: 0, last: 1 };
         assert_eq!(bare.submitted_frames(), Some(196_608));
-        let mut pcm = DecodedPcm { samples: vec![1; 2 * 211_765], channels: 2, sample_rate: 48_000 };
+        let mut samples = PcmWriter::default();
+        samples.extend(&vec![1; 2 * 211_765]).unwrap();
         let mut notes = Vec::new();
-        cap_frames(&mut pcm, 196_608, &mut notes);
-        assert_eq!(pcm.samples.len(), 2 * 196_608);
+        cap_frames(&mut samples, 2, 196_608, &mut notes).unwrap();
+        assert_eq!(samples.len(), 2 * 196_608);
         assert_eq!(notes.len(), 1);
     }
 
@@ -955,10 +980,12 @@ mod tests {
         let split = alone_a.samples.len();
         assert_eq!(head.len(), lap.head_half_short.min(lap.half_short) * 2);
         let level = |sample: i16| f32::from(sample) / 32768.0;
-        for (i, h) in head.iter().enumerate() {
-            assert!((h - level(clip.samples[split + i])).abs() <= 2.0 / 32768.0, "sample {i}");
+        let joined = clip.samples.read(split..split + head.len());
+        for (i, (&h, &s)) in head.iter().zip(joined.iter()).enumerate() {
+            assert!((h - level(s)).abs() <= 2.0 / 32768.0, "sample {i}");
         }
-        assert!(head.iter().zip(&*second.samples).any(|(&h, &s)| h != level(s)), "the overlap changes the head");
+        let unjoined = second.samples.read(0..head.len());
+        assert!(head.iter().zip(unjoined.iter()).any(|(&h, &s)| h != level(s)), "the overlap changes the head");
         // A clip with no lap state (another codec) is played as decoded.
         let pcm = inline(PCM, Pieces::Streams, vec![0; 8], vec![8], None).unwrap();
         assert!(pcm.crosslapped_head(&first).is_none());
@@ -1034,6 +1061,6 @@ mod tests {
         assert_eq!(clip.frames, 9_957);
         assert_eq!(clip.samples.len(), 9_957 * 2, "no frames past the recording");
         assert_eq!(short, None);
-        assert!(clip.samples.iter().any(|&s| s != 0), "decoded audio, not silence");
+        assert!(!clip.samples.is_silent(), "decoded audio, not silence");
     }
 }

@@ -1,7 +1,7 @@
 //! A voice renders one piece of a request (spec §3.2 "voice", §8.2): a
 //! cursor into an immutable shared clip (each voice its own: two requests
 //! of the same recording never share a position; the clip keeps its 16-bit
-//! samples and [`Clip::sample`] reads them as `f32`), resampling to the mix
+//! samples and the voice reads them as `f32`), resampling to the mix
 //! rate with the piece's and the spatial pitch (clamped per title), a fade
 //! envelope in the title's shape ([`FadeCurve`]), the gain chain (piece ×
 //! control × spatial), the channel mapping ([`crate::mix::pan`]), the room
@@ -36,7 +36,7 @@ use blam_sim::sound::sound_commands::{Piece, PieceKind, VoiceSpatial};
 use blam_sim::sound::sound_ids::{MediaId, QueueGeneration};
 use blam_tags::audio::wwise::hirc_records::CurveShape;
 
-use crate::media::Clip;
+use crate::media::{Clip, PcmWindow};
 use crate::mix::bus::{db_to_linear, ms_to_frames};
 use crate::mix::layout::OutputLayout;
 use crate::mix::pan::{self, PanInputs, Route, VoiceOutput};
@@ -479,18 +479,32 @@ struct ControlRamp {
 }
 
 /// Sample `channel` of `frame` of `clip`, from `head` while the frame is
-/// within it (a Halo CE Ogg crosslapped opening, [`Voice::set_head`]).
+/// within it (a Halo CE Ogg crosslapped opening, [`Voice::set_head`]), or
+/// from the render block's PCM window when it covers the sample.
 #[inline]
-fn sample_with_head(clip: &Clip, head: Option<&[f32]>, frame: u64, channel: usize) -> f32 {
-    if let Some(h) = head {
-        let ch = usize::from(clip.channels.max(1));
-        if frame < (h.len() / ch) as u64
-            && let Some(&s) = h.get(frame as usize * ch + channel.min(ch - 1))
-        {
-            return s;
-        }
+fn sample_with_head(clip: &Clip, head: Option<&[f32]>, window: Option<&PcmWindow<'_>>, frame: u64, channel: usize) -> f32 {
+    let ch = usize::from(clip.channels.max(1));
+    let channel = channel.min(ch - 1);
+    if let Some(h) = head
+        && frame < (h.len() / ch) as u64
+        && let Some(&s) = h.get(frame as usize * ch + channel)
+    {
+        return s;
+    }
+    if let Some(window) = window
+        && frame < clip.frames
+        && let Some(sample) = window.sample(frame as usize * ch + channel)
+    {
+        return f32::from(sample) / 32_768.0;
     }
     clip.sample(frame, channel)
+}
+
+fn prefetch_frame(clip: &Clip, frame: u64) {
+    let ch = usize::from(clip.channels.max(1));
+    if frame < clip.frames.min((clip.samples.len() / ch) as u64) {
+        clip.samples.prefetch(frame as usize * ch);
+    }
 }
 
 /// The next piece's clip a voice reads across its seam.
@@ -510,7 +524,7 @@ struct Neighbor {
 impl Neighbor {
     #[inline]
     fn sample(&self, frame: u64, channel: usize) -> f32 {
-        sample_with_head(&self.clip, self.head.as_deref(), frame, channel)
+        sample_with_head(&self.clip, self.head.as_deref(), None, frame, channel)
     }
 }
 
@@ -608,6 +622,7 @@ impl Voice {
     pub fn with_curve(piece: &Piece, generation: QueueGeneration, clip: Arc<Clip>, curve: FadeCurve) -> Self {
         let end = clip.frames.min((clip.samples.len() / usize::from(clip.channels.max(1))) as u64);
         let start = piece.start_frame.min(end);
+        prefetch_frame(&clip, start);
         let fade = ms_to_frames(piece.fade_in_ms);
         let mut envelope = Envelope::new(if fade > 0 { 0.0 } else { 1.0 });
         envelope.set(1.0, fade, curve);
@@ -1096,6 +1111,7 @@ impl Voice {
             self.next = None;
             return false;
         }
+        prefetch_frame(&clip, start_frame);
         self.next = Some(Neighbor { clip, frame: start_frame, generation, seq, head: None });
         true
     }
@@ -1117,6 +1133,7 @@ impl Voice {
             let floor = self.origin.saturating_mul(u64::from(FIXED_ONE));
             let back = output_frames.saturating_mul(step).min(here.saturating_sub(floor));
             self.phase = from_fixed(here - back);
+            prefetch_frame(&self.clip, self.phase.frame);
             return (back + step / 2) / step;
         }
         let step = self.step(spatial_cents);
@@ -1128,6 +1145,7 @@ impl Voice {
         let to = here - back;
         let frame = to.floor();
         self.phase = Phase { frame: frame as u64, fraction: (to - frame).clamp(0.0, 0.999_999_999_999) };
+        prefetch_frame(&self.clip, self.phase.frame);
         if let Some(previous) = self.reach_chunk {
             let chunk = self.clip.reach_chunks.partition_point(|&(end, _)| end <= self.phase.frame);
             if chunk != previous {
@@ -1162,6 +1180,7 @@ impl Voice {
     pub fn continue_from(&mut self, prev_clip: &Clip, prev_end: u64, carry: Phase) {
         let frame = self.origin.saturating_add(carry.frame).min(self.end);
         self.phase = Phase { frame, fraction: if frame < self.end { carry.fraction.clamp(0.0, 0.999_999_999_999) } else { 0.0 } };
+        prefetch_frame(&self.clip, frame);
         let tail = prev_end.saturating_sub(1);
         self.prev_frame = Some(std::array::from_fn(|channel| prev_clip.sample(tail, channel)));
     }
@@ -1281,6 +1300,12 @@ impl Voice {
         let end = self.end;
         let origin = self.origin;
         let clip: &Clip = &self.clip;
+        // Hold one immutable PCM page for this render slice. Other pages
+        // (including a queued neighbor) are read only if a tap reaches them.
+        let window = (audible && frames > 0 && self.phase.frame < end
+            && !(self.stopping && !self.envelope.is_ramping() && self.envelope.value() == 0.0))
+            .then(|| clip.samples.window(self.phase.frame as usize * usize::from(channels)));
+        let window = window.as_ref();
         let (next, prev_frame, head) = (&self.next, &self.prev_frame, self.head.as_deref());
         let read = move |f: i64, c: usize| -> f32 {
             if f >= end as i64 {
@@ -1292,9 +1317,9 @@ impl Voice {
             {
                 tail[c]
             } else if f < 0 {
-                sample_with_head(clip, head, 0, c)
+                sample_with_head(clip, head, window, 0, c)
             } else {
-                sample_with_head(clip, head, f as u64, c)
+                sample_with_head(clip, head, window, f as u64, c)
             }
         };
         let span = frames.max(1) as f32;
@@ -1589,6 +1614,7 @@ impl Voice {
 mod tests {
     use super::*;
     use crate::MIX_CHANNELS;
+    use crate::media::Pcm;
     use blam_sim::sound::sound_commands::PieceChoice;
 
     /// A sample as a clip stores it.
@@ -1609,7 +1635,7 @@ mod tests {
             channels,
             sample_rate: rate,
             frames,
-            samples: Arc::new(samples.into_iter().map(stored).collect()),
+            samples: Arc::new(Pcm::from(samples.into_iter().map(stored).collect::<Vec<_>>())),
             loop_span: None,
             seek_anchors: None,
             markers: Vec::new(),
@@ -1623,9 +1649,11 @@ mod tests {
     #[test]
     fn a_voice_reads_the_pcm16_rails_without_changing_their_scale() {
         let clip = samples_clip(vec![-1.0, 1.0], MIX_RATE, 2);
-        assert_eq!(sample_with_head(&clip, None, 0, 0), -1.0);
-        assert_eq!(sample_with_head(&clip, None, 0, 1), 32_767.0 / 32_768.0);
-        assert_eq!(sample_with_head(&clip, None, u64::MAX, 0), 0.0);
+        let window = clip.samples.window(0);
+        assert_eq!(sample_with_head(&clip, None, Some(&window), 0, 0), -1.0);
+        assert_eq!(sample_with_head(&clip, None, Some(&window), 0, 1), 32_767.0 / 32_768.0);
+        assert_eq!(sample_with_head(&clip, None, Some(&window), 0, usize::MAX), 32_767.0 / 32_768.0);
+        assert_eq!(sample_with_head(&clip, None, Some(&window), u64::MAX, 0), 0.0);
     }
 
     fn clip(frames: u64, rate: u32) -> Arc<Clip> {
@@ -1809,8 +1837,8 @@ mod tests {
         // A 44.1 kHz ramp in two pieces played back to back must equal one
         // uninterrupted piece of both: phase and interpolation continue.
         let whole = ramp_clip(400, 44_100, 0.0);
-        let first = Arc::new(Clip { frames: 200, samples: Arc::new(whole.samples[..200].to_vec()), ..(*whole).clone() });
-        let second = Arc::new(Clip { frames: 200, samples: Arc::new(whole.samples[200..].to_vec()), ..(*whole).clone() });
+        let first = Arc::new(Clip { frames: 200, samples: Arc::new(Pcm::from(whole.samples.read(0..200).into_owned())), ..(*whole).clone() });
+        let second = Arc::new(Clip { frames: 200, samples: Arc::new(Pcm::from(whole.samples.read(200..whole.samples.len()).into_owned())), ..(*whole).clone() });
         let c = controls();
         let mut reference = vec![0.0f32; 1024];
         let mut send = vec![0.0f32; 1024];
@@ -2399,8 +2427,8 @@ mod tests {
     #[test]
     fn a_wwise_seam_keeps_its_fixed_point_phase() {
         let whole = ramp_clip(400, 32_000, 0.0);
-        let first = Arc::new(Clip { frames: 200, samples: Arc::new(whole.samples[..200].to_vec()), ..(*whole).clone() });
-        let second = Arc::new(Clip { frames: 200, samples: Arc::new(whole.samples[200..].to_vec()), ..(*whole).clone() });
+        let first = Arc::new(Clip { frames: 200, samples: Arc::new(Pcm::from(whole.samples.read(0..200).into_owned())), ..(*whole).clone() });
+        let second = Arc::new(Clip { frames: 200, samples: Arc::new(Pcm::from(whole.samples.read(200..whole.samples.len()).into_owned())), ..(*whole).clone() });
         let c = controls();
         let mut send = vec![0.0f32; 2048];
         let mut reference = vec![0.0f32; 2048];
@@ -2431,11 +2459,11 @@ mod tests {
             1,
         );
         // The reference is the same PCM with one lap appended in place.
-        let mut unrolled = source.samples.to_vec();
-        unrolled.extend_from_slice(&source.samples[loop_start as usize..]);
+        let mut unrolled = source.samples.read(0..source.samples.len()).into_owned();
+        unrolled.extend_from_slice(&source.samples.read(loop_start as usize..source.samples.len()));
         let unrolled = Arc::new(Clip {
             frames: unrolled.len() as u64,
-            samples: Arc::new(unrolled),
+            samples: Arc::new(Pcm::from(unrolled)),
             ..(*source).clone()
         });
         let make_voice = |piece: &Piece, clip: Arc<Clip>| {
@@ -2674,10 +2702,10 @@ mod tests {
         }
         // Across a resampled seam the predecessor reads the head too.
         let whole = ramp_clip(400, 44_100, 0.0);
-        let first = Arc::new(Clip { frames: 200, samples: Arc::new(whole.samples[..200].to_vec()), ..(*whole).clone() });
-        let mut raw = whole.samples[200..].to_vec();
+        let first = Arc::new(Clip { frames: 200, samples: Arc::new(Pcm::from(whole.samples.read(0..200).into_owned())), ..(*whole).clone() });
+        let mut raw = whole.samples.read(200..whole.samples.len()).into_owned();
         raw[..20].fill(i16::MIN);
-        let second = Arc::new(Clip { frames: 200, samples: Arc::new(raw), ..(*whole).clone() });
+        let second = Arc::new(Clip { frames: 200, samples: Arc::new(Pcm::from(raw)), ..(*whole).clone() });
         let head: Arc<[f32]> = (200..220).map(|frame| whole.sample(frame, 0)).collect();
         let mut reference = vec![0.0f32; 1024];
         let n = Voice::new(&piece(), QueueGeneration(0), Arc::clone(&whole)).render(&mut reference, &mut send, 400, [&c, &c], true, 0).frames;
