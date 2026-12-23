@@ -31,6 +31,21 @@ pub fn decode_level(level: &StoredLevel, bytes: &[u8]) -> Result<ThumbnailImage,
     Ok(ThumbnailImage { rgba, width: width as usize, height: height as usize * parts })
 }
 
+/// Decode one already-linear face or layer into caller-owned RGBA8. The
+/// caller selects the layer and, if needed, untiles it first. A volume's
+/// depth slices are evenly spaced, with the last slice ending at the end of
+/// `bytes`. Extra output bytes are untouched.
+pub fn decode_linear_layer_into(
+    format: BitmapFormat, [width, height, depth]: [u32; 3], bytes: &[u8], palette: P8Palette, out: &mut [u8],
+) -> Result<(), BitmapError> {
+    let parts = depth.max(1) as usize;
+    let one = stored_part_bytes(format, [width, height], parts, bytes.len())?;
+    let needed = rgba_bytes(width, height, parts)?;
+    let available = out.len() as u64;
+    let out = out.get_mut(..needed).ok_or(BitmapError::PixelSliceOutOfBounds { offset: 0, size: needed as u64, available })?;
+    decode_parts_into(format, [width, height], parts, bytes, palette, one, out)
+}
+
 /// `parts` pictures of `width × height` in `bytes` decoded one behind the
 /// other. They start at even distances: side by side, or in a mipped array as
 /// far apart as a layer's whole chain is long, the last one ending where
@@ -43,16 +58,34 @@ fn decode_parts(
     bytes: &[u8],
     palette: P8Palette,
 ) -> Result<Vec<u8>, BitmapError> {
-    let packed = format.level_bytes(width, height);
-    checked_bytes(packed.saturating_mul(parts as u64), bytes.len())?;
-    let one = checked_bytes(packed, bytes.len())?;
-    let distance = (bytes.len() - one).checked_div(parts.saturating_sub(1)).unwrap_or(0);
-    let texels = rgba_bytes(width, height, 1)?;
+    let size = [width, height];
+    let one = stored_part_bytes(format, size, parts, bytes.len())?;
     let mut rgba = decode_buffer(rgba_bytes(width, height, parts)?)?;
-    for (part, out) in rgba.chunks_exact_mut(texels.max(1)).enumerate() {
+    decode_parts_into(format, size, parts, bytes, palette, one, &mut rgba)?;
+    Ok(rgba)
+}
+
+fn stored_part_bytes(format: BitmapFormat, [width, height]: [u32; 2], parts: usize, available: usize) -> Result<usize, BitmapError> {
+    let packed = format.level_bytes(width, height);
+    checked_bytes(packed.saturating_mul(parts.max(1) as u64), available)?;
+    Ok(packed as usize)
+}
+
+fn decode_parts_into(
+    format: BitmapFormat,
+    [width, height]: [u32; 2],
+    parts: usize,
+    bytes: &[u8],
+    palette: P8Palette,
+    one: usize,
+    rgba: &mut [u8],
+) -> Result<(), BitmapError> {
+    let distance = (bytes.len() - one).checked_div(parts.saturating_sub(1)).unwrap_or(0);
+    let texels = (rgba.len() / parts).max(1);
+    for (part, out) in rgba.chunks_exact_mut(texels).enumerate() {
         decode_into(format, width, height, slice::bytes(bytes, part * distance, one)?, out, palette)?;
     }
-    Ok(rgba)
+    Ok(())
 }
 
 /// Level `level` of a picture of Halo 2 that is made again from the tag's
@@ -222,6 +255,35 @@ mod tests {
             assert_eq!(rgba, expected);
         }
         assert!(decode_parts(BitmapFormat::Y8, 1, 1, 3, &[1, 2], P8Palette::Halo2).is_err());
+    }
+
+    #[test]
+    fn linear_layer_decodes_volume_slices_with_the_selected_palette() {
+        use super::super::decode::decode_to_rgba8;
+        let indices = [10, 124];
+        let mut answers = Vec::new();
+        for palette in [P8Palette::Halo1, P8Palette::Halo2] {
+            let mut out = [99; 12];
+            decode_linear_layer_into(BitmapFormat::P8, [1, 1, 2], &indices, palette, &mut out).unwrap();
+            for (texel, index) in out[..8].as_chunks::<4>().0.iter().zip(indices) {
+                let single = decode_to_rgba8(BitmapFormat::P8, 1, 1, &[index], palette).unwrap();
+                assert_eq!(texel, single.as_slice());
+            }
+            assert_eq!(&out[8..], &[99; 4]);
+            answers.push(out);
+        }
+        assert_ne!(answers[0], answers[1]);
+    }
+
+    #[test]
+    fn linear_layer_refuses_short_input_or_output_before_writing() {
+        let mut out = [99; 8];
+        for (bytes, capacity) in [(&[10][..], 8), (&[10, 20][..], 7)] {
+            let result = decode_linear_layer_into(BitmapFormat::A8, [1, 1, 2], bytes, P8Palette::Halo2, &mut out[..capacity]);
+            assert!(matches!(result, Err(BitmapError::PixelSliceOutOfBounds { .. })));
+            assert_eq!(out, [99; 8]);
+        }
+        assert!(decode_linear_layer_into(BitmapFormat::Dxt5, [u32::MAX; 3], &[], P8Palette::Halo2, &mut out).is_err());
     }
 
     #[test]

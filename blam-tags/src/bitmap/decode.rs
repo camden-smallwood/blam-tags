@@ -49,6 +49,8 @@ pub fn decode_block_rgba8(
         size: written as u64,
         available,
     })?;
+    let stored = checked_bytes(format.level_bytes(width, height), input.len())?;
+    let input = slice::bytes(input, 0, stored)?;
     decode_into(format, width, height, input, out, palette)
 }
 
@@ -94,9 +96,8 @@ pub(super) fn decode_buffer(size: usize) -> Result<Vec<u8>, BitmapError> {
     Ok(out)
 }
 
-/// [`decode_to_rgba8`] into `out`, which holds `width * height * 4` bytes: for
-/// a level of several faces, layers or slices, decoded one behind the other
-/// into one buffer.
+/// Decode one checked surface. `input` and `out` are already sliced to the
+/// stored and RGBA8 sizes for these dimensions.
 pub(super) fn decode_into(
     format: BitmapFormat,
     width: u32,
@@ -105,9 +106,6 @@ pub(super) fn decode_into(
     out: &mut [u8],
     p8_palette: super::p8::P8Palette,
 ) -> Result<(), BitmapError> {
-    let stored = checked_bytes(format.level_bytes(width, height), input.len())?;
-    let input = slice::bytes(input, 0, stored)?;
-
     use BitmapFormat::*;
     match format {
         // 8-bit single-channel

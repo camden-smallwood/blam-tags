@@ -67,7 +67,7 @@ pub use format::{
     SamplerKind,
 };
 pub use header::*;
-pub use level::{ThumbnailImage, downscale_rgba, smallest_mip_covering};
+pub use level::{ThumbnailImage, decode_linear_layer_into, downscale_rgba, smallest_mip_covering};
 
 use dds::{needs_decode_for_dds, write_dds, write_dds_dx10};
 
