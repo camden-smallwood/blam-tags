@@ -19,9 +19,10 @@ use walkdir::WalkDir;
 use crate::game::GameId;
 use crate::tag_files::old_names::OldNames;
 use crate::tag_files::single_tag_file::TagFileKind;
-use crate::tag_files::tag_files_dx9::{ClassicEngine, ClassicHeader, read_classic_tag_file_vec, skim_classic_bitmap};
+use crate::tag_files::tag_files_dx9::{ClassicEngine, ClassicHeader, read_classic_tag_file_input, skim_classic_bitmap};
 use crate::tag_files::tag_files_sync::TagFileStamp;
 use crate::tag_files::tag_key::TagVersion;
+use crate::tag_files::tag_payload::TagFileInput;
 use crate::tag_files::tag_skim::{SkimmedFile, TagSkim};
 use crate::text::{MetaError, TagNameIndex};
 use crate::{TagFile, TagFileHeader, TagLayout, format_group_tag};
@@ -145,9 +146,7 @@ pub fn read_tag_at_path(
 ///
 /// Classic tags serialize with reversed signatures (`!MLB`/`BMAL`, no `BLAM`
 /// at 0x3C) and are not self-describing, so `TagFile::read_from_bytes` fails on
-/// them — the JSON layout for `group_tag` must be supplied out of band. Used by
-/// the undo/redo journal, whose snapshots come straight from
-/// `TagFile::write_to_bytes` (which writes classic format for classic tags).
+/// them — the JSON layout for `group_tag` must be supplied out of band.
 pub fn read_tag_from_bytes(
     bytes: &[u8],
     game: Option<GameId>,
@@ -167,7 +166,28 @@ pub fn read_tag_from_vec(
     group_tag: u32,
     halo5_definitions_root: &Path,
 ) -> Result<TagFile> {
-    let tag = read_tag_bytes(bytes, group_tag, halo5_definitions_root, || {
+    read_tag_from_input(bytes.into(), game, definitions_root, group_tag, halo5_definitions_root)
+}
+
+/// [`read_tag_from_bytes`] without copying a caller's shared input buffer.
+pub fn read_tag_from_shared(
+    bytes: Arc<Vec<u8>>,
+    game: Option<GameId>,
+    definitions_root: Option<&Path>,
+    group_tag: u32,
+    halo5_definitions_root: &Path,
+) -> Result<TagFile> {
+    read_tag_from_input(bytes.into(), game, definitions_root, group_tag, halo5_definitions_root)
+}
+
+fn read_tag_from_input(
+    bytes: TagFileInput,
+    game: Option<GameId>,
+    definitions_root: Option<&Path>,
+    group_tag: u32,
+    halo5_definitions_root: &Path,
+) -> Result<TagFile> {
+    let tag = read_tag_input(bytes, group_tag, halo5_definitions_root, || {
         let game = game.context("classic tag requires a detected game profile")?;
         let definitions_root =
             definitions_root.context("classic tag requires a definitions root")?;
@@ -201,23 +221,32 @@ pub fn read_tag_bytes(
     halo5_definitions_root: &Path,
     classic_layout: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<TagFile> {
+    read_tag_input(bytes.into(), group_tag, halo5_definitions_root, classic_layout)
+}
+
+fn read_tag_input(
+    bytes: TagFileInput,
+    group_tag: u32,
+    halo5_definitions_root: &Path,
+    classic_layout: impl FnOnce() -> Result<PathBuf>,
+) -> Result<TagFile> {
     #[cfg(feature = "halo5")]
-    if crate::tag_files::single_tag_file_halo5::looks_like_halo5(&bytes) {
-        return read_halo5_with_layout(bytes, group_tag, halo5_definitions_root);
+    if crate::tag_files::single_tag_file_halo5::looks_like_halo5(bytes.as_ref()) {
+        return read_halo5_input_with_layout(bytes, group_tag, halo5_definitions_root);
     }
     #[cfg(not(feature = "halo5"))]
     let _ = (group_tag, halo5_definitions_root);
-    if ClassicHeader::parse(&bytes).is_some() {
+    if ClassicHeader::parse(bytes.as_ref()).is_some() {
         let def_path = classic_layout()?;
         // Shared, not copied: a classic tag writes no `blay`, so its layout's
         // guid is never written and every tag of the group can read
         // through the one cached build.
         let (layout, _) = TagLayout::from_json_shared(&def_path)
             .with_context(|| format!("failed to load classic layout {}", def_path.display()))?;
-        return read_classic_tag_file_vec(bytes, layout)
+        return read_classic_tag_file_input(bytes, layout)
             .map_err(|error| anyhow::anyhow!("failed to decode classic tag: {error}"));
     }
-    TagFile::read_from_vec(bytes).map_err(Into::into)
+    TagFile::read_from_input(bytes).map_err(Into::into)
 }
 
 /// A loose tag file's bytes parsed as a tags folder of `game` reads them: a
@@ -283,6 +312,11 @@ pub fn parse_loose_tag_vec(
 /// `definitions_root`.
 #[cfg(feature = "halo5")]
 pub fn read_halo5_with_layout(bytes: Vec<u8>, group_tag: u32, definitions_root: &Path) -> Result<TagFile> {
+    read_halo5_input_with_layout(bytes.into(), group_tag, definitions_root)
+}
+
+#[cfg(feature = "halo5")]
+fn read_halo5_input_with_layout(bytes: TagFileInput, group_tag: u32, definitions_root: &Path) -> Result<TagFile> {
     let names = halo5_group_names(definitions_root).context("missing Halo 5 definitions")?;
     let name = names
         .name_for(group_tag)
@@ -293,7 +327,7 @@ pub fn read_halo5_with_layout(bytes: Vec<u8>, group_tag: u32, definitions_root: 
     // Shared, not copied: a Halo 5 tag patches its native file and writes
     // no `blay`.
     let (layout, meta) = TagLayout::from_json_shared(path)?;
-    crate::tag_files::single_tag_file_halo5::read_halo5_tag_file_vec(bytes, layout, meta.tag)
+    crate::tag_files::single_tag_file_halo5::read_halo5_tag_file_input(bytes, layout, meta.tag)
 }
 
 /// The loose tag file at `path` without its big payloads, read as
@@ -725,7 +759,7 @@ mod tests {
             let (layout, _) = TagLayout::from_json_shared(&definition).unwrap();
             assert!(skim_classic_bitmap(input, bytes[..64].try_into().unwrap(), bytes.len() as u64, Arc::clone(&layout)).unwrap().is_some());
             if !short_root {
-                let whole = read_classic_tag_file_vec(bytes.clone(), Arc::clone(&layout)).unwrap();
+                let whole = read_classic_tag_file_input(bytes.clone().into(), Arc::clone(&layout)).unwrap();
                 assert_eq!(whole.write_to_bytes().unwrap(), bytes);
             }
             if engine == ClassicEngine::Halo2V4 {

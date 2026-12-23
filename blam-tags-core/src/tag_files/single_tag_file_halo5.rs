@@ -8,7 +8,7 @@ use crate::tag_files::single_tag_file::{TagContainer, file_bytes};
 use crate::io::slice::{bytes_at, i32_at, range, table_end, u16_at, u32_at, u64_at};
 use crate::tag_files::single_tag_file_layout::SingleTagFileLayoutIdentifier;
 use crate::tag_files::tag_group_stream_runtime::TagStream;
-use crate::tag_files::tag_payload::{TagBytes, TagPayload};
+use crate::tag_files::tag_payload::{TagBytes, TagFileInput, TagPayload};
 use crate::{Endian, TagFieldData, TagFieldType, TagFile, TagFileHeader, TagLayout, TagStruct};
 use anyhow::{Context, Result, bail, ensure};
 use std::borrow::Cow;
@@ -684,6 +684,24 @@ pub fn read_halo5_tag_file_vec<L: Into<Arc<TagLayout>>>(
     layout: L,
     group_tag: u32,
 ) -> Result<TagFile> {
+    read_halo5_tag_file_input(bytes.into(), layout, group_tag)
+}
+
+/// [`read_halo5_tag_file`] using an existing shared native file.
+pub fn read_halo5_tag_file_shared<L: Into<Arc<TagLayout>>>(
+    bytes: Arc<Vec<u8>>,
+    layout: L,
+    group_tag: u32,
+) -> Result<TagFile> {
+    read_halo5_tag_file_input(bytes.into(), layout, group_tag)
+}
+
+#[doc(hidden)]
+pub fn read_halo5_tag_file_input<L: Into<Arc<TagLayout>>>(
+    bytes: TagFileInput,
+    layout: L,
+    group_tag: u32,
+) -> Result<TagFile> {
     let layout = layout.into();
     let root = layout.header.tag_group_block_index;
     let root_size =
@@ -1144,7 +1162,10 @@ mod tests {
     fn a_big_payload_is_shared_with_the_native_file_until_it_is_edited() {
         const LEN: usize = 20_000;
         let (bytes, layout, group) = two_root_data_fields(false, LEN);
-        let mut tag = read_halo5_tag_file_vec(bytes.clone(), layout, group).unwrap();
+        let shared_file = Arc::new(bytes.clone());
+        let mut tag = read_halo5_tag_file_shared(Arc::clone(&shared_file), layout, group).unwrap();
+        let TagContainer::Halo5(native) = &tag.container else { panic!("a native tag") };
+        assert_eq!(native.file().as_ptr(), shared_file.as_ptr(), "the native file was copied");
         let shared = tag.main_stream().data.elements[0]
             .sub_chunks
             .iter()

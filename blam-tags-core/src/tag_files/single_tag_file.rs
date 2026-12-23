@@ -16,7 +16,7 @@ use std::error::Error;
 use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::TagReadError;
 use crate::io::Endian;
@@ -27,7 +27,7 @@ use crate::tag_files::tag_files_sync::TagFileStamp;
 use crate::tag_files::tag_group_layout::TagLayout;
 use crate::tag_files::tag_group_stream_runtime::TagStream;
 use crate::tag_files::tag_groups::{stream_root, stream_root_mut, TagStruct, TagStructMut};
-use crate::tag_files::tag_payload::TagBytes;
+use crate::tag_files::tag_payload::{TagBytes, TagFileInput};
 
 /// Which on-disk container a [`TagFile`] uses — selects the write path.
 /// Set at read time and round-tripped: a tag read as classic writes back
@@ -366,6 +366,16 @@ impl TagFile {
     /// Read a complete tag file from its bytes, and keep them: the tag's big
     /// payloads (pixels, sound samples, vertices) stay where they are in them.
     pub fn read_from_vec(bytes: Vec<u8>) -> Result<Self, TagReadError> {
+        Self::read_from_input(bytes.into())
+    }
+
+    /// Read a complete tag file while sharing a caller's existing buffer.
+    pub fn read_from_shared(bytes: Arc<Vec<u8>>) -> Result<Self, TagReadError> {
+        Self::read_from_input(bytes.into())
+    }
+
+    #[doc(hidden)]
+    pub fn read_from_input(bytes: TagFileInput) -> Result<Self, TagReadError> {
         let file = file_bytes(bytes)?;
         let (header, main_stream, rest) = read_main_stream(&file)?;
         let endian = rest.endian();
@@ -807,14 +817,15 @@ impl TagFile {
 
 /// The bytes of a tag file as its parts are shared. A file of 4 GB or more is
 /// refused: every size and offset in one is a `u32`.
-pub(crate) fn file_bytes(bytes: Vec<u8>) -> Result<TagBytes, TagReadError> {
-    if u32::try_from(bytes.len()).is_err() {
+pub(crate) fn file_bytes(bytes: impl Into<TagFileInput>) -> Result<TagBytes, TagReadError> {
+    let bytes = bytes.into();
+    if u32::try_from(bytes.as_ref().len()).is_err() {
         return Err(TagReadError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "a tag file of 4 GB or more cannot be read",
         )));
     }
-    Ok(TagBytes::of(bytes))
+    Ok(bytes.into_bytes())
 }
 
 /// Detect a tag file's wire byte order by inspecting the `BLAM` magic

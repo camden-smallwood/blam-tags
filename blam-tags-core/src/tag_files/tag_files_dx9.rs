@@ -54,7 +54,7 @@ use crate::io::slice::{self, OutOfBounds};
 use crate::tag_files::single_tag_file_layout::SingleTagFileLayoutIdentifier;
 use crate::tag_files::tag_group_layout::{AdjustKey, TagFieldLayout, TagLayout};
 use crate::tag_files::tag_group_stream_runtime::TagStream;
-use crate::tag_files::tag_payload::{TagBytes, TagPayload};
+use crate::tag_files::tag_payload::{TagBytes, TagFileInput, TagPayload};
 use crate::tag_files::tag_skim::{SkimmedFile, TagSkim};
 
 /// Which classic engine a tag belongs to. Selects signature byte order
@@ -735,12 +735,12 @@ pub fn classic_roundtrip(
 /// the engine it was written with.
 pub(crate) fn check_classic_tag(saved: Vec<u8>, layout: &TagLayout, engine: ClassicEngine) -> Result<(), ClassicError> {
     ClassicHeader::parse(&saved).ok_or(ClassicError::NotClassic)?;
-    read_classic_body(Cursor::new(&classic_file_bytes(saved)?, HEADER_SIZE), layout, engine).map(drop)
+    read_classic_body(Cursor::new(&classic_file_bytes(saved.into())?, HEADER_SIZE), layout, engine).map(drop)
 }
 
 /// The bytes of a classic tag file as its parts are shared.
-fn classic_file_bytes(bytes: Vec<u8>) -> Result<TagBytes, ClassicError> {
-    let total = bytes.len();
+fn classic_file_bytes(bytes: TagFileInput) -> Result<TagBytes, ClassicError> {
+    let total = bytes.as_ref().len();
     file_bytes(bytes).map_err(|_| ClassicError::FileTooLarge { total })
 }
 
@@ -772,7 +772,23 @@ pub fn read_classic_tag_file_vec<L: Into<Arc<TagLayout>>>(
     bytes: Vec<u8>,
     layout: L,
 ) -> Result<TagFile, ClassicError> {
-    let (header, engine) = ClassicHeader::parse(&bytes).ok_or(ClassicError::NotClassic)?;
+    read_classic_tag_file_input(bytes.into(), layout)
+}
+
+/// [`read_classic_tag_file`] using an existing shared backing buffer.
+pub fn read_classic_tag_file_shared<L: Into<Arc<TagLayout>>>(
+    bytes: Arc<Vec<u8>>,
+    layout: L,
+) -> Result<TagFile, ClassicError> {
+    read_classic_tag_file_input(bytes.into(), layout)
+}
+
+#[doc(hidden)]
+pub fn read_classic_tag_file_input<L: Into<Arc<TagLayout>>>(
+    bytes: TagFileInput,
+    layout: L,
+) -> Result<TagFile, ClassicError> {
+    let (header, engine) = ClassicHeader::parse(bytes.as_ref()).ok_or(ClassicError::NotClassic)?;
     let file = classic_file_bytes(bytes)?;
     let header_bytes = file.get(..HEADER_SIZE).ok_or(ClassicError::ShortHeader)?.to_vec();
     // The layout at the widths this engine actually uses, before anything
@@ -2475,12 +2491,14 @@ mod tests {
             let file = made.write_to_bytes().unwrap();
 
             let (layout, _) = crate::TagLayout::from_json_shared(&path).unwrap();
-            let mut tag = super::read_classic_tag_file_vec(file.clone(), layout.clone()).unwrap();
+            let shared_file = std::sync::Arc::new(file.clone());
+            let mut tag = super::read_classic_tag_file_shared(shared_file.clone(), layout.clone()).unwrap();
             assert!(tag.write_to_bytes().unwrap() == file, "{schema}: the tag changed on the way through");
             let contents: Vec<_> =
                 tag.main_stream().data.elements[0].sub_chunks.iter().map(|entry| &entry.content).collect();
             assert!(
-                contents.iter().any(|content| matches!(content, TagSubChunkContent::Data(data) if data.shared().is_some())),
+                contents.iter().any(|content| matches!(content, TagSubChunkContent::Data(data)
+                    if data.shared().is_some_and(|bytes| bytes.buffer().0 == std::sync::Arc::as_ptr(&shared_file) as usize))),
                 "{schema}: the pixels were copied"
             );
             // A Halo 2 bitmap has a block of its own in each row, so a tree each.

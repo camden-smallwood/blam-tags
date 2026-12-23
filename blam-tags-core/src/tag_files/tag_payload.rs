@@ -27,11 +27,59 @@ pub struct TagBytes {
     len: u32,
 }
 
-struct Buffer {
-    bytes: Vec<u8>,
-    /// Where the first of `bytes` lies in the tag's file. Not 0 only for a
-    /// payload that was read by itself.
-    at: u64,
+enum Buffer {
+    Owned {
+        bytes: Vec<u8>,
+        /// Nonzero only for a payload read by itself at this file offset.
+        at: u64,
+    },
+    Shared(Arc<Vec<u8>>),
+}
+
+impl Buffer {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned { bytes, .. } => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned { bytes, .. } => bytes,
+            Self::Shared(bytes) => Arc::unwrap_or_clone(bytes),
+        }
+    }
+}
+
+/// The buffer of a complete file, before the reader checks its size and
+/// starts taking slices. The source backend can dispatch either input
+/// ownership through the same format and layout selection.
+#[doc(hidden)]
+pub struct TagFileInput(Buffer);
+
+impl From<Vec<u8>> for TagFileInput {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Buffer::Owned { bytes, at: 0 })
+    }
+}
+
+impl From<Arc<Vec<u8>>> for TagFileInput {
+    fn from(bytes: Arc<Vec<u8>>) -> Self {
+        Self(Buffer::Shared(bytes))
+    }
+}
+
+impl AsRef<[u8]> for TagFileInput {
+    fn as_ref(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
+impl TagFileInput {
+    pub(crate) fn into_bytes(self) -> TagBytes {
+        TagBytes::from_buffer(self.0)
+    }
 }
 
 impl TagBytes {
@@ -44,10 +92,10 @@ impl TagBytes {
     /// Move an independently read range into an owned consumer. A shared
     /// buffer or a slice of a whole tag must only expose the selected bytes.
     pub fn into_vec(self) -> Vec<u8> {
-        if self.start == 0 && self.len as usize == self.buffer.bytes.len() {
+        if self.start == 0 && self.len as usize == self.buffer.bytes().len() {
             return match Arc::try_unwrap(self.buffer) {
-                Ok(buffer) => buffer.bytes,
-                Err(shared) => shared.bytes.clone(),
+                Ok(buffer) => buffer.into_vec(),
+                Err(shared) => shared.bytes().to_vec(),
             };
         }
         self.to_vec()
@@ -55,8 +103,12 @@ impl TagBytes {
 
     /// Bytes that lie at `at` in their tag's file.
     pub(crate) fn placed(bytes: Vec<u8>, at: u64) -> Self {
-        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        Self { buffer: Arc::new(Buffer { bytes, at }), start: 0, len }
+        Self::from_buffer(Buffer::Owned { bytes, at })
+    }
+
+    fn from_buffer(buffer: Buffer) -> Self {
+        let len = u32::try_from(buffer.bytes().len()).unwrap_or(u32::MAX);
+        Self { buffer: Arc::new(buffer), start: 0, len }
     }
 
     /// A part of these bytes, sharing their buffer. `None` when `range` is not
@@ -78,7 +130,7 @@ impl TagBytes {
     /// are less than half of it, else as they are. For whoever keeps a small
     /// part for long.
     pub fn detached(self) -> TagBytes {
-        if self.len() < self.buffer.bytes.len() / 2 {
+        if self.len() < self.buffer.bytes().len() / 2 {
             return Self::placed(self.to_vec(), self.at());
         }
         self
@@ -86,13 +138,23 @@ impl TagBytes {
 
     /// Where the first byte lies in the tag's file.
     pub(crate) fn at(&self) -> u64 {
-        self.buffer.at + u64::from(self.start)
+        let base = match self.buffer.as_ref() {
+            Buffer::Owned { at, .. } => *at,
+            Buffer::Shared(_) => 0,
+        };
+        base + u64::from(self.start)
     }
 
     /// The buffer these bytes are part of, for counting it once: its address
     /// and the bytes it takes.
     pub(crate) fn buffer(&self) -> (usize, usize) {
-        (Arc::as_ptr(&self.buffer) as usize, size_of::<Buffer>() + self.buffer.bytes.capacity())
+        match self.buffer.as_ref() {
+            Buffer::Owned { bytes, .. } => (Arc::as_ptr(&self.buffer) as usize, size_of::<Buffer>() + bytes.capacity()),
+            Buffer::Shared(bytes) => (
+                Arc::as_ptr(bytes) as usize,
+                size_of::<Buffer>() + size_of::<Vec<u8>>() + bytes.capacity(),
+            ),
+        }
     }
 }
 
@@ -101,7 +163,7 @@ impl Deref for TagBytes {
 
     fn deref(&self) -> &[u8] {
         let start = self.start as usize;
-        &self.buffer.bytes[start..start + self.len as usize]
+        &self.buffer.bytes()[start..start + self.len as usize]
     }
 }
 
