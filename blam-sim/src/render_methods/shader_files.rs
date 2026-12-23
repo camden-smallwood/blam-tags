@@ -48,6 +48,15 @@ impl TagShaderFiles {
 }
 
 impl ShaderSources for TagShaderFiles {
+    fn may_persist(&self, file: &ShaderFile) -> bool {
+        match file {
+            ShaderFile::Kit(_) => true,
+            ShaderFile::Include(name) => self.tags.may_persist(("hlsl_include", name.as_str())),
+            ShaderFile::Embedded { shader, .. } => self.tags.may_persist(("material_shader", shader.as_str())),
+            ShaderFile::Tag { group, name, .. } => self.tags.may_persist((group, name.as_str())),
+        }
+    }
+
     fn file(&self, file: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
         let text = match file {
             ShaderFile::Include(name) => {
@@ -131,6 +140,8 @@ mod tests {
         let files = TagShaderFiles::new(&tags);
         assert_eq!(text(&files, &ShaderFile::Include("hlsl\\global".to_owned())).as_deref(), Ok("float a;\nfloat b;\n"));
         assert_eq!(text(&files, &ShaderFile::Include("hlsl\\none".to_owned())), Err(SourceError::Missing));
+        assert!(!files.may_persist(&ShaderFile::Include("hlsl\\global".to_owned())));
+        assert!(files.may_persist(&ShaderFile::Include("hlsl\\none".to_owned())));
         let list = tags.finish();
         for name in ["hlsl\\global", "hlsl\\none"] {
             assert!(list.get(&tags.key((b"hlsl", name)).unwrap()).is_some(), "{name}");
@@ -144,6 +155,7 @@ mod tests {
         let kit = documents(GameId::Halo4, vec![(b"mats", "shaders\\a", effect(&[(MAIN, "main"), (COMMON, "common")]))]);
         let files = TagShaderFiles::new(&kit.tags());
         assert_eq!(text(&files, &embedded("shaders\\a", "")), Ok(format!("{MAIN}\n{COMMON}")));
+        assert!(!files.may_persist(&embedded("shaders\\a", MAIN)));
         assert_eq!(text(&files, &embedded("shaders\\a", "data\\shaders\\common.fxh")).as_deref(), Ok("common"));
         assert_eq!(text(&files, &embedded("shaders\\a", "data\\shaders\\none.fxh")), Err(SourceError::Missing));
         assert_eq!(text(&files, &embedded("shaders\\none", "")), Err(SourceError::Missing));
@@ -155,6 +167,7 @@ mod tests {
         let files = TagShaderFiles::new(&kit.tags());
         let field = |group: &[u8; 4], name: &str, field| ShaderFile::Tag { group: *group, name: name.to_owned(), field };
         assert_eq!(text(&files, &field(b"hlsl", "hlsl\\global", "include file")).as_deref(), Ok("a"));
+        assert!(!files.may_persist(&field(b"hlsl", "hlsl\\global", "include file")));
         assert_eq!(text(&files, &field(b"hlsl", "hlsl\\global", "code")), Err(SourceError::Missing));
         assert_eq!(text(&files, &field(b"rmdf", "shaders\\shader", DEFINITION_FIELD)), Err(SourceError::Missing));
     }

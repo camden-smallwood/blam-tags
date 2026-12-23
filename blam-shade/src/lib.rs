@@ -41,9 +41,8 @@ pub mod stage;
 pub mod translate;
 pub mod uniform_writer;
 
-/// Which translator this is: a hash of this crate's own sources and of the
-/// naga version it writes for, made by `build.rs`. Anything kept on disk is
-/// kept under it, so a changed emitter never reads another's text.
+/// Which translator this is: a hash of this crate's sources and manifest,
+/// made by `build.rs`. This is independent of the host and its GPU driver.
 pub const TRANSLATOR_VERSION: u64 = match u64::from_str_radix(env!("BLAM_SHADE_TRANSLATOR_VERSION"), 10) {
     Ok(version) => version,
     Err(_) => panic!("build.rs writes a decimal number"),

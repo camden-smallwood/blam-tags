@@ -18,9 +18,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -47,6 +48,10 @@ const OTHERS_STAY: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const DAY: u64 = 24 * 60 * 60;
 
 const RECORD: usize = 64;
+const RECORDS_KEPT: usize = 256 * 1024;
+const MAX_RECORD_BYTES: usize = 8 << 20;
+const MAX_PACKED_BYTES: usize = MAX_RECORD_BYTES + (64 << 10);
+const QUEUED_BYTES: usize = 32 << 20;
 
 /// How many dead names of lists and stages are kept before they go.
 const NAMES: usize = 1024;
@@ -72,6 +77,7 @@ pub(super) struct Kept<'a> {
 pub(super) struct DiskPacks {
     shelf: Arc<Shelf>,
     queue: Option<SyncSender<Order>>,
+    queued_bytes: Arc<AtomicUsize>,
     writer: Option<JoinHandle<()>>,
     /// The stages made of the packs' texts (`true`: fragment), and the lists,
     /// for as long as somebody holds them: the next pass with the same one
@@ -82,7 +88,7 @@ pub(super) struct DiskPacks {
 
 /// What the writing thread is told.
 enum Order {
-    Answer { question: ContentHash, files: FileList, body: Body },
+    Answer { question: ContentHash, files: FileList, body: Body, bytes: usize },
     Used { question: ContentHash, list: ContentHash },
 }
 
@@ -95,9 +101,11 @@ impl DiskPacks {
         }
         let shelf = Arc::new(Shelf { folder, disk_bytes, index: OnceLock::new() });
         let (queue, orders) = sync_channel(QUEUED_ORDERS);
-        let writer = Writer { shelf: Arc::clone(&shelf), output: None, bytes: 0, ended: false };
-        let writer = std::thread::Builder::new().name("shader packs".to_owned()).spawn(move || writer.run(&orders)).ok()?;
-        Some(Self { shelf, queue: Some(queue), writer: Some(writer), stages: Mutex::default(), lists: Mutex::default() })
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let pending = Arc::clone(&queued_bytes);
+        let writer = Writer { shelf: Arc::clone(&shelf), output: None, bytes: 0, other_bytes: 0, records: 0, ended: false };
+        let writer = std::thread::Builder::new().name("shader packs".to_owned()).spawn(move || writer.run(&orders, &pending)).ok()?;
+        Some(Self { shelf, queue: Some(queue), queued_bytes, writer: Some(writer), stages: Mutex::default(), lists: Mutex::default() })
     }
 
     /// The answer to `question` whose files are all `unchanged`, and that
@@ -132,21 +140,30 @@ impl DiskPacks {
     /// Writes an answer down, some time after this call. `None`: it cannot be
     /// written.
     pub(super) fn keep(&self, question: ContentHash, files: &FileList, body: Option<Body>) {
-        if let Some(body) = body {
-            self.order(Order::Answer { question, files: Arc::clone(files), body });
+        let Some(body) = body else { return };
+        let bytes = files.iter().fold(body.bytes(), |bytes, seen| {
+            let names = match &seen.file {
+                ShaderFile::Include(name) | ShaderFile::Kit(name) | ShaderFile::Tag { name, .. } => name.len(),
+                ShaderFile::Embedded { shader, file } => shader.len().saturating_add(file.len()),
+            };
+            bytes.saturating_add(names).saturating_add(std::mem::size_of::<FileSeen>())
+        });
+        if bytes <= MAX_RECORD_BYTES && self.queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+            (pending + bytes <= QUEUED_BYTES).then_some(pending + bytes)
+        }).is_ok() && !self.order(Order::Answer { question, files: Arc::clone(files), body, bytes }) {
+            self.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
         }
     }
 
-    fn order(&self, order: Order) {
-        if let Some(queue) = &self.queue {
-            // Fails when the writer is gone, and then nothing is kept.
-            let _ = queue.send(order);
-        }
+    fn order(&self, order: Order) -> bool {
+        // Cache writes are optional. Don't make the translation or a warm
+        // cache hit wait when the writer is busy or the folder is read-only.
+        self.queue.as_ref().is_some_and(|queue| queue.try_send(order).is_ok())
     }
 
     fn used(&self, question: ContentHash, answer: &Answer) {
         let now = seconds();
-        if now < answer.used + DAY {
+        if now < answer.used.saturating_add(DAY) {
             return;
         }
         let mut index = self.shelf.index();
@@ -163,7 +180,10 @@ impl DiskPacks {
             return Some(list);
         }
         let place = self.shelf.index().lists.get(&hash).cloned()?;
-        let list: Option<Vec<FileSeen>> = place.read().and_then(|bytes| serde_json::from_slice(&inflated(&bytes)?).ok());
+        let list: Option<Vec<FileSeen>> = place.read().and_then(|bytes| {
+            let json = inflated(&bytes)?;
+            (ContentHash::of(&json) == hash).then(|| serde_json::from_slice(&json).ok()).flatten()
+        });
         let Some(list) = list else {
             // Damaged: the next answer with this list writes it again.
             self.shelf.index().lists.remove(&hash);
@@ -262,6 +282,9 @@ struct Pack {
 
 impl Place {
     fn read(&self) -> Option<Vec<u8>> {
+        if self.length as usize > MAX_PACKED_BYTES {
+            return None;
+        }
         let mut payload = vec![0; self.length as usize];
         let mut file = lock(&self.pack.file);
         file.seek(SeekFrom::Start(self.offset)).ok()?;
@@ -275,8 +298,14 @@ impl Index {
         let mut index = Self::default();
         let mut uses = Vec::new();
         let ours = translator_prefix();
-        for stem in stems(folder).into_keys().filter(|stem| stem.starts_with(&ours)) {
-            index.load_pack(folder, stem, &mut uses);
+        let mut packs: Vec<_> = stems(folder).into_iter().filter(|(stem, _)| stem.starts_with(&ours)).collect();
+        packs.sort_unstable_by_key(|(_, found)| std::cmp::Reverse(found.modified));
+        let mut remaining = RECORDS_KEPT;
+        for (stem, _) in packs.into_iter().take(PACKS) {
+            if remaining == 0 {
+                break;
+            }
+            index.load_pack(folder, stem, &mut uses, &mut remaining);
         }
         // An answer and its uses may be in different packs.
         for record in uses {
@@ -289,16 +318,17 @@ impl Index {
     }
 
     /// `None`: a pack without one of its files, or one that cannot be read.
-    fn load_pack(&mut self, folder: &Path, stem: String, uses: &mut Vec<Record>) -> Option<()> {
-        let records = std::fs::read(folder.join(format!("{stem}.index"))).ok()?;
+    fn load_pack(&mut self, folder: &Path, stem: String, uses: &mut Vec<Record>, remaining: &mut usize) -> Option<()> {
+        let mut records = BufReader::new(File::open(folder.join(format!("{stem}.index"))).ok()?);
         let file = File::open(folder.join(format!("{stem}.pack"))).ok()?;
         let length = file.metadata().ok()?.len();
         let pack = Arc::new(Pack { stem, file: Mutex::new(file) });
         self.packs.push(Arc::clone(&pack));
-        let (records, _) = records.as_chunks::<RECORD>();
-        for record in records {
+        let mut bytes = [0; RECORD];
+        while *remaining > 0 && records.read_exact(&mut bytes).is_ok() {
+            *remaining -= 1;
             // The end of a pack whose program ended while it wrote.
-            let record = Record::read(record).filter(|record| record.offset + u64::from(record.length) <= length)?;
+            let record = Record::read(&bytes).filter(|record| record.fits(length))?;
             if record.kind == Kind::Used {
                 uses.push(record);
             } else {
@@ -312,14 +342,26 @@ impl Index {
         let place = Place { pack: Arc::clone(pack), offset: record.offset, length: record.length };
         match record.kind {
             Kind::Text => {
-                self.texts.insert(record.key, place);
+                self.texts.entry(record.key).or_insert(place);
             }
             Kind::List => {
-                self.lists.insert(record.key, place);
+                self.lists.entry(record.key).or_insert(place);
             }
             Kind::Answer => {
-                self.forget(record.key, record.list);
-                self.answers.entry(record.key).or_default().push(Answer { list: record.list, place, used: record.time });
+                let answers = self.answers.entry(record.key).or_default();
+                if let Some(known) = answers.iter_mut().find(|answer| answer.list == record.list) {
+                    if record.time > known.used {
+                        *known = Answer { list: record.list, place, used: record.time };
+                    }
+                } else {
+                    answers.push(Answer { list: record.list, place, used: record.time });
+                    if answers.len() > RESULTS_PER_REQUEST {
+                        let oldest = answers.iter().enumerate().min_by_key(|(_, answer)| answer.used).map(|(index, _)| index);
+                        if let Some(oldest) = oldest {
+                            answers.swap_remove(oldest);
+                        }
+                    }
+                }
             }
             Kind::Used => {}
         }
@@ -354,6 +396,11 @@ struct Record {
 }
 
 impl Record {
+    fn fits(&self, pack_length: u64) -> bool {
+        self.length as usize <= MAX_PACKED_BYTES
+            && self.offset.checked_add(u64::from(self.length)).is_some_and(|end| end <= pack_length)
+    }
+
     fn bytes(&self) -> [u8; RECORD] {
         let mut bytes = [0; RECORD];
         bytes[..4].copy_from_slice(&(self.kind as u32).to_le_bytes());
@@ -389,6 +436,8 @@ struct Writer {
     output: Option<Output>,
     /// What the packs of this translator take on disk.
     bytes: u64,
+    other_bytes: u64,
+    records: usize,
     /// A write failed: the disk is full or the folder is not ours. Nothing is
     /// written any more; the library works on without.
     ended: bool,
@@ -401,20 +450,25 @@ struct Output {
 }
 
 impl Writer {
-    fn run(mut self, orders: &Receiver<Order>) {
+    fn run(mut self, orders: &Receiver<Order>, queued_bytes: &AtomicUsize) {
+        // Only one process can append or compact in this folder. Readers in
+        // other processes can still use committed records without the lock.
+        let Ok(_directory_lock) = lock_folder(&self.shelf.folder) else { return };
         self.tidy();
-        while let Ok(order) = orders.recv() {
-            if self.ended {
-                continue;
-            }
-            let written = match order {
-                Order::Answer { question, files, body } => self.answer(question, &files, &body),
-                Order::Used { question, list } => {
-                    self.append(Record { kind: Kind::Used, length: 0, offset: 0, key: question, list, time: seconds() }, &[]).map(|_| ())
+        while !self.ended && let Ok(order) = orders.recv() {
+            match order {
+                Order::Answer { question, files, body, bytes } => {
+                    self.ended = self.answer(question, &files, &body).is_err();
+                    queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
                 }
-            };
-            self.ended = written.is_err();
-            if self.bytes > self.shelf.disk_bytes {
+                Order::Used { question, list } => {
+                    self.ended = self.append(Record { kind: Kind::Used, length: 0, offset: 0, key: question, list, time: seconds() }, &[]).is_err();
+                }
+            }
+            if self.bytes.saturating_add(self.other_bytes) > self.shelf.disk_bytes {
+                self.remove_other_packs();
+            }
+            if self.bytes > self.shelf.disk_bytes || self.records >= RECORDS_KEPT {
                 self.rewrite();
             }
         }
@@ -422,7 +476,10 @@ impl Writer {
 
     fn answer(&mut self, question: ContentHash, files: &FileList, body: &Body) -> io::Result<()> {
         let time = seconds();
-        let list_json = serde_json::to_vec(&**files)?;
+        let Some(list_json) = encoded(&**files) else { return Ok(()) };
+        if body.bytes() > MAX_RECORD_BYTES {
+            return Ok(());
+        }
         let list = ContentHash::of(&list_json);
         let nothing = ContentHash([0; 16]);
         let mut payload = (body.texts.len() as u32).to_le_bytes().to_vec();
@@ -437,6 +494,9 @@ impl Writer {
             self.add(Record { kind: Kind::List, length: 0, offset: 0, key: list, list: nothing, time }, &deflated(&list_json)?)?;
         }
         payload.extend_from_slice(&deflated(&body.json)?);
+        if payload.len() > MAX_PACKED_BYTES {
+            return Ok(());
+        }
         self.add(Record { kind: Kind::Answer, length: 0, offset: 0, key: question, list, time }, &payload)
     }
 
@@ -465,37 +525,43 @@ impl Writer {
         output.index.write_all(&record.bytes())?;
         output.end += u64::from(length);
         self.bytes += u64::from(length) + RECORD as u64;
+        self.records += 1;
         Ok((record, Arc::clone(&output.pack)))
     }
 
     /// Brings the folder under its limit: what a former version of the library
     /// left goes, then packs of other translators, then answers of ours.
     fn tidy(&mut self) {
-        let ours: HashSet<String> = self.shelf.index().packs.iter().map(|pack| pack.stem.clone()).collect();
-        let packs = ours.len();
         remove_former_files(&self.shelf.folder);
+        self.remove_other_packs();
+        if self.bytes > self.shelf.disk_bytes || self.records >= RECORDS_KEPT || self.shelf.index().packs.len() >= PACKS {
+            self.rewrite();
+        }
+    }
+
+    fn remove_other_packs(&mut self) {
+        let ours: HashSet<String> = self.shelf.index().packs.iter().map(|pack| pack.stem.clone()).collect();
+        self.bytes = 0;
+        self.records = 0;
         let now = SystemTime::now();
         let mut others = Vec::new();
         for (stem, found) in stems(&self.shelf.folder) {
             if ours.contains(&stem) {
-                self.bytes += found.bytes;
-            } else if now.duration_since(found.modified).is_ok_and(|age| age > OTHERS_STAY) {
-                remove_pack(&self.shelf.folder, &stem);
+                self.bytes = self.bytes.saturating_add(found.bytes);
+                self.records = self.records.saturating_add(found.records);
             } else {
                 others.push((found.modified, stem, found.bytes));
             }
         }
         others.sort_unstable();
-        let mut all = self.bytes + others.iter().map(|(_, _, bytes)| bytes).sum::<u64>();
-        for (_, stem, bytes) in others {
-            if all <= self.shelf.disk_bytes {
-                break;
+        self.other_bytes = others.iter().fold(0u64, |total, (_, _, bytes)| total.saturating_add(*bytes));
+        for (modified, stem, bytes) in others {
+            let old = now.duration_since(modified).is_ok_and(|age| age > OTHERS_STAY);
+            if (old || self.bytes.saturating_add(self.other_bytes) > self.shelf.disk_bytes)
+                && remove_pack(&self.shelf.folder, &stem)
+            {
+                self.other_bytes -= bytes;
             }
-            remove_pack(&self.shelf.folder, &stem);
-            all -= bytes;
-        }
-        if self.bytes > self.shelf.disk_bytes || packs > PACKS {
-            self.rewrite();
         }
     }
 
@@ -511,7 +577,7 @@ impl Writer {
         };
         answers.sort_unstable_by_key(|(question, answer)| (std::cmp::Reverse(answer.used), question.0, answer.list.0));
         let old = Index { packs: old_packs, texts, lists, answers: HashMap::new() };
-        (self.output, self.bytes) = (None, 0);
+        (self.output, self.bytes, self.records) = (None, 0, 0);
         match self.rewritten(&old, &answers) {
             Ok(new) => {
                 *self.shelf.index() = new;
@@ -548,8 +614,8 @@ impl Writer {
             // Without one of its parts an answer is worth nothing.
             let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else { continue };
             let bytes = parts.iter().map(|(_, _, payload)| payload.len() + RECORD).sum::<usize>() + payload.len() + RECORD;
-            if self.bytes + bytes as u64 > most {
-                break;
+            if self.bytes + bytes as u64 > most || self.records + parts.len() + 1 > RECORDS_KEPT / 4 * 3 {
+                continue;
             }
             for (kind, key, payload) in parts {
                 let (record, pack) = self.append(Record { kind, length: 0, offset: 0, key, list: nothing, time: answer.used }, &payload)?;
@@ -562,6 +628,13 @@ impl Writer {
         new.packs.extend(self.output.as_ref().map(|output| Arc::clone(&output.pack)));
         Ok(new)
     }
+}
+
+fn lock_folder(folder: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(folder)?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(folder.join(".shader-packs.lock"))?;
+    file.try_lock().map_err(io::Error::from)?;
+    Ok(file)
 }
 
 impl Output {
@@ -594,6 +667,7 @@ fn translator_prefix() -> String {
 struct Found {
     modified: SystemTime,
     bytes: u64,
+    records: usize,
 }
 
 /// Every pack in `folder`, of any translator, by the name its files share.
@@ -607,19 +681,26 @@ fn stems(folder: &Path) -> BTreeMap<String, Found> {
         if !stem.starts_with("shaders-") {
             continue;
         }
-        let found = stems.entry(stem.to_owned()).or_insert(Found { modified: UNIX_EPOCH, bytes: 0 });
+        let found = stems.entry(stem.to_owned()).or_insert(Found { modified: UNIX_EPOCH, bytes: 0, records: 0 });
         found.modified = found.modified.max(data.modified().unwrap_or(UNIX_EPOCH));
-        found.bytes += data.len();
+        found.bytes = found.bytes.saturating_add(data.len());
+        if name.ends_with(".index") {
+            found.records = usize::try_from(data.len() / RECORD as u64).unwrap_or(usize::MAX);
+        }
     }
     stems
 }
 
 /// Another program may have it open or have removed it: it is gone, or it is
 /// there at the next start.
-fn remove_pack(folder: &Path, stem: &str) {
-    for extension in ["index", "pack"] {
-        let _ = std::fs::remove_file(folder.join(format!("{stem}.{extension}")));
-    }
+fn remove_pack(folder: &Path, stem: &str) -> bool {
+    let removed = ["index", "pack"].map(|extension| {
+        match std::fs::remove_file(folder.join(format!("{stem}.{extension}"))) {
+            Ok(()) => true,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    });
+    removed.into_iter().all(|removed| removed)
 }
 
 /// The library once kept a file for each stage, `<hash>.json.gz`, written as
@@ -648,7 +729,11 @@ fn seconds() -> u64 {
 /// The texts an answer's payload names, and the rest of it.
 fn texts_of(payload: &[u8]) -> Option<(Vec<ContentHash>, &[u8])> {
     let (count, rest) = payload.split_at_checked(4)?;
-    let (texts, json) = rest.split_at_checked(usize::try_from(word(count)).ok()?.checked_mul(16)?)?;
+    let count = usize::try_from(word(count)).ok()?;
+    if count > 2 {
+        return None;
+    }
+    let (texts, json) = rest.split_at_checked(count * 16)?;
     let (texts, _) = texts.as_chunks::<16>();
     let texts = texts.iter().map(|hash| ContentHash::from((word(&hash[..8]), word(&hash[8..]))));
     Some((texts.collect(), json))
@@ -662,8 +747,36 @@ fn deflated(bytes: &[u8]) -> io::Result<Vec<u8>> {
 
 fn inflated(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut whole = Vec::new();
-    ZlibDecoder::new(bytes).read_to_end(&mut whole).ok()?;
-    Some(whole)
+    ZlibDecoder::new(bytes).take(MAX_RECORD_BYTES as u64 + 1).read_to_end(&mut whole).ok()?;
+    (whole.len() <= MAX_RECORD_BYTES).then_some(whole)
+}
+
+fn encoded<T: serde::Serialize + ?Sized>(value: &T) -> Option<Vec<u8>> {
+    struct Bounded(Vec<u8>);
+
+    impl Write for Bounded {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > MAX_RECORD_BYTES - self.0.len() {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut out = Bounded(Vec::new());
+    serde_json::to_writer(&mut out, value).ok()?;
+    Some(out.0)
+}
+
+impl Body {
+    fn bytes(&self) -> usize {
+        self.texts.iter().fold(self.json.len(), |bytes, text| bytes.saturating_add(text.len()))
+    }
 }
 
 /// A [`TranslatedPass`] without its texts, or its fault.
@@ -738,7 +851,7 @@ pub(super) fn write_pass(answer: &PassResult) -> Option<Body> {
         }
         Err(fault) => (Vec::new(), KeptPass::Fault(KeptFault::from(&**fault))),
     };
-    Some(Body { texts, json: serde_json::to_vec(&kept).ok()? })
+    Some(Body { texts, json: encoded(&kept)? })
 }
 
 pub(super) fn read_pass(kept: &Kept<'_>, stage: &dyn Fn(Arc<str>, bool) -> Arc<ShaderStage>) -> Option<PassResult> {
@@ -762,7 +875,7 @@ pub(super) fn write_techniques(answer: &TechniquesResult) -> Option<Body> {
         Ok(names) => Ok(names),
         Err(fault) => Err(KeptFault::from(&**fault)),
     };
-    Some(Body { texts: Vec::new(), json: serde_json::to_vec(&kept).ok()? })
+    Some(Body { texts: Vec::new(), json: encoded(&kept)? })
 }
 
 pub(super) fn read_techniques(kept: &Kept<'_>) -> Option<TechniquesResult> {
@@ -791,6 +904,32 @@ mod tests {
     }
 
     #[test]
+    fn records_must_fit_both_the_pack_and_the_payload_budget() {
+        let record = record();
+        assert!(record.fits(record.offset + 77));
+        assert!(!record.fits(record.offset + 76));
+        assert!(!(Record { offset: u64::MAX, ..record }).fits(u64::MAX));
+        assert!(!(Record { length: MAX_PACKED_BYTES as u32 + 1, ..record }).fits(u64::MAX));
+    }
+
+    #[test]
+    fn a_small_compressed_record_cannot_expand_past_the_budget() {
+        let bytes = vec![0; MAX_RECORD_BYTES + 1];
+        let packed = deflated(&bytes).unwrap();
+        assert!(packed.len() < MAX_RECORD_BYTES);
+        assert!(inflated(&packed).is_none());
+    }
+
+    #[test]
+    fn only_one_writer_can_own_the_folder() {
+        let folder = TempDir::new("shader_packs_writer");
+        let first = lock_folder(&folder).unwrap();
+        assert!(lock_folder(&folder).is_err());
+        drop(first);
+        assert!(lock_folder(&folder).is_ok());
+    }
+
+    #[test]
     fn an_answers_payload_names_its_texts() {
         let mut payload = 2_u32.to_le_bytes().to_vec();
         payload.extend_from_slice(&[1; 16]);
@@ -807,7 +946,7 @@ mod tests {
     }
 
     fn writer(shelf: &Arc<Shelf>) -> Writer {
-        Writer { shelf: Arc::clone(shelf), output: None, bytes: 0, ended: false }
+        Writer { shelf: Arc::clone(shelf), output: None, bytes: 0, other_bytes: 0, records: 0, ended: false }
     }
 
     /// Three answers with a text and a list each, and one text they share.

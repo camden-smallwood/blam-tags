@@ -10,7 +10,7 @@
 //! `halo2_mcc_guerilla.exe` each carry all 51 (113 containers);
 //! `tool_fast.exe` carries 46 (no decals). They are read in that order, and
 //! the next is read only while a role is still missing. The result is cached
-//! per kit root by each executable's size and modification time.
+//! for a few recently used kits by each executable's file metadata.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -255,33 +255,62 @@ impl Library {
     }
 }
 
-/// Each executable's path, size and modification time: the cache key.
-type Stamp = Vec<(PathBuf, u64, Option<SystemTime>)>;
+/// A file replaced under the same size and mtime usually has a different
+/// creation time; Unix also exposes its identity and last metadata change.
+#[derive(PartialEq, Eq)]
+struct ExecutableStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    identity_and_change: (u64, u64, i64, i64),
+}
 
-fn stamp(kit_root: &Path) -> Stamp {
+fn stamp(kit_root: &Path) -> Vec<ExecutableStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
     KIT_EXECUTABLES
         .iter()
         .filter_map(|name| {
             let path = kit_root.join(name);
             let metadata = std::fs::metadata(&path).ok()?;
-            Some((path, metadata.len(), metadata.modified().ok()))
+            metadata.is_file().then(|| ExecutableStamp {
+                path,
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                created: metadata.created().ok(),
+                #[cfg(unix)]
+                identity_and_change: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+            })
         })
         .collect()
 }
 
-static CACHE: Mutex<Vec<(PathBuf, Stamp, Arc<Library>)>> = Mutex::new(Vec::new());
+type ScanCache = Vec<(PathBuf, Vec<ExecutableStamp>, Arc<Library>)>;
+static CACHE: Mutex<ScanCache> = Mutex::new(Vec::new());
+const KIT_SCANS_KEPT: usize = 4;
 
-/// [`Library::from_kit`], cached per kit root until an executable's size or
-/// modification time changes.
+/// [`Library::from_kit`], cached per kit root until its executables change
+/// or another kit displaces it.
 pub fn cached(kit_root: &Path) -> Arc<Library> {
     let key = stamp(kit_root);
     let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, _, library)) = cache.iter().find(|(root, stamp, _)| root == kit_root && *stamp == key) {
-        return Arc::clone(library);
+    if let Some(index) = cache.iter().position(|(root, stamp, _)| root == kit_root && *stamp == key) {
+        let recent = cache.remove(index);
+        let library = Arc::clone(&recent.2);
+        cache.push(recent);
+        return library;
     }
     let library = Arc::new(Library::from_kit(kit_root));
     cache.retain(|(root, _, _)| root != kit_root);
-    cache.push((kit_root.to_path_buf(), key, Arc::clone(&library)));
+    if library.problems.is_empty() && stamp(kit_root) == key {
+        if cache.len() == KIT_SCANS_KEPT {
+            cache.remove(0);
+        }
+        cache.push((kit_root.to_path_buf(), key, Arc::clone(&library)));
+    }
     library
 }
 
@@ -319,5 +348,24 @@ mod tests {
     fn a_kit_without_executables_gives_an_empty_library() {
         let library = cached(Path::new("<no such kit>"));
         assert!(library.is_empty() && library.sources.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_an_executable_under_the_same_size_and_mtime_rescans() {
+        let kit = blam_tags::test_kits::TempDir::new("dxbc_scan_replacement");
+        let executable = kit.join(KIT_EXECUTABLES[0]);
+        std::fs::write(&executable, b"original").unwrap();
+        let original_stamp = stamp(&kit);
+        let original = cached(&kit);
+
+        let modified = std::fs::metadata(&executable).unwrap().modified().unwrap();
+        let replacement = kit.join("replacement");
+        std::fs::write(&replacement, b"replaced").unwrap();
+        std::fs::File::open(&replacement).unwrap().set_modified(modified).unwrap();
+        std::fs::rename(&replacement, &executable).unwrap();
+        assert!(stamp(&kit) != original_stamp);
+        let replaced = cached(&kit);
+        assert!(!Arc::ptr_eq(&original, &replaced));
     }
 }

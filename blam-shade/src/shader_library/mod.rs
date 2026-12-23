@@ -46,6 +46,9 @@ pub use source_patches::{SOURCE_PATCHES, SourcePatch};
 /// How many answers to one question are kept in memory, each under other
 /// contents of its files.
 const RESULTS_PER_REQUEST: usize = 8;
+/// Bound request keys and their metadata separately from interned stage text.
+const PASS_REQUESTS_KEPT: usize = 8192;
+const TECHNIQUE_REQUESTS_KEPT: usize = 1024;
 
 /// What a kept fault counts for, beside its words.
 const FAULT_BYTES: usize = 1024;
@@ -73,7 +76,7 @@ impl Default for ShaderLibraryConfig {
     }
 }
 
-/// What the library did so far. A session asks for each request once.
+/// What the library did so far. Hits in a session's request window are not counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LibraryStats {
     pub asked: u64,
@@ -102,7 +105,7 @@ impl ShaderLibrary {
     }
 
     /// One job's reader. Files are read through `sources`, each once per
-    /// session; a request is checked against their content once per session.
+    /// session. Recent requests reuse their answers without rechecking.
     pub fn session(&self, sources: Arc<dyn ShaderSources>) -> ShaderSession {
         ShaderSession::new(self.clone(), sources)
     }
@@ -135,6 +138,13 @@ pub trait ShaderSources: Send + Sync {
     /// ([`include_tag`](crate::shader_compiler::shader_include_gen3::include_tag)).
     /// The same file answers the same text for as long as the job runs.
     fn file(&self, file: &ShaderFile) -> Result<Arc<SourceText>, SourceError>;
+
+    /// Whether the version most recently returned by [`Self::file`] for
+    /// this job can be shared on disk. Readers that include editor overlays
+    /// must return `false` for an unsaved dependency.
+    fn may_persist(&self, _file: &ShaderFile) -> bool {
+        true
+    }
 }
 
 // The decoder selects a known static name. A literal `&str` field makes
@@ -404,7 +414,7 @@ pub enum PassRequest {
 
 /// A request as it is compared, and as the packs on disk name it: an alpha
 /// test's reference by its bits, so that a request always equals itself.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash, serde::Serialize)]
 enum RequestKey<'a> {
     Method {
         dialect: Gen3Dialect,
@@ -443,6 +453,18 @@ enum RequestKey<'a> {
 }
 
 impl PassRequest {
+    fn disk_key(&self) -> Option<ContentHash> {
+        let halo4_defines = match self {
+            Self::Technique { .. }
+            | Self::Method { dialect: Gen3Dialect::Halo4, .. } => Some(crate::shader_compiler::material_shader_halo4::H4_DEFINES.as_slice()),
+            Self::Engine { shader, .. } if shader.row().dialect == Gen3Dialect::Halo4 => {
+                Some(crate::shader_compiler::material_shader_halo4::H4_DEFINES.as_slice())
+            }
+            _ => None,
+        };
+        disk_key(&("pass", self.key(), halo4_defines))
+    }
+
     fn key(&self) -> RequestKey<'_> {
         match self {
             Self::Method { dialect, definition, options, entry, vertex, own_albedo, lod_bias } => RequestKey::Method {
@@ -562,6 +584,10 @@ impl PassRequest {
     }
 }
 
+fn disk_key(key: &impl serde::Serialize) -> Option<ContentHash> {
+    serde_json::to_vec(key).ok().map(|bytes| ContentHash::of(&bytes))
+}
+
 /// The scope of a pass on a vertex shader of a classic kit: only the kits'
 /// `screen` takes vertices that are already on the target.
 fn drawn_by_vertices_of(file: &str) -> PassScope {
@@ -679,7 +705,7 @@ impl ShaderLibrary {
             }
             Err(claim) => claim,
         };
-        let on_disk = shared.disk.as_ref().map(|packs| (packs, ContentHash::of(format!("{:?}", request.key()).as_bytes())));
+        let on_disk = shared.disk.as_ref().and_then(|packs| Some((packs, request.disk_key()?)));
         let stage = |text: Arc<str>, fragment: bool| shared.stage(request.label(), text, fragment);
         let found = on_disk.and_then(|(packs, key)| packs.find(key, &unchanged, &|kept| disk::read_pass(kept, &stage)));
         let (files, answer) = if let Some(found) = found {
@@ -688,12 +714,12 @@ impl ShaderLibrary {
         } else {
             let (files, answer) = self.translate(request, job, &stage);
             shared.translated.fetch_add(1, Ordering::Relaxed);
-            if let Some((packs, key)) = on_disk.filter(|_| job.read_whole(&files)) {
+            if let Some((packs, key)) = on_disk.filter(|_| job.may_persist(&files)) {
                 packs.keep(key, &files, disk::write_pass(&answer));
             }
             (files, answer)
         };
-        claim.keep(files, answer.clone());
+        claim.keep(files, answer.clone(), PASS_REQUESTS_KEPT);
         let bytes = answer.as_ref().map_or(FAULT_BYTES, |pass| pass.stages().map(|stage| text_bytes(stage)).sum());
         // A trim looks at every pass, so it waits until there is a part of the
         // budget to win.
@@ -737,16 +763,19 @@ impl ShaderLibrary {
             Ok(answer) => return answer,
             Err(claim) => claim,
         };
-        let on_disk = shared.disk.as_ref().map(|packs| (packs, ContentHash::of(format!("techniques of {shader:?}").as_bytes())));
+        let on_disk = shared.disk.as_ref().and_then(|packs| {
+            let defines = crate::shader_compiler::material_shader_halo4::H4_DEFINES.as_slice();
+            Some((packs, disk_key(&("techniques", shader, defines))?))
+        });
         let found = on_disk.and_then(|(packs, key)| packs.find(key, &unchanged, &disk::read_techniques));
         let (files, answer) = found.unwrap_or_else(|| {
             let (files, answer) = job.technique_names(shader);
-            if let Some((packs, key)) = on_disk.filter(|_| job.read_whole(&files)) {
+            if let Some((packs, key)) = on_disk.filter(|_| job.may_persist(&files)) {
                 packs.keep(key, &files, disk::write_techniques(&answer));
             }
             (files, answer)
         });
-        claim.keep(Arc::clone(&files), answer.clone());
+        claim.keep(Arc::clone(&files), answer.clone(), TECHNIQUE_REQUESTS_KEPT);
         (files, answer)
     }
 }
@@ -834,7 +863,7 @@ struct Claim<'a, K: Clone + Eq + Hash, T: ?Sized> {
 }
 
 impl<K: Clone + Eq + Hash, T: ?Sized> Claim<'_, K, T> {
-    fn keep(self, files: FileList, answer: Result<Arc<T>, Arc<ShaderFault>>) {
+    fn keep(self, files: FileList, answer: Result<Arc<T>, Arc<ShaderFault>>, max_questions: usize) {
         let mut table = lock(&self.store.table);
         table.clock += 1;
         let used = table.clock;
@@ -842,6 +871,12 @@ impl<K: Clone + Eq + Hash, T: ?Sized> Claim<'_, K, T> {
         answers.retain(|known| known.files != files);
         answers.insert(0, Known { files, answer, used });
         answers.truncate(RESULTS_PER_REQUEST);
+        if table.known.len() > max_questions {
+            let mut recent: Vec<_> = table.known.values().map(|answers| answers[0].used).collect();
+            let drop_count = recent.len() - max_questions / 4 * 3;
+            let (_, oldest_kept, _) = recent.select_nth_unstable(drop_count);
+            table.known.retain(|_, answers| answers[0].used >= *oldest_kept);
+        }
     }
 }
 
@@ -984,13 +1019,14 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
     struct Files {
         files: BTreeMap<ShaderFile, String>,
         read: Mutex<Vec<ShaderFile>>,
+        unsaved: Option<ShaderFile>,
     }
 
     impl Files {
         fn new(effect: &str, common: Option<&str>) -> Arc<Self> {
             let mut files = BTreeMap::from([(embedded(""), format!("{MAIN}\n{COMMON}")), (embedded(MAIN), effect.to_owned())]);
             files.extend(common.map(|text| (embedded(COMMON), text.to_owned())));
-            Arc::new(Self { files, read: Mutex::default() })
+            Arc::new(Self { files, read: Mutex::default(), unsaved: None })
         }
 
         fn at_level(level: &str) -> Arc<Self> {
@@ -1008,6 +1044,10 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
         fn file(&self, file: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
             lock(&self.read).push(file.clone());
             self.files.get(file).map(|text| Arc::new(SourceText::of(text))).ok_or(SourceError::Missing)
+        }
+
+        fn may_persist(&self, file: &ShaderFile) -> bool {
+            self.unsaved.as_ref() != Some(file)
         }
     }
 
@@ -1167,14 +1207,117 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
         drop((session, library));
 
         let library = on_disk(&folder);
-        let files = Files::at_level("2.0f");
+        let mut files = Files::at_level("2.0f");
+        Arc::get_mut(&mut files).unwrap().files.insert(ShaderFile::Kit("unrelated.hlsl".to_owned()), "new text".to_owned());
         let session = library.session(files.clone());
         assert_eq!(format!("{:?}", session.passes(&requests, 1)), made);
         assert_eq!(session.techniques(SHADER).unwrap(), names);
         assert_eq!((library.stats().from_disk, library.stats().translated), (4, 0));
         assert_eq!(files.was_read(), [embedded(""), embedded(MAIN), embedded(COMMON)], "a hit reads what a translation reads");
         assert!(library.session(Files::at_level("3.0f")).pass(&technique("color")).is_ok());
-        assert_eq!(library.stats().translated, 1, "found by content, not by name");
+        assert_eq!(library.stats().translated, 1, "same-size source replacement misses");
+        let restored = library.session(Files::at_level("2.0f")).pass(&technique("color")).unwrap();
+        assert!(Arc::ptr_eq(&restored, &session.pass(&technique("color")).unwrap()));
+        assert_eq!(library.stats().translated, 1, "undo reuses the old contents");
+    }
+
+    #[test]
+    fn an_unsaved_dependency_is_not_written_to_the_shared_cache() {
+        let folder = blam_tags::test_kits::TempDir::new("shader_library_unsaved");
+        let request = technique("color");
+        let mut edited = Files::at_level("3.0f");
+        Arc::get_mut(&mut edited).unwrap().unsaved = Some(embedded(COMMON));
+        let library = on_disk(&folder);
+        let pass = library.session(edited).pass(&request).unwrap();
+        drop(library);
+
+        let library = on_disk(&folder);
+        let saved = library.session(Files::at_level("3.0f")).pass(&request).unwrap();
+        assert_eq!(saved.fragment.as_ref().unwrap().id(), pass.fragment.as_ref().unwrap().id());
+        assert_eq!((library.stats().from_disk, library.stats().translated), (0, 1));
+        drop(library);
+
+        let library = on_disk(&folder);
+        library.session(Files::at_level("3.0f")).pass(&request).unwrap();
+        assert_eq!((library.stats().from_disk, library.stats().translated), (1, 0));
+    }
+
+    #[test]
+    fn renaming_an_include_updates_the_files_replayed_on_a_hit() {
+        let folder = blam_tags::test_kits::TempDir::new("shader_library_rename");
+        let request = technique("color");
+        let library = on_disk(&folder);
+        library.session(Files::at_level("2.0f")).pass(&request).unwrap();
+        drop(library);
+
+        let make_renamed = || {
+            let mut renamed = Files::new(&EFFECT.replace("common.fxh", "renamed.fxh"), None);
+            let renamed_file = embedded("data\\shaders\\material_shaders\\include\\renamed.fxh");
+            let files = &mut Arc::get_mut(&mut renamed).unwrap().files;
+            files.insert(embedded(""), format!("{MAIN}\ndata\\shaders\\material_shaders\\include\\renamed.fxh"));
+            files.insert(renamed_file, "#define LEVEL 2.0f\n".into());
+            renamed
+        };
+        let library = on_disk(&folder);
+        let renamed = make_renamed();
+        library.session(renamed.clone()).pass(&request).unwrap();
+        assert_eq!((library.stats().from_disk, library.stats().translated), (0, 1));
+        assert!(!renamed.was_read().contains(&embedded(COMMON)));
+        drop(library);
+
+        let library = on_disk(&folder);
+        let warm = make_renamed();
+        library.session(warm.clone()).pass(&request).unwrap();
+        assert_eq!((library.stats().from_disk, library.stats().translated), (1, 0));
+        assert_eq!(warm.was_read(), renamed.was_read());
+    }
+
+    #[test]
+    fn classic_and_templated_passes_reuse_disk_records() {
+        use crate::shader_compiler::shader_compiler_gen3::entry_functions;
+        use crate::shader_compiler::shader_define_gen3::CompiledDefinition;
+        let folder = blam_tags::test_kits::TempDir::new("shader_library_dialects");
+        let mut sources = BTreeMap::new();
+        let ce = ShaderFile::Kit("shaders\\fx\\cache.psh".to_owned());
+        let h2 = ShaderFile::Kit("shaders\\cache.psh".to_owned());
+        sources.insert(ce, "float4 main() { return float4(0.0, 0.0, 0.0, 1.0); }".to_owned());
+        sources.insert(h2.clone(), "float4 main() : COLOR { return float4(0.0, 0.0, 0.0, 1.0); }".to_owned());
+        let mut requests = vec![
+            PassRequest::Halo1 { vertex: Halo1Vertex::Model, file: "cache.psh".into(), entry: "main".into(), alpha_reference: None },
+            PassRequest::Halo2 { vertex: Halo2Vertex::Rigid, file: h2, cases: Box::default(), alpha_test: None, og_xbox_mip_slots: 0 },
+        ];
+        for (dialect, definition) in [(Gen3Dialect::Halo3, "shaders\\cache_h3"), (Gen3Dialect::Reach, "shaders\\cache_reach")] {
+            let entry = "static_per_pixel";
+            let source_file = "cache_fixture.fx";
+            let definition_text = serde_json::to_string(&CompiledDefinition {
+                source_file: source_file.to_owned(),
+                entry_points: vec![entry.to_owned()],
+                ..Default::default()
+            }).unwrap();
+            sources.insert(ShaderFile::Tag { group: *b"rmdf", name: definition.to_owned(), field: DEFINITION_FIELD }, definition_text);
+            let (vertex, pixel) = entry_functions(dialect, entry);
+            let include = crate::shader_compiler::shader_include_gen3::include_tag(dialect, source_file);
+            sources.insert(ShaderFile::Include(include), format!(
+                "float4 {vertex}(float4 position : POSITION) : SV_Position {{ return position; }}\n\
+                 float4 {pixel}() : SV_Target0 {{ return float4(0.0, 0.0, 0.0, 1.0); }}"
+            ));
+            requests.push(PassRequest::Method {
+                dialect, definition: definition.to_owned(), options: Box::default(), entry: entry.into(),
+                vertex: VertexType::World, own_albedo: false, lod_bias: false,
+            });
+        }
+        let make_sources = || Arc::new(Files { files: sources.clone(), read: Mutex::default(), unsaved: None });
+        let library = on_disk(&folder);
+        let cold = make_sources();
+        let answers = library.session(cold.clone()).passes(&requests, 1);
+        assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+        drop(library);
+
+        let library = on_disk(&folder);
+        let warm = make_sources();
+        assert_eq!(format!("{:?}", library.session(warm.clone()).passes(&requests, 1)), format!("{answers:?}"));
+        assert_eq!((library.stats().from_disk, library.stats().translated), (requests.len() as u64, 0));
+        assert_eq!(cold.was_read(), warm.was_read());
     }
 
     #[test]
@@ -1250,6 +1393,9 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
         };
         assert_eq!(halo1(None), halo1(Some(0)));
         assert_ne!(halo1(None), halo1(Some(0.5_f32.to_bits())));
+        assert!(halo1(None).disk_key().is_some());
+        assert_eq!(halo1(None).disk_key(), halo1(Some(0)).disk_key());
+        assert_ne!(halo1(None).disk_key(), halo1(Some(0.5_f32.to_bits())).disk_key());
         let halo2 = |reference| PassRequest::Halo2 {
             vertex: Halo2Vertex::Rigid,
             file: ShaderFile::Kit("a.psh".to_owned()),
@@ -1264,6 +1410,7 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
             *og_xbox_mip_slots = 1;
         }
         assert_ne!(halo2(0.0), biased);
+        assert_ne!(halo2(0.0).disk_key(), biased.disk_key());
     }
 
     #[test]

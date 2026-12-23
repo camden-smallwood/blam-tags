@@ -36,6 +36,11 @@ const PROGRAMS_KEPT: usize = 96;
 /// its pixel stage, and passes with defines no text reads share both.
 const STAGES_KEPT: usize = 256;
 
+/// Recent requests need no validation against the shared library. Keep
+/// this working set bounded even if a long-running job visits many variants.
+const REQUESTS_KEPT: usize = 2048;
+const AUXILIARY_KEPT: usize = 512;
+
 /// Where a Halo CE effect is that is named without its folder.
 const HALO1_EFFECTS: &str = "shaders\\fx\\";
 
@@ -51,9 +56,9 @@ pub struct ShaderSession(Arc<Asked>);
 struct Asked {
     library: ShaderLibrary,
     job: Job,
-    passes: Slots<PassRequest, PassResult>,
-    reflections: Slots<PassRequest, Reflection>,
-    techniques: Slots<String, TechniquesResult>,
+    passes: Window<PassRequest, PassResult>,
+    reflections: Window<PassRequest, Reflection>,
+    techniques: Window<String, TechniquesResult>,
 }
 
 impl ShaderSession {
@@ -61,9 +66,9 @@ impl ShaderSession {
         Self(Arc::new(Asked {
             library,
             job: Job::new(sources),
-            passes: Slots::default(),
-            reflections: Slots::default(),
-            techniques: Slots::default(),
+            passes: Window::new(REQUESTS_KEPT),
+            reflections: Window::new(REQUESTS_KEPT),
+            techniques: Window::new(AUXILIARY_KEPT),
         }))
     }
 
@@ -76,20 +81,23 @@ impl ShaderSession {
     /// are in the order of the list. Nothing depends on the number of workers.
     pub fn passes(&self, requests: &[PassRequest], threads: usize) -> Vec<PassResult> {
         let workers = threads.min(requests.len());
-        if workers > 1 {
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        while let Some(request) = requests.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            // The session keeps the answer.
-                            let _ = self.pass(request);
-                        }
-                    });
-                }
-            });
+        if workers <= 1 {
+            return requests.iter().map(|request| self.pass(request)).collect();
         }
-        requests.iter().map(|request| self.pass(request)).collect()
+        let next = AtomicUsize::new(0);
+        let answers: Vec<OnceLock<PassResult>> = (0..requests.len()).map(|_| OnceLock::new()).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(request) = requests.get(index) else { break };
+                        answers[index].get_or_init(|| self.pass(request));
+                    }
+                });
+            }
+        });
+        answers.into_iter().map(|answer| answer.into_inner().expect("worker answered request")).collect()
     }
 
     /// The techniques a Halo 4 shader has, in its source's order, by the name
@@ -135,10 +143,6 @@ impl<K, V> Default for Slots<K, V> {
 }
 
 impl<K: Clone + Eq + Hash, V: Clone> Slots<K, V> {
-    fn ready(&self, key: &K) -> Option<V> {
-        lock(&self.0).get(key)?.get().cloned()
-    }
-
     /// The table is not locked while a value is made.
     fn get(&self, key: &K, make: impl FnOnce() -> V) -> V {
         let slot = {
@@ -152,7 +156,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Slots<K, V> {
     }
 }
 
-/// [`Slots`] of at most `most` values: those used least recently go.
+/// A window of recent values. Running work may temporarily exceed the limit.
 struct Window<K, V> {
     most: usize,
     slots: Mutex<Recent<K, V>>,
@@ -169,6 +173,15 @@ impl<K: Clone + Eq + Hash, V: Clone> Window<K, V> {
         Self { most, slots: Mutex::new(Recent { clock: 0, slots: HashMap::new() }) }
     }
 
+    fn ready(&self, key: &K) -> Option<V> {
+        let mut recent = lock(&self.slots);
+        recent.clock += 1;
+        let now = recent.clock;
+        let (used, slot) = recent.slots.get_mut(key)?;
+        *used = now;
+        slot.get().cloned()
+    }
+
     fn get(&self, key: &K, make: impl FnOnce() -> V) -> V {
         let slot = {
             let mut recent = lock(&self.slots);
@@ -178,11 +191,13 @@ impl<K: Clone + Eq + Hash, V: Clone> Window<K, V> {
                 *used = now;
                 Arc::clone(slot)
             } else {
-                if recent.slots.len() >= self.most {
-                    let oldest = recent.slots.iter().min_by_key(|(_, (used, _))| *used).map(|(key, _)| key.clone());
-                    if let Some(oldest) = oldest {
-                        recent.slots.remove(&oldest);
-                    }
+                while recent.slots.len() >= self.most {
+                    let oldest = recent.slots.iter()
+                        .filter(|(_, (_, slot))| Arc::strong_count(slot) == 1)
+                        .min_by_key(|(_, (used, _))| *used)
+                        .map(|(key, _)| key.clone());
+                    let Some(oldest) = oldest else { break };
+                    recent.slots.remove(&oldest);
                 }
                 let slot = Arc::new(OnceLock::new());
                 recent.slots.insert(key.clone(), (now, Arc::clone(&slot)));
@@ -247,8 +262,8 @@ pub(super) struct Job {
     sources: Arc<dyn ShaderSources>,
     files: Slots<ShaderFile, Read>,
     /// The files cut into lines, by content.
-    lines: Slots<ContentHash, Arc<Lines>>,
-    definitions: Slots<ContentHash, Result<Arc<CompiledDefinition>, Arc<str>>>,
+    lines: Window<ContentHash, Arc<Lines>>,
+    definitions: Window<ContentHash, Result<Arc<CompiledDefinition>, Arc<str>>>,
     programs: Window<ProgramKey, Arc<Parsed>>,
     /// The programs in the window by their text, each with what it asked its
     /// defines: it is the program of every other set that answers the same.
@@ -265,8 +280,8 @@ impl Job {
         Self {
             sources,
             files: Slots::default(),
-            lines: Slots::default(),
-            definitions: Slots::default(),
+            lines: Window::new(AUXILIARY_KEPT),
+            definitions: Window::new(AUXILIARY_KEPT),
             programs: Window::new(PROGRAMS_KEPT),
             runs: Mutex::default(),
             lists: Mutex::default(),
@@ -295,11 +310,12 @@ impl Job {
         files.iter().all(|seen| self.read(&seen.file).hash == seen.hash)
     }
 
-    /// Whether each of `files` was read or is not there. An answer made
-    /// without a file that would not open (a job called off, a disk that did
-    /// not answer) is no use to another run.
-    pub(super) fn read_whole(&self, files: &FileList) -> bool {
-        files.iter().all(|seen| !matches!(self.read(&seen.file).text, Err(SourceError::Unreadable(_))))
+    /// An unreadable (including cancelled) or unsaved source must not
+    /// produce a persistent record. Missing files can be dependencies.
+    pub(super) fn may_persist(&self, files: &FileList) -> bool {
+        files.iter().all(|seen| {
+            !matches!(self.read(&seen.file).text, Err(SourceError::Unreadable(_))) && self.sources.may_persist(&seen.file)
+        })
     }
 
     /// The list of an answer made from `seen`.
@@ -308,6 +324,12 @@ impl Job {
         let mut lists = lock(&self.lists);
         if let Some(known) = lists.get(&list) {
             return Arc::clone(known);
+        }
+        if lists.len() >= AUXILIARY_KEPT {
+            lists.retain(|known| Arc::strong_count(known) > 1);
+            if lists.len() >= AUXILIARY_KEPT {
+                lists.clear();
+            }
         }
         lists.insert(Arc::clone(&list));
         list
@@ -677,6 +699,17 @@ mod tests {
         fn file(&self, _: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
             Err(SourceError::Missing)
         }
+    }
+
+    #[test]
+    fn the_request_window_evicts_the_least_recent_answer() {
+        let window = Window::new(2);
+        assert_eq!(window.get(&"first", || 1), 1);
+        assert_eq!(window.get(&"second", || 2), 2);
+        assert_eq!(window.ready(&"first"), Some(1));
+        assert_eq!(window.get(&"third", || 3), 3);
+        assert_eq!(window.ready(&"second"), None);
+        assert_eq!(window.get(&"first", || panic!("the recent answer stays")), 1);
     }
 
     #[test]

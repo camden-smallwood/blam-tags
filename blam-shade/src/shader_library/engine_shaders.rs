@@ -61,7 +61,7 @@ pub const TECHNIQUE: &str = "technique";
 /// Index into [`ENGINE_SHADERS`]. The constants of this module are the only
 /// ones there are, one a row, named after the family (`HALO3` with ODST,
 /// `REACH`, `HALO4` with H2A), the file, and the entry unless it is `default`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub struct EngineShaderId(u16);
 
 impl EngineShaderId {
