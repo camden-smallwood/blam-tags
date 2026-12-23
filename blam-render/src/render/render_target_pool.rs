@@ -24,7 +24,7 @@ use crate::render::render_stages::TargetRef;
 use crate::render::views::render_view_frame::ViewId;
 
 /// App frames a texture outlives its last use.
-const AGE: u64 = 60;
+pub(super) const AGE: u64 = 60;
 
 /// App frames after which a view's new size counts as its own, and what only
 /// the old one needed goes. Short, for a full set of targets is hundreds of

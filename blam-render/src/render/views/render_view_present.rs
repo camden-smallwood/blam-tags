@@ -350,6 +350,24 @@ mod first_picture {
         let (_, turned) = pane.draw(&shot, &mut input);
         assert!(!turned.picture_held, "what lies behind the camera was loaded before the level was shown: {turned:?}");
 
+        let parked = pane.picture();
+        let spare = pane.host.residency().spare_picture_bytes;
+        assert!(spare > 0);
+        for _ in 0..crate::render::render_target_pool::AGE {
+            pane.app_frame += 1;
+            pane.host.begin_app_frame(pane.app_frame, &[(VIEW, ViewUse::Visible)]);
+        }
+        assert_eq!(pane.host.residency().spare_picture_bytes, spare);
+        pane.app_frame += 1;
+        pane.host.begin_app_frame(pane.app_frame, &[(VIEW, ViewUse::Visible)]);
+        assert_eq!(pane.host.residency().spare_picture_bytes, 0);
+        assert_eq!(pane.picture(), parked);
+        camera.yaw -= std::f32::consts::PI;
+        input.view = camera.view(rules, SIZE);
+        let (_, resumed) = pane.draw(&shot, &mut input);
+        assert!(!resumed.picture_held && resumed.errors.is_empty(), "{resumed:?}");
+        assert_eq!(pane.host.residency().spare_picture_bytes, spare);
+
         pane.app_frame += 1;
         pane.host.begin_app_frame(pane.app_frame, &[(VIEW, ViewUse::Hidden)]);
         assert!(pane.host.has_picture(VIEW), "hiding releases the targets, not the last picture");

@@ -41,6 +41,8 @@ pub use crate::translate::vertex_stages::{Halo1Vertex, Halo2Vertex};
 use disk::DiskPacks;
 pub use engine_shaders::{ENGINE_SHADERS, EngineShader, EngineShaderId, EngineVertex};
 pub use session::ShaderSession;
+#[cfg(feature = "test-support")]
+pub use session::shader_work;
 pub use source_patches::{SOURCE_PATCHES, SourcePatch};
 
 /// How many answers to one question are kept in memory, each under other

@@ -497,6 +497,11 @@ pub(crate) struct PassLayouts {
 }
 
 impl PassLayouts {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn count(&self) -> usize {
+        self.passes.len()
+    }
+
     const LABELS: [&'static str; 4] = ["instance rows", "pass textures", "pass storage", "pass blocks"];
 
     pub fn get(&mut self, gpu: &Gpu, bindings: &PassBindings, unfilterable: impl Fn(u32) -> bool) -> Result<Arc<PassLayout>, CreateError> {

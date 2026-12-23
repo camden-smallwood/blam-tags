@@ -711,6 +711,10 @@ fn next_generation() -> usize {
 }
 
 struct Shared {
+    /// Module calls / elapsed ns, then layout + link calls / elapsed ns.
+    /// Timings overlap across independent workers.
+    #[cfg(feature = "test-support")]
+    timings: [std::sync::atomic::AtomicU64; 4],
     states: Mutex<HashMap<PipelineKey, Entry>>,
     /// Compiled stages, shared by all pipeline workers of this device.
     modules: ShaderModules,
@@ -805,9 +809,16 @@ impl Shared {
         let pipeline = match slot.upgrade() {
             Some(pipeline) => pipeline,
             None => {
+                #[cfg(feature = "test-support")]
+                let start = std::time::Instant::now();
                 let made = self.layout(gpu, key.bind_layout, &desc).and_then(|layout| {
                     create(gpu, || link_pipeline(gpu, &desc, layout.as_ref(), &vertex, fragment.as_ref(), list.and_then(PipelineList::driver)))
                 });
+                #[cfg(feature = "test-support")]
+                {
+                    self.timings[2].fetch_add(1, Ordering::Relaxed);
+                    self.timings[3].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 let pipeline = match made {
                     Ok(pipeline) => Arc::new(pipeline),
                     Err(error) => return Outcome::Failed(error),
@@ -830,7 +841,14 @@ impl Shared {
             Begin::Done(made) => made,
             Begin::Busy => return Err(NoModule::Busy(key)),
             Begin::Mine => {
+                #[cfg(feature = "test-support")]
+                let start = std::time::Instant::now();
                 let made = compile(gpu, stage, key);
+                #[cfg(feature = "test-support")]
+                {
+                    self.timings[0].fetch_add(1, Ordering::Relaxed);
+                    self.timings[1].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 self.modules.finish(key, stage.source().text().len(), &made);
                 queue.module_is_done(key);
                 made
@@ -1066,6 +1084,8 @@ impl PipelineCache {
 
     pub fn new(gpu: &Gpu, threads: usize) -> Self {
         let shared = Arc::new(Shared {
+            #[cfg(feature = "test-support")]
+            timings: Default::default(),
             states: Mutex::default(),
             modules: ShaderModules::default(),
             layouts: Mutex::default(),
@@ -1193,6 +1213,26 @@ impl PipelineCache {
 
     pub(crate) fn take_ready_modules(&self) -> Vec<wgpu::ShaderModule> {
         self.shared.modules.take_ready()
+    }
+
+    /// Only called with no preview panes and after worker drain. Linked
+    /// pipelines own their handles independently of these lookup tables.
+    pub(crate) fn take_idle_compiler_state(&self) -> impl Send + 'static {
+        let modules = self.take_ready_modules();
+        let layouts = std::mem::take(&mut *lock(&self.shared.layouts));
+        let replay = self.shared.list.get().map(PipelineList::take_idle_bindings);
+        (modules, layouts, replay)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn layout_stats(&self) -> [usize; 3] {
+        let [reads, replay] = self.shared.list.get().map_or([0; 2], PipelineList::replay_counts);
+        [lock(&self.shared.layouts).len(), reads, replay]
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn worker_timings(&self) -> [u64; 4] {
+        self.shared.timings.each_ref().map(|counter| counter.load(Ordering::Relaxed))
     }
 
     #[cfg(any(test, feature = "test-support"))]

@@ -473,6 +473,20 @@ impl PipelineList {
         lock(&self.layouts).by_stages.clear();
     }
 
+    /// The last worker has finished. Preserve the disk recipes and detach
+    /// only derived bindings, including those made after a tab was closed.
+    pub(crate) fn take_idle_bindings(&self) -> impl Send + 'static {
+        let reads = std::mem::take(&mut *lock(&self.reads));
+        let layouts = std::mem::take(&mut *lock(&self.layouts));
+        (reads, layouts)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn replay_counts(&self) -> [usize; 2] {
+        let reads = lock(&self.reads).len();
+        [reads, lock(&self.layouts).layouts.count()]
+    }
+
     /// What `start`'s pipeline is made from. `None`: this build lays it out
     /// otherwise, or a number of it is unknown. Goes through the stages' text:
     /// on a worker.
@@ -775,6 +789,12 @@ mod tests {
 
         list.forget_stages();
         assert!(lock(&list.layouts).by_stages.is_empty());
+        assert_eq!(list.replay_counts(), [0, 1]);
+        drop(list.take_idle_bindings());
+        assert_eq!(list.replay_counts(), [0, 0]);
+        key.bind_layout = PipelineLayoutKey::Standard { id: layout.id };
+        assert!(replay(&key).is_some(), "idle retirement must not invalidate the layout ID");
+        assert_eq!(list.replay_counts(), [2, 1]);
     }
 
     #[test]

@@ -232,6 +232,11 @@ struct Memory {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct Residency {
+    #[cfg(feature = "test-support")]
+    pub compiler_work: [u64; 4],
+    /// Redraw destinations, separate from the displayed and handoff images.
+    pub spare_picture_bytes: u64,
+    pub compiler_tables: [usize; 3],
     pub modules: usize,
     pub module_source_bytes: usize,
     pub held: crate::cache::HeldBytes,
@@ -311,6 +316,10 @@ impl ViewportResources {
         let (textures, textures_reclaimable, textures_evicted_bytes, textures_inserted) = self.caches.textures.residency();
         let (geometry_buffers, geometry_reclaimable, geometry_created) = self.caches.meshes.residency();
         Residency {
+            #[cfg(feature = "test-support")]
+            compiler_work: self.caches.pipelines.worker_timings(),
+            spare_picture_bytes: self.views.iter().filter_map(|v| v.spare.as_ref()).map(Picture::bytes).sum(),
+            compiler_tables: self.caches.pipelines.layout_stats(),
             modules, module_source_bytes,
             held: crate::cache::HeldBytes { targets, buffers, ..self.caches.held() },
             budget: self.caches.budget.limit_bytes,
@@ -334,13 +343,14 @@ impl ViewportResources {
     /// The last preview has closed. Compiled modules can hold considerably
     /// more than the source text; keep the translations and pipeline recipes
     /// for reopening, but release the intermediate compiler objects.
-    pub fn retire_idle_modules(&self) {
+    pub fn retire_idle_modules(&self) -> bool {
         if self.views.is_empty() && self.hud_panes.is_empty() {
-            let modules = self.caches.pipelines.take_ready_modules();
-            if !modules.is_empty() {
-                drop_off_thread(modules);
+            if self.caches.pipelines.pending() != 0 {
+                return false;
             }
+            drop_off_thread(self.caches.pipelines.take_idle_compiler_state());
         }
+        true
     }
 
     /// Report up to `top` settled texture allocations in descending logical
@@ -423,6 +433,14 @@ impl ViewportResources {
         for view in &mut self.views {
             view.store.begin_app_frame(app_frame);
             view.collect(&self.gpu);
+            // Another pane can keep driving the device while this pane
+            // only paints its last complete image. Age its unused redraw
+            // destination with the scratch pool, never the image on screen.
+            if view.last.whole && view.gate.shown()
+                && app_frame.saturating_sub(view.last.app_frame) > crate::render::render_target_pool::AGE
+            {
+                view.spare = None;
+            }
         }
         let budget = self.caches.budget.limit_bytes;
         if budget < self.pressure.budget {

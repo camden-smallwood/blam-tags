@@ -26,6 +26,38 @@ use crate::translate::Dx9Pixel;
 use crate::translate::translate_halo1::translate_halo1;
 use crate::translate::translate_halo2::translate_halo2_with_mip_bias;
 
+#[cfg(feature = "test-support")]
+static FILE_CHECKS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "test-support")]
+static LIST_HITS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "test-support")]
+static WORK: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "test-support")]
+struct Timer(usize, std::time::Instant);
+
+#[cfg(feature = "test-support")]
+impl Timer {
+    fn start(at: usize) -> Self {
+        Self(at * 2, std::time::Instant::now())
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for Timer {
+    fn drop(&mut self) {
+        WORK[self.0].fetch_add(1, Ordering::Relaxed);
+        WORK[self.0 + 1].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Process totals: job-local dependency checks and reused lists, followed
+/// by Gen3+ preprocessing, emission and reflection calls and elapsed ns.
+#[cfg(feature = "test-support")]
+pub fn shader_work() -> (usize, usize, [u64; 6]) {
+    (FILE_CHECKS.load(Ordering::Relaxed), LIST_HITS.load(Ordering::Relaxed), WORK.each_ref().map(|v| v.load(Ordering::Relaxed)))
+}
+
 /// How many parsed programs a job keeps. The passes of one material are asked
 /// for together, and a template's vertex programs come round again material
 /// after material: a window of this size catches the repeats without holding
@@ -256,9 +288,13 @@ struct Parsed {
 }
 
 type ParseRun = (DefinesRead, Weak<Parsed>);
+type CheckedLists = HashMap<usize, (Weak<[FileSeen]>, bool)>;
 
 /// The files of one job and the work done on them.
 pub(super) struct Job {
+    /// Passes from one template often reference the same immutable list.
+    /// The weak reference prevents address reuse while a result is cached.
+    checked: Mutex<CheckedLists>,
     sources: Arc<dyn ShaderSources>,
     files: Slots<ShaderFile, Read>,
     /// The files cut into lines, by content.
@@ -278,6 +314,7 @@ pub(super) struct Job {
 impl Job {
     fn new(sources: Arc<dyn ShaderSources>) -> Self {
         Self {
+            checked: Mutex::default(),
             sources,
             files: Slots::default(),
             lines: Window::new(AUXILIARY_KEPT),
@@ -307,7 +344,34 @@ impl Job {
     /// so a new translation reads that file and those before it as well, and a
     /// job never reads a file for an answer it does not take.
     pub(super) fn unchanged(&self, files: &FileList) -> bool {
-        files.iter().all(|seen| self.read(&seen.file).hash == seen.hash)
+        if files.len() < 2 {
+            return self.check(files);
+        }
+        let key = files.as_ptr() as usize;
+        if let Some((_, valid)) = lock(&self.checked).get(&key) {
+            #[cfg(feature = "test-support")]
+            LIST_HITS.fetch_add(1, Ordering::Relaxed);
+            return *valid;
+        }
+        // Source reads may enter the host. Hold no cache lock across them.
+        let valid = self.check(files);
+        let mut checked = lock(&self.checked);
+        if checked.len() >= AUXILIARY_KEPT {
+            checked.retain(|_, (list, _)| list.strong_count() != 0);
+            if checked.len() >= AUXILIARY_KEPT {
+                checked.clear();
+            }
+        }
+        checked.insert(key, (Arc::downgrade(files), valid));
+        valid
+    }
+
+    fn check(&self, files: &FileList) -> bool {
+        files.iter().all(|seen| {
+            #[cfg(feature = "test-support")]
+            FILE_CHECKS.fetch_add(1, Ordering::Relaxed);
+            self.read(&seen.file).hash == seen.hash
+        })
     }
 
     /// An unreadable (including cancelled) or unsaved source must not
@@ -524,6 +588,8 @@ impl Job {
         }
         let translated = self.stages.get(&(key, reflect), || {
             let build = if reflect { emit::reflect } else { emit::translate };
+            #[cfg(feature = "test-support")]
+            let _time = Timer::start(if reflect { 2 } else { 1 });
             build(program, function, stage, &options).map(|stage| Arc::new(LinkStage::from(stage))).map_err(Arc::from)
         });
         translated.map(Some).map_err(|why| ShaderFaultKind::Translate(why.to_string()))
@@ -542,7 +608,11 @@ impl Job {
             }
             let mut files = Vec::new();
             let mut asked = DefinesRead::default();
+            #[cfg(feature = "test-support")]
+            let _time = Timer::start(0);
             let tokens = self.tokens(&key, &defines, &mut files, &mut asked);
+            #[cfg(feature = "test-support")]
+            drop(_time);
             let mut hash = ContentHasher::default();
             for token in tokens.iter().flatten() {
                 hash.write(&[token.kind as u8]);
@@ -716,6 +786,24 @@ mod tests {
         fn file(&self, _: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
             Err(SourceError::Missing)
         }
+    }
+
+    #[test]
+    fn dependency_results_belong_to_the_exact_list_and_job() {
+        let job = Job::new(Arc::new(NoFiles));
+        let list: FileList = ["one", "two"].map(|name| FileSeen { file: ShaderFile::Kit(name.into()), hash: None }).into();
+        assert!(job.unchanged(&list));
+        assert!(job.unchanged(&list));
+        assert_eq!(lock(&job.checked).len(), 1);
+        let mut changed = list.to_vec();
+        changed[1].hash = Some(ContentHash::of(b"other"));
+        let changed: FileList = changed.into();
+        assert!(!job.unchanged(&changed));
+        assert!(!job.unchanged(&changed));
+        assert_eq!(lock(&job.checked).len(), 2);
+        let fresh = Job::new(Arc::new(NoFiles));
+        assert!(lock(&fresh.checked).is_empty());
+        assert!(fresh.unchanged(&list));
     }
 
     #[test]
