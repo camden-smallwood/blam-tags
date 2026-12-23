@@ -98,15 +98,7 @@ impl RuntimeTag for RenderGeometry {
                     if drawn.geometry.meshes.iter().all(|mesh| mesh.pieces.is_empty()) {
                         return Err(nothing_drawn(cx));
                     }
-                    let mut geometry = drawn.geometry.clone();
-                    if let GeometryMeshes::Of(wanted) = &params.meshes {
-                        for (index, mesh) in geometry.meshes.iter_mut().enumerate() {
-                            if !u16::try_from(index).is_ok_and(|index| wanted.binary_search(&index).is_ok()) {
-                                *mesh = undrawn();
-                            }
-                        }
-                    }
-                    Ok(geometry)
+                    Ok(select_halo1_meshes(&drawn.geometry, &params.meshes))
                 } else {
                     let tag = cx.own_raw()?;
                     convert(cx, &*model_mesh_reader_halo1(&tag.root()), params)
@@ -163,6 +155,20 @@ fn nothing_drawn(cx: &BuildContext<'_>) -> TagLoadError {
     not_usable(cx, "it has no drawn geometry")
 }
 
+fn select_halo1_meshes(geometry: &RenderGeometry, wanted: &GeometryMeshes) -> RenderGeometry {
+    let GeometryMeshes::Of(wanted) = wanted else { return geometry.clone() };
+    // Keep tag mesh numbers, but don't clone the part/stream tables of
+    // unrequested meshes just to replace them with empty slots.
+    let meshes = geometry.meshes.iter().enumerate().map(|(index, mesh)| {
+        if u16::try_from(index).is_ok_and(|index| wanted.binary_search(&index).is_ok()) {
+            mesh.clone()
+        } else {
+            undrawn()
+        }
+    }).collect();
+    RenderGeometry { meshes }
+}
+
 fn convert(cx: &BuildContext<'_>, reader: &dyn MeshReader, params: &GeometryParams) -> Result<RenderGeometry, TagLoadError> {
     // An object may show no mesh of a model that has some.
     if (0..reader.mesh_count()).all(|mesh| reader.plan(mesh).is_none()) {
@@ -172,14 +178,26 @@ fn convert(cx: &BuildContext<'_>, reader: &dyn MeshReader, params: &GeometryPara
 }
 
 pub(crate) fn conversion_threads(cx: &BuildContext<'_>, reader: &dyn MeshReader, params: &GeometryParams) -> usize {
-    let bytes = |mesh: usize| reader.plan(mesh).map_or(0, |plan| u64::from(plan.vertices) * u64::from(plan.layout.stride()));
-    let wanted: u64 = match &params.meshes {
-        GeometryMeshes::All => (0..reader.mesh_count()).map(bytes).sum(),
-        GeometryMeshes::Of(meshes) => meshes.iter().map(|&mesh| bytes(usize::from(mesh))).sum(),
-    };
+    let threads = cx.threads();
+    if threads > 1 && conversion_is_large(reader, &params.meshes) { threads } else { 1 }
+}
+
+fn conversion_is_large(reader: &dyn MeshReader, meshes: &GeometryMeshes) -> bool {
     /// Fewer vertices than this are converted before a thread has started.
     const WORTH_THREADS: u64 = 1 << 20;
-    if wanted < WORTH_THREADS { 1 } else { cx.threads() }
+    let mut remaining = WORTH_THREADS;
+    // Planning can allocate draw metadata. Once we know a conversion warrants
+    // threads, let the builder plan the remaining meshes itself.
+    let enough = |mesh| {
+        if let Some(plan) = reader.plan(mesh) {
+            remaining = remaining.saturating_sub(u64::from(plan.vertices) * u64::from(plan.layout.stride()));
+        }
+        remaining == 0
+    };
+    match meshes {
+        GeometryMeshes::All => (0..reader.mesh_count()).any(enough),
+        GeometryMeshes::Of(meshes) => meshes.iter().copied().map(usize::from).any(enough),
+    }
 }
 
 /// Puts the stream that `reader` makes of a Halo 2 model's transfer data
@@ -335,7 +353,64 @@ pub fn shown_meshes(model: &ObjectModel, permutations: &[Option<u16>], instances
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    use blam_tags::render_geometry::{GeometryMeshFlags, MeshFault, MeshLighting, MeshPlan, MeshWriter, TexcoordRounding};
+    use blam_tags::render_model::MeshVertexType;
+
     use crate::objects::object_definitions::{ModelPermutation, ModelRegion};
+
+    #[test]
+    fn selecting_ce_meshes_preserves_tag_numbers_and_bounds() {
+        let geometry = RenderGeometry {
+            meshes: (0..3).map(|index| GeometryMesh { bounds: [[0.0; 3], [index as f32; 3]], ..undrawn() }).collect(),
+        };
+        let selected = select_halo1_meshes(&geometry, &GeometryMeshes::Of(Arc::from([1, 4])));
+        assert_eq!(selected.meshes.len(), 3);
+        assert_eq!(selected.meshes[0].bounds, undrawn().bounds);
+        assert_eq!(selected.meshes[1].bounds, geometry.meshes[1].bounds);
+        assert_eq!(selected.meshes[2].bounds, undrawn().bounds);
+    }
+
+    #[test]
+    fn estimating_threads_stops_planning_at_the_threshold() {
+        #[derive(Default)]
+        struct Reader(Mutex<Vec<usize>>);
+
+        impl MeshReader for Reader {
+            fn mesh_count(&self) -> usize {
+                4
+            }
+
+            fn plan(&self, mesh: usize) -> Option<MeshPlan> {
+                self.0.lock().unwrap().push(mesh);
+                (mesh != 0).then(|| MeshPlan {
+                    vertex_type: MeshVertexType::World,
+                    layout: LevelVertexLayout::Plain,
+                    texcoord: TexcoordRounding::None,
+                    lighting: MeshLighting::Probe,
+                    flags: GeometryMeshFlags::default(),
+                    rigid_node: None,
+                    vertices: (1 << 19) / LevelVertexLayout::Plain.stride(),
+                    streams: Vec::new(),
+                    parts: Vec::new(),
+                    subparts: Vec::new(),
+                    subpart_lights: Vec::new(),
+                    node_maps: Vec::new(),
+                })
+            }
+
+            fn write(&self, _: usize, _: &mut MeshWriter<'_>) -> Result<(), MeshFault> {
+                unreachable!("thread estimation only asks for plans")
+            }
+        }
+
+        let mut reader = Reader::default();
+        assert!(conversion_is_large(&reader, &GeometryMeshes::All));
+        assert_eq!(std::mem::take(reader.0.get_mut().unwrap()), [0, 1, 2]);
+        assert!(!conversion_is_large(&reader, &GeometryMeshes::Of(Arc::from([0, 3]))));
+        assert_eq!(*reader.0.get_mut().unwrap(), [0, 3]);
+    }
 
     fn model(regions: &[&[&[i16]]]) -> ObjectModel {
         let permutation = |sections: &&[i16]| ModelPermutation { name: String::new(), sections: sections.to_vec() };

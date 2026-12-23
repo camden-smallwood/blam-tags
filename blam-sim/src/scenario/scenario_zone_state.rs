@@ -18,9 +18,10 @@
 //!
 //! [`Level::load`] stops after the fourth step without the doors.
 //!
-//! A BSP's part of step 2 knows only the scenario and its own tags, and its raw
-//! tags live on the stack of that part: the largest tags of a level are gone
-//! before the next step begins. It never sees a [`Level`].
+//! A BSP's part of step 2 knows only the scenario and its own tags. Runtime
+//! collision reads the raw structure, but loose Halo 3-era geometry can read
+//! its own ranges without keeping the raw structure alive. This step never
+//! sees a [`Level`].
 //!
 //! A load that is given the level on show takes over the scenario and every BSP
 //! whose tags are still the same versions (`BspKey`).
@@ -602,9 +603,16 @@ fn read_bsp(
     if let Some(same) = previous.and_then(|previous| taken_over(tags, scenario, index, previous)) {
         return Ok(Some(same));
     }
-    // The structure, its meshes and Halo CE's lightmap are made from this one
-    // tag, the largest of the level. It goes with this function.
-    let held = tags.raw(named);
+    // CE and Halo 2 use the full BSP again for their meshes or lightmap.
+    // Packed sources may have to reconstruct the whole tag even for a skim.
+    // Loose later games draw from the lightmap or skim mesh ranges: the
+    // structure reader can release its raw tag as soon as collision is built.
+    let range_geometry = matches!(scenario.game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp);
+    let held = if range_geometry && !matches!(version_of(tags, named), TagVersion::Packed(_)) {
+        None
+    } else {
+        tags.raw(named).ok()
+    };
     let (form, sbsp) = match tags.runtime::<StructureBspModel>(named, &()).and_then(|form| Ok((form, tags.key(named)?))) {
         Ok(read) => read,
         Err(TagLoadError::Cancelled) => return Err(LevelError::Cancelled),
@@ -941,8 +949,11 @@ pub(super) fn read_placement_bounds(tags: &Tags, scenario: &mut ScenarioModel, s
 #[cfg(test)]
 mod tests {
     use blam_tags::tag_files::tag_files_sync::TagFileStamp;
+    use blam_tags::{OpenTags, TagFieldData, TagFile};
 
     use super::*;
+    use crate::scenario::scenario::ScenarioBsp;
+    use crate::tag_files::test_kits::{definitions_root, documents_in, kit, open_document};
 
     fn key(index: BspIndex, version: TagVersion) -> BspKey {
         let tag = TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: r"levels\a\a".into() };
@@ -960,5 +971,67 @@ mod tests {
         assert_ne!(key(1, TagVersion::Missing), key(1, edited(2)));
         let unknown = key(1, TagVersion::File(TagFileStamp::unknown()));
         assert_ne!(unknown, unknown.clone(), "a disk that did not answer says nothing");
+    }
+
+    #[test]
+    fn a_later_bsp_uses_the_jobs_edit_without_an_eager_raw_read() {
+        let open = OpenTags::default();
+        let kit = documents_in(GameId::Halo3, &open);
+        let tag = |kind| TagFile::new(definitions_root().join("halo3_mcc").join(kind)).unwrap();
+        let bsp = |checksum| {
+            let mut bsp = tag("scenario_structure_bsp.json");
+            let mut root = bsp.root_mut();
+            let mut field = root.field_mut("import info checksum").unwrap();
+            let original: TagFieldData = field.as_ref().value().unwrap();
+            field.set(original.with_int(checksum).unwrap()).unwrap();
+            bsp
+        };
+        open_document(&kit, &open, *b"scnr", "map", tag("scenario.json"));
+        open_document(&kit, &open, *b"sbsp", "structure", bsp(12));
+        let mut scenario = ScenarioModel::load(&kit.tags(), "map").unwrap();
+        let structure = TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: "structure".into() };
+        Arc::make_mut(&mut scenario.bsps).push(ScenarioBsp { structure: Some(structure), ..Default::default() });
+        let before_edit = kit.tags_with_load_stats();
+        open_document(&kit, &open, *b"sbsp", "structure", bsp(34));
+        let after_edit = kit.tags_with_load_stats();
+
+        let load = |tags| read_bsp(tags, &scenario, 0, None, &OnceLock::new()).unwrap().unwrap().0;
+        let old = load(&before_edit);
+        let new = load(&after_edit);
+        assert_eq!(old.structure.import_checksum, 12);
+        assert_eq!(new.structure.import_checksum, 34);
+        assert_ne!(old.key, new.key);
+        for job in [&before_edit, &after_edit] {
+            let stats = job.load_stats().unwrap();
+            assert_eq!(stats.raw_requests, 1, "collision reads the only whole tag");
+            assert_eq!(stats.skim_requests, 1, "geometry uses the same snapshot");
+        }
+
+        let cancelled = kit.tags_with_load_stats();
+        cancelled.view().cancel();
+        assert!(matches!(read_bsp(&cancelled, &scenario, 0, None, &OnceLock::new()), Err(LevelError::Cancelled)));
+        assert_eq!(cancelled.load_stats().unwrap(), Default::default());
+    }
+
+    #[test]
+    fn an_unchanged_bsp_is_shared_during_a_selection_handoff() {
+        let Some(kit) = kit(GameId::Halo3) else { return };
+        let inputs = LevelInputs {
+            scenario: r"levels\multi\guardian\guardian",
+            selection: None,
+            creation: CreationOptions::default(),
+            previous: None,
+            threads: 1,
+        };
+        let old = LoadedLevel::load(&kit.tags(), &inputs).unwrap();
+        let old_bsp = old.bsps.first().expect("the original selection has a BSP");
+        let new = LoadedLevel::load(
+            &kit.tags(),
+            &LevelInputs { previous: Some(&old), selection: Some(BspSelection::SingleBsp(old_bsp.index)), ..inputs },
+        )
+        .unwrap();
+        let index = old_bsp.index;
+        assert!(Arc::ptr_eq(old_bsp, new.bsp(index).unwrap()));
+        assert!(Arc::ptr_eq(old.collision.bsp(index).unwrap(), new.collision.bsp(index).unwrap()));
     }
 }

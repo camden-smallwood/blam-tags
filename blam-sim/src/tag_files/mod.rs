@@ -53,7 +53,9 @@ use runtime_tag::{Build, BuildContext, RuntimeTag, RuntimeTags, concerns_job};
 
 pub use blam_tags::TagLoadError;
 pub use kit_files::KitFile;
+pub use load_stats::TagLoadStats;
 
+mod load_stats;
 pub mod runtime_tag;
 pub mod load_steps;
 pub mod kit_files;
@@ -119,12 +121,23 @@ impl TagKit {
 
     /// A new job: it sees the documents as they are open now.
     pub fn tags(&self) -> Tags {
+        self.start_job(None)
+    }
+
+    /// A new job with opt-in activity counters, available through
+    /// [`Tags::load_stats`].
+    pub fn tags_with_load_stats(&self) -> Tags {
+        self.start_job(Some(Box::default()))
+    }
+
+    fn start_job(&self, counters: Option<Box<load_stats::Counters>>) -> Tags {
         let job = Job {
             kit: self.clone(),
             view: self.0.store.view(),
             kit_files: KitFiles::default(),
             checked: Mutex::default(),
             finished: AtomicBool::new(false),
+            counters,
         };
         Tags { job: Arc::new(job), report: LoadReport::default(), build: None }
     }
@@ -224,6 +237,7 @@ struct Job {
     /// Which traces of runtime forms hold for this job, by their number.
     checked: Mutex<HashMap<u64, bool>>,
     finished: AtomicBool,
+    counters: Option<Box<load_stats::Counters>>,
 }
 
 impl Tags {
@@ -241,6 +255,12 @@ impl Tags {
 
     pub fn view(&self) -> &TagView {
         &self.job.view
+    }
+
+    /// Counters shared by the job's reader clones. Sample after its workers
+    /// have joined for a final total.
+    pub fn load_stats(&self) -> Option<TagLoadStats> {
+        self.job.counters.as_deref().map(load_stats::Counters::snapshot)
     }
 
     pub fn game(&self) -> Option<GameId> {
@@ -293,6 +313,12 @@ impl Tags {
     /// The bytes at `at`, if the tag is still the version they were found in.
     pub fn read_data(&self, at: &TagDataAt) -> Result<TagBytes, TagLoadError> {
         let read = if self.is_cancelled() { Err(TagLoadError::Cancelled) } else { self.kit().read_data(at) };
+        if let Some(counters) = &self.job.counters {
+            counters.payload_requests.fetch_add(1, Ordering::Relaxed);
+            if let Ok(bytes) = &read {
+                counters.payload_bytes_returned.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            }
+        }
         if let (Err(error), Some(build)) = (&read, &self.build)
             && concerns_job(error)
         {
@@ -308,6 +334,15 @@ impl Tags {
 
     pub fn key<'a>(&self, tag: impl Into<TagAddress<'a>>) -> Result<TagKey, TagLoadError> {
         Ok(TagKey::of(self.kit().store().id(), &self.name(tag.into())?))
+    }
+
+    /// Whether a source used by this job can contribute to a shared disk
+    /// cache. Consult the same pinned version even if the editor has saved
+    /// the document in the meantime.
+    pub(crate) fn may_persist<'a>(&self, tag: impl Into<TagAddress<'a>>) -> bool {
+        self.name(tag.into()).is_ok_and(|name| {
+            !matches!(self.view().version(&name), TagVersion::Document { .. })
+        })
     }
 
     /// The game's own name of a group ("fog " is `fog` in Halo CE); also the
@@ -377,6 +412,9 @@ impl Tags {
     }
 
     fn raw_named(&self, name: &TagFileName) -> Result<TagHandle, TagLoadError> {
+        if let Some(counters) = &self.job.counters {
+            counters.raw_requests.fetch_add(1, Ordering::Relaxed);
+        }
         let raw = self.view().load(name);
         self.record(name, raw.as_ref().map(|raw| &raw.version));
         raw
@@ -388,6 +426,9 @@ impl Tags {
             "{}: its group has load steps, which a skim has not been through",
             file_text(name),
         );
+        if let Some(counters) = &self.job.counters {
+            counters.skim_requests.fetch_add(1, Ordering::Relaxed);
+        }
         let skim = self.view().skim(name);
         self.record(name, skim.as_ref().map(TagSkim::version));
         skim
@@ -699,6 +740,26 @@ mod tests {
         assert_eq!(read.len(), 2);
         assert!(read.get(&raw.key).is_some_and(|version| version.same(&raw.version)));
         assert!(read.get(&tags.key((b"bitm", "missing")).unwrap()).is_some_and(|version| matches!(version, TagVersion::Missing)));
+    }
+
+    #[test]
+    fn payload_stats_count_logical_bytes_only_when_returned() {
+        let mut bitmap = bitmap();
+        let field = "processed pixel data";
+        bitmap.root_mut().field_path_mut(field).unwrap().set(blam_tags::TagFieldData::Data(vec![10, 20, 30, 40])).unwrap();
+        let kit = test_kits::documents(GameId::Halo3, vec![(b"bitm", "measured", bitmap)]);
+        let tags = kit.tags_with_load_stats();
+        let skim = tags.skim((b"bitm", "measured")).unwrap();
+        let at = skim.root().field_path(field).unwrap().data_at().unwrap().part(1..3);
+        assert_eq!(&*tags.read_data(&at).unwrap(), &[20, 30]);
+        tags.view().cancel();
+        assert!(matches!(tags.read_data(&at), Err(TagLoadError::Cancelled)));
+
+        let stats = tags.load_stats().unwrap();
+        assert_eq!(stats.skim_requests, 1);
+        assert_eq!(stats.raw_requests, 0);
+        assert_eq!(stats.payload_requests, 2);
+        assert_eq!(stats.payload_bytes_returned, 2);
     }
 
     #[test]

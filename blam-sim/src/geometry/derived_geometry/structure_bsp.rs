@@ -9,7 +9,7 @@ use blam_tags::geometry::{CollisionEdge, collision_ring};
 use blam_tags::math::RealMatrix4x3;
 use blam_tags::math::matrix_math::{frame, transform_point};
 use blam_tags::math::real_math::{Aabb, IDENTITY3, basis_apply};
-use blam_tags::render_geometry::{GeometryParams, RenderGeometry};
+use blam_tags::render_geometry::{GeometryParams, IndexRange, RenderGeometry};
 use blam_tags::render_model::{GeometryPartType, RenderMeshPart};
 use blam_tags::{AssFile, Column, JmsFile, Reads, TagBlock, TagFile, TagHandle, TagLoadError, TagStruct, Want};
 use blam_tags_definitions::runtime::TagReference;
@@ -230,7 +230,9 @@ fn append_materials(out: &mut MeshBuilder, drawn: &DrawnStructure) {
 /// the slow way to spend a frame.
 fn append_drawn_meshes(out: &mut MeshBuilder, drawn: &DrawnStructure) {
     append_materials(out, drawn);
-    let mut by_material: Vec<Vec<u32>> = vec![Vec::new(); drawn.model.materials.len()];
+    // Group source ranges rather than staging a second copy of the baked
+    // indices. Each range is emitted directly into the final index buffer.
+    let mut by_material = vec![Vec::new(); drawn.model.materials.len()];
     for placed in drawn.placed() {
         let Some(mesh) = drawn.geometry.mesh(usize::from(placed.mesh)) else { continue };
         let (transform, axes) = (placed.transform(), placed.axes());
@@ -247,22 +249,17 @@ fn append_drawn_meshes(out: &mut MeshBuilder, drawn: &DrawnStructure) {
             });
             let Some(first) = out.append(vertices) else { continue };
             for part in piece.parts.iter().filter(|part| drawn.draws(part)) {
-                let Some(indices) = by_material.get_mut(usize::from(part.material_index)) else { continue };
-                // No more than the mesh has: a broken count is no loop.
-                for triangle in 0..part.index_count.min(piece.indices.count) / 3 {
-                    let corner = |k: u32| part.index_start.checked_add(3 * triangle + k).and_then(|at| piece.indices.get(at));
-                    if let [Some(a), Some(b), Some(c)] = [corner(0), corner(1), corner(2)]
-                        && a.max(b).max(c) < view.vertex_count()
-                    {
-                        indices.extend([a, b, c].map(|vertex| first + vertex));
-                    }
+                if part.index_count >= 3 {
+                    by_material[usize::from(part.material_index)].push((first, piece, part));
                 }
             }
         }
     }
-    for (material, indices) in by_material.into_iter().enumerate() {
+    for (material, ranges) in by_material.into_iter().enumerate().filter(|(_, ranges)| !ranges.is_empty()) {
         let start = out.indices.len();
-        out.indices.extend(indices);
+        for (first, piece, part) in ranges {
+            append_drawn_indices(&mut out.indices, first, &piece.indices, piece.vertex_count, part);
+        }
         out.batch(
             start,
             RenderModelBatch {
@@ -272,6 +269,18 @@ fn append_drawn_meshes(out: &mut MeshBuilder, drawn: &DrawnStructure) {
                 ..Default::default()
             },
         );
+    }
+}
+
+fn append_drawn_indices(indices: &mut Vec<u32>, first: u32, source: &IndexRange, vertex_count: u32, part: &RenderMeshPart) {
+    let available = source.count.saturating_sub(part.index_start);
+    for triangle in 0..part.index_count.min(available) / 3 {
+        let corner = |k: u32| source.get(part.index_start + 3 * triangle + k);
+        if let [Some(a), Some(b), Some(c)] = [corner(0), corner(1), corner(2)]
+            && a.max(b).max(c) < vertex_count
+        {
+            indices.extend([a, b, c].map(|vertex| first + vertex));
+        }
     }
 }
 
@@ -483,6 +492,27 @@ mod tests {
 
     fn built<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
         result.unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[test]
+    fn drawn_ranges_rebase_valid_triangles_in_order() {
+        let mut source = IndexRange::new(&[0, 1, 2, 2, 1, 0, 0, 3, 1, 1, 2, 0, 2, 0]);
+        source.first = 3; // Ignore a preceding piece in the same buffer.
+        source.count -= 3;
+        let mut indices = Vec::new();
+        let part = RenderMeshPart {
+            material_index: 0,
+            index_start: 0,
+            index_count: u32::MAX,
+            part_type: GeometryPartType::OpaqueNonShadowing,
+            sort_position: None,
+            flags: Default::default(),
+        };
+        append_drawn_indices(&mut indices, 10, &source, 3, &part);
+        assert_eq!(indices, [12, 11, 10, 11, 12, 10]);
+        let part = RenderMeshPart { index_start: 6, index_count: 3, ..part };
+        append_drawn_indices(&mut indices, 20, &source, 3, &part);
+        assert_eq!(indices, [12, 11, 10, 11, 12, 10, 21, 22, 20]);
     }
 
     /// Instanced geometry lands where its basis puts it: a swapped basis or a

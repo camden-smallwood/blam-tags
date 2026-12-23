@@ -118,7 +118,9 @@ impl ReachBspAssembly {
 fn sky_lighting(sky: &TagReference, tags: &Tags) -> Option<ReachSkyLighting> {
     let scenery = tags.noted(tags.tag(sky))?;
     let model = tags.noted(tags.tag(&reference(scenery.root().holder_of("model")?, "model")?))?;
-    let render_model = tags.noted(tags.tag(&reference(model.root(), "render model")?))?;
+    // The light is stored in inline arrays, independent of the model's mesh
+    // payloads. Use the job's skim so an edited sky still reads its snapshot.
+    let render_model = tags.noted(tags.skim(&reference(model.root(), "render model")?))?;
     Some(reach_sky_lighting(&render_model.root()))
 }
 
@@ -162,8 +164,35 @@ pub(super) fn reach_level_assembly(job: &mut AssemblyJob<'_>, cubemaps: &[Option
 
 #[cfg(test)]
 mod tests {
+    use blam_tags::game::GameId;
+    use blam_tags::{TagFieldData, TagFile, TagReferenceData};
+
     use super::*;
     use crate::structures::structure_lighting_info_reach::SKY_ANALYTICAL_LIGHT;
+    use crate::tag_files::test_kits::{definitions_root, documents};
+
+    #[test]
+    fn sky_lighting_uses_the_render_models_inline_light() {
+        let new = |file| TagFile::new(definitions_root().join("haloreach_mcc").join(file)).unwrap();
+        let named = |group: &[u8; 4], name: &str| {
+            TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*group), name.into())) })
+        };
+        let mut scenery = new("scenery.json");
+        scenery.root_mut().field_path_mut("object/model").unwrap().set(named(b"hlmt", "sky model")).unwrap();
+        let mut model = new("model.json");
+        model.root_mut().field_mut("render model").unwrap().set(named(b"mode", "sky render")).unwrap();
+        let mut render = new("render_model.json");
+        render.root_mut().field_path_mut("sun[0]/sun dir or intensity").unwrap().set(TagFieldData::Real(0.5)).unwrap();
+        let expected = reach_sky_lighting(&render.root());
+        assert_eq!(expected.sun.unwrap().0[0], 0.5);
+        let kit = documents(GameId::HaloReach, vec![(b"scen", "sky", scenery), (b"hlmt", "sky model", model), (b"mode", "sky render", render)]);
+        let sky = TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "sky".into() };
+        let tags = kit.tags_with_load_stats();
+        assert_eq!(sky_lighting(&sky, &tags), Some(expected));
+        assert_eq!(tags.load_stats().unwrap().skim_requests, 1);
+        let key = tags.key((b"mode", "sky render")).unwrap();
+        assert!(matches!(tags.finish().get(&key), Some(blam_tags::TagVersion::Document { .. })));
+    }
 
     #[test]
     fn a_sky_light_index_wraps_at_the_number_of_skies() {

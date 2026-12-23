@@ -325,6 +325,10 @@ impl RuntimeTags {
             }
             Err(error) => (Err(error.clone()), Made::Failed(error), 0),
         };
+        if let Some(counters) = &tags.job.counters {
+            counters.forms_built.fetch_add(1, Ordering::Relaxed);
+            counters.form_bytes_estimated.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
         if lasting {
             let keep = match (&result, T::KEEP) {
                 (Ok(form), Keep::Budget) => Some(Arc::clone(form) as Form),
@@ -342,6 +346,9 @@ impl RuntimeTags {
     /// was made from becomes an input of the form that asks.
     fn serve<T: RuntimeTag>(&self, tags: &Tags, key: &FormKey, answer: &Answer, form: Result<Arc<T>, TagLoadError>) -> Result<Arc<T>, TagLoadError> {
         self.0.served.fetch_add(1, Ordering::Relaxed);
+        if let Some(counters) = &tags.job.counters {
+            counters.forms_served.fetch_add(1, Ordering::Relaxed);
+        }
         for note in answer.notes.iter() {
             tags.report.note(Arc::clone(note));
         }
@@ -878,6 +885,29 @@ mod tests {
         fn heap_bytes(&self) -> usize {
             0
         }
+    }
+
+    #[test]
+    fn load_stats_are_shared_by_clones_and_nested_builds() {
+        let open = OpenTags::default();
+        let kit = documents_in(GameId::Halo3, &open);
+        open_document(&kit, &open, *OWN.0, OWN.1, bitmap());
+        let tags = kit.tags_with_load_stats();
+        let worker = tags.clone();
+        let skim = worker.skim(OWN).unwrap();
+        let form = worker.runtime::<Over>(OWN, &()).unwrap();
+        assert!(!form.0.found);
+        assert!(Arc::ptr_eq(&form, &tags.runtime::<Over>(OWN, &()).unwrap()));
+        assert!(tags.finish().get(skim.key()).is_some_and(|version| version.same(skim.version())));
+
+        let stats = tags.load_stats().unwrap();
+        assert_eq!(stats.raw_requests, 2, "the form's own document and its missing dependency");
+        assert_eq!(stats.skim_requests, 1);
+        assert_eq!(stats.forms_built, 2);
+        assert_eq!(stats.forms_served, 1);
+        assert_eq!(stats.form_bytes_estimated, (size_of::<Over>() + size_of::<Beside>()) as u64);
+        assert!(kit.tags().load_stats().is_none());
+        assert_eq!(kit.tags_with_load_stats().load_stats().unwrap(), Default::default());
     }
 
     #[test]

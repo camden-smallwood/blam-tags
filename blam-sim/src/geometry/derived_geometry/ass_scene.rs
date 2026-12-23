@@ -168,8 +168,9 @@ fn append_ass_batches(
     first: u32,
 ) {
     let last_material = (materials.len() - 1).min(usize::from(u16::MAX)) as i32;
-    // One batch per material; the order is the first time it is seen.
-    let mut by_material: Vec<(i32, Vec<u32>)> = Vec::new();
+    // One batch per material, in order of first use. Borrow the source
+    // triangles until their rebased indices can go straight into the mesh.
+    let mut by_material: Vec<(i32, Vec<&AssTriangle>)> = Vec::new();
     for triangle in triangles {
         if triangle.v.iter().any(|&v| v as usize >= vertex_count) {
             continue;
@@ -178,9 +179,9 @@ fn append_ass_batches(
             by_material.push((triangle.material, Vec::new()));
             by_material.len() - 1
         });
-        by_material[slot].1.extend(triangle.v.map(|v| first + v));
+        by_material[slot].1.push(triangle);
     }
-    for (material, indices) in by_material {
+    for (material, triangles) in by_material {
         let material_index = material.clamp(0, last_material) as u16;
         let flat_color = match region {
             COLLISION_REGION => Some(collision_material_color(&materials[usize::from(material_index)].surface)),
@@ -189,7 +190,8 @@ fn append_ass_batches(
             _ => None,
         };
         let start = mesh.indices.len();
-        mesh.indices.extend(indices);
+        mesh.indices.reserve(triangles.len() * 3);
+        mesh.indices.extend(triangles.into_iter().flat_map(|triangle| triangle.v.map(|v| first + v)));
         mesh.batch(
             start,
             RenderModelBatch {
@@ -282,6 +284,22 @@ mod tests {
         assert_eq!(transform_point(&stone.placements[1].transform, [1.0, 0.0, 0.0]), [5.0, 0.0, 0.0]);
         assert_eq!((model.bounds_min, model.bounds_max), (flat.bounds_min, flat.bounds_max));
         assert_eq!(model.instanced_meshes[1].batches[0].flat_color, Some(PORTAL_COLOR));
+    }
+
+    #[test]
+    fn ass_batches_keep_first_valid_material_use_and_triangle_order() {
+        let materials = vec![RenderModelMaterial::default(); 3];
+        let triangles = [
+            AssTriangle { material: 1, v: [3, 0, 1] },
+            AssTriangle { material: 2, v: [2, 0, 1] },
+            AssTriangle { material: 1, v: [0, 1, 2] },
+            AssTriangle { material: 2, v: [1, 2, 0] },
+        ];
+        let mut mesh = MeshBuilder::new();
+        append_ass_batches(&mut mesh, &materials, &triangles, RENDER_REGION, 3, 10);
+        assert_eq!(mesh.indices, [12, 10, 11, 11, 12, 10, 10, 11, 12]);
+        let batches: Vec<_> = mesh.batches.iter().map(|batch| (batch.material_index, batch.index_start, batch.index_count)).collect();
+        assert_eq!(batches, [(2, 0, 6), (1, 6, 3)]);
     }
 
     /// Each `@` material's faces name its shader and take its color, the
