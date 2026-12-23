@@ -264,7 +264,9 @@ impl TextureTable {
         let key = TextureKey::of_bitmap(tag, header.pixel_id, image, view);
         let mut known = self.known();
         let source = known.bitmaps.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let source = Arc::new(StoredBitmap { kit: self.0.kit.clone(), tag: tag.clone(), header: Arc::clone(header), image, view });
+            let source = Arc::new(StoredBitmap {
+                kit: self.0.kit.clone(), tag: tag.clone(), header: Arc::clone(header), image, view, backing: Default::default(),
+            });
             known.sweep();
             known.bitmaps.insert(key.clone(), Arc::downgrade(&source));
             source
@@ -367,6 +369,7 @@ fn fault_text(fault: BitmapFault) -> &'static str {
 
 /// One image of a kit's bitmap, or one layer of it.
 struct StoredBitmap {
+    backing: std::sync::OnceLock<u64>,
     kit: TagKit,
     tag: TagKey,
     header: Arc<BitmapHeader>,
@@ -380,7 +383,33 @@ impl std::fmt::Debug for StoredBitmap {
     }
 }
 
+impl StoredBitmap {
+    fn estimate(&self) -> u64 {
+        let Some(image) = self.header.images.get(self.image as usize) else { return 0 };
+        let Ok(pixels) = &image.pixels else { return 0 };
+        let levels = self.header.levels(self.image);
+        let Some(first) = levels.first() else { return 0 };
+        let size = [first.width, first.height, first.depth];
+        let count = levels.len() as u32;
+        let mips = if self.view.signed { count } else {
+            self.kit.rules().bitmaps.chain.levels(first.format, size, count).min(count)
+        };
+        let (UploadAs::Stored(format) | UploadAs::Decoded(format)) = self.upload(&pixels.encoding, first.format, first.curve);
+        let (layers, dimension) = if self.view.kind == TextureKind::D3 {
+            (first.depth, wgpu::TextureDimension::D3)
+        } else {
+            let layers = if self.view.layer.is_some() { 1 } else { first.layers.max(1) };
+            (layers, wgpu::TextureDimension::D2)
+        };
+        super::texture_cache::texture_bytes(format, [first.width, first.height, layers], mips, dimension)
+    }
+}
+
 impl TextureSource for StoredBitmap {
+    fn backing_bytes(&self) -> u64 {
+        *self.backing.get_or_init(|| self.estimate())
+    }
+
     fn load(&self) -> Result<TextureLevels, TextureFault> {
         match self.read(&self.header) {
             // The tag was saved or edited since. A sprite or a flag moves the

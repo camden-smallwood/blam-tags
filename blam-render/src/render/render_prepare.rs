@@ -112,6 +112,8 @@ static TRACE_WAITING_IMAGES: LazyLock<bool> =
 const ROW: u32 = size_of::<InstanceRow>() as u32;
 
 pub(crate) struct PrepareCx<'a> {
+    /// Unsubmitted work uses its own store and never needs draw uploads.
+    pub warm: bool,
     /// Only for unsubmitted warm work after cache pressure.
     pub pipeline_only: bool,
     pub gpu: &'a Gpu,
@@ -1601,8 +1603,21 @@ impl DrawStore {
         let work = self.work(cx, plan, slots);
         let mut problems = Problems::default();
         let numbers = self.pass_numbers(work, cx);
-        let mut gathered = self.gather(work, cx.gpu, &numbers, carry, &mut problems);
-        if !cx.pipeline_only {
+        let warm = cx.warm;
+        let mut gathered = self.gather(work, cx.gpu, &numbers, carry, &mut problems, warm);
+        if warm && !cx.pipeline_only {
+            // Only the resolved images and their filterability affect
+            // warm-up. The live frame owns a separate DrawStore, so no
+            // object, draw or uniform bytes written here would survive.
+            in_chunks(cx.pool, BINDS, &mut gathered.binds, |job| {
+                job.ask(work, self.passes.get(job.pass), job.laid.map(|at| self.laid.get(at)));
+            });
+            for job in std::mem::take(&mut gathered.binds) {
+                let bound = self.bounds.get_mut(job.bound);
+                bound.of_targets = job.said.pictures.iter().any(|picture| matches!(picture, Picture::Target(..)));
+                bound.pictures = job.said.pictures;
+            }
+        } else if !warm {
             self.write(work, cx, &mut gathered, uploads)?;
         }
         self.bind(work, cx, gathered, uploads, caches, problems)
@@ -1794,11 +1809,13 @@ impl DrawStore {
     /// Which rows, blocks and answers each draw needs, and which of them have to
     /// be made.
     fn gather<'a>(
-        &mut self, work: Work<'a>, gpu: &Gpu, numbers: &[u32], carry: Option<&'a [Option<CeCarryState>]>, problems: &mut Problems,
+        &mut self, work: Work<'a>, gpu: &Gpu, numbers: &[u32], carry: Option<&'a [Option<CeCarryState>]>, problems: &mut Problems, warm: bool,
     ) -> Gathered<'a> {
         let limit = uniform_limit(gpu);
         let mut out = Gathered { draws: Vec::with_capacity(numbers.len()), ..Gathered::default() };
-        self.rows.begin(work.world.instances.len() as u32);
+        if !warm {
+            self.rows.begin(work.world.instances.len() as u32);
+        }
         let mut views: HashMap<ViewKey, Place, Quick> = HashMap::default();
         let mut variants: Vec<(ConstantFamily, u16)> = Vec::new();
         let (mut last_laid, mut last_bound, mut last_object) = (Memo(None), Memo(None), Memo(None));
@@ -1844,7 +1861,7 @@ impl DrawStore {
             let instances = match stream {
                 Some(range) if range.is_empty() => continue,
                 Some(range) => range,
-                None if pass.shape.bindings.rows.is_empty() => 0..placed.len() as u32,
+                None if warm || pass.shape.bindings.rows.is_empty() => 0..placed.len() as u32,
                 None => {
                     let material = pass.shape.names_material.then_some(planned.material.0);
                     self.rows.place(work.call, placed, material, |slot| work.row(slot))
@@ -1888,12 +1905,12 @@ impl DrawStore {
                 let keeps = ce_bank_draw.is_none() && planned.effect.is_none() && !facts.animates && facts.sharing != Sharing::Draw
                     && kept.stamp == Some(stamp) && same_list(kept.overrides.as_ref(), over);
                 out.blocks += u32::from(pass.reads(BlockLifetime::Material));
-                out.binds.push(BindJob { bound, pass: number, stage, planned, laid, slot, stamp, keeps, said: Said::default(), ce_carry });
+                out.binds.push(BindJob { bound, pass: number, stage, planned, laid, slot, stamp, keeps: warm || keeps, said: Said::default(), ce_carry });
             }
 
             // The row of the object.
             let mut object = None;
-            if pass.reads(BlockLifetime::Object) {
+            if !warm && pass.reads(BlockLifetime::Object) {
                 let over = touched(BlockLifetime::Object);
                 let rows = pass.resolved.pass.rows;
                 let size = object_row_size(rows.family, rows.object).max(pass.block(BlockLifetime::Object));
@@ -1925,7 +1942,7 @@ impl DrawStore {
 
             // The row of the view.
             let mut view = None;
-            if pass.reads(BlockLifetime::View) {
+            if !warm && pass.reads(BlockLifetime::View) {
                 let family = pass.resolved.pass.rows.family;
                 let known = variants.iter().find(|(of, _)| *of == family).map(|(_, count)| *count);
                 let count = known.unwrap_or_else(|| {
@@ -1950,7 +1967,7 @@ impl DrawStore {
                 }));
             }
 
-            let block = (pass.draw_size > 0).then(|| {
+            let block = (!warm && pass.draw_size > 0).then(|| {
                 let place = Place { at: out.draw_bytes, size: pass.draw_size };
                 out.draw_bytes += pass.draw_size;
                 place
@@ -2087,13 +2104,13 @@ impl DrawStore {
     ) -> Result<PreparedDraws, CreateError> {
         let Gathered { draws, written, .. } = gathered;
         let (blocks_written, blocks_kept) = (written.blocks_written, written.blocks_kept);
-        let indices = if cx.pipeline_only {
+        let warms = cx.warm;
+        let indices = if warms {
             IndexBindings::default()
         } else {
             IndexBindings::upload(cx.gpu, uploads, &work.plan.indices, &mut self.index_cache)?
         };
         // What may be drawn soon waits behind what is drawn now.
-        let warms = cx.packet.warm.as_ref().is_some_and(|warm| std::ptr::eq(&warm.frame, cx.frame));
         let mut binder = Binder {
             work,
             gpu: cx.gpu,
@@ -2124,7 +2141,11 @@ impl DrawStore {
             waiting_stage: None,
             pending: Pending::default(),
         };
-        let mut stages: Vec<Vec<PreparedDraw>> = work.plan.stages.iter().map(|stage| Vec::with_capacity(stage.draws.len())).collect();
+        let mut stages: Vec<Vec<PreparedDraw>> = if warms {
+            Vec::new()
+        } else {
+            work.plan.stages.iter().map(|stage| Vec::with_capacity(stage.draws.len())).collect()
+        };
         for drawn in &draws {
             match binder.draw(drawn) {
                 Ok(Some(draw)) => stages[usize::from(drawn.stage)].push(draw),
@@ -2233,6 +2254,27 @@ impl Binder<'_> {
         // whatever is missing is on its way at once.
         let meshless = drawn.planned.effect.is_some()
             && drawn.planned.pass.pass.layout == *PLACEHOLDER_LAYOUT;
+        if self.need == Need::Warm {
+            // Keep shared static geometry ready for camera turns. Dynamic
+            // streams and bind groups belong only to a submitted frame.
+            let id = drawn.planned.mesh;
+            if !meshless && !self.mesh_places.contains_key(&(id, None)) {
+                let desc = &self.work.world.mesh(id).desc;
+                let streamed = self.work.dynamic.get(id).is_some_and(|made| made.indices.is_some()) && desc.streams.is_empty();
+                if !streamed && matches!(self.caches.meshes.get(self.gpu, desc), MeshLookup::OutOfMemory) {
+                    return Err(CreateError::OutOfMemory);
+                }
+                self.mesh_places.insert((id, None), 0);
+            }
+            let at = self.answer(drawn)?;
+            let Ok(answer) = &self.answers[at] else { return Ok(None) };
+            let layout = Arc::clone(&answer.layout);
+            let waits = answer.waits;
+            if self.pipeline(drawn, &layout)?.is_none() || waits {
+                self.note_wait(drawn);
+            }
+            return Ok(None);
+        }
         let mesh = if meshless { None } else { Some(self.mesh(drawn.planned.mesh, drawn.slot)?) };
         let at = self.answer(drawn)?;
         let Ok(answer) = &self.answers[at] else { return Ok(None) };
@@ -2432,6 +2474,13 @@ impl Binder<'_> {
                 Picture::Image(texture) => match self.caches.textures.get(texture, of.kind, self.need) {
                     TextureLookup::Ready(held) => of_cache(&held),
                     // The cache says once why; the draw reads zeros.
+                    TextureLookup::Deferred => {
+                        // Only unsubmitted warm pieces may omit a binding.
+                        assert_eq!(self.need, Need::Warm);
+                        #[cfg(debug_assertions)]
+                        { actual = false; }
+                        of_cache(&self.caches.textures.zero_of(self.gpu, of.kind))
+                    }
                     TextureLookup::Failed => {
                         #[cfg(debug_assertions)]
                         { actual = false; }
@@ -2486,7 +2535,7 @@ impl Binder<'_> {
                 layout
             }
         };
-        if waits {
+        if waits || self.need == Need::Warm {
             return Ok(Answer {
                 layout, textures: None, storage: None, waits,
                 #[cfg(debug_assertions)]

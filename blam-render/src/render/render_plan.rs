@@ -189,25 +189,6 @@ impl FrameIndices {
         bytes
     }
 
-    /// Warm-up pieces keep only their selected runs, in a single vector.
-    pub fn append_run(&mut self, source: &Self, range: &mut Range<u32>) {
-        let start = self.len;
-        let mut base = 0;
-        for part in source.parts() {
-            let lo = (range.start as usize).saturating_sub(base);
-            let hi = (range.end as usize).saturating_sub(base).min(part.len());
-            if lo < hi {
-                self.extend_from_slice(&part[lo..hi]);
-            }
-            base += part.len();
-            if base >= range.end as usize {
-                break;
-            }
-        }
-        debug_assert_eq!(self.len - start, range.len());
-        *range = start as u32..self.len as u32;
-    }
-
     #[cfg(test)]
     pub fn flatten(&self) -> Vec<u32> {
         self.parts().flatten().copied().collect()
@@ -2143,10 +2124,5 @@ mod tests {
         assert_eq!(plan.indices.flatten(), [10, 11, 12, 1, 2, 3, 4, 5, 6]);
         assert_eq!(plan.indices.source_bytes(), [12, 0, 24]);
         assert_eq!(plan.indices.parts().next().unwrap().as_ptr(), draw.indices.unwrap().indices.as_ptr());
-        let mut warm = FrameIndices::default();
-        let mut range = 2..7;
-        warm.append_run(&plan.indices, &mut range);
-        assert_eq!(range, 0..5);
-        assert_eq!(warm.flatten(), [12, 1, 2, 3, 4]);
     }
 }

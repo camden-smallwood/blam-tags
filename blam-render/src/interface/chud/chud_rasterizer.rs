@@ -415,7 +415,7 @@ impl HudRenderer {
                 .unwrap_or(&self.white);
             match caches.textures.get(wanted, TextureKind::D2, Need::Visible) {
                 TextureLookup::Ready(ready) if ready.filterable => pictures.push(Arc::clone(&ready.texture)),
-                TextureLookup::Pending | TextureLookup::OutOfMemory => pending = true,
+                TextureLookup::Pending | TextureLookup::Deferred | TextureLookup::OutOfMemory => pending = true,
                 TextureLookup::Ready(_) | TextureLookup::Failed => {
                     error.get_or_insert_with(|| format!("texture for {} could not be sampled ({:?})", binding.name, wanted.key));
                 }

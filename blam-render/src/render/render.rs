@@ -397,7 +397,7 @@ impl FrameStore {
             }
         }
 
-        let prepare = PrepareCx { gpu: cx.gpu, packet, frame, recipe, sets: &sets, compiled: &compiled, targets: &targets, pool: cx.pool, pipeline_only: false };
+        let prepare = PrepareCx { gpu: cx.gpu, packet, frame, recipe, sets: &sets, compiled: &compiled, targets: &targets, pool: cx.pool, warm: false, pipeline_only: false };
         let ready = prepare_stages(
             &mut self.draws, &mut self.screens, &mut self.uploads, cx.caches, &prepare, &plan, &runs, &mut stats,
             ce_seed.map(|seed| seed.state),
@@ -961,7 +961,7 @@ const PIECE: usize = 256;
 /// each set of things to bind: the hundredth copy of a rock needs nothing the
 /// first did not.
 fn pieces_of(plan: FramePlan, stages: &[StageDesc]) -> VecDeque<(FramePlan, Vec<PipelineKey>)> {
-    let FramePlan { stages: planned, instances, indices } = plan;
+    let FramePlan { stages: planned, instances, indices: _ } = plan;
     let count = planned.len();
     let empty = || FramePlan { stages: (0..count).map(|_| PlannedStage::default()).collect(), instances: Vec::new(), indices: Default::default() };
     let mut seen = HashSet::new();
@@ -978,8 +978,10 @@ fn pieces_of(plan: FramePlan, stages: &[StageDesc]) -> VecDeque<(FramePlan, Vec<
             let at = piece.instances.len() as u32;
             piece.instances.push(placed);
             draw.instances = at..at + 1;
-            if let PlannedIndices::Frame(range) = &mut draw.indices {
-                piece.indices.append_run(&indices, range);
+            if matches!(draw.indices, PlannedIndices::Frame(_)) {
+                // Warm pieces never submit geometry. Do not copy per-view
+                // triangles into the queue or keep the frame backing alive.
+                draw.indices = PlannedIndices::Frame(0..0);
             }
             piece.stages[index].draws.push(draw);
             held += 1;
@@ -1031,12 +1033,13 @@ impl WarmWork {
         }
         self.images.retain(|(texture, kind)| match cx.caches.textures.get(texture, *kind, Need::Warm) {
             TextureLookup::Pending => true,
-            TextureLookup::Ready(_) | TextureLookup::Failed | TextureLookup::OutOfMemory => false,
+            TextureLookup::Ready(_) | TextureLookup::Deferred | TextureLookup::Failed | TextureLookup::OutOfMemory => false,
         });
         // Nothing in this plan is drawn. Keep the resolution caches between
         // attempts and discard the bytes once the bindings have been made.
         self.uploads.begin_app_frame(app_frame);
         let prepare = PrepareCx {
+            warm: true,
             pipeline_only,
             gpu: cx.gpu,
             packet,

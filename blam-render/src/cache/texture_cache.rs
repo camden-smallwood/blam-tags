@@ -49,6 +49,19 @@ const JOBS_AT_WORK: usize = 1024;
 /// changed, is asked for again.
 const TRY_AGAIN: u64 = 120;
 
+#[cfg(feature = "test-support")]
+static TRACE_IMAGES: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("BLAM_TRACE_WAITING_IMAGES").is_some_and(|value| value == "1"));
+
+fn image_event(frame: u64, action: &str, key: &TextureKey, bytes: u64) {
+    #[cfg(feature = "test-support")]
+    if *TRACE_IMAGES {
+        eprintln!("image_event frame={frame} action={action} key={} bytes={bytes}", key.hash);
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = (frame, action, key, bytes);
+}
+
 /// Names what a texture shows: two textures of one key are the same picture.
 ///
 /// A bitmap's `tag` alone does not name a texture: its pixels do
@@ -157,6 +170,12 @@ pub trait TextureSource: Send + Sync + std::fmt::Debug {
     /// Estimated load bytes for worker admission, before anything is read.
     fn bytes(&self) -> usize;
 
+    /// Logical bytes of the destination, separate from decode scratch.
+    /// Generated pictures default to their source estimate.
+    fn backing_bytes(&self) -> u64 {
+        self.bytes() as u64
+    }
+
     /// For the note when it cannot be made: the tag's name.
     fn name(&self) -> Option<Arc<str>> {
         None
@@ -253,6 +272,8 @@ pub enum TextureFault {
 #[derive(Clone, Debug)]
 pub enum TextureLookup {
     Ready(Arc<CachedTexture>),
+    /// A speculative request did not fit. Never returned for visible work.
+    Deferred,
     /// Being read, decoded or made.
     Pending,
     /// There is none, or none that a binding of this kind holds: bind the zero
@@ -329,7 +350,7 @@ fn gpu_bytes(texture: &GpuTexture) -> u64 {
     texture_bytes(texture.format, texture.size, texture.mips, dimension)
 }
 
-fn texture_bytes(format: wgpu::TextureFormat, [width, height, layers]: [u32; 3], mips: u32, dimension: wgpu::TextureDimension) -> u64 {
+pub(super) fn texture_bytes(format: wgpu::TextureFormat, [width, height, layers]: [u32; 3], mips: u32, dimension: wgpu::TextureDimension) -> u64 {
     let (block_width, block_height) = format.block_dimensions();
     let block = u64::from(format.block_copy_size(None).unwrap_or(4));
     let volume = dimension == wgpu::TextureDimension::D3;
@@ -641,7 +662,7 @@ struct Waiting {
 
 enum State {
     /// With the workers. `tries`: how often it found no memory before.
-    Asked { generation: u64, need: Need, tries: u32 },
+    Asked { generation: u64, need: Need, tries: u32, reserved: u64 },
     /// Until app frame `again`, or until the cache has let something go since
     /// `freed`.
     NoMemory { again: u64, freed: u64, tries: u32 },
@@ -653,6 +674,13 @@ enum State {
 
 /// Textures on the GPU.
 pub struct TextureCache {
+    /// After accounting for the other caches and the views. Required
+    /// requests can exceed this; speculative requests cannot.
+    room: u64,
+    reserved: u128,
+    reservations: usize,
+    #[cfg(feature = "test-support")]
+    frame_uses: std::collections::HashSet<u64>,
     #[cfg(any(test, feature = "test-support"))]
     requested: Option<std::collections::HashSet<TextureKey>>,
     gpu: Gpu,
@@ -678,6 +706,11 @@ impl TextureCache {
     /// each is made where it is first asked for.
     pub fn new(gpu: &Gpu, workers: usize) -> Self {
         Self {
+            room: u64::MAX,
+            reserved: 0,
+            reservations: 0,
+            #[cfg(feature = "test-support")]
+            frame_uses: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             requested: std::env::var_os("BABOON_RESIDENCY").map(|_| Default::default()),
             gpu: gpu.clone(),
@@ -709,7 +742,18 @@ impl TextureCache {
         // the first one uses.
         if self.app_frame.replace(app_frame) != Some(app_frame) {
             self.held.begin_frame();
+            #[cfg(feature = "test-support")]
+            self.frame_uses.clear();
         }
+    }
+
+    pub(super) fn set_room(&mut self, room: u64) {
+        self.room = room;
+    }
+
+    fn fits(&self, bytes: u64) -> bool {
+        self.reservations < JOBS_AT_WORK
+            && self.reserved + u128::from(bytes) <= u128::from(self.room.saturating_sub(self.held.bytes()))
     }
 
     fn now(&self) -> u64 {
@@ -720,6 +764,10 @@ impl TextureCache {
     /// visible needs go before warmed ones. Never waits, unless the cache has
     /// no workers.
     pub fn get(&mut self, texture: &MaterialTexture, kind: TextureKind, need: Need) -> TextureLookup {
+        #[cfg(feature = "test-support")]
+        if *TRACE_IMAGES && need == Need::Visible && self.frame_uses.insert(texture.key.hash) {
+            image_event(self.now(), "use", &texture.key, 0);
+        }
         #[cfg(any(test, feature = "test-support"))]
         if need == Need::Visible && let Some(keys) = &mut self.requested && !keys.contains(&texture.key) {
             keys.insert(texture.key.clone());
@@ -748,6 +796,15 @@ impl TextureCache {
             Ok(tries) => tries,
             Err(until_then) => return until_then,
         };
+        // Reserve once per generation, including queued and unpublished
+        // work. Charge one byte even for a missing or zero-sized estimate.
+        let reserved = texture.source.backing_bytes().max(1);
+        if need == Need::Warm && !self.fits(reserved) {
+            image_event(self.now(), "skip", &texture.key, reserved);
+            // A warm binding is never submitted. Do not create a failed
+            // cache entry or an OOM retry timer for a declined hint.
+            return TextureLookup::Deferred;
+        }
         if self.workers.is_none() {
             let gpu = self.gpu.clone();
             return self.make_here(&gpu, texture, kind, tries, need);
@@ -760,7 +817,9 @@ impl TextureCache {
             let (key, source) = (texture.key.clone(), Arc::clone(&texture.source));
             workers.ask(Job { key, generation, bytes: source.bytes() as u64, source }, need);
         }
-        self.waiting.insert(texture.key.clone(), Waiting { state: State::Asked { generation, need, tries }, owners });
+        self.reserved += u128::from(reserved);
+        self.reservations += 1;
+        self.waiting.insert(texture.key.clone(), Waiting { state: State::Asked { generation, need, tries, reserved }, owners });
         TextureLookup::Pending
     }
 
@@ -781,7 +840,9 @@ impl TextureCache {
     /// Takes back a request, begun or not; who made it.
     fn forget(&mut self, key: &TextureKey) -> Owners {
         let Some(Waiting { state, owners }) = self.waiting.remove(key) else { return Owners::default() };
-        if let (State::Asked { generation, .. }, Some(workers)) = (state, &self.workers) {
+        if let (State::Asked { generation, reserved, .. }, Some(workers)) = (state, &self.workers) {
+            self.reserved -= u128::from(reserved);
+            self.reservations -= 1;
             workers.cancel(|asked| asked == generation);
         }
         owners
@@ -804,6 +865,14 @@ impl TextureCache {
         let state = match made {
             Ok(texture) => {
                 let bytes = gpu_bytes(&texture.texture);
+                // A resize or another pane may have claimed this space
+                // during decode. Never displace required work at publication.
+                if need == Need::Warm && bytes > self.room.saturating_sub(self.held.bytes()) {
+                    image_event(self.now(), "skip", &key, bytes);
+                    self.trims += 1;
+                    return;
+                }
+                image_event(self.now(), "publish", &key, bytes);
                 self.held.admit(key, Arc::new(texture), bytes, owners, need == Need::Visible);
                 return;
             }
@@ -859,11 +928,13 @@ impl TextureCache {
             // Its tab may have closed, and the same key been asked for again,
             // while the worker was at it: a request takes its own answer only.
             let Entry::Occupied(waiting) = self.waiting.entry(key) else { continue };
-            let State::Asked { generation: asked, tries, need } = waiting.get().state else { continue };
+            let State::Asked { generation: asked, tries, need, reserved } = waiting.get().state else { continue };
             if asked != generation {
                 continue;
             }
             let (key, Waiting { owners, .. }) = waiting.remove_entry();
+            self.reserved -= u128::from(reserved);
+            self.reservations -= 1;
             new |= !matches!(made, Err(TextureFault::Cancelled));
             self.settle(key, made, owners, tries, need);
         }
@@ -954,7 +1025,8 @@ impl TextureCache {
     /// two visible views use never goes: then more is held than the budget
     /// allows, and [`Self::held_bytes`] says so.
     pub fn free_down_to(&mut self, bytes: u64) -> Released {
-        let released = self.held.free_down_to(bytes);
+        let now = self.now();
+        let released = self.held.free_observing(bytes, |key, size| image_event(now, "evict", key, size));
         self.trims += u64::from(released.entries != 0);
         self.note_freed(released)
     }
@@ -983,9 +1055,11 @@ impl TextureCache {
         let mut cancelled = Vec::new();
         self.waiting.retain(|_, waiting| {
             let gone = waiting.owners.release(owner);
-            if let State::Asked { generation, .. } = waiting.state
+            if let State::Asked { generation, reserved, .. } = waiting.state
                 && gone
             {
+                self.reserved -= u128::from(reserved);
+                self.reservations -= 1;
                 cancelled.push(generation);
             }
             !gone
@@ -1575,6 +1649,38 @@ mod tests {
         assert!(cache.upload_finished(gpu));
         assert_eq!(color(gpu, &cache.get(&old, TextureKind::D2, Need::Visible)), RED);
         assert_eq!(cache.release(OwnerId(20)), Released { entries: 1, bytes: 64 });
+    }
+
+    #[test]
+    fn only_speculation_is_bounded_and_shared_requests_reserve_once() {
+        let Some(gpu) = gpu_for("texture_admission") else { return };
+        let (mut cache, heard) = on_workers(gpu, 1);
+        let (a, b) = (flat(1, RED), flat(2, BLUE));
+        cache.set_room(64);
+        cache.set_owner(Some(OwnerId(1)));
+        assert!(matches!(cache.get(&a, TextureKind::D2, Need::Warm), TextureLookup::Pending));
+        hear(&heard);
+        assert!(matches!(cache.get(&b, TextureKind::D2, Need::Warm), TextureLookup::Deferred));
+        assert!(!cache.waiting.contains_key(&b.key));
+        cache.set_owner(Some(OwnerId(2)));
+        cache.set_room(0);
+        assert!(matches!(cache.get(&a, TextureKind::D2, Need::Visible), TextureLookup::Pending));
+        cache.release(OwnerId(1));
+        assert_eq!((cache.reservations, cache.reserved), (1, 64));
+        assert!(cache.upload_finished(gpu));
+        assert_eq!(color(gpu, &cache.get(&a, TextureKind::D2, Need::Visible)), RED);
+        assert!(matches!(cache.get(&b, TextureKind::D2, Need::Visible), TextureLookup::Pending));
+        hear(&heard);
+        assert!(cache.upload_finished(gpu));
+        assert_eq!(color(gpu, &cache.get(&b, TextureKind::D2, Need::Visible)), BLUE);
+        assert_eq!(cache.free_down_to(0).bytes, 0);
+        assert_eq!((cache.reservations, cache.reserved), (0, 0));
+        cache.release(OwnerId(2));
+        cache.set_room(64);
+        cache.set_owner(Some(OwnerId(3)));
+        assert!(matches!(cache.get(&b, TextureKind::D2, Need::Warm), TextureLookup::Pending));
+        cache.release(OwnerId(3));
+        assert_eq!((cache.reservations, cache.reserved), (0, 0));
     }
 
     /// A tab waits only for the textures it asked for, a shared one among

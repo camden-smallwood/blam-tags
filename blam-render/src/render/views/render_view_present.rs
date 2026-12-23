@@ -101,8 +101,8 @@ impl PresentGate {
         *self = Self::default();
     }
 
-    /// Note a frame that left out what `stats` say. `warmed`: everything the
-    /// world can draw from any heading is there. `settled`: the exposure has
+    /// Note a frame that left out what `stats` say. `warmed`: the speculative
+    /// pass has finished within its budget. `settled`: the exposure has
     /// come to rest. The first frame that leaves nothing out with both true
     /// shows the world, and it stays shown until [`Self::begin`].
     pub fn note(&mut self, stats: &FrameStats, warmed: bool, settled: bool, pipelines_pending: usize, textures_pending: usize) {

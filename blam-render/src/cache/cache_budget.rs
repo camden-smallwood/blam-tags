@@ -296,6 +296,10 @@ impl<K: Eq + Hash + Clone, V> LruStore<K, V> {
     /// Evict least recently used unreferenced entries until at most `bytes`
     /// are held or none is left to evict.
     pub fn free_down_to(&mut self, bytes: u64) -> Released {
+        self.free_observing(bytes, |_, _| {})
+    }
+
+    pub(super) fn free_observing(&mut self, bytes: u64, mut observe: impl FnMut(&K, u64)) -> Released {
         let mut released = Released::default();
         if self.bytes <= bytes {
             return released;
@@ -313,6 +317,7 @@ impl<K: Eq + Hash + Clone, V> LruStore<K, V> {
             }
             let before = self.bytes;
             self.evict(&key);
+            observe(&key, before - self.bytes);
             released += Released { entries: 1, bytes: before - self.bytes };
         }
         released
@@ -436,6 +441,12 @@ impl ResourceCaches {
     pub(crate) fn fix_budget(&mut self, bytes: u64) {
         self.driver = None;
         self.budget.limit_bytes = bytes;
+        self.refresh_texture_room();
+    }
+
+    fn refresh_texture_room(&mut self) {
+        let other = self.targets.saturating_add(self.buffers).saturating_add(self.meshes.held_bytes());
+        self.textures.set_room(self.budget.limit_bytes.saturating_sub(other));
     }
 
     /// Empty caches on `gpu` under `budget`: [`Budget::of`] for one that
@@ -476,6 +487,7 @@ impl ResourceCaches {
             self.budget = Budget::of(&self.gpu);
             self.driver = Some(self.budget);
         }
+        self.refresh_texture_room();
     }
 
     /// What the views' targets and the buffers they write hold now. They
@@ -486,6 +498,7 @@ impl ResourceCaches {
         }
         self.targets = targets;
         self.buffers = buffers;
+        self.refresh_texture_room();
     }
 
     /// Bring textures and meshes down to what the budget leaves them, the
