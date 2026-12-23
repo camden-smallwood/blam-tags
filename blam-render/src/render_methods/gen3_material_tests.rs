@@ -25,6 +25,7 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::render::render_object_model::PrtKind;
 use crate::render::render_structure::LightKind;
 use crate::render::render_world::MaterialStores;
+use crate::render_methods::dressed::{Dressed, EntryRest};
 use crate::render_methods::gen3_entries::{ALBEDO, DECAL, EntrySpec, H4_OBJECT, HALO3_DECAL, HALO3_OBJECT, LIT, ODST_OBJECT, REACH_OBJECT};
 use crate::render_methods::gen3_material::{Gen3Material, MaterialChange, engine_role, mask_unwritten_targets, names_texture, phase_mask, role_sampler};
 use crate::render_methods::material_build::{PassStore, SurfaceInputs};
@@ -147,6 +148,32 @@ fn a_shader_draws_its_albedo_and_its_light() {
         assert_eq!(change, MaterialChange::None, "{:?}", bench.game);
         assert_ne!(same.revision(), material.revision());
         assert!(same_passes(&material, &same));
+    }
+}
+
+#[test]
+fn draw_callback_requirement_follows_the_original_gen3_pass_through_a_wrapper() {
+    let methods = method_games().map(|(bench, method, entries)| (bench, surface(&method), entries));
+    let materials = material_games().map(|(bench, shader)| (bench, shader, H4_OBJECT));
+    let renamed = EntryName("test_draw_callback");
+    for (bench, shader, entries) in methods.chain(materials) {
+        let material = bench.made(&shader, entries);
+        for (entry, vertex, pass) in passes(&material) {
+            let no_draw = pass.interface.as_deref().and_then(|names| names.block(BlockLifetime::Draw)).is_none();
+            assert_eq!(material.draw_callback_is_noop(entry, &pass), no_draw);
+
+            let mut wrapper = Dressed::new(material.clone());
+            wrapper.entries = Box::new([(renamed, entry)]);
+            wrapper.rest = EntryRest::Nothing;
+            wrapper.state = Some(|_, mut state| {
+                state.depth_write = !state.depth_write;
+                state
+            });
+            let wrapper = wrapper.build();
+            let dressed_pass = wrapper.pass(renamed, vertex).unwrap();
+            assert!(!Arc::ptr_eq(&pass, &dressed_pass));
+            assert_eq!(wrapper.draw_callback_is_noop(renamed, &dressed_pass), no_draw);
+        }
     }
 }
 

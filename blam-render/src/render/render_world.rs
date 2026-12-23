@@ -52,6 +52,48 @@ use crate::render::views::render_view_frame::{
 use crate::render_methods::material_build::{MaterialBuild, PassStore};
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId, MaterialTexture};
 
+/// Per-thread measurement for the editor harness. Each slot records elapsed
+/// nanoseconds, caller-thread allocation calls and invocations, summed across
+/// all ticks and views in the measured application frame.
+#[cfg(feature = "test-support")]
+pub mod frame_profile {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    type Samples = [[u64; 3]; 6];
+    thread_local! {
+        static COUNT: Cell<Option<fn() -> usize>> = const { Cell::new(None) };
+        static SAMPLES: Cell<Samples> = const { Cell::new([[0; 3]; 6]) };
+    }
+
+    pub fn begin(count: fn() -> usize) {
+        SAMPLES.set([[0; 3]; 6]);
+        COUNT.set(Some(count));
+    }
+
+    pub fn end() -> Samples {
+        COUNT.set(None);
+        SAMPLES.take()
+    }
+
+    pub(super) fn timer() -> impl FnMut(usize) {
+        let mut sample = COUNT.get().map(|count| (count, count(), Instant::now()));
+        move |slot| {
+            if let Some((count, before, start)) = &mut sample {
+                let mut samples = SAMPLES.get();
+                let after = count();
+                let [ns, allocations, calls] = &mut samples[slot];
+                *ns += start.elapsed().as_nanos() as u64;
+                *allocations += after.saturating_sub(*before) as u64;
+                *calls += 1;
+                SAMPLES.set(samples);
+                *before = after;
+                *start = Instant::now();
+            }
+        }
+    }
+}
+
 /// Unique in the process and never reused: what caches, gates and feedback are
 /// keyed by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -241,7 +283,11 @@ impl RenderWorld {
         let made = sim.dynamic.revision;
         let stepped = catch_unwind(AssertUnwindSafe(|| {
             let now = ObjectMoment { time: moment.time, dt: moment.dt, step: moment.step, eyes: views };
+            #[cfg(feature = "test-support")]
+            let mut mark = frame_profile::timer();
             Arc::make_mut(objects).step(&now);
+            #[cfg(feature = "test-support")]
+            mark(0);
             if assets.game == Some(GameId::HaloCe) && assets.kind == WorldKind::Level
                 && ce_effect_eyes.as_deref() != Some(views)
             {
@@ -262,7 +308,11 @@ impl RenderWorld {
                 eyes.extend_from_slice(views);
             }
             sim.effects.step(objects, &mut sim.heap, &now);
+            #[cfg(feature = "test-support")]
+            mark(1);
             game.step(&StepContext { world: WorldRef { assets, instances, objects }, moment, views }, sim);
+            #[cfg(feature = "test-support")]
+            mark(2);
         }));
         match stepped {
             Ok(()) => {
@@ -347,11 +397,19 @@ impl RenderWorld {
             state.grain_frame = state.grain_frame.wrapping_add(1);
         }
         let cx = ViewContext { world, sim: &self.sim, input, time: self.clock, dt, visible: None, exposure, grain_frame: state.grain_frame };
+        #[cfg(feature = "test-support")]
+        let mut mark = frame_profile::timer();
         let mut visible = self.game.visible(&cx, &mut state.cluster, &mut state.game);
         visible.set.occluder_filter = input.into();
+        #[cfg(feature = "test-support")]
+        mark(3);
         let game = self.game.view(&ViewContext { visible: Some(&visible), ..cx }, &visible, &mut state.game, exposure);
+        #[cfg(feature = "test-support")]
+        mark(4);
         let time = self.shader_time();
         let stages = self.game.frame(&FrameContext { world, sim: &self.sim, input, visible: &visible, game: &game, exposure, time, caps });
+        #[cfg(feature = "test-support")]
+        mark(5);
         ViewFrame {
             world: self.id,
             revision,

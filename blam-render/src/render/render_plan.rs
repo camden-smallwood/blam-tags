@@ -7,7 +7,7 @@
 //! the answers from frame to frame), puts the parts in order, gives each fade
 //! its stencil reference and joins what one draw can hold.
 //!
-//! The work is cut into chunks of 256 visible instances, and then by stage.
+//! Parallel work is cut into chunks of 256 visible instances, and then by stage.
 //! Results are joined by index, so a frame's plan is the same on any number of
 //! threads. No order here comes from a hash map: they are only looked up.
 
@@ -35,7 +35,7 @@ use crate::render::render::{pipeline_key, read_only_state};
 use crate::render::render_frame_graph::{GraphCaps, PlannedReads, target_sets};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_instance::{DrawableTags, Instance, PartChoice};
-use crate::render::render_mesh::{CePartLink, MeshDesc, MeshEntry, MeshId, PartKind, SortPlane};
+use crate::render::render_mesh::{CePartLink, MeshDesc, MeshEntry, MeshId, MeshPart, PartKind, SortPlane};
 use crate::render::render_sort::{SortKey, back_to_front_split};
 use crate::render::render_stages::{CopyWhen, DrawOrder, DrawStage, FrameDesc, StageDesc, StageKind, StippleMode, TargetRef, ViewIndices};
 use crate::render::render_visibility::VisibleSet;
@@ -371,6 +371,33 @@ impl Answers {
     fn new(entry: &MaterialEntry, revision: u64) -> Self {
         Self { revision, sort: entry.passes.sort(), about: None, known: Vec::new() }
     }
+
+    /// `None`: not asked yet.
+    fn answer(&self, question: u32, kind: VertexKind) -> Option<&Option<Answer>> {
+        let at = self.known.binary_search_by_key(&ask(question, kind), |(ask, _)| *ask).ok()?;
+        Some(&self.known[at].1)
+    }
+
+    /// The first pass of `kinds` that reads the mesh's vertices.
+    fn find(&self, question: u32, kinds: &[VertexKind], layout: VertexLayoutId) -> Option<&Answer> {
+        kinds.iter().find_map(|&kind| self.answer(question, kind)?.as_ref().filter(|answer| answer.pass.pass.layout == layout))
+    }
+
+    /// Adds to `requests` what [`Self::find`] still lacks for these arguments.
+    fn unanswered(&self, material: MaterialId, question: u32, kinds: &[VertexKind], layout: VertexLayoutId, requests: &mut Vec<Request>) {
+        for &kind in kinds {
+            match self.answer(question, kind) {
+                Some(Some(answer)) if answer.pass.pass.layout == layout => return,
+                Some(Some(_) | None) => {}
+                None => {
+                    let request = Request { material, question, kind };
+                    if requests.last() != Some(&request) {
+                        requests.push(request);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A question to a material that has not answered it yet.
@@ -466,34 +493,6 @@ impl ResolvedPasses {
             whole,
             faded: mode.map(|mode| ask(Variant::Pattern(pattern_of(mode)))),
             pre_pass: mode.filter(|mode| *mode == StippleMode::OdstPairs).map(|_| ask(Variant::PrePass)),
-        }
-    }
-
-    /// `None`: not asked yet.
-    fn answer(&self, material: MaterialId, question: u32, kind: VertexKind) -> Option<&Option<Answer>> {
-        let row = self.materials.get(material.0 as usize)?;
-        let at = row.known.binary_search_by_key(&ask(question, kind), |(ask, _)| *ask).ok()?;
-        Some(&row.known[at].1)
-    }
-
-    /// The first pass of `kinds` that reads the mesh's vertices.
-    fn find(&self, material: MaterialId, question: u32, kinds: &[VertexKind], layout: VertexLayoutId) -> Option<&Answer> {
-        kinds.iter().find_map(|&kind| self.answer(material, question, kind)?.as_ref().filter(|answer| answer.pass.pass.layout == layout))
-    }
-
-    /// Adds to `requests` what [`Self::find`] still lacks for these arguments.
-    fn unanswered(&self, material: MaterialId, question: u32, kinds: &[VertexKind], layout: VertexLayoutId, requests: &mut Vec<Request>) {
-        for &kind in kinds {
-            match self.answer(material, question, kind) {
-                Some(Some(answer)) if answer.pass.pass.layout == layout => return,
-                Some(Some(_) | None) => {}
-                None => {
-                    let request = Request { material, question, kind };
-                    if requests.last() != Some(&request) {
-                        requests.push(request);
-                    }
-                }
-            }
         }
     }
 
@@ -843,7 +842,7 @@ pub(crate) fn plan(packet: &FramePacket, frame: &ViewFrame, sets: &[TargetSetId]
         .map(|desc| stage_view(desc, frame).1.instances.len())
         .sum();
     if looked_at < PARALLEL_FROM {
-        plan_on(world, frame, warm, sets, passes, &LoadPool::single())
+        plan_recipe(world, frame, &frame.stages, warm, sets, passes, None)
     } else {
         plan_on(world, frame, warm, sets, passes, pool)
     }
@@ -876,7 +875,7 @@ pub(crate) fn plan_with_groups(
     let sets = target_sets(&recipe, caps);
     let world = WorldRef { assets: &packet.assets, instances: &packet.instances, objects: &packet.objects };
     let warm = packet.warm.as_ref().is_some_and(|warm| std::ptr::eq(&warm.frame, frame));
-    let mut plan = plan_recipe(world, frame, &recipe, warm, &sets, passes, pool);
+    let mut plan = plan_recipe(world, frame, &recipe, warm, &sets, passes, Some(pool));
     let mut recipes: Vec<_> = std::mem::take(&mut recipe.stages).into_iter().map(Some).collect();
     let mut planned = std::mem::take(&mut plan.stages);
     for (at, groups) in groups.into_iter().enumerate() {
@@ -927,12 +926,12 @@ pub(super) fn plan_on(
     passes: &mut ResolvedPasses,
     pool: &LoadPool,
 ) -> FramePlan {
-    plan_recipe(world, frame, &frame.stages, warm, sets, passes, pool)
+    plan_recipe(world, frame, &frame.stages, warm, sets, passes, Some(pool))
 }
 
 fn plan_recipe(
     world: WorldRef<'_>, frame: &ViewFrame, recipe: &FrameDesc, warm: bool,
-    sets: &[TargetSetId], passes: &mut ResolvedPasses, pool: &LoadPool,
+    sets: &[TargetSetId], passes: &mut ResolvedPasses, pool: Option<&LoadPool>,
 ) -> FramePlan {
     passes.begin(frame.world, world.assets);
     let stages: Vec<Stage<'_>> = recipe
@@ -956,6 +955,27 @@ fn plan_recipe(
     let separate_sky = stages.iter().any(|stage| stage.desc.id == StageId::SkyTransparents);
     let planner = Planner { world, frame, warm, separate_sky };
 
+    let Some(pool) = pool.filter(|pool| pool.threads() > 1) else {
+        let mut out = Gathered::default();
+        let found: Vec<_> = stages.iter().map(|stage| {
+            if stage.draw.indices.is_some() {
+                planner.gather(passes, stage, &Walk::Runs, &mut out);
+            }
+            planner.gather(passes, stage, &Walk::Instances(0..stage.visible.instances.len()), &mut out);
+            if !stage.draw.effects.is_empty() {
+                planner.gather(passes, stage, &Walk::Effects, &mut out);
+            }
+            std::mem::take(&mut out.found)
+        }).collect();
+        // Gather against the old answers, just as the parallel workers do.
+        // Resolving one stage early could suppress a later vertex-kind request.
+        for request in out.requests {
+            passes.resolve(world.assets, request);
+        }
+        let drawn = stages.iter().zip(found).map(|(stage, found)| planner.draws(passes, stage, &found)).collect();
+        return join(recipe.stages.len(), &stages, drawn);
+    };
+
     let mut chunks = Vec::new();
     for (at, stage) in stages.iter().enumerate() {
         if stage.draw.indices.is_some() {
@@ -969,7 +989,11 @@ fn plan_recipe(
     }
     let gathered = {
         let passes = &*passes;
-        pool.map(&chunks, |chunk| planner.gather(passes, &stages[chunk.stage], &chunk.walk))
+        pool.map(&chunks, |chunk| {
+            let mut out = Gathered::default();
+            planner.gather(passes, &stages[chunk.stage], &chunk.walk, &mut out);
+            out
+        })
     };
     let mut found: Vec<Vec<Found>> = stages.iter().map(|_| Vec::new()).collect();
     for (chunk, mut gathered) in chunks.iter().zip(gathered) {
@@ -1048,8 +1072,7 @@ struct Planner<'a> {
 impl<'a> Planner<'a> {
     /// The parts of a chunk that the stage selects, in the order they are
     /// listed, and what their materials still have to say.
-    fn gather(&self, passes: &ResolvedPasses, stage: &Stage<'_>, walk: &Walk) -> Gathered {
-        let mut out = Gathered::default();
+    fn gather(&self, passes: &ResolvedPasses, stage: &Stage<'_>, walk: &Walk, out: &mut Gathered) {
         match walk {
             Walk::Runs => {
                 let runs = stage.draw.indices.iter().flat_map(|view| view.runs.iter().enumerate());
@@ -1057,14 +1080,14 @@ impl<'a> Planner<'a> {
                     if let Some((instance, mesh)) = self.instance(stage, *slot)
                         && instance.tags == DrawableTags::STRUCTURE
                     {
-                        self.part(passes, stage, Placed { slot: *slot, fade: 1.0, instance, mesh }, *part, Some(run), &mut out);
+                        self.part(passes, stage, Placed { slot: *slot, fade: 1.0, instance, mesh }, *part, Some(run), out);
                     }
                 }
             }
             Walk::Instances(range) => {
                 for &(slot, fade) in &stage.visible.instances[range.clone()] {
                     if let Some((instance, mesh)) = self.instance(stage, slot) {
-                        self.parts(passes, stage, Placed { slot, fade, instance, mesh }, &mut out);
+                        self.parts(passes, stage, Placed { slot, fade, instance, mesh }, out);
                     }
                 }
             }
@@ -1081,15 +1104,14 @@ impl<'a> Planner<'a> {
                         let instance = self.world.instance(slot);
                         let Some(mesh) = self.world.assets.meshes.get(instance.mesh.0 as usize) else { continue };
                         let Some(part) = mesh.desc.parts.first() else { continue };
-                        self.add(passes, stage, Found {
+                        self.add(passes, stage, instance, &mesh.desc, Found {
                             slot, fade: 1.0, mesh: instance.mesh, part: 0, material: part.material,
                             run: None, byte: None, effect: Some(EffectAt { batch, draw }),
-                        }, &mut out);
+                        }, out);
                     }
                 }
             }
         }
-        out
     }
 
     /// The instance in `slot` and its mesh, if the stage takes it.
@@ -1120,6 +1142,11 @@ impl<'a> Planner<'a> {
     /// The parts of one visible instance: what the stage lists wins, then the
     /// view's choice, then the instance's own.
     fn parts(&self, passes: &ResolvedPasses, stage: &Stage<'_>, placed: Placed<'_>, out: &mut Gathered) {
+        // Pure structure is submitted only by Walk::Runs, even if there was
+        // no run for this slot. Instance part choices do not apply there.
+        if stage.draw.indices.is_some() && placed.instance.tags == DrawableTags::STRUCTURE {
+            return;
+        }
         let listed = stage.draw.parts.as_ref().and_then(|parts| {
             let at = parts.0.binary_search_by_key(&placed.slot, |(slot, _)| *slot).ok()?;
             Some(&parts.0[at].1)
@@ -1135,15 +1162,13 @@ impl<'a> Planner<'a> {
         if let Some(view) = &stage.draw.indices {
             // The view's own index list says which of the parts it sees.
             let first = view.runs.partition_point(|(slot, _, _)| *slot < placed.slot);
-            let runs = view.runs[first..].iter().take_while(|(slot, _, _)| *slot == placed.slot);
-            let mut any = false;
-            for (at, (_, part, _)) in runs.enumerate() {
-                any = true;
-                if chosen.is_none_or(|chosen| chosen.contains(part)) && placed.instance.tags != DrawableTags::STRUCTURE {
-                    self.part(passes, stage, placed, *part, Some(first + at), out);
+            let tail = &view.runs[first..];
+            if tail.first().is_some_and(|(slot, _, _)| *slot == placed.slot) {
+                for (at, (_, part, _)) in tail.iter().take_while(|(slot, _, _)| *slot == placed.slot).enumerate() {
+                    if chosen.is_none_or(|chosen| chosen.contains(part)) {
+                        self.part(passes, stage, placed, *part, Some(first + at), out);
+                    }
                 }
-            }
-            if any || placed.instance.tags == DrawableTags::STRUCTURE {
                 return;
             }
         }
@@ -1166,37 +1191,37 @@ impl<'a> Planner<'a> {
             }
         }
         let found = Found { slot, fade, mesh: instance.mesh, part, material: desc.material, run: run.map(|run| run as u32), byte: None, effect: None };
+        let mut add = |found| self.add(passes, stage, instance, mesh, found, out);
         if self.warm {
-            self.add(passes, stage, found, out);
+            add(found);
             if stage.asks.faded.is_some() && desc.kind == PartKind::Opaque {
-                self.add(passes, stage, Found { byte: Some(HALF_FADED), ..found }, out);
+                add(Found { byte: Some(HALF_FADED), ..found });
             }
             return;
         }
         match stage.shown(stage.byte_of(slot), desc.kind) {
             Shown::Nothing => {}
-            Shown::Whole => self.add(passes, stage, found, out),
-            Shown::Faded(byte) => self.add(passes, stage, Found { byte: Some(byte), ..found }, out),
+            Shown::Whole => add(found),
+            Shown::Faded(byte) => add(Found { byte: Some(byte), ..found }),
         }
     }
 
-    fn add(&self, passes: &ResolvedPasses, stage: &Stage<'_>, found: Found, out: &mut Gathered) {
-        let (kinds, layout) = self.asked_with(passes, &found);
-        let mut ask = |question| passes.unanswered(found.material, question, kinds, layout, &mut out.requests);
-        ask(stage.asks.whole);
-        if found.effect.is_some() {
-            stage.effect_question.into_iter().for_each(&mut ask);
+    fn add(&self, passes: &ResolvedPasses, stage: &Stage<'_>, instance: &Instance, mesh: &MeshDesc, found: Found, out: &mut Gathered) {
+        if let Some(row) = passes.materials.get(found.material.0 as usize) {
+            let kinds = vertex_kinds(instance, mesh);
+            let layout = passes.layouts[found.mesh.0 as usize];
+            let mut ask = |question| row.unanswered(found.material, question, kinds, layout, &mut out.requests);
+            ask(stage.asks.whole);
+            if found.effect.is_some() {
+                stage.effect_question.into_iter().for_each(&mut ask);
+            }
+            if found.byte.is_some() {
+                stage.asks.faded.into_iter().for_each(&mut ask);
+                stage.asks.pre_pass.into_iter().for_each(&mut ask);
+            }
         }
-        if found.byte.is_some() {
-            stage.asks.faded.into_iter().for_each(&mut ask);
-            stage.asks.pre_pass.into_iter().for_each(&mut ask);
-        }
+        // Missing materials still take up space in the game's queues.
         out.found.push(found);
-    }
-
-    /// The vertex kinds and the layout that a part's pass can have.
-    fn asked_with(&self, passes: &ResolvedPasses, found: &Found) -> (&'static [VertexKind], VertexLayoutId) {
-        (vertex_kinds(self.world.instance(found.slot), self.mesh(found)), passes.layouts[found.mesh.0 as usize])
     }
 
     fn mesh(&self, found: &Found) -> &'a MeshDesc {
@@ -1205,26 +1230,44 @@ impl<'a> Planner<'a> {
 
     /// The draws of one stage, in order. Every material has answered.
     fn draws(&self, passes: &ResolvedPasses, stage: &Stage<'_>, found: &[Found]) -> Drawn {
-        let items: Vec<Item<'_>> = match stage.draw.order {
-            DrawOrder::ShadowedTransparents { capacity } => {
-                self.shadow_queue(found, capacity as usize).into_iter().filter_map(|at| self.item(passes, stage, found, at)).collect()
-            }
-            DrawOrder::StateSorted
-            | DrawOrder::BackToFront
-            | DrawOrder::Halo2Transparents
-            | DrawOrder::FrontToBack
-            | DrawOrder::ClusterTwoPass
-            | DrawOrder::AsListed => (0..found.len()).filter_map(|at| self.item(passes, stage, found, at)).collect(),
-        };
+        if found.is_empty() && stage.draw.halo2_groups.is_empty() {
+            return Drawn::default();
+        }
+        let mut copy_masks = [0; 3];
+        for (at, copy) in stage.draw.copy_before.iter().take(8).enumerate() {
+            copy_masks[copy_index(copy.when)] |= 1u8 << at;
+        }
         let mut emitter = Emitter {
-            planner: self, stage, out: Drawn::default(), group: None, copied_once: false,
+            planner: self, stage, out: Drawn::default(), group: None, copied_once: false, copy_masks,
             effect_indices: vec![None; stage.draw.effects.len()],
         };
+        if stage.draw.order == DrawOrder::AsListed {
+            for (at, &found) in found.iter().enumerate() {
+                if let Some(item) = self.item(passes, stage, found, at) {
+                    emitter.draw(&item);
+                }
+            }
+        } else {
+            self.draw_ordered(passes, stage, found, &mut emitter);
+        }
         if self.warm {
-            items.iter().for_each(|item| emitter.draw(item));
             for group in 0..stage.draw.halo2_groups.len() {
                 emitter.group_boundary(group);
             }
+        }
+        emitter.out
+    }
+
+    fn draw_ordered(&self, passes: &ResolvedPasses, stage: &Stage<'_>, found: &[Found], emitter: &mut Emitter<'_>) {
+        let item = |at| self.item(passes, stage, found[at], at);
+        let items: Vec<Item<'_>> = match stage.draw.order {
+            DrawOrder::ShadowedTransparents { capacity } => {
+                self.shadow_queue(found, capacity as usize).into_iter().filter_map(item).collect()
+            }
+            _ => (0..found.len()).filter_map(item).collect(),
+        };
+        if self.warm {
+            items.iter().for_each(|item| emitter.draw(item));
         } else if stage.draw.order == DrawOrder::Halo2Transparents {
             for node in self.halo2_order(stage, &items) {
                 match node {
@@ -1237,13 +1280,12 @@ impl<'a> Planner<'a> {
         } else {
             items.iter().for_each(|item| emitter.draw(item));
         }
-        emitter.out
     }
 
     /// `None`: the material has no pass here, or one for other vertices.
-    fn item<'p>(&self, passes: &'p ResolvedPasses, stage: &Stage<'_>, found: &[Found], at: usize) -> Option<Item<'p>> {
-        let found = found[at];
-        if self.world.instance(found.slot).tags.intersects(DrawableTags::PATCHY_FOG) {
+    fn item<'p>(&self, passes: &'p ResolvedPasses, stage: &Stage<'_>, found: Found, at: usize) -> Option<Item<'p>> {
+        let instance = self.world.instance(found.slot);
+        if instance.tags.intersects(DrawableTags::PATCHY_FOG) {
             // The sky tag only keeps the sheet visible. Even during warm-up
             // the sky sort precedes Halo 4's optical depth and color passes.
             if stage.desc.id == StageId::SkyTransparents {
@@ -1259,15 +1301,17 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        let (kinds, layout) = self.asked_with(passes, &found);
-        let find = |question| passes.find(found.material, question, kinds, layout);
+        let row = passes.materials.get(found.material.0 as usize)?;
+        let kinds = vertex_kinds(instance, self.mesh(&found));
+        let layout = passes.layouts[found.mesh.0 as usize];
+        let find = |question| row.find(question, kinds, layout);
         let whole = find(stage.asks.whole).or_else(|| found.effect.and(stage.effect_question).and_then(find))?;
         let answer = if found.byte.is_some() { find(stage.asks.faded?)? } else { whole };
         let pre_pass = match stage.asks.pre_pass {
             Some(question) if found.byte.is_some() => Some(find(question)?),
             Some(_) | None => None,
         };
-        Some(Item { at, found, answer, pre_pass, pipeline: whole.pipeline, sort: passes.materials.get(found.material.0 as usize)?.sort })
+        Some(Item { at, found, answer, pre_pass, pipeline: whole.pipeline, sort: row.sort })
     }
 
     /// The parts of Halo 4's two queues beside the sorted list (Halo 4 MCC
@@ -1354,14 +1398,22 @@ impl<'a> Planner<'a> {
 
     /// What draws alike lies together: pipelines as they first appear, so that
     /// the list's order shows through, then material, mesh and part.
-    fn state_keys(&self, items: &[Item<'_>]) -> Vec<StateKey> {
+    fn state_keys(items: &[Item<'_>], mut depth: impl FnMut(&Item<'_>) -> f32) -> Vec<(StateKey, f32)> {
         let mut ranks: HashMap<u32, u32> = HashMap::new();
+        let mut last = None;
         items
             .iter()
             .map(|item| {
-                let next = ranks.len() as u32;
-                let rank = *ranks.entry(item.pipeline).or_insert(next);
-                (rank, item.found.material.0, item.found.mesh.0, item.found.part)
+                let rank = match last {
+                    Some((pipeline, rank)) if pipeline == item.pipeline => rank,
+                    _ => {
+                        let next = ranks.len() as u32;
+                        let rank = *ranks.entry(item.pipeline).or_insert(next);
+                        last = Some((item.pipeline, rank));
+                        rank
+                    }
+                };
+                ((rank, item.found.material.0, item.found.mesh.0, item.found.part), depth(item))
             })
             .collect()
     }
@@ -1371,29 +1423,24 @@ impl<'a> Planner<'a> {
     /// themselves keep an order that does not follow the camera: two surfaces
     /// at one depth would change places as it moves.
     fn state_order(&self, stage: &Stage<'_>, items: &[Item<'_>], order: &mut [usize]) {
-        let keys = self.state_keys(items);
-        let depths: Vec<f32> = items
-            .iter()
-            .map(|item| {
-                let state = &item.answer.pass.key.state;
-                if state.depth_write && state.blend == [BlendKey::NONE; 4] { self.depth(stage, item) } else { 0.0 }
-            })
-            .collect();
-        order.sort_by(|&a, &b| keys[a].cmp(&keys[b]).then(depths[a].total_cmp(&depths[b])));
+        let keys = Self::state_keys(items, |item| {
+            let state = &item.answer.pass.key.state;
+            if state.depth_write && state.blend == [BlendKey::NONE; 4] { self.depth(stage, item) } else { 0.0 }
+        });
+        order.sort_by(|&a, &b| keys[a].0.cmp(&keys[b].0).then(keys[a].1.total_cmp(&keys[b].1)));
     }
 
     /// Batches stay whole; they draw nearest first, and within each the
     /// instances near to far.
     fn front_to_back(&self, stage: &Stage<'_>, items: &[Item<'_>], order: &mut [usize]) {
-        let keys = self.state_keys(items);
-        let depths: Vec<f32> = items.iter().map(|item| self.depth(stage, item)).collect();
+        let keys = Self::state_keys(items, |item| self.depth(stage, item));
         let mut nearest: HashMap<StateKey, f32> = HashMap::new();
-        for (key, depth) in keys.iter().zip(&depths) {
-            let entry = nearest.entry(*key).or_insert(f32::INFINITY);
-            *entry = entry.min(*depth);
+        for &(key, depth) in &keys {
+            let entry = nearest.entry(key).or_insert(f32::INFINITY);
+            *entry = entry.min(depth);
         }
-        let batches: Vec<f32> = keys.iter().map(|key| nearest[key]).collect();
-        order.sort_by(|&a, &b| batches[a].total_cmp(&batches[b]).then(keys[a].cmp(&keys[b])).then(depths[a].total_cmp(&depths[b])));
+        let batches: Vec<f32> = keys.iter().map(|(key, _)| nearest[key]).collect();
+        order.sort_by(|&a, &b| batches[a].total_cmp(&batches[b]).then(keys[a].0.cmp(&keys[b].0)).then(keys[a].1.total_cmp(&keys[b].1)));
     }
 
     fn depth(&self, stage: &Stage<'_>, item: &Item<'_>) -> f32 {
@@ -1809,6 +1856,7 @@ struct Emitter<'a> {
     group: Option<(Owner, bool)>,
     /// The stage's one copy ([`CopyWhen::Once`]) is made.
     copied_once: bool,
+    copy_masks: [u8; 3],
     effect_indices: Vec<Option<u32>>,
 }
 
@@ -1829,7 +1877,7 @@ impl Emitter<'_> {
         let mesh = self.planner.mesh(found);
         let part = &mesh.parts[usize::from(found.part)];
         let stream = part.instances.clone().or_else(|| mesh.stream_instances().map(|count| 0..count));
-        let indices = self.indices(item);
+        let indices = self.indices(item, part);
         let (PlannedIndices::Mesh(range) | PlannedIndices::Frame(range)) = &indices;
         if !warm && (range.is_empty() || stream.as_ref().is_some_and(Range::is_empty)) {
             return;
@@ -1872,25 +1920,24 @@ impl Emitter<'_> {
     fn reference(&self, item: &Item<'_>) -> Reference {
         let found = &item.found;
         let stage_reference = self.stage.desc.stencil_reference;
-        let tags = self.planner.world.instance(found.slot).tags;
         let of = |reference: Option<u32>| reference.map_or(Reference::Nothing, |reference| Reference::Of(Some(reference)));
         if let (Some(byte), Some(stipple)) = (found.byte, &self.stage.draw.stipple) {
+            let tags = self.planner.world.instance(found.slot).tags;
             return of(fade_reference(stipple.mode, byte, pattern_bits(stipple.mode, stage_reference, tags)));
         }
-        let byte = fade_byte(found.fade);
         match item.answer.fades {
             // The game calls no draw for a byte of 0 (0x1407F4F00), whose level
             // would still pass two pixels in 64.
-            FadeTest::Halo3 => of(fade_reference(StippleMode::Halo3, byte, stage_reference)),
+            FadeTest::Halo3 => of(fade_reference(StippleMode::Halo3, fade_byte(found.fade), stage_reference)),
             // An object's setter gives every pass that draws it in this mode
             // its byte: albedo, lighting, spotlights and the transparent queues
             // alike (Halo 4 0x140C7E960, H2AMP 0x140C7CFD0); at 0 it draws
             // nothing (0x140C7C6A0, 0x140C7AD10). What else draws in the mode is
             // whole unless the stage lists its byte.
-            FadeTest::Halo4 if tags.intersects(DrawableTags::OBJECT) => match byte {
+            FadeTest::Halo4 if self.planner.world.instance(found.slot).tags.intersects(DrawableTags::OBJECT) => match fade_byte(found.fade) {
                 0 => Reference::Nothing,
                 u8::MAX if stage_reference & 0x0F == 0x0F => Reference::Of(None),
-                _ => of(fade_reference(StippleMode::Halo4 { inverted: false }, byte, stage_reference)),
+                byte => of(fade_reference(StippleMode::Halo4 { inverted: false }, byte, stage_reference)),
             },
             FadeTest::Halo4 | FadeTest::None => Reference::Of(None),
         }
@@ -1898,7 +1945,7 @@ impl Emitter<'_> {
 
     /// The view's run, else what the stage thinned out, else what lives now,
     /// else the whole part.
-    fn indices(&mut self, item: &Item<'_>) -> PlannedIndices {
+    fn indices(&mut self, item: &Item<'_>, part: &MeshPart) -> PlannedIndices {
         let Item { found, answer, .. } = item;
         let draw = self.stage.draw;
         if let Some(at) = found.effect && let Some((batch, effect_draw)) = at.get(draw) {
@@ -1910,10 +1957,6 @@ impl Emitter<'_> {
             });
             return PlannedIndices::Frame(first + effect_draw.indices.start..first + effect_draw.indices.end);
         }
-        let thinned = draw.overrides.as_ref().and_then(|overrides| {
-            let at = overrides.indices.binary_search_by_key(&(found.slot, found.part), |(slot, part, _)| (*slot, *part)).ok()?;
-            Some(overrides.indices[at].2.clone())
-        });
         let live = || {
             let world = self.planner.world;
             let context = DrawContext {
@@ -1952,31 +1995,36 @@ impl Emitter<'_> {
                 PlannedIndices::Mesh(indices.0[at].2.clone())
             };
         }
-        PlannedIndices::Mesh(thinned.or_else(live).unwrap_or_else(|| {
-            let part = &self.planner.mesh(found).parts[usize::from(found.part)];
-            part.index_start..part.index_start.saturating_add(part.index_count)
-        }))
+        let thinned = draw.overrides.as_ref().and_then(|overrides| {
+            let at = overrides.indices.binary_search_by_key(&(found.slot, found.part), |(slot, part, _)| (*slot, *part)).ok()?;
+            Some(overrides.indices[at].2.clone())
+        });
+        PlannedIndices::Mesh(thinned.or_else(live).unwrap_or_else(|| part.index_start..part.index_start.saturating_add(part.index_count)))
     }
 
     /// The copies of the picture that go just before this draw.
     fn copies(&mut self, item: &Item<'_>) -> u8 {
-        let owner = self.planner.owner(item.found.slot);
-        let has_copy = self.group == Some((owner, true));
-        self.group = Some((owner, has_copy));
+        // Even a draw that doesn't copy can end another owner's group.
+        if self.copy_masks[copy_index(CopyWhen::EachGroup)] != 0 {
+            let owner = self.planner.owner(item.found.slot);
+            if !self.group.is_some_and(|(previous, _)| previous == owner) {
+                self.group = Some((owner, false));
+            }
+        }
         let Some(when) = item.answer.pass.facts.copies_frame else { return 0 };
+        let mask = self.copy_masks[copy_index(when)];
+        if mask == 0 {
+            return 0;
+        }
         let made = match when {
             CopyWhen::EachDraw => false,
             CopyWhen::EachGroup => {
-                self.group = Some((owner, true));
-                has_copy
+                let (_, copied) = self.group.as_mut().expect("draw has a copy group");
+                std::mem::replace(copied, true)
             }
             CopyWhen::Once => std::mem::replace(&mut self.copied_once, true),
         };
-        if made {
-            return 0;
-        }
-        let copies = self.stage.draw.copy_before.iter().take(8).enumerate();
-        copies.filter(|(_, copy)| copy.when == when).fold(0u8, |bits, (at, _)| bits | (1u8 << at))
+        if made { 0 } else { mask }
     }
 
     /// Lets the last draw hold this one too, if that changes nothing.
@@ -2067,6 +2115,66 @@ mod tests {
     use blam_shade::stage::ShaderStage;
     use crate::render_methods::render_method_submit::{ObjectRows, PassRows, ViewVariant};
 
+    fn test_pass(entry: EntryName, layout: VertexLayoutId) -> Arc<ResolvedPass> {
+        let pass = Arc::new(Pass {
+            vertex: ShaderStage::wgsl("plan join test", "@vertex fn vs() {}", "vs"),
+            fragment: None,
+            layout,
+            interface: None,
+            state: PassState::opaque(),
+            rows: PassRows { family: ConstantFamily::Plain, object: ObjectRows::None },
+        });
+        Arc::new(ResolvedPass {
+            entry,
+            key: pipeline_key(&pass, TargetSetId(0), None),
+            blocks: block_sizes(&pass),
+            pass,
+            facts: EntryFacts { sharing: Sharing::Draw, animates: false, variant: ViewVariant(0), copies_frame: None, instanced: false },
+            reads: Arc::default(),
+            frame_copy: None,
+            ce_writer: false,
+        })
+    }
+
+    #[test]
+    fn material_row_requests_preferred_unknown_kind_before_using_cached_fallback() {
+        let layout = VertexLayoutId(1);
+        let entry = EntryName("plan layout test");
+        let answer = |layout, pipeline| Some(Answer { pass: test_pass(entry, layout), pipeline, fades: FadeTest::None });
+        let mut row = Answers {
+            revision: 0,
+            sort: MaterialSort::default(),
+            about: None,
+            known: vec![(ask(0, VertexKind::World), answer(layout, 7)), (ask(0, VertexKind::Rigid), answer(VertexLayoutId(2), 8))],
+        };
+        let kinds = [VertexKind::Skinned, VertexKind::Rigid, VertexKind::World];
+        let mut requests = Vec::new();
+        row.unanswered(MaterialId(3), 0, &kinds, layout, &mut requests);
+        row.unanswered(MaterialId(3), 0, &kinds, layout, &mut requests);
+        assert!(matches!(requests.as_slice(), [Request { material: MaterialId(3), question: 0, kind: VertexKind::Skinned }]));
+        assert_eq!(row.find(0, &kinds, layout).unwrap().pipeline, 7);
+        row.known.push((ask(0, VertexKind::Skinned), answer(layout, 9)));
+        assert_eq!(row.find(0, &kinds, layout).unwrap().pipeline, 9);
+    }
+
+    #[test]
+    fn state_keys_keep_first_seen_pipeline_ranks_and_equal_batches() {
+        let answer = Answer { pass: test_pass(EntryName("plan state test"), VertexLayoutId(0)), pipeline: 1, fades: FadeTest::None };
+        let items: Vec<_> = [9, 9, 3, 9, 3].into_iter().enumerate().map(|(at, pipeline)| Item {
+            at,
+            found: Found {
+                slot: at as u32, fade: 1.0, mesh: MeshId(2), part: 4, material: MaterialId(5),
+                run: None, byte: Some(HALF_FADED), effect: None,
+            },
+            answer: &answer, pre_pass: None, pipeline, sort: MaterialSort::default(),
+        }).collect();
+        let keys = Planner::state_keys(&items, |_| -0.0);
+        assert_eq!(keys.iter().map(|(key, _)| *key).collect::<Vec<_>>(), [
+            (0, 5, 2, 4), (0, 5, 2, 4), (1, 5, 2, 4), (0, 5, 2, 4), (1, 5, 2, 4),
+        ]);
+        assert!(keys.iter().all(|(_, depth)| depth.to_bits() == (-0.0f32).to_bits()));
+    }
+
     #[test]
     fn joined_stages_keep_their_instance_ranges_and_share_view_indices() {
         let view = View::default();
@@ -2078,24 +2186,7 @@ mod tests {
             index, desc: &desc, draw: &draw, view: &view, visible: &visible,
             asks: Asks { whole: 0, faded: None, pre_pass: None }, effect_question: None,
         };
-        let pass = Arc::new(Pass {
-            vertex: ShaderStage::wgsl("plan join test", "@vertex fn vs() {}", "vs"),
-            fragment: None,
-            layout: VertexLayoutId(0),
-            interface: None,
-            state: PassState::opaque(),
-            rows: PassRows { family: ConstantFamily::Plain, object: ObjectRows::None },
-        });
-        let pass = Arc::new(ResolvedPass {
-            entry: draw.entry,
-            key: pipeline_key(&pass, TargetSetId(0), None),
-            blocks: block_sizes(&pass),
-            pass,
-            facts: EntryFacts { sharing: Sharing::Draw, animates: false, variant: ViewVariant(0), copies_frame: None, instanced: false },
-            reads: Arc::default(),
-            frame_copy: None,
-            ce_writer: false,
-        });
+        let pass = test_pass(draw.entry, VertexLayoutId(0));
         let planned = |instances, indices| PlannedDraw {
             mesh: MeshId(0), part: 0, material: MaterialId(0), pass: Arc::clone(&pass),
             instances, indices: PlannedIndices::Frame(indices), stream: None, stencil: None, copy_before: 0, effect: None,

@@ -226,6 +226,7 @@ pub trait MaterialPasses: Any + Send + Sync {
     }
 
     /// A possible writer must keep its authored submission boundary.
+    /// If false, `ce_carry_writes` must return no writes for every draw of this entry.
     fn may_write_ce_carry(&self, _entry: EntryName) -> bool {
         false
     }
@@ -248,6 +249,12 @@ pub trait MaterialPasses: Any + Send + Sync {
 
     /// The `Draw` block and what changes with every draw (scissor).
     fn bind_draw(&self, _entry: EntryName, _draw: &DrawContext<'_>, _out: &mut BindingWriter<'_>) {}
+
+    /// True only if `bind_draw` emits nothing for this entry and pass, in any draw context.
+    /// A pass without a `Draw` block can still emit state or refuse a draw.
+    fn draw_callback_is_noop(&self, _entry: EntryName, _pass: &PassRef) -> bool {
+        false
+    }
 
     /// Index range of what lives now, for a stream written every frame
     /// (particles, strips, flares). `None`: the whole part.

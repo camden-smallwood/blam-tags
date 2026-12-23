@@ -60,6 +60,19 @@ pub struct ObjectStates {
     clock_rows: Arc<Vec<ObjectIndex>>,
 }
 
+/// The function inputs and clock of one row, without retaining the object table.
+pub(crate) struct ObjectFunctionSnapshot {
+    watched: Arc<Vec<(FunctionName, FunctionValue)>>,
+    functions: Arc<ObjectFunctionState>,
+    time: f64,
+}
+
+impl ObjectFunctionSnapshot {
+    pub(crate) fn functions(&self) -> FunctionsAt<'_> {
+        FunctionsAt::of_row(&self.watched, &self.functions, self.time)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ObjectState {
     pub transform: [f32; 12],
@@ -448,8 +461,22 @@ impl ObjectStates {
     }
 
     pub fn functions(&self, object: ObjectIndex) -> FunctionsAt<'_> {
-        let time = if self.objects.game == GameId::HaloCe { self.tick_time } else { self.time };
-        self.rows.get(object.at()).map_or(FunctionsAt::EMPTY, |row| FunctionsAt::of_row(&row.watched, &row.functions, time))
+        self.rows.get(object.at()).map_or(FunctionsAt::EMPTY, |row| {
+            FunctionsAt::of_row(&row.watched, &row.functions, self.function_time())
+        })
+    }
+
+    pub(crate) fn function_snapshot(&self, object: ObjectIndex) -> Option<ObjectFunctionSnapshot> {
+        let row = self.rows.get(object.at())?;
+        Some(ObjectFunctionSnapshot {
+            watched: Arc::clone(&row.watched),
+            functions: Arc::clone(&row.functions),
+            time: self.function_time(),
+        })
+    }
+
+    fn function_time(&self) -> f64 {
+        if self.objects.game == GameId::HaloCe { self.tick_time } else { self.time }
     }
 
     /// The attachment at its owner's posed marker with its current inputs.
@@ -1966,6 +1993,24 @@ mod tests {
     fn states(game: GameId, objects: Vec<LevelObject>) -> ObjectStates {
         let kit = documents(game, Vec::new());
         ObjectStates::new(Arc::new(LevelObjects { game, objects, ..LevelObjects::default() }), &ObjectClips::new(&kit.tags()))
+    }
+
+    #[test]
+    fn function_snapshots_keep_the_owners_sampling_clock() {
+        let object = ObjectIndex(0);
+        for (game, expected) in [(GameId::HaloCe, 0.25), (GameId::Halo3, 0.5)] {
+            let mut states = states(game, vec![test_placed_object(0, "", IDENTITY_TRANSFORM)]);
+            states.time = 0.5;
+            states.tick_time = 0.25;
+            let row = states.row_mut(object).unwrap();
+            let gear = TurningGear { start: 0.0, since: 0.0, velocity: 1.0, wrap: 1.0 };
+            row.functions = Arc::new(row.functions.with_driver(FunctionDriver::Gear(gear), 0.0));
+            let snapshot = states.function_snapshot(object).unwrap();
+            assert_eq!(states.function(object, FunctionName::POSITION).or_zero(), expected);
+            states.time = 0.75;
+            states.tick_time = 0.625;
+            assert_eq!(snapshot.functions().get(FunctionName::POSITION).or_zero(), expected);
+        }
     }
 
     #[test]

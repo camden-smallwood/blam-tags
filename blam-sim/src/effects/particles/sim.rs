@@ -5,13 +5,13 @@
 //! Particles of a `world` coordinate system are in the world, those of a local
 //! one in their emitter's frame, and what reads them places them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 use std::sync::Arc;
 
 use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::{
-    Aabb, BoundingSphere, IDENTITY3, Plane, SphereTest, basis_apply, clamped_unit, cross, dot, length, minus, plus, plus_scaled, scaled,
+    Aabb, BoundingSphere, IDENTITY3, SphereTest, basis_apply, clamped_unit, cross, dot, length, minus, plus, plus_scaled, scaled,
     sphere_test,
 };
 
@@ -39,9 +39,9 @@ use crate::game::game_time::AUTHORED_TICK_RATE;
 use crate::math::random_math::{Random, lcg_step};
 use crate::objects::object_functions::names::{FunctionValue, FunctionsAt};
 use crate::objects::object_placement::ObjectIndex;
-use crate::objects::object_states::{ObjectLight, ObjectStates};
+use crate::objects::object_states::{ObjectFunctionSnapshot, ObjectLight, ObjectStates};
 use crate::physics::point_physics::PhysicsConstants;
-use crate::render::render_view::View;
+use crate::render::render_view::{Mat4, View, ViewFrustum};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::Tags;
 
@@ -555,10 +555,10 @@ impl RunningLocation {
     }
 
     /// What the views, by their volumes, see of it now. The next step goes by it.
-    fn look(&mut self, system: &ParticleSystemDefinition, views: &[Vec<Plane>]) {
+    fn look(&mut self, system: &ParticleSystemDefinition, views: &[ParticleEye]) {
         if system.rules.halo2_layout {
             let sphere = self.sphere.unwrap_or(BoundingSphere { center: place_of(&self.world), radius: h2_size_reach(system) });
-            let seen = views.iter().any(|planes| sphere_test(planes, &sphere) != SphereTest::Outside);
+            let seen = views.iter().any(|eye| sphere_test(eye.frustum.planes(), &sphere) != SphereTest::Outside);
             self.unseen = if seen || views.is_empty() { 0 } else { self.unseen.saturating_add(1) };
             return;
         }
@@ -566,7 +566,7 @@ impl RunningLocation {
         let stand = (place_of(&self.world), self.axes);
         for (emitter, running) in system.emitters.iter().zip(&mut self.emitters) {
             let place = running.frame.unwrap_or_else(|| emitter.frame(system.rules.direction, stand, &self.state)).0;
-            running.seen = views.is_empty() || views.iter().any(|planes| emitter_in_view(planes, emitter, place, radius));
+            running.seen = views.is_empty() || views.iter().any(|eye| emitter_in_view(eye.frustum.planes(), emitter, place, radius));
         }
     }
 }
@@ -689,7 +689,7 @@ impl RunningSystem {
 
     /// What its step leaves for the views: its reach, its clusters, and for the
     /// next step what of it they see.
-    fn finish(&mut self, states: Option<&ObjectStates>, around: &dyn Surroundings, views: &[Vec<Plane>], stepped: bool) {
+    fn finish(&mut self, states: Option<&ObjectStates>, around: &dyn Surroundings, views: &[ParticleEye], stepped: bool) {
         // H3 Sapien 0x1404FC300 prefers the attached object's probe, even
         // for an offset emitter, unless the effect requests its own.
         let placed_light = if let Source::Event { object: Some(id), force_own_lightprobe: false, .. } = &self.source
@@ -724,16 +724,15 @@ impl RunningSystem {
         }
     }
 
-    fn part_now<'a>(&'a self, location: &RunningLocation, states: Option<&'a ObjectStates>, time: f64) -> CarriedNow<'a> {
-        let object = self.source.object();
+    fn part_now<'a>(&self, location: &RunningLocation, functions: FunctionsAt<'a>, time: f64) -> CarriedNow<'a> {
         let (scales, age) = match &self.source {
             Source::Event { values, times, event, began, .. } => (*values, times.since_begun(*event, time - began).unwrap_or(0.0)),
             Source::Particle { effect_a, began, .. } => ([FunctionValue { value: *effect_a, on: *effect_a > 0.0 }, FunctionValue::ON], time - began),
         };
         CarriedNow {
-            object,
+            object: self.source.object(),
             frame: location.world,
-            functions: object.zip(states).map_or(FunctionsAt::EMPTY, |(object, states)| states.functions(object)),
+            functions,
             change_color: location.change_color,
             scales,
             time,
@@ -808,9 +807,25 @@ fn step_all(systems: &mut [RunningSystem], at: &StepAt<'_>) {
     }
 }
 
-/// The volumes the views see, one each.
-fn views_of(eyes: &[View]) -> Vec<Vec<Plane>> {
-    eyes.iter().map(View::frustum).collect()
+/// The volume a simulation eye sees. Draws from that eye use the same planes.
+struct ParticleEye {
+    view: Mat4,
+    projection: Mat4,
+    frustum: ViewFrustum,
+}
+
+impl ParticleEye {
+    fn new(view: &View) -> Self {
+        Self { view: view.view, projection: view.projection, frustum: view.frustum_planes() }
+    }
+
+    fn matches(&self, view: &View) -> bool {
+        // The planes depend only on these matrices; match even their signed zeroes.
+        let same = |a: &Mat4, b: &Mat4| {
+            a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits())
+        };
+        same(&self.view, &view.view) && same(&self.projection, &view.projection)
+    }
 }
 
 /// Whether a particle of `emitter` is the card's.
@@ -980,9 +995,9 @@ pub struct ParticleWorld {
     systems: Vec<RunningSystem>,
     /// The next number of a system that a particle starts.
     next: u32,
-    /// The objects as of the last step, while anything runs: what the parts are
-    /// drawn by.
-    states: Option<ObjectStates>,
+    /// Only the owners whose functions the parts can draw with, as of the last step.
+    functions: HashMap<ObjectIndex, ObjectFunctionSnapshot>,
+    eyes: Vec<ParticleEye>,
     /// The last step's time and throttle, for the views that are drawn after it.
     time: f64,
     distance_scale: f32,
@@ -996,7 +1011,8 @@ impl Default for ParticleWorld {
             clock: SimClock::default(),
             systems: Vec::new(),
             next: 0,
-            states: None,
+            functions: HashMap::new(),
+            eyes: Vec::new(),
             time: 0.0,
             distance_scale: 1.0,
         }
@@ -1073,6 +1089,9 @@ impl ParticleWorld {
             }
             !taken
         });
+        for object in family {
+            self.functions.remove(object);
+        }
     }
 
     /// Runs everything to the moment of `cx`. The first call, and one after time
@@ -1093,9 +1112,35 @@ impl ParticleWorld {
             self.systems.clear();
             self.time = f64::NEG_INFINITY;
         }
+        self.update_eyes(frame.eyes);
         self.settle(cx);
         self.run(&frame, cx.heap, &steps, Some(cx.states));
-        self.states = (!self.systems.is_empty()).then(|| cx.states.clone());
+        self.capture_functions(cx.states);
+    }
+
+    fn capture_functions(&mut self, states: &ObjectStates) {
+        self.functions.clear();
+        for object in self.systems.iter().filter_map(|system| system.source.object()) {
+            if let Entry::Vacant(entry) = self.functions.entry(object)
+                && let Some(snapshot) = states.function_snapshot(object)
+            {
+                entry.insert(snapshot);
+            }
+        }
+    }
+
+    fn update_eyes(&mut self, eyes: &[View]) {
+        self.eyes.truncate(eyes.len());
+        for (old, view) in self.eyes.iter_mut().zip(eyes) {
+            if !old.matches(view) {
+                *old = ParticleEye::new(view);
+            }
+        }
+        self.eyes.extend(eyes[self.eyes.len()..].iter().map(ParticleEye::new));
+    }
+
+    fn draw_frustum(&self, view: &View) -> ViewFrustum {
+        self.eyes.iter().find(|eye| eye.matches(view)).map_or_else(|| view.frustum_planes(), |eye| eye.frustum)
     }
 
     /// Puts the effects' systems where they are now, and makes those whose event
@@ -1168,9 +1213,8 @@ impl ParticleWorld {
         if joined.is_empty() {
             return;
         }
-        let views = views_of(cx.moment.eyes);
         for RunningSystem { definition, locations, .. } in &mut joined {
-            locations.iter_mut().for_each(|location| location.look(definition, &views));
+            locations.iter_mut().for_each(|location| location.look(definition, &self.eyes));
         }
         self.systems.append(&mut joined);
         self.systems.sort_by_key(|system| system.key);
@@ -1182,6 +1226,7 @@ impl ParticleWorld {
     pub fn step_weather(&mut self, view: &View, around: &dyn Surroundings, time: f64) {
         let eyes = std::slice::from_ref(view);
         let frame = FrameNow { around, eyes, distance_scale: 1.0, none_offscreen: false, pool: self.pool, gravity: self.gravity };
+        self.update_eyes(eyes);
         let (fresh, steps) = self.steps_to(time);
         if fresh {
             let start = steps.first().map_or(time, |&(first, dt)| first - f64::from(dt));
@@ -1211,8 +1256,9 @@ impl ParticleWorld {
             self.systems.append(&mut started);
             self.systems.retain(|system| !system.is_spent());
         }
-        let views = views_of(frame.eyes);
-        self.systems.iter_mut().for_each(|system| system.finish(states, frame.around, &views, !steps.is_empty()));
+        for system in &mut self.systems {
+            system.finish(states, frame.around, &self.eyes, !steps.is_empty());
+        }
         self.distance_scale = frame.distance_scale;
         if let Some(&(now, _)) = steps.last() {
             self.time = now;
@@ -1236,10 +1282,12 @@ impl ParticleWorld {
     /// effects' first, then what particles started, in the order they did.
     pub fn parts(&self) -> impl Iterator<Item = RunningPart<'_, ParticleSystemDefinition>> {
         self.systems.iter().filter(|system| !system.definition.hidden).flat_map(move |system| {
+            let functions = system.source.object().and_then(|object| self.functions.get(&object))
+                .map_or(FunctionsAt::EMPTY, ObjectFunctionSnapshot::functions);
             system.locations.iter().enumerate().filter(|(_, location)| location.count() > 0).map(move |(at, location)| RunningPart {
                 key: system.key_at(at),
                 definition: &system.definition,
-                now: system.part_now(location, self.states.as_ref(), self.time),
+                now: system.part_now(location, functions, self.time),
                 cluster: location.cluster.flatten(),
                 bounds: location.bounds,
             })
@@ -1269,18 +1317,18 @@ impl ParticleWorld {
             !system.hidden && location.count() > 0 && system.lod_from(place_of(&location.world), view, self.distance_scale) > 0.0
         });
         let time = self.time;
-        let planes = match drawn {
-            Some((system, _)) if !system.weather => view.frustum(),
-            _ => Vec::new(),
+        let frustum = match drawn {
+            Some((system, _)) if !system.weather => self.draw_frustum(view),
+            _ => ViewFrustum::default(),
         };
         let drawn = drawn.filter(|(system, location)| {
-            !system.rules.halo2_layout || sphere_test(&planes, &location.bounds) != SphereTest::Outside
+            !system.rules.halo2_layout || sphere_test(frustum.planes(), &location.bounds) != SphereTest::Outside
         });
         drawn.into_iter().flat_map(|(system, location)| system.emitters.iter().zip(&location.emitters).map(move |own| (system, location, own))).filter_map(
             move |(system, location, (emitter, running))| {
                 let frame = running.frame.filter(|_| !running.particles.is_empty())?;
                 let radius = location.sphere.map_or(0.0, |sphere| sphere.radius);
-                if !system.rules.halo2_layout && !emitter_in_view(&planes, emitter, frame.0, radius) {
+                if !system.rules.halo2_layout && !emitter_in_view(frustum.planes(), emitter, frame.0, radius) {
                     return None;
                 }
                 Some(EmitterNow {
@@ -1413,6 +1461,7 @@ impl ParticleWorld {
     pub(crate) fn step_alone(&mut self, eyes: &[View], time: f64, distance_scale: f32) {
         let around = crate::effects::surroundings::GridSurroundings { floor: -1.0e6 };
         let frame = FrameNow { around: &around, eyes, distance_scale, none_offscreen: false, pool: self.pool, gravity: self.gravity };
+        self.update_eyes(eyes);
         let (_, steps) = self.steps_to(time);
         self.run(&frame, &ParticleHeap::default(), &steps, None);
     }
@@ -2123,14 +2172,116 @@ fn volume_heading(volume_random: bool, place: [f32; 3], random: &mut Random) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags_definitions::runtime::TagReference;
+    use crate::animations::clip_poses::ObjectClips;
+    use crate::effects::effects::started::StartedEffects;
     use crate::effects::particles::property::ParticleProperty;
     use crate::effects::particles::rules::ParticleRules;
+    use crate::effects::surroundings::GridSurroundings;
+    use crate::game::world_clock::WorldClock;
+    use crate::objects::object_functions::names::FunctionName;
+    use crate::objects::object_placement::{LevelObjects, test_placed_object};
+    use crate::objects::object_states::ObjectMoment;
+    use crate::render::rasterizer_performance_throttles::LevelThrottles;
+    use crate::render::render_view::{look_along, reversed_projection};
+    use crate::tag_files::test_kits::documents;
 
     /// One emitter that makes `rate` particles a second, each for `lifespan`.
     fn steady(rate: f32, lifespan: f32) -> ParticleSystemDefinition {
         let constant = |value: f32| ParticleProperty::fixed(value).expect("a constant");
         let emitter = Emitter { rate: constant(rate), lifespan: constant(lifespan), ..Emitter::for_test() };
         ParticleSystemDefinition::for_test(&ParticleRules::HALO3, vec![emitter])
+    }
+
+    #[test]
+    fn detached_particles_keep_the_last_steps_functions_without_holding_object_rows() {
+        let game = GameId::Halo3;
+        let kit = documents(game, Vec::new());
+        let objects = LevelObjects { game, objects: vec![test_placed_object(0, "", IDENTITY_TRANSFORM)], ..LevelObjects::default() };
+        let mut states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&kit.tags()));
+        let owner = ObjectIndex(0);
+        let watched = FunctionName::of("watched particle input");
+        let lazy = FunctionName::of("unwatched particle input");
+        states.watch(owner, &[watched]);
+        states.set_input(owner, watched, Some(0.25));
+        states.set_input(owner, lazy, Some(-0.5));
+
+        let mut world = ParticleWorld::of_systems(
+            ParticlePool::BY_EMITTER, vec![(steady(60.0, 1.0), [0.0; 3]), (steady(60.0, 1.0), [0.0; 3])],
+        );
+        world.step_alone(&[], 0.0, 1.0);
+        let times = EffectTimes::of(&EffectDefinition {
+            tag: TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: "particle_owner".into() },
+            game,
+            flags: Default::default(),
+            death_delay: [0.0; 2],
+            loop_start: None,
+            always_visible_distance: 0.0,
+            size_scale: 1.0,
+            locations: Vec::new(),
+            events: Vec::new(),
+        }, 0);
+        world.systems[0].source = Source::Event {
+            run: Some(RunId(0)), times, event: 0, loop_start: 0.0, began: -1.0, ended: None, gone: false,
+            object: Some(owner), force_own_lightprobe: false, cluster: None, values: [FunctionValue::ON; 2], pass: None,
+        };
+        let moment = ObjectMoment { time: 0.0, dt: 0.0, step: WorldClock::new(30.0).advance_ticks(0), eyes: &[] };
+        let step = |world: &mut ParticleWorld, states: &ObjectStates| world.step(&WorldStep {
+            states, started: &StartedEffects::default(), around: &GridSurroundings { floor: -1.0e6 },
+            moment, throttles: &LevelThrottles::default(), heap: &ParticleHeap::default(),
+        });
+        let value = |world: &ParticleWorld, run, name| {
+            world.parts().find(|part| part.key.run == run).unwrap().now.functions.get(name)
+        };
+        step(&mut world, &states);
+        assert!(matches!(&world.systems[0].source, Source::Event { gone: true, .. }));
+        assert_eq!(world.functions.len(), 1);
+        assert_eq!(value(&world, 1, watched), FunctionValue::OFF);
+
+        let row = std::ptr::from_ref(states.row(owner));
+        states.set_input(owner, watched, Some(0.75));
+        states.set_input(owner, lazy, Some(0.5));
+        assert_eq!(std::ptr::from_ref(states.row(owner)), row, "the particle snapshot must not share the row table");
+        assert_eq!(value(&world, 0, watched), FunctionValue { value: 0.25, on: true });
+        assert_eq!(value(&world, 0, lazy), FunctionValue { value: -0.5, on: false });
+
+        step(&mut world, &states);
+        drop(states);
+        assert_eq!(value(&world, 0, watched), FunctionValue { value: 0.75, on: true });
+        assert_eq!(value(&world, 0, lazy), FunctionValue { value: 0.5, on: true });
+        world.remove(&[owner]);
+        assert!(world.functions.is_empty());
+        assert_eq!(world.parts().map(|part| part.key.run).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn particle_frusta_follow_each_eye_and_use_the_draw_projection_on_a_miss() {
+        let view = |forward, far| View {
+            forward,
+            view: look_along([0.0; 3], forward, [0.0, 0.0, 1.0]),
+            projection: reversed_projection(std::f32::consts::FRAC_PI_2, 1.0, 0.1, far),
+            ..View::default()
+        };
+        let first = view([1.0, 0.0, 0.0], None);
+        let turned = view([0.0, 1.0, 0.0], None);
+        let mut world = ParticleWorld::default();
+        world.update_eyes(&[first, turned]);
+        let sphere = BoundingSphere { center: [5.0, 0.0, 0.0], radius: 0.1 };
+        let sees = |frustum: ViewFrustum| sphere_test(frustum.planes(), &sphere) != SphereTest::Outside;
+        assert_eq!(world.eyes[0].frustum.planes().len(), 5);
+        assert!(sees(world.draw_frustum(&first)));
+        assert!(!sees(world.draw_frustum(&turned)));
+
+        let clipped = view(first.forward, Some(2.0));
+        assert!(world.eyes.iter().all(|eye| !eye.matches(&clipped)));
+        assert_eq!(world.draw_frustum(&clipped).planes().len(), 6);
+        assert!(!sees(world.draw_frustum(&clipped)));
+        world.update_eyes(&[clipped]);
+        assert_eq!(world.eyes.len(), 1);
+        assert!(!sees(world.eyes[0].frustum));
+        world.update_eyes(&[]);
+        assert!(world.eyes.is_empty());
+        assert!(sees(world.draw_frustum(&first)));
     }
 
     #[test]

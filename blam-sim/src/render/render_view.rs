@@ -332,6 +332,18 @@ impl Default for View {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ViewFrustum {
+    planes: [Plane; 6],
+    count: usize,
+}
+
+impl ViewFrustum {
+    pub(crate) fn planes(&self) -> &[Plane] {
+        &self.planes[..self.count]
+    }
+}
+
 impl View {
     pub fn view_projection(&self) -> Mat4 {
         mat_mul(&self.projection, &self.view)
@@ -417,20 +429,25 @@ impl View {
     /// far plane too where the projection has one), facing out, in the
     /// engine's plane form.
     pub fn frustum(&self) -> Vec<Plane> {
+        self.frustum_planes().planes().to_vec()
+    }
+
+    pub(crate) fn frustum_planes(&self) -> ViewFrustum {
         let m = self.view_projection();
         let [r0, r1, r2, r3] = [0, 1, 2, 3].map(|r| mat_row(&m, r));
         let add = |a: [f32; 4], b: [f32; 4], s: f32| -> [f32; 4] { std::array::from_fn(|i| a[i] + s * b[i]) };
-        let mut inside = vec![add(r3, r0, 1.0), add(r3, r0, -1.0), add(r3, r1, 1.0), add(r3, r1, -1.0)];
         // The far plane, whose normal is nothing where there is none, and the
-        // near one.
-        inside.extend([r2, add(r3, r2, -1.0)]);
-        inside
-            .into_iter()
-            .filter_map(|v| {
-                let n = length([v[0], v[1], v[2]]);
-                (n > 1e-12).then(|| [-v[0] / n, -v[1] / n, -v[2] / n, v[3] / n])
-            })
-            .collect()
+        // near one, follow the four sides.
+        let inside = [add(r3, r0, 1.0), add(r3, r0, -1.0), add(r3, r1, 1.0), add(r3, r1, -1.0), r2, add(r3, r2, -1.0)];
+        let mut frustum = ViewFrustum::default();
+        for v in inside {
+            let n = length([v[0], v[1], v[2]]);
+            if n > 1e-12 {
+                frustum.planes[frustum.count] = [-v[0] / n, -v[1] / n, -v[2] / n, v[3] / n];
+                frustum.count += 1;
+            }
+        }
+        frustum
     }
 
     /// A sphere's projected diameter in pixels, as

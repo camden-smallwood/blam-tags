@@ -1600,19 +1600,19 @@ fn owner_of<'a>(draw: &'a DrawContext<'a>, interpolators: FunctionsAt<'a>) -> An
 impl Gen3Material {
     /// The plan `draw` was looked up with. A wrapper may have given the pass
     /// another state, so the vertex layout is the second thing asked.
-    fn drawn(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<&EntryPlan> {
+    fn drawn(&self, entry: EntryName, pass: &PassRef) -> Option<&EntryPlan> {
         let plans = || self.entries.iter().filter(|plan| plan.spec.entry == entry);
         plans()
-            .find(|plan| Arc::ptr_eq(&plan.pass, draw.pass))
+            .find(|plan| Arc::ptr_eq(&plan.pass, pass))
             // A dressed pass can replace the render state while retaining
             // the shader pair. Reach world and rigid vertices share a layout
             // but can have different texture and uniform assignments.
             .or_else(|| plans().find(|plan| {
-                plan.pass.layout == draw.pass.layout
-                    && plan.pass.vertex.id() == draw.pass.vertex.id()
-                    && plan.pass.fragment.as_ref().map(|stage| stage.id()) == draw.pass.fragment.as_ref().map(|stage| stage.id())
+                plan.pass.layout == pass.layout
+                    && plan.pass.vertex.id() == pass.vertex.id()
+                    && plan.pass.fragment.as_ref().map(|stage| stage.id()) == pass.fragment.as_ref().map(|stage| stage.id())
             }))
-            .or_else(|| plans().find(|plan| plan.pass.layout == draw.pass.layout))
+            .or_else(|| plans().find(|plan| plan.pass.layout == pass.layout))
             .or_else(|| plans().next())
     }
 
@@ -1748,7 +1748,7 @@ impl MaterialPasses for Gen3Material {
     }
 
     fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
-        let Some(plan) = self.drawn(entry, draw) else { return };
+        let Some(plan) = self.drawn(entry, draw.pass) else { return };
         let Some(interface) = plan.pass.interface.as_deref() else { return };
         let moment = Moment::of(draw, plan.facts.sharing);
 
@@ -1796,8 +1796,16 @@ impl MaterialPasses for Gen3Material {
         }
     }
 
+    fn draw_callback_is_noop(&self, entry: EntryName, pass: &PassRef) -> bool {
+        // This callback only writes the Draw block of the selected plan.
+        self.drawn(entry, pass)
+            .and_then(|plan| plan.pass.interface.as_deref())
+            .and_then(|interface| interface.block(BlockLifetime::Draw))
+            .is_none()
+    }
+
     fn bind_draw(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
-        let Some(plan) = self.drawn(entry, draw) else { return };
+        let Some(plan) = self.drawn(entry, draw.pass) else { return };
         let Some(block) = plan.pass.interface.as_deref().and_then(|interface| interface.block(BlockLifetime::Draw)) else { return };
         let moves = |source: &ValueSource| !matches!(source, ValueSource::Animated { animations, .. } if animations.is_empty());
         let moment = Moment::of(draw, if plan.draw.iter().any(|(_, source)| moves(source)) { Sharing::Draw } else { Sharing::Stage });

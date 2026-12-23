@@ -1854,8 +1854,10 @@ impl MaterialPasses for Dx9Material {
     }
 
     fn may_write_ce_carry(&self, entry: EntryName) -> bool {
-        matches!(&self.shader, SurfaceShader::Halo1(_))
-            && matches!(entry, ce::OPAQUE | ce::LIGHTMAP | ce::TRANSPARENT | ce::TRANSPARENT_WATER | ce::MIRROR_GLASS | CE_SPECULAR | CE_SPOT_SPECULAR)
+        let SurfaceShader::Halo1(shader) = &self.shader else { return false };
+        // The sampler write belongs to the reflection pass even under another entry name.
+        matches!(entry, ce::OPAQUE | ce::LIGHTMAP | ce::TRANSPARENT | ce::TRANSPARENT_WATER | ce::MIRROR_GLASS | CE_SPECULAR | CE_SPOT_SPECULAR)
+            || matches!(&**shader, Halo1Shader::Water(_)) && self.plan(entry).is_some_and(|plan| ce_water_reflection(&plan.description))
     }
 
     fn reads_ce_vertex_bank(&self, entry: EntryName) -> bool {

@@ -157,10 +157,13 @@ impl Dressed {
     }
 
     fn original_draw<'a>(&'a self, draw: &DrawContext<'a>) -> DrawContext<'a> {
+        DrawContext { pass: self.original_pass(draw.pass), ..*draw }
+    }
+
+    fn original_pass<'a>(&'a self, pass: &'a PassRef) -> &'a PassRef {
         // The inner material may select bindings by pass identity. World
         // and rigid entries can have the same layout and different bindings.
-        let original = self.made.iter().find(|known| Arc::ptr_eq(&known.pass, draw.pass));
-        DrawContext { pass: original.map_or(draw.pass, |known| &known.original), ..*draw }
+        self.made.iter().find(|known| Arc::ptr_eq(&known.pass, pass)).map_or(pass, |known| &known.original)
     }
 
     fn with_state(&self, entry: EntryName, pass: PassRef) -> PassRef {
@@ -409,6 +412,12 @@ impl MaterialPasses for Dressed {
         }
         patches.put_textures(draw.instance, &mut bound.textures);
         say_again(&bound, out);
+    }
+
+    fn draw_callback_is_noop(&self, entry: EntryName, pass: &PassRef) -> bool {
+        let Some(inner) = self.inner_entry(entry) else { return true };
+        self.inner.draw_callback_is_noop(inner, self.original_pass(pass))
+            && (self.overrides.is_none() || !self.patches_of(pass).values.iter().any(|patch| patch.block == BlockLifetime::Draw))
     }
 
     fn bind_draw(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {

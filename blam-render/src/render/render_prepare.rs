@@ -36,6 +36,7 @@ use blam_shade::interface::{
 use blam_shade::stage::{ShaderId, ShaderStage};
 use blam_shade::uniform_writer::UniformWriter;
 use blam_sim::render::render_view::View;
+use blam_tags::render_geometry::buffer::{BufferId, VertexRange};
 
 use crate::cache::ResourceCaches;
 use crate::cache::geometry_cache::{MeshBinding, MeshLookup};
@@ -814,6 +815,8 @@ struct PassInfo {
     shape: Arc<Shape>,
     /// What the `Draw` block takes in the ring; 0 without one.
     draw_size: u32,
+    /// Some materials still emit state when there is no Draw block.
+    draw_callback: bool,
     /// Where in the `Draw` block the fade of the instance goes, and the
     /// threshold of ODST's pattern.
     fade: Option<u32>,
@@ -1685,13 +1688,14 @@ impl DrawStore {
         let slots: Vec<u32> = plan.instances.iter().map(|placed| placed.slot).collect();
         let work = self.work(cx, plan, &slots);
         let writes: Vec<_> = work.draws().map(|(stage, draw)| {
-            work.material(draw).ce_carry_writes(draw.pass.entry, &work.context(stage, draw))
+            ce_writes(work.material(draw), draw.pass.entry, || work.context(stage, draw))
         }).collect();
+        let has_writers = writes.iter().any(Option::is_some);
         let (mut snapshots, mut after) = carry_snapshots(seed, &writes, std::iter::repeat(true));
         let mut problems = Vec::new();
         loop {
             let mut prepared = self.prepare_attempt(cx, plan, &slots, Some(&snapshots), uploads, caches)?;
-            if prepared.pending != Pending::default() {
+            if !has_writers || prepared.pending != Pending::default() {
                 problems.append(&mut prepared.problems);
                 prepared.problems = problems;
                 return Ok((prepared, seed));
@@ -1872,14 +1876,22 @@ impl DrawStore {
     }
 }
 
+fn ce_writes<'a>(
+    material: &dyn MaterialPasses, entry: EntryName, context: impl FnOnce() -> DrawContext<'a>,
+) -> Option<CeCarryWrites> {
+    material.may_write_ce_carry(entry).then(|| material.ce_carry_writes(entry, &context()))
+}
+
 /// Each present draw sees the state after its own writes; an absent draw
 /// contributes no writes, even if it was previously prepared.
 fn carry_snapshots(
-    mut state: CeCarryState, writes: &[CeCarryWrites], submitted: impl Iterator<Item = bool>,
+    mut state: CeCarryState, writes: &[Option<CeCarryWrites>], submitted: impl Iterator<Item = bool>,
 ) -> (Vec<Option<CeCarryState>>, CeCarryState) {
     let snapshots = writes.iter().zip(submitted).map(|(&writes, submitted)| {
         submitted.then(|| {
-            state.apply(writes);
+            if let Some(writes) = writes {
+                state.apply(writes);
+            }
             state
         })
     }).collect();
@@ -1927,6 +1939,7 @@ fn pass_info(work: Work<'_>, gpu: &Gpu, stage: u16, planned: &PlannedDraw, shape
         reads_ce_vertex_bank: material.reads_ce_vertex_bank(entry),
         ce_stage0_sampler: material.ce_stage0_sampler(entry),
         draw_size,
+        draw_callback: draw_size != 0 || !material.draw_callback_is_noop(entry, &resolved.pass),
         // A decal takes the fade of its distance as it is, not cut to a byte,
         // even one that multiplies (Reach MCC 0x18015F6D4, 0x18022CF30). Its
         // shader knows which channels fade, and into what.
@@ -2181,14 +2194,17 @@ impl DrawStore {
 
         let mut rest = draws.bytes_mut();
         let mut own = gathered.views.len();
-        let mut blocks: Vec<_> = gathered.draws.iter_mut().map(|drawn| {
+        let mut blocks: Vec<_> = gathered.draws.iter_mut().filter_map(|drawn| {
+            let pass = passes.get(drawn.pass);
+            if !pass.draw_callback {
+                return None;
+            }
             let size = drawn.block.map_or(0, |block| block.size);
             own += usize::from(size > 0);
-            (drawn, take_piece(&mut rest, size))
+            Some((drawn, pass, take_piece(&mut rest, size)))
         }).collect();
-        in_chunks(cx.pool, DRAWS, &mut blocks, |(drawn, block)| {
-            let (pass, over) = (passes.get(drawn.pass), laid(drawn.laid));
-            drawn.ask(work, pass, over, block);
+        in_chunks(cx.pool, DRAWS, &mut blocks, |(drawn, pass, block)| {
+            drawn.ask(work, pass, laid(drawn.laid), block);
         });
 
         // From here on everything is in the order of the plan again.
@@ -2294,6 +2310,7 @@ impl DrawStore {
             meshes: Vec::new(),
             vertices: Vec::new(),
             mesh_places: HashMap::default(),
+            vertex_only: VertexOnly::default(),
             answers: Vec::new(),
             row_group: None,
             block_groups: HashMap::default(),
@@ -2372,6 +2389,33 @@ struct MeshBuffers {
     count: u32,
 }
 
+/// In one prepare call, several imposter leaders can bind the same BSP
+/// vertex range while drawing different frame index ranges.
+#[derive(Default)]
+struct VertexOnly {
+    places: HashMap<(BufferId, u32, u32), Range<usize>, Quick>,
+}
+
+impl VertexOnly {
+    fn get(
+        &mut self, vertices: &mut Vec<(wgpu::Buffer, Range<u64>)>, range: &VertexRange,
+        load: impl FnOnce() -> Result<MeshBinding, CreateError>,
+    ) -> Result<Range<usize>, CreateError> {
+        let key = (range.buffer.id(), range.offset, range.len);
+        if let Some(known) = self.places.get(&key) {
+            return Ok(known.clone());
+        }
+        let binding = load()?;
+        let at = vertices.len();
+        if binding.size != 0 {
+            vertices.push((binding.buffer.as_ref().clone(), binding.offset..binding.offset + binding.size));
+        }
+        let place = at..vertices.len();
+        self.places.insert(key, place.clone());
+        Ok(place)
+    }
+}
+
 /// The groups of a material that do not change from draw to draw.
 struct Answer {
     layout: Arc<PassLayout>,
@@ -2410,6 +2454,7 @@ struct Binder<'a> {
     meshes: Vec<MeshBuffers>,
     vertices: Vec<(wgpu::Buffer, Range<u64>)>,
     mesh_places: HashMap<(MeshId, Option<u32>), usize, Quick>,
+    vertex_only: VertexOnly,
     /// By [`Bound::answer`]; an error is a text about the draws.
     answers: Vec<Result<Answer, String>>,
     /// With its layout.
@@ -2507,7 +2552,8 @@ impl Binder<'_> {
         }
         // Touch the live backing even on an attempt awaiting a texture.
         let vertex = if vertex_only {
-            Some(self.caches.meshes.vertex_only(self.gpu, &self.work.world.mesh(id).desc.vertices)?)
+            let range = &self.work.world.mesh(id).desc.vertices;
+            Some(self.vertex_only.get(&mut self.vertices, range, || self.caches.meshes.vertex_only(self.gpu, range))?)
         } else {
             None
         };
@@ -2557,13 +2603,11 @@ impl Binder<'_> {
                 return Err(CreateError::Invalid(format!("it draws the indices {range:?} of the frame's {}", self.work.plan.indices.len())));
             }
         };
-        let vertices = if let Some(binding) = vertex {
-            if binding.size == 0 {
+        let vertices = if let Some(vertex) = vertex {
+            if vertex.is_empty() {
                 return Ok(None);
             }
-            let at = self.vertices.len();
-            self.vertices.push((binding.buffer.as_ref().clone(), binding.offset..binding.offset + binding.size));
-            at..at + 1
+            vertex
         } else {
             mesh.map_or(0..0, |mesh| mesh.vertices.clone())
         };
@@ -3058,7 +3102,7 @@ mod tests {
         partial.vertex_c15_c25[1] = Some([0.125; 4]);
         let mut refused = CeCarryWrites { stage0_max_lod: Some(0), ..CeCarryWrites::default() };
         refused.vertex_c15_c25[6] = Some([1.0; 4]);
-        let writes = [partial, refused, CeCarryWrites::default()];
+        let writes = [Some(partial), Some(refused), None];
 
         let (tentative, _) = carry_snapshots(seed, &writes, [true, true, true].into_iter());
         let (submitted, after) = carry_snapshots(seed, &writes, [true, false, true].into_iter());
@@ -3068,6 +3112,35 @@ mod tests {
         assert_eq!(after.stage0_max_lod, Some(3));
         assert_eq!(after.vertex_c15_c25[1], [0.125; 4]);
         assert_eq!(after.vertex_c15_c25[6], [0.5; 4]);
+    }
+
+    #[test]
+    fn ce_nonwriters_do_not_need_a_draw_context() {
+        let material = crate::render_methods::shader_pass::tests::own_pass();
+        assert!(ce_writes(&material, EntryName("unused"), || panic!("non-writer asked for a draw context")).is_none());
+    }
+
+    #[test]
+    fn vertex_only_memo_reuses_exact_ranges_and_retries_a_failed_lookup() {
+        let Some(gpu) = crate::harness::device::gpu_for("vertex_only_memo") else { return };
+        let buffer = Arc::new(kept_buffer(gpu, "vertex only memo", 64, wgpu::BufferUsages::VERTEX, 4096).unwrap());
+        let mut memo = VertexOnly::default();
+        let mut vertices = Vec::new();
+        let whole = VertexRange::from(vec![0u8; 64]);
+        let first = VertexRange { len: 16, ..whole.clone() };
+        let second = VertexRange { offset: 16, len: 16, ..whole };
+        let load = |range: &VertexRange| Ok(MeshBinding { buffer: Arc::clone(&buffer), offset: u64::from(range.offset), size: u64::from(range.len) });
+
+        assert!(matches!(memo.get(&mut vertices, &first, || Err(CreateError::OutOfMemory)), Err(CreateError::OutOfMemory)));
+        assert!(vertices.is_empty());
+        assert_eq!(memo.get(&mut vertices, &first, || load(&first)).unwrap(), 0..1);
+        assert_eq!(memo.get(&mut vertices, &first.clone(), || panic!("range was already bound")).unwrap(), 0..1);
+        assert_eq!(memo.get(&mut vertices, &second, || load(&second)).unwrap(), 1..2);
+        let other = VertexRange::from(vec![0u8; 16]);
+        assert_eq!(memo.get(&mut vertices, &other, || load(&other)).unwrap(), 2..3);
+        let ranges: Vec<_> = vertices.iter().map(|(_, range)| range.clone()).collect();
+        assert_eq!(ranges, [0..16, 16..32, 0..16]);
+        assert_eq!(VertexOnly::default().get(&mut Vec::new(), &first, || load(&first)).unwrap(), 0..1);
     }
 
     #[test]
