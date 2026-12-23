@@ -43,8 +43,9 @@ pub struct Clip {
     pub sample_rate: u32,
     /// Valid frames (trimmed to the validated length).
     pub frames: u64,
+    /// The decoder's sample buffer, shared without copying it.
     /// Full scale is 32,768 ([`Clip::sample`]).
-    pub samples: Arc<[i16]>,
+    pub samples: Arc<Vec<i16>>,
     /// `[start, end)` loop span from the recording, when it has one.
     pub loop_span: Option<(u64, u64)>,
     /// Where a decoder can restart (Wwise WEMs, from the Vorbis seek
@@ -73,9 +74,9 @@ pub struct Clip {
 }
 
 impl Clip {
-    /// Bytes the clip holds in memory.
+    /// Bytes allocated for PCM samples, including unused capacity.
     pub fn bytes(&self) -> usize {
-        self.samples.len() * size_of::<i16>()
+        self.samples.capacity() * size_of::<i16>()
     }
 
     /// Sample `channel` of `frame` in `-1.0..1.0`, `0` past the end.
@@ -833,7 +834,7 @@ mod tests {
             channels: 1,
             sample_rate: 48_000,
             frames,
-            samples: Arc::from(vec![0i16; frames as usize]),
+            samples: Arc::new(vec![0i16; frames as usize]),
             loop_span: None,
             seek_anchors: anchors.map(Arc::from),
             markers,

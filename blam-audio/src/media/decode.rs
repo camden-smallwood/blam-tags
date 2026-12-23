@@ -39,11 +39,11 @@ use std::sync::Arc;
 use blam_sim::sound::sound_commands::SilenceReason;
 use blam_sim::sound::sound_ids::MediaId;
 use blam_sim::sound::sound_media::{InlineCodec, InlineSamples, MediaSource, PlannedMedia, WemLocation};
-use blam_tags::audio::DecodedPcm;
+use blam_tags::audio::{DecodedPcm, PcmSink};
 use blam_tags::audio::banks::BankRole;
 use blam_tags::audio::fsb5::FsbInfoRow;
-use blam_tags::audio::vorbis::{decode_ogg_vorbis_chain, VorbisLap};
-use blam_tags::audio::wwise::wem::decode_wem_media;
+use blam_tags::audio::vorbis::{decode_ogg_vorbis_chain_into, VorbisLap};
+use blam_tags::audio::wwise::wem::decode_wem_media_into;
 use blam_tags::game::GameId;
 
 use super::Clip;
@@ -55,6 +55,53 @@ pub type DecodeError = (SilenceReason, String);
 /// The most samples (all channels) one clip may hold: 2^28 `i16`s, 512 MiB.
 /// A length past it is a corrupt header, not a recording.
 const MAX_SAMPLES: u64 = 1 << 28;
+
+/// Private until validation finishes. The mixer reads the same allocation
+/// the decoder filled; there is no I/O or packet decoding on the callback.
+struct Recording<'a> {
+    samples: Vec<i16>,
+    stop: &'a dyn Fn() -> bool,
+    failed: bool,
+}
+
+impl<'a> Recording<'a> {
+    fn new(stop: &'a dyn Fn() -> bool) -> Self {
+        Self { samples: Vec::new(), stop, failed: false }
+    }
+
+    fn finish(self, channels: u16, sample_rate: u32) -> DecodedPcm {
+        DecodedPcm { samples: self.samples, channels, sample_rate }
+    }
+}
+
+impl PcmSink for Recording<'_> {
+    fn reserve_samples(&mut self, count: usize) -> Result<(), String> {
+        if count as u64 <= MAX_SAMPLES {
+            self.samples.try_reserve_exact(count).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, samples: &[i16]) -> Result<(), String> {
+        if self.cancelled() {
+            return Err("recording withdrawn".into());
+        }
+        if self.samples.len().saturating_add(samples.len()) as u64 > MAX_SAMPLES {
+            self.failed = true;
+            return Err("decoded length out of range".into());
+        }
+        self.samples.write(samples).inspect_err(|_| self.failed = true)
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        self.samples.clear();
+        Ok(())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.failed || (self.stop)()
+    }
+}
 
 /// The read size of the H3, ODST and Reach FMOD stream cache: one chunk is
 /// at most `0xC0000` bytes (research `loop-scheduler.md` "PCM boundaries",
@@ -106,8 +153,12 @@ pub fn decode(media: &PlannedMedia, library: &MediaLibrary) -> Result<Clip, Deco
 
 /// [`decode`], with [`short_of_declared`]: a clip to play but not to keep.
 pub(super) fn decode_measured(planned: &PlannedMedia, library: &MediaLibrary) -> Result<(Clip, Option<(u64, u64)>), DecodeError> {
+    decode_cancellable(planned, library, &|| false)
+}
+
+pub(super) fn decode_cancellable(planned: &PlannedMedia, library: &MediaLibrary, cancelled: &dyn Fn() -> bool) -> Result<(Clip, Option<(u64, u64)>), DecodeError> {
     let media = &planned.media;
-    let (mut clip, declared, decoded) = decode_route(planned, library)?;
+    let (mut clip, declared, decoded) = decode_route(planned, library, cancelled)?;
     if let Some(last) = media.reach_chunks.last()
         && clip.reach_chunks.is_empty()
     {
@@ -145,7 +196,7 @@ fn note_silence(clip: &mut Clip, decoded: u64) {
 
 /// Each route of [`decode`]: the clip, the declared length when the
 /// recording states one, and the frames decoded before any playback cut.
-fn decode_route(planned: &PlannedMedia, library: &MediaLibrary) -> Result<(Clip, Option<u64>, u64), DecodeError> {
+fn decode_route(planned: &PlannedMedia, library: &MediaLibrary, cancelled: &dyn Fn() -> bool) -> Result<(Clip, Option<u64>, u64), DecodeError> {
     let media = &planned.media;
     let mut notes = Vec::new();
     match &media.source {
@@ -153,7 +204,7 @@ fn decode_route(planned: &PlannedMedia, library: &MediaLibrary) -> Result<(Clip,
             let layout = if samples.store.game() == Some(GameId::Halo2) { Pieces::Chunks } else { Pieces::Streams };
             let samples = samples.read()?;
             library.note_encoded(samples.bytes.len() as u64);
-            let clip = decode_inline(media.id, samples, layout, *codec, *channels, *sample_rate, *stored_frames, notes)?;
+            let clip = decode_inline(media.id, samples, layout, *codec, *channels, *sample_rate, *stored_frames, notes, cancelled)?;
             let frames = clip.frames;
             Ok((clip, None, frames))
         }
@@ -167,7 +218,7 @@ fn decode_route(planned: &PlannedMedia, library: &MediaLibrary) -> Result<(Clip,
                 localized: planned.localized,
                 audition: *audition,
             };
-            let fmod = decode_fmod(library, &request, &mut notes)?;
+            let fmod = decode_fmod(library, &request, &mut notes, cancelled)?;
             let mut clip = clip_from_pcm(media.id, fmod.pcm, notes)?;
             // Only Reach's recordings have chunks of their own; for those the
             // bank's layout is the one that plays.
@@ -181,7 +232,7 @@ fn decode_route(planned: &PlannedMedia, library: &MediaLibrary) -> Result<(Clip,
             Ok((clip, fmod.declared, fmod.decoded))
         }
         MediaSource::WwiseEvent { event, .. } => Err((SilenceReason::UnsupportedVersion, format!("Wwise event `{event}`: Wwise execution: see wwise-execution.md"))),
-        MediaSource::Wem { packages, language, file_id, bank_id, location, looping } => decode_wem_source(media.id, library, packages, language.as_deref(), *file_id, *bank_id, *location, *looping),
+        MediaSource::Wem { packages, language, file_id, bank_id, location, looping } => decode_wem_source(media.id, library, packages, language.as_deref(), *file_id, *bank_id, *location, *looping, cancelled),
         MediaSource::Synthetic { frames, channels, sample_rate, hertz, amplitude } => {
             let clip = synthesize(media.id, *frames, *channels, *sample_rate, *hertz, *amplitude)?;
             let frames = clip.frames;
@@ -199,7 +250,7 @@ fn decode_route(planned: &PlannedMedia, library: &MediaLibrary) -> Result<(Clip,
 /// both clips of a finite loop, `wwise::runtime` `sound_media`). Returns
 /// the clip, the WEM's declared length and the frames decoded.
 #[allow(clippy::too_many_arguments)]
-fn decode_wem_source(id: MediaId, library: &MediaLibrary, dir: &Path, language: Option<&str>, file_id: u32, bank_id: Option<u32>, location: WemLocation, looping: bool) -> Result<(Clip, Option<u64>, u64), DecodeError> {
+fn decode_wem_source(id: MediaId, library: &MediaLibrary, dir: &Path, language: Option<&str>, file_id: u32, bank_id: Option<u32>, location: WemLocation, looping: bool, cancelled: &dyn Fn() -> bool) -> Result<(Clip, Option<u64>, u64), DecodeError> {
     let packages = library.packages(dir, language)?;
     let (bytes, package) = match location {
         WemLocation::Embedded => {
@@ -217,9 +268,10 @@ fn decode_wem_source(id: MediaId, library: &MediaLibrary, dir: &Path, language: 
         WemLocation::External => (packages.read_external(file_id)?, packages.external_package(file_id)),
     };
     library.note_encoded(bytes.len() as u64);
-    let decoded = decode_wem_media(&bytes).map_err(|e| (SilenceReason::CorruptData, format!("WEM {file_id}: {e}")))?;
+    let mut out = Recording::new(cancelled);
+    let decoded = decode_wem_media_into(&bytes, &mut out).map_err(|e| (SilenceReason::CorruptData, format!("WEM {file_id}: {e}")))?;
     drop(bytes);
-    let mut pcm = decoded.pcm;
+    let mut pcm = out.finish(decoded.pcm.channels, decoded.pcm.sample_rate);
     let mut notes = decoded.notes;
     let frames = pcm.frame_count() as u64;
     let loop_span = decoded.loop_span.filter(|&(start, end)| start < end && end <= frames);
@@ -272,30 +324,38 @@ fn synthesize(id: MediaId, frames: u64, channels: u16, sample_rate: u32, hertz: 
 }
 
 /// One inline codec over one run of bytes.
-fn decode_run(codec: InlineCodec, bytes: &[u8], channels: u16, sample_rate: u32) -> Result<DecodedPcm, String> {
+fn decode_run(codec: InlineCodec, bytes: &[u8], channels: u16, sample_rate: u32, out: &mut Recording<'_>) -> Result<(u16, u32), String> {
+    use blam_tags::audio;
     match codec {
-        InlineCodec::OggVorbis => blam_tags::audio::decode_ogg_vorbis(bytes),
-        InlineCodec::Opus => blam_tags::audio::decode_opus(bytes, channels),
-        InlineCodec::XboxAdpcm => blam_tags::audio::decode_xbox_adpcm(bytes, channels, sample_rate),
-        InlineCodec::Pcm { big_endian } => blam_tags::audio::decode_pcm(bytes, channels, sample_rate, big_endian),
-    }
-}
-
-/// Append `next` to `acc`, which must have the same channels and rate.
-fn join(acc: &mut Option<DecodedPcm>, next: DecodedPcm, what: &str) -> Result<(), DecodeError> {
-    match acc {
-        None => *acc = Some(next),
-        Some(x) => {
-            if x.channels != next.channels || x.sample_rate != next.sample_rate {
-                return Err((
-                    SilenceReason::CorruptData,
-                    format!("{what} is {} ch at {} Hz, the first is {} ch at {} Hz", next.channels, next.sample_rate, x.channels, x.sample_rate),
-                ));
+        InlineCodec::OggVorbis => {
+            let pcm = audio::decode_ogg_vorbis(bytes)?;
+            out.write(&pcm.samples)?;
+            Ok((pcm.channels, pcm.sample_rate))
+        }
+        InlineCodec::Opus => audio::decode_opus_into(bytes, channels, out),
+        InlineCodec::XboxAdpcm => {
+            // Each 36-byte block restarts the predictor. Interleaved
+            // multichannel words must end on the same group boundary.
+            let group = 36 * usize::from(channels.max(1));
+            let complete = bytes.len() / group * group;
+            if complete == 0 {
+                return Err("no adpcm blocks decoded".into());
             }
-            x.samples.extend_from_slice(&next.samples);
+            for chunk in bytes[..complete].chunks(group * (128 / usize::from(channels.max(1))).max(1)) {
+                out.write(&audio::decode_xbox_adpcm(chunk, channels, sample_rate)?.samples)?;
+            }
+            Ok((channels.max(1), sample_rate))
+        }
+        InlineCodec::Pcm { big_endian } => {
+            for chunk in bytes[..bytes.len() / 2 * 2].chunks(16384) {
+                out.write(&audio::decode_pcm(chunk, channels, sample_rate, big_endian)?.samples)?;
+            }
+            if bytes.len() < 2 {
+                return Err("empty pcm".into());
+            }
+            Ok((channels.max(1), sample_rate))
         }
     }
-    Ok(())
 }
 
 /// What the pieces of samples in a tag are to each other.
@@ -311,10 +371,13 @@ enum Pieces {
 /// The route of samples in a tag: every piece, then the length the tag
 /// stores.
 #[allow(clippy::too_many_arguments)]
-fn decode_inline(id: MediaId, samples: InlineSamples, layout: Pieces, codec: InlineCodec, channels: u16, sample_rate: u32, stored_frames: Option<u64>, mut notes: Vec<String>) -> Result<Clip, DecodeError> {
-    let (mut pcm, lap) = decode_pieces(&samples, layout, codec, channels, sample_rate, &mut notes)?;
-    // The input can be as large as the decoded PCM. Release it before padding
-    // the PCM or copying it into the shared clip buffer.
+fn decode_inline(id: MediaId, samples: InlineSamples, layout: Pieces, codec: InlineCodec, channels: u16, sample_rate: u32, stored_frames: Option<u64>, mut notes: Vec<String>, cancelled: &dyn Fn() -> bool) -> Result<Clip, DecodeError> {
+    let mut out = Recording::new(cancelled);
+    if let Some(count) = stored_frames.and_then(|n| n.checked_mul(u64::from(channels))).filter(|&n| n <= MAX_SAMPLES) {
+        out.samples.try_reserve_exact(count as usize).map_err(|e| (SilenceReason::CorruptData, e.to_string()))?;
+    }
+    let (mut pcm, lap) = decode_pieces(&samples, layout, codec, channels, sample_rate, &mut notes, out)?;
+    // Release compressed input before fitting the final shared buffer.
     drop(samples);
     if let Some(stored) = stored_frames {
         fit_to_stored_frames(&mut pcm, stored, &mut notes);
@@ -332,7 +395,7 @@ fn decode_inline(id: MediaId, samples: InlineSamples, layout: Pieces, codec: Inl
 /// ([`decode_ogg_chain`]), with the lap state the clip keeps; if that
 /// fails the pieces are decoded one by one and joined, and the note says
 /// the joins were not crosslapped.
-fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, channels: u16, sample_rate: u32, notes: &mut Vec<String>) -> Result<(DecodedPcm, Option<VorbisLap>), DecodeError> {
+fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, channels: u16, sample_rate: u32, notes: &mut Vec<String>, mut out: Recording<'_>) -> Result<(DecodedPcm, Option<VorbisLap>), DecodeError> {
     let corrupt = |detail: String| (SilenceReason::CorruptData, format!("{}: {detail}", codec.label()));
     let InlineSamples { bytes, pieces: ends } = samples;
     if bytes.is_empty() {
@@ -346,31 +409,43 @@ fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, ch
     }
     let mut chain_error = None;
     if codec == InlineCodec::OggVorbis && layout == Pieces::Streams {
-        match decode_ogg_chain(&pieces, notes) {
-            Ok(Some(decoded)) => return Ok(decoded),
+        match decode_ogg_chain(&pieces, notes, &mut out) {
+            Ok(Some((pcm, lap))) => return Ok((out.finish(pcm.channels, pcm.sample_rate), lap)),
             Ok(None) => {}
-            Err(error) => chain_error = Some(error),
+            Err(error) if out.cancelled() => return Err(corrupt(error)),
+            Err(error) => {
+                out.reset().map_err(corrupt)?;
+                chain_error = Some(error);
+            }
         }
     }
-    let mut acc: Option<DecodedPcm> = None;
+    let mut format = None;
     let mut skipped = 0usize;
     let mut first_error: Option<String> = None;
     for (index, piece) in pieces.iter().enumerate().filter(|(_, piece)| !piece.is_empty()) {
-        match decode_run(codec, piece, channels, sample_rate) {
-            Ok(pcm) => join(&mut acc, pcm, &format!("piece {index}"))?,
+        let checkpoint = out.samples.len();
+        match decode_run(codec, piece, channels, sample_rate, &mut out) {
+            Ok((ch, hz)) => {
+                let (first_ch, first_hz) = *format.get_or_insert((ch, hz));
+                if (first_ch, first_hz) != (ch, hz) {
+                    return Err(corrupt(format!("piece {index} is {ch} ch at {hz} Hz, the first is {first_ch} ch at {first_hz} Hz")));
+                }
+            }
             Err(error) => {
                 let detail = format!("piece {index}: {error}");
-                if layout == Pieces::Streams || pieces.len() == 1 {
+                if out.cancelled() || layout == Pieces::Streams || pieces.len() == 1 {
                     return Err(corrupt(detail));
                 }
+                out.samples.truncate(checkpoint);
                 skipped += 1;
                 first_error.get_or_insert(detail);
             }
         }
     }
-    let Some(pcm) = acc else {
+    let Some((ch, hz)) = format else {
         return Err(corrupt(first_error.unwrap_or_else(|| "no decodable data".to_owned())));
     };
+    let pcm = out.finish(ch, hz);
     if pieces.len() > 1 && codec == InlineCodec::OggVorbis && layout == Pieces::Streams {
         // ce-vorbis.md: Halo CE continues a chained permutation with
         // ov_crosslap; this fallback joins the pieces without it.
@@ -397,11 +472,11 @@ fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, ch
 /// or trimmed beyond each stream's own granule end. `Ok(None)` when a piece
 /// is empty (the caller's join path skips it); `Err` when the chain will not
 /// decode (the caller falls back to joining).
-fn decode_ogg_chain(pieces: &[&[u8]], notes: &mut Vec<String>) -> Result<Option<(DecodedPcm, Option<VorbisLap>)>, String> {
+fn decode_ogg_chain(pieces: &[&[u8]], notes: &mut Vec<String>, out: &mut Recording<'_>) -> Result<Option<(DecodedPcm, Option<VorbisLap>)>, String> {
     if pieces.iter().any(|piece| piece.is_empty()) {
         return Ok(None);
     }
-    let chain = decode_ogg_vorbis_chain(pieces)?;
+    let chain = decode_ogg_vorbis_chain_into(pieces, out)?;
     if chain.lapped_joins > 0 {
         notes.push(format!("{} chained pieces crosslapped at {} join(s), as the game's ov_crosslap", pieces.len(), chain.lapped_joins));
     }
@@ -464,7 +539,7 @@ fn check_manifest_length(row: &FsbInfoRow, num_samples: u32) -> Result<(), Strin
 /// allows it and there is no ID (never in scene mode, spec §7.1).
 /// A manifest row that disagrees with the subsound's length is corrupt data
 /// ([`check_manifest_length`]).
-fn decode_fmod(library: &MediaLibrary, request: &FmodRequest<'_>, notes: &mut Vec<String>) -> Result<FmodDecode, DecodeError> {
+fn decode_fmod(library: &MediaLibrary, request: &FmodRequest<'_>, notes: &mut Vec<String>, cancelled: &dyn Fn() -> bool) -> Result<FmodDecode, DecodeError> {
     let FmodRequest { tags_root, subsound_id, key, language, allow_name_fallback, localized, audition } = *request;
     let set = library.fmod(tags_root, language).map_err(|error| (SilenceReason::BankUnavailable, error))?;
     let role = localized.map(BankRole::of_class);
@@ -497,7 +572,13 @@ fn decode_fmod(library: &MediaLibrary, request: &FmodRequest<'_>, notes: &mut Ve
     if let Some(row) = &row {
         check_manifest_length(row, num_samples).map_err(|error| (SilenceReason::CorruptData, format!("`{key}` (bank {bank} subsound {sub}): {error}")))?;
     }
-    let mut pcm = set.decode(bank, sub).map_err(|error| (SilenceReason::CorruptData, format!("bank {bank} subsound {sub}: {error}")))?;
+    let mut out = Recording::new(cancelled);
+    let count = u64::from(num_samples) * u64::from(fsb.subsounds[sub].channels);
+    if count <= MAX_SAMPLES {
+        out.samples.try_reserve_exact(count as usize).map_err(|e| (SilenceReason::CorruptData, e.to_string()))?;
+    }
+    let (channels, rate) = set.decode_into(bank, sub, &mut out).map_err(|error| (SilenceReason::CorruptData, format!("bank {bank} subsound {sub}: {error}")))?;
+    let mut pcm = out.finish(channels, rate);
     library.note_encoded(fsb.subsounds[sub].data_len);
     let decoded = pcm.frame_count() as u64;
     // Scene playback submits only the chunks the `.fsb.info` row counts; an
@@ -574,12 +655,13 @@ pub(super) fn clip_from_pcm(id: MediaId, pcm: DecodedPcm, mut notes: Vec<String>
         samples.truncate(valid);
         notes.push(format!("{extra} trailing samples past the last whole frame dropped"));
     }
+    samples.shrink_to_fit();
     Ok(Clip {
         media: id,
         channels,
         sample_rate,
         frames: frames as u64,
-        samples: Arc::from(samples),
+        samples: Arc::new(samples),
         loop_span: None,
         seek_anchors: None,
         markers: Vec::new(),
@@ -610,10 +692,41 @@ mod tests {
 
     /// Stereo samples in a tag at 44.1 kHz, their pieces ending at `ends`.
     fn inline(codec: InlineCodec, layout: Pieces, bytes: Vec<u8>, ends: Vec<usize>, stored_frames: Option<u64>) -> Result<Clip, DecodeError> {
-        decode_inline(MediaId(1), InlineSamples { bytes, pieces: ends }, layout, codec, 2, 44_100, stored_frames, Vec::new())
+        decode_inline(MediaId(1), InlineSamples { bytes, pieces: ends }, layout, codec, 2, 44_100, stored_frames, Vec::new(), &|| false)
     }
 
     const PCM: InlineCodec = InlineCodec::Pcm { big_endian: false };
+
+    #[test]
+    fn cancellation_inside_a_piece_is_never_a_skippable_bad_chunk() {
+        let checks = std::cell::Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        };
+        let samples = InlineSamples { bytes: vec![1; 65536], pieces: vec![4, 65536] };
+        let result = decode_inline(MediaId(1), samples, Pieces::Chunks, PCM, 2, 44100, None, Vec::new(), &cancelled);
+        assert!(matches!(result, Err((_, reason)) if reason.contains("withdrawn")));
+    }
+
+    #[test]
+    fn aligned_adpcm_blocks_match_one_pass_even_with_a_partial_tail() {
+        for channels in [1, 2, 4, 6] {
+            let bytes: Vec<_> = (0..50001).map(|i| (i * 43) as u8).collect();
+            let reference = blam_tags::audio::decode_xbox_adpcm(&bytes, channels, 44100).unwrap();
+            let mut out = Recording::new(&|| false);
+            decode_run(InlineCodec::XboxAdpcm, &bytes, channels, 44100, &mut out).unwrap();
+            assert_eq!(out.samples, reference.samples);
+        }
+    }
+
+    #[test]
+    fn publishing_exact_pcm_keeps_the_decoder_allocation() {
+        let samples = vec![42; 1 << 18];
+        let ptr = samples.as_ptr();
+        let clip = clip_from_pcm(MediaId(1), DecodedPcm { samples, channels: 2, sample_rate: 48000 }, Vec::new()).unwrap();
+        assert_eq!(clip.samples.as_ptr(), ptr);
+    }
 
     #[test]
     fn synthetic_decodes_deterministically() {
@@ -642,7 +755,7 @@ mod tests {
         // Two pieces of one stereo frame each, little-endian.
         let clip = inline(PCM, Pieces::Streams, vec![1, 0, 2, 0, 3, 0, 4, 0], vec![4, 8], None).unwrap();
         assert_eq!(clip.frames, 2);
-        assert_eq!(*clip.samples, [1, 2, 3, 4]);
+        assert_eq!(clip.samples.as_slice(), [1, 2, 3, 4]);
         assert_eq!(clip.sample(0, 0), 1.0 / 32768.0);
         assert_eq!(clip.sample(1, 1), 4.0 / 32768.0);
     }

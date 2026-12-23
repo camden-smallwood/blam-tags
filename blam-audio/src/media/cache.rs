@@ -295,7 +295,7 @@ mod tests {
             channels: 1,
             sample_rate: 48_000,
             frames: frames as u64,
-            samples: Arc::from(vec![0i16; frames]),
+            samples: Arc::new(vec![0i16; frames]),
             loop_span: None,
             seek_anchors: None,
             markers: Vec::new(),
@@ -308,6 +308,22 @@ mod tests {
 
     fn keep(cache: &mut ClipCache, key: u64) {
         cache.insert(key, clip(100), Origin::Content, None);
+    }
+
+    #[test]
+    fn unused_sample_capacity_counts_toward_the_budget() {
+        let mut recording = (*clip(100)).clone();
+        let mut samples = Vec::with_capacity(200);
+        samples.resize(100, 0);
+        let bytes = samples.capacity() * size_of::<i16>();
+        recording.samples = Arc::new(samples);
+
+        let mut cache = ClipCache::new(bytes);
+        cache.insert(1, Arc::new(recording), Origin::Content, None);
+        assert_eq!(cache.bytes(), bytes);
+        keep(&mut cache, 2);
+        assert!(cache.peek(1).is_none());
+        assert_eq!(cache.bytes(), 200);
     }
 
     #[test]

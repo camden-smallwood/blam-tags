@@ -18,10 +18,11 @@
 //! - **Wwise banks**: each bank's records are read once per folder and
 //!   language and live as long as a graph somebody plays from holds them.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,7 @@ use blam_tags::audio::banks::{SoundBanks, bank_files};
 use blam_tags::audio::{DecodedPcm, fmod_bank_dir};
 
 use super::cache::{ClipCache, Origin, is_retryable};
-use super::decode::{DecodeError, clip_from_pcm, decode_measured};
+use super::decode::{DecodeError, clip_from_pcm, decode_cancellable};
 use super::{Clip, MediaStats};
 use crate::wwise::graph::{BankRecords, H4_BANK_VERSION};
 use crate::wwise::{WwiseGraph, WwisePackages};
@@ -129,7 +130,10 @@ struct Owner(Arc<Shared>);
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.0.state().closed = true;
+        // Hold the state lock across the update so a worker cannot miss
+        // shutdown between checking and waiting on `work`.
+        let _state = self.0.state();
+        self.0.closed.store(true, Ordering::Relaxed);
         self.0.work.notify_all();
     }
 }
@@ -144,6 +148,7 @@ struct Shared {
     answered: AtomicU64,
     /// [`State::changes`], to look at without the lock.
     changes: AtomicU64,
+    closed: AtomicBool,
     fmod: Opened<FmodKey, Arc<SoundBanks>>,
     packages: Opened<PackagesKey, Arc<OpenPackages>>,
 }
@@ -160,7 +165,6 @@ struct State {
     /// Clips nobody waits for, behind everything in `line`.
     behind: VecDeque<u64>,
     threads: usize,
-    closed: bool,
     decodes: u64,
     pressure: MediaPressure,
     /// Times files were said to have changed.
@@ -173,13 +177,14 @@ enum Task {
 }
 
 enum Dispatch {
-    Clip(u64, Work),
+    Clip(u64, Work, Arc<AtomicBool>),
     Banks(Arc<BankRequest>),
 }
 
 /// A clip to be decoded.
 struct Job {
-    abandoned: bool,
+    /// Shared with the worker so decoder checkpoints need no state lock.
+    abandoned: Arc<AtomicBool>,
     /// Taken by the thread that does it.
     work: Option<Work>,
     /// Askers that take their question back when they no longer want the clip.
@@ -205,7 +210,7 @@ enum Asker {
 
 impl Job {
     fn new(work: Work) -> Self {
-        Job { work: Some(work), waiting: 0, asked: false, abandoned: false, wakes: Vec::new() }
+        Job { work: Some(work), waiting: 0, asked: false, abandoned: Arc::new(AtomicBool::new(false)), wakes: Vec::new() }
     }
 
     fn join(&mut self, asker: Asker, wake: Option<&Wake>) {
@@ -215,7 +220,7 @@ impl Job {
             Asker::Prefetch => {}
         }
         if self.is_wanted() {
-            self.abandoned = false;
+            self.abandoned.store(false, Ordering::Relaxed);
         }
         add_wake(&mut self.wakes, wake);
     }
@@ -240,8 +245,11 @@ enum Work {
     Read { key: u64, read: Option<ForeignRead> },
     /// A read of a bank a test drives.
     #[cfg(test)]
-    Bank(Box<dyn FnMut() -> Decoded + Send>),
+    Bank(Box<TestBankRead>),
 }
+
+#[cfg(test)]
+type TestBankRead = dyn FnMut(&dyn Fn() -> bool) -> Decoded + Send;
 
 /// A clip, and `(decoded, declared)` frames when it is short of its declared
 /// length.
@@ -261,11 +269,11 @@ impl Work {
         }
     }
 
-    fn run(&mut self, library: &MediaLibrary) -> Decoded {
+    fn run(&mut self, library: &MediaLibrary, cancelled: &dyn Fn() -> bool) -> Decoded {
         match self {
             Work::Decode(planned) => {
                 let planned = &*planned;
-                guarded(|| planned.media.label(None), || decode_measured(planned, library))
+                guarded(|| planned.media.label(None), || decode_cancellable(planned, library, cancelled))
             }
             Work::Read { key, read } => {
                 let Some(read) = read.take() else { return Err((SilenceReason::MissingMedia, "read once already".to_owned())) };
@@ -278,14 +286,8 @@ impl Work {
                 )
             }
             #[cfg(test)]
-            Work::Bank(read) => read(),
+            Work::Bank(read) => read(cancelled),
         }
-    }
-
-    /// Whether a change of bank or package files makes its result another one,
-    /// and it can be done again.
-    fn follows_files(&self) -> bool {
-        matches!(self.origin(), Origin::Bank | Origin::Packages(_))
     }
 }
 
@@ -341,7 +343,6 @@ impl MediaLibrary {
             line: VecDeque::new(),
             behind: VecDeque::new(),
             threads: 0,
-            closed: false,
             decodes: 0,
             pressure: MediaPressure::default(),
             changes: 0,
@@ -353,6 +354,7 @@ impl MediaLibrary {
             work: Condvar::new(),
             answered: AtomicU64::new(0),
             changes: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
             fmod: Opened::default(),
             packages: Opened::default(),
         });
@@ -366,6 +368,25 @@ impl MediaLibrary {
     /// [`MediaRef::content`]: blam_sim::sound::sound_media::MediaRef::content
     pub fn clip(&self, media: &PlannedMedia, wake: Option<&Wake>) -> ClipState {
         self.ask_recording(clip_key(media), media, Asker::Caller, wake, false).into()
+    }
+
+    /// Wait on a non-realtime worker. `wait` must return true only for a
+    /// signal from this request's wake, or false to withdraw. A withdrawal
+    /// releases only this delivery; other voices and previews still own theirs.
+    pub fn wait_for_recording(&self, media: &PlannedMedia, wake: &Wake, mut wait: impl FnMut() -> bool) -> Option<ClipState> {
+        let key = clip_key(media);
+        let mut asker = Asker::Session;
+        loop {
+            let answer = self.ask_recording(key, media, asker, Some(wake), false);
+            if !matches!(answer, Answer::Pending) {
+                return Some(answer.into());
+            }
+            if !wait() {
+                self.withdraw(key);
+                return None;
+            }
+            asker = Asker::Collect;
+        }
     }
 
     /// Same budget, same workers, for what `read` gives. `key` names the
@@ -445,7 +466,7 @@ impl MediaLibrary {
         }
         if !self.has_threads(&mut state) {
             drop(state);
-            return self.decode_clip(key, work(), Some(asker));
+            return self.decode_clip(key, work(), Some(asker), None);
         }
         let mut job = Job::new(work());
         job.join(asker, wake);
@@ -477,8 +498,8 @@ impl MediaLibrary {
         self.shared.state().jobs.contains_key(&key)
     }
 
-    /// A session no longer waits for `key`. What nobody else asked for and no
-    /// thread has begun is not decoded.
+    /// A session no longer waits for `key`. If nobody else asked, drop queued
+    /// work or let an in-flight decoder stop at its next checkpoint.
     pub(super) fn withdraw(&self, key: u64) {
         let mut state = self.shared.state();
         let Some(job) = state.jobs.get_mut(&key) else {
@@ -486,14 +507,17 @@ impl MediaLibrary {
             state.clips.trim();
             return;
         };
-        job.waiting = job.waiting.saturating_sub(1);
+        if job.waiting == 0 {
+            return;
+        }
+        job.waiting -= 1;
         if !job.is_wanted() {
             if job.work.is_some() {
                 state.jobs.remove(&key);
                 state.line.retain(|task| !matches!(task, Task::Clip(queued) if *queued == key));
                 state.behind.retain(|&queued| queued != key);
             } else {
-                job.abandoned = true;
+                job.abandoned.store(true, Ordering::Relaxed);
             }
             state.pressure.cancelled += 1;
         }
@@ -561,22 +585,36 @@ impl MediaLibrary {
 
     /// A synchronous asker receives the answer itself; a worker hands
     /// the result to the remaining waiters at publication.
-    fn decode_clip(&self, key: u64, mut work: Work, synchronous: Option<Asker>) -> Answer {
+    fn decode_clip(&self, key: u64, mut work: Work, synchronous: Option<Asker>, abandoned: Option<&AtomicBool>) -> Answer {
         let here = synchronous.is_some();
         let origin = work.origin();
+        let follows_files = matches!(origin, Origin::Bank | Origin::Packages(_));
+        let stopped = || {
+            self.shared.closed.load(Ordering::Relaxed)
+                || abandoned.is_some_and(|abandoned| abandoned.load(Ordering::Relaxed))
+        };
         loop {
-            let changes = self.shared.state().changes;
-            let result = work.run(self);
+            let changes = self.changes();
+            // A returning asker can clear `abandoned` while this attempt is
+            // unwinding. Once the decoder saw cancellation, its result
+            // cannot answer anyone, even if the job is wanted again.
+            let observed = Cell::new(false);
+            let result = work.run(self, &|| {
+                let cancelled = observed.get() || stopped() || (follows_files && self.changes() != changes);
+                observed.set(cancelled);
+                cancelled
+            });
             let mut state = self.shared.state();
             state.decodes += 1;
-            if !here && (state.closed || state.jobs.get(&key).is_some_and(|job| job.abandoned)) {
+            if stopped() {
                 state.jobs.remove(&key);
                 state.pressure.discarded += 1;
                 drop(state);
                 return Answer::Pending;
             }
-            if work.follows_files() && state.changes != changes {
-                // Read while the files changed.
+            if observed.get() || (follows_files && state.changes != changes) {
+                state.pressure.discarded += 1;
+                drop(state);
                 continue;
             }
             let job = state.jobs.remove(&key);
@@ -912,8 +950,8 @@ impl MediaLibrary {
     fn work(&self) {
         while let Some(task) = self.shared.next_task() {
             match task {
-                Dispatch::Clip(key, work) => {
-                    self.decode_clip(key, work, None);
+                Dispatch::Clip(key, work, abandoned) => {
+                    self.decode_clip(key, work, None, Some(&abandoned));
                 }
                 Dispatch::Banks(request) => {
                     self.load_banks(&request, false);
@@ -932,7 +970,7 @@ impl Shared {
     fn next_task(&self) -> Option<Dispatch> {
         let mut state = self.state();
         loop {
-            if state.closed {
+            if self.closed.load(Ordering::Relaxed) {
                 return None;
             }
             if let Some(task) = state.line.pop_front().or_else(|| state.behind.pop_front().map(Task::Clip)) {
@@ -941,8 +979,10 @@ impl Shared {
                     Task::Clip(key) => {
                         // Dequeue and claim in the same critical section:
                         // a cancelled entry cannot take a replacement's work.
-                        if let Some(work) = state.jobs.get_mut(&key).and_then(|job| job.work.take()) {
-                            return Some(Dispatch::Clip(key, work));
+                        if let Some(job) = state.jobs.get_mut(&key)
+                            && let Some(work) = job.work.take()
+                        {
+                            return Some(Dispatch::Clip(key, work, Arc::clone(&job.abandoned)));
                         }
                         continue;
                     }
@@ -1408,16 +1448,36 @@ mod tests {
         assert_eq!(library.stats().decodes, 2);
     }
 
-    /// readiness-reach.md #8 / language-switch.md step 5: a read of the old
-    /// bank in flight across a handover is done again; its delayed result
-    /// never lands (`[0, 1, 3]` accepted, the old packet 2 rejected; the
-    /// native control without the guard took `[0, 1, 3, 2]`).
+    #[test]
+    fn a_withdrawn_audition_releases_only_its_own_delivery() {
+        let library = library(1);
+        let (hold, held) = mpsc::channel::<()>();
+        let (wake, wakes) = wake();
+        let _ = library.clip_from(1, Box::new(move || held.recv().map(|()| pcm(1)).map_err(|error| error.to_string())), Some(&wake));
+        let media = tone("shared audition");
+        let key = clip_key(&media);
+        assert!(library.wait_for_recording(&media, &wake, || false).is_none());
+        assert!(!library.is_pending(key));
+        assert!(matches!(library.ask_for_session(key, &media, false), Answer::Pending));
+        assert!(library.wait_for_recording(&media, &wake, || false).is_none());
+        assert!(library.is_pending(key));
+        hold.send(()).unwrap();
+        for _ in 0..2 {
+            wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        assert!(matches!(library.collect(key, &media), Answer::Ready { .. }));
+        // Claim the unrelated one-frame reply that held the worker.
+        assert_eq!(frames(library.clip_from(1, Box::new(|| panic!("read again")), None)), 1);
+        library.release_inactive();
+        assert_eq!(library.stats().cached_bytes, 0);
+    }
+
     #[test]
     fn an_abandoned_running_job_cannot_publish_or_evict_another_clip() {
         let library = library(1);
         let (begun, started) = mpsc::channel();
         let (finish, gate) = mpsc::channel();
-        let read = Work::Bank(Box::new(move || {
+        let read = Work::Bank(Box::new(move |_| {
             begun.send(()).unwrap();
             gate.recv_timeout(Duration::from_secs(5)).unwrap();
             clip_from_pcm(MediaId(77), pcm(1024), Vec::new()).map(|clip| (clip, None))
@@ -1432,6 +1492,85 @@ mod tests {
         assert!(library.peek(77).is_none());
         assert_eq!(library.pressure().discarded, 1);
         assert_eq!(library.stats().ready, 1);
+    }
+
+    #[test]
+    fn a_rejoined_decode_retries_only_if_it_observed_the_withdrawal() {
+        let timeout = Duration::from_secs(5);
+        for observe_withdrawal in [false, true] {
+            let library = library(1);
+            let (begun, started) = mpsc::channel();
+            let (resume, gate) = mpsc::channel();
+            let (checked, checkpoint) = mpsc::channel();
+            let mut attempts = 0;
+            let read = Work::Bank(Box::new(move |cancelled| {
+                attempts += 1;
+                if attempts == 1 {
+                    begun.send(()).unwrap();
+                    gate.recv_timeout(timeout).unwrap();
+                    let observed = cancelled();
+                    checked.send(observed).unwrap();
+                    gate.recv_timeout(timeout).unwrap();
+                    assert_eq!(cancelled(), observed, "cancellation is sticky within an attempt");
+                    if observed {
+                        return Err((SilenceReason::CorruptData, "cancelled".to_owned()));
+                    }
+                } else {
+                    assert!(!cancelled(), "the new attempt starts uncancelled");
+                }
+                clip_from_pcm(MediaId(77), pcm(attempts), Vec::new()).map(|clip| (clip, None))
+            }));
+            assert!(matches!(library.ask(77, None, || read, Asker::Session, None, false), Answer::Pending));
+            started.recv_timeout(timeout).unwrap();
+            library.withdraw(77);
+            if observe_withdrawal {
+                resume.send(()).unwrap();
+                assert!(checkpoint.recv_timeout(timeout).unwrap());
+            }
+            let (notify, done) = wake();
+            assert!(matches!(library.ask(77, None, || panic!("must join the in-flight job"), Asker::Caller, Some(&notify), false), Answer::Pending));
+            if !observe_withdrawal {
+                resume.send(()).unwrap();
+                assert!(!checkpoint.recv_timeout(timeout).unwrap());
+            }
+            resume.send(()).unwrap();
+            done.recv_timeout(timeout).unwrap();
+            let attempts = 1 + u64::from(observe_withdrawal);
+            assert_eq!(library.ready(77).map(|clip| clip.frames), Some(attempts));
+            assert_eq!(library.stats().failed, 0);
+            assert_eq!(library.answered(), 1);
+            assert_eq!(library.stats().decodes, attempts);
+        }
+    }
+
+    #[test]
+    fn dropping_the_last_owner_cancels_a_running_decode() {
+        let timeout = Duration::from_secs(5);
+        let library = library(0);
+        // Start a joinable worker using the same ownerless handle as a
+        // library thread, so the test can await shutdown.
+        let worker = MediaLibrary { shared: Arc::clone(&library.shared), _owner: None };
+        library.shared.state().threads = 1;
+        let shared = Arc::clone(&worker.shared);
+        let worker = std::thread::spawn(move || worker.work());
+        let (begun, started) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        let read = Work::Bank(Box::new(move |cancelled| {
+            begun.send(()).unwrap();
+            gate.recv_timeout(timeout).unwrap();
+            assert!(cancelled());
+            Err((SilenceReason::CorruptData, "cancelled".to_owned()))
+        }));
+        assert!(matches!(library.ask(77, None, || read, Asker::Caller, None, false), Answer::Pending));
+        started.recv_timeout(timeout).unwrap();
+        drop(library);
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(shared.answered.load(Ordering::Acquire), 0);
+        let state = shared.state();
+        assert!(state.jobs.is_empty());
+        assert!(state.failures.is_empty());
+        assert_eq!(state.pressure.discarded, 1);
     }
 
     #[test]
@@ -1484,26 +1623,36 @@ mod tests {
         }
     }
 
+    /// readiness-reach.md #8 / language-switch.md step 5: a read of the old
+    /// bank in flight across a handover is done again; its delayed result
+    /// never lands (`[0, 1, 3]` accepted, the old packet 2 rejected; the
+    /// native control without the guard took `[0, 1, 3, 2]`).
     #[test]
     fn a_read_across_a_change_of_its_bank_is_done_again() {
+        let timeout = Duration::from_secs(5);
         let library = library(1);
         let (begun, begins) = mpsc::channel();
         let (hold, held) = mpsc::channel::<()>();
         let mut packet = 1;
-        let read = Work::Bank(Box::new(move || {
+        let read = Work::Bank(Box::new(move |cancelled| {
             packet += 1;
             begun.send(packet).expect("the test listens");
-            held.recv().expect("the test lets it go");
+            held.recv_timeout(timeout).expect("the test lets it go");
+            if cancelled() {
+                assert_eq!(packet, 2);
+                return Err((SilenceReason::CorruptData, "cancelled".to_owned()));
+            }
+            assert_eq!(packet, 3, "the old decode observed the change");
             clip_from_pcm(MediaId(1), pcm(packet), Vec::new()).map(|clip| (clip, None))
         }));
         let (wake, wakes) = wake();
         assert!(matches!(library.ask(5, None, || read, Asker::Caller, Some(&wake), false), Answer::Pending));
-        assert_eq!(begins.recv(), Ok(2));
+        assert_eq!(begins.recv_timeout(timeout), Ok(2));
         library.files_changed(&[PathBuf::from("/nonexistent/blam-audio-test/fmod/pc/german.fsb")]);
         hold.send(()).expect("the old read waits");
-        assert_eq!(begins.recv(), Ok(3));
+        assert_eq!(begins.recv_timeout(timeout), Ok(3));
         hold.send(()).expect("the new read waits");
-        wakes.recv().expect("woken");
+        wakes.recv_timeout(timeout).expect("woken");
         assert_eq!(library.ready(5).map(|clip| clip.frames), Some(3));
     }
 
@@ -1514,7 +1663,7 @@ mod tests {
         let library = library(1);
         let (wake, wakes) = wake();
         let ask = |anew, reason| {
-            let read = move || Work::Bank(Box::new(move || Err((reason, "no".to_owned()))));
+            let read = move || Work::Bank(Box::new(move |_| Err((reason, "no".to_owned()))));
             library.ask(5, None, read, Asker::Caller, Some(&wake), anew)
         };
         assert!(matches!(ask(false, SilenceReason::BankUnavailable), Answer::Pending));

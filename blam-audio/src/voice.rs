@@ -1609,7 +1609,7 @@ mod tests {
             channels,
             sample_rate: rate,
             frames,
-            samples: samples.into_iter().map(stored).collect(),
+            samples: Arc::new(samples.into_iter().map(stored).collect()),
             loop_span: None,
             seek_anchors: None,
             markers: Vec::new(),
@@ -1809,8 +1809,8 @@ mod tests {
         // A 44.1 kHz ramp in two pieces played back to back must equal one
         // uninterrupted piece of both: phase and interpolation continue.
         let whole = ramp_clip(400, 44_100, 0.0);
-        let first = Arc::new(Clip { frames: 200, samples: Arc::from(&whole.samples[..200]), ..(*whole).clone() });
-        let second = Arc::new(Clip { frames: 200, samples: Arc::from(&whole.samples[200..]), ..(*whole).clone() });
+        let first = Arc::new(Clip { frames: 200, samples: Arc::new(whole.samples[..200].to_vec()), ..(*whole).clone() });
+        let second = Arc::new(Clip { frames: 200, samples: Arc::new(whole.samples[200..].to_vec()), ..(*whole).clone() });
         let c = controls();
         let mut reference = vec![0.0f32; 1024];
         let mut send = vec![0.0f32; 1024];
@@ -2399,8 +2399,8 @@ mod tests {
     #[test]
     fn a_wwise_seam_keeps_its_fixed_point_phase() {
         let whole = ramp_clip(400, 32_000, 0.0);
-        let first = Arc::new(Clip { frames: 200, samples: Arc::from(&whole.samples[..200]), ..(*whole).clone() });
-        let second = Arc::new(Clip { frames: 200, samples: Arc::from(&whole.samples[200..]), ..(*whole).clone() });
+        let first = Arc::new(Clip { frames: 200, samples: Arc::new(whole.samples[..200].to_vec()), ..(*whole).clone() });
+        let second = Arc::new(Clip { frames: 200, samples: Arc::new(whole.samples[200..].to_vec()), ..(*whole).clone() });
         let c = controls();
         let mut send = vec![0.0f32; 2048];
         let mut reference = vec![0.0f32; 2048];
@@ -2435,7 +2435,7 @@ mod tests {
         unrolled.extend_from_slice(&source.samples[loop_start as usize..]);
         let unrolled = Arc::new(Clip {
             frames: unrolled.len() as u64,
-            samples: unrolled.into(),
+            samples: Arc::new(unrolled),
             ..(*source).clone()
         });
         let make_voice = |piece: &Piece, clip: Arc<Clip>| {
@@ -2674,10 +2674,10 @@ mod tests {
         }
         // Across a resampled seam the predecessor reads the head too.
         let whole = ramp_clip(400, 44_100, 0.0);
-        let first = Arc::new(Clip { frames: 200, samples: Arc::from(&whole.samples[..200]), ..(*whole).clone() });
+        let first = Arc::new(Clip { frames: 200, samples: Arc::new(whole.samples[..200].to_vec()), ..(*whole).clone() });
         let mut raw = whole.samples[200..].to_vec();
         raw[..20].fill(i16::MIN);
-        let second = Arc::new(Clip { frames: 200, samples: raw.into(), ..(*whole).clone() });
+        let second = Arc::new(Clip { frames: 200, samples: Arc::new(raw), ..(*whole).clone() });
         let head: Arc<[f32]> = (200..220).map(|frame| whole.sample(frame, 0)).collect();
         let mut reference = vec![0.0f32; 1024];
         let n = Voice::new(&piece(), QueueGeneration(0), Arc::clone(&whole)).render(&mut reference, &mut send, 400, [&c, &c], true, 0).frames;
