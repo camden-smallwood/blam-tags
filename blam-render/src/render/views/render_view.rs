@@ -191,6 +191,10 @@ pub struct FramePressure {
     pub idle_scratch: u64,
     pub bound_only: u64,
     pub geometry: [u64; 4],
+    pub lanes: [[u64; 2]; 6],
+    pub heaps: [[u64; 3]; 4],
+    pub other: [u64; 4],
+    pub ranges: crate::cache::geometry_cache::RangePressure,
     pub workers: [u64; 10],
 }
 
@@ -198,12 +202,28 @@ impl ViewportResources {
     #[cfg(feature = "test-support")]
     pub fn frame_pressure(&self) -> FramePressure {
         let images = self.views.iter().flat_map(|view| view.store.bound_images());
+        let mut lanes = [[0; 2]; 6];
+        let mut heaps = [[0; 3]; 4];
+        let mut other = [0; 4];
+        for view in &self.views {
+            let (ring, draws, extras) = view.store.buffer_pressure();
+            for (total, value) in lanes.iter_mut().flatten().zip(ring.into_iter().flatten())
+                .chain(heaps.iter_mut().flatten().zip(draws.into_iter().flatten()))
+                .chain(other.iter_mut().zip(extras))
+            {
+                *total += value;
+            }
+        }
         FramePressure {
             frame: self.app_frame,
             residency: self.residency(),
             idle_scratch: self.targets.idle_scratch_bytes(),
             bound_only: self.caches.textures.bound_only_bytes(images),
             geometry: self.caches.meshes.pressure(),
+            lanes,
+            heaps,
+            other,
+            ranges: self.caches.meshes.range_pressure(),
             workers: self.caches.textures.pressure(),
         }
     }

@@ -21,6 +21,10 @@ use crate::rasterizer::{CreateError, Gpu, VertexLayoutId, create};
 use crate::render::render_mesh::{MeshDesc, StreamDesc};
 use crate::render::views::render_view_frame::OwnerId;
 
+#[cfg(feature = "test-support")]
+static TRACE_RESIDENCY: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("BLAM_FRAME_RESIDENCY").is_some_and(|value| value == "1"));
+
 /// A part of a GPU buffer: `offset` for `set_vertex_buffer`, `size` bytes from
 /// there. The index buffer of a mesh is bound whole.
 #[derive(Clone, Debug)]
@@ -147,6 +151,41 @@ impl HeldBuffer {
     }
 }
 
+/// Source geometry requested by ready mesh lookups in the current app frame.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+pub struct RangePressure {
+    pub requested_bytes: u64,
+    pub backing_bytes: u64,
+    pub largest_slack_bytes: u64,
+    /// (Buffer ID, distinct requested bytes, allocation bytes) for each page
+    /// with over 1 MiB of slack, largest slack first.
+    pub large_slack_pages: Vec<(BufferId, u64, u64)>,
+}
+
+#[cfg(feature = "test-support")]
+struct RequestedPage {
+    bytes: u64,
+    ranges: Vec<(u64, u64)>,
+}
+
+#[cfg(feature = "test-support")]
+impl RequestedPage {
+    fn requested_bytes(&self) -> u64 {
+        let mut ranges = self.ranges.clone();
+        ranges.sort_unstable();
+        let mut requested = 0;
+        let mut covered_end = 0;
+        for (start, end) in ranges {
+            if end > covered_end {
+                requested += end - start.max(covered_end);
+                covered_end = end;
+            }
+        }
+        requested
+    }
+}
+
 #[derive(Default)]
 struct Buffers {
     held: HashMap<BufferId, HeldBuffer>,
@@ -154,6 +193,8 @@ struct Buffers {
     made: u64,
     #[cfg(any(test, feature = "test-support"))]
     retired_bytes: u64,
+    #[cfg(feature = "test-support")]
+    requested_pages: HashMap<BufferId, RequestedPage>,
 }
 
 impl Buffers {
@@ -174,6 +215,29 @@ impl Buffers {
         held.last_used = frame;
         held.owners.note(owner);
         Some(held)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn note_ranges(&mut self, mesh: &MeshDesc) {
+        let mut note = |id, start, len| {
+            if let Some(buffer) = self.held.get(&id).and_then(|held| held.buffer.as_ref().ok()) {
+                self.requested_pages
+                    .entry(id)
+                    .or_insert_with(|| RequestedPage { bytes: buffer.size(), ranges: Vec::new() })
+                    .ranges
+                    .push((start, start + len));
+            }
+        };
+        let streams = mesh.streams.iter().filter_map(|stream| stream.data.as_ref());
+        for range in std::iter::once(&mesh.vertices).chain(streams) {
+            if !range.bytes().is_empty() {
+                note(range.buffer.id(), u64::from(range.offset), u64::from(range.len));
+            }
+        }
+        if fits(&mesh.indices) {
+            let width = index_bytes(mesh.indices.format);
+            note(mesh.indices.buffer.id(), u64::from(mesh.indices.first) * width, u64::from(mesh.indices.count) * width);
+        }
     }
 
     fn drop_buffer(&mut self, id: BufferId) -> Released {
@@ -205,6 +269,10 @@ impl MeshCache {
     pub fn begin_frame(&mut self, app_frame: u64) {
         if self.app_frame.replace(app_frame) != Some(app_frame) {
             self.frame += 1;
+            #[cfg(feature = "test-support")]
+            if *TRACE_RESIDENCY {
+                self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner).requested_pages.clear();
+            }
             if self.frame.is_multiple_of(16) {
                 self.retire_expired();
             }
@@ -237,6 +305,11 @@ impl MeshCache {
         if let Some(held) = self.meshes.get_mut(&hash).and_then(|held| held.iter_mut().find(|held| held.places.are_of(mesh))) {
             if held.used != used {
                 let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
+                // A different owner in the same frame requests the same bytes.
+                #[cfg(feature = "test-support")]
+                if *TRACE_RESIDENCY && held.used.0 != used.0 {
+                    buffers.note_ranges(mesh);
+                }
                 for id in held.places.buffers() {
                     buffers.used(id, used.0, used.1);
                 }
@@ -247,6 +320,10 @@ impl MeshCache {
         // What is refused for good is bound as zeros instead, so a failure
         // that is left is one of memory.
         let Ok(made) = self.make(gpu, mesh) else { return MeshLookup::OutOfMemory };
+        #[cfg(feature = "test-support")]
+        if *TRACE_RESIDENCY {
+            self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner).note_ranges(mesh);
+        }
         let made = Arc::new(made);
         self.meshes.entry(hash).or_default().push(HeldMesh { places: MeshPlaces::of(mesh), mesh: Arc::clone(&made), used });
         MeshLookup::Ready(made)
@@ -300,6 +377,30 @@ impl MeshCache {
             buffers.bytes + buffers.retired_bytes,
             buffers.retired_bytes,
         ]
+    }
+
+    /// The union of descriptor byte ranges per touched source backing and the
+    /// allocations containing them. Preloads and zero fallbacks are excluded.
+    /// Empty unless `BLAM_FRAME_RESIDENCY=1`.
+    #[cfg(feature = "test-support")]
+    pub fn range_pressure(&self) -> RangePressure {
+        let mut pressure = RangePressure::default();
+        if !*TRACE_RESIDENCY {
+            return pressure;
+        }
+        let buffers = self.lock();
+        for (&id, page) in &buffers.requested_pages {
+            let requested = page.requested_bytes();
+            let slack = page.bytes - requested;
+            pressure.requested_bytes += requested;
+            pressure.backing_bytes += page.bytes;
+            pressure.largest_slack_bytes = pressure.largest_slack_bytes.max(slack);
+            if slack > 1 << 20 {
+                pressure.large_slack_pages.push((id, requested, page.bytes));
+            }
+        }
+        pressure.large_slack_pages.sort_unstable_by_key(|&(id, requested, bytes)| (std::cmp::Reverse(bytes - requested), id));
+        pressure
     }
 
     /// Lets go of the longest unused buffers until at most `bytes` are held.

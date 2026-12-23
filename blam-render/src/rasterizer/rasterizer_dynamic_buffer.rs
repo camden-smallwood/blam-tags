@@ -279,6 +279,21 @@ impl UploadRing {
             .chain(self.writes.iter().chain(&self.kept).map(|write| &write.buffer))
     }
 
+    /// Per lane: GPU allocation, aligned demand this turn. Last pair:
+    /// pending and spare CPU vector capacity, outside the GPU estimate.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn pressure(&self) -> [[u64; 2]; 6] {
+        let mut out = [[0; 2]; 6];
+        for (entry, lane) in out.iter_mut().zip(&self.lanes) {
+            *entry = [lane.buffer.as_ref().map_or(0, wgpu::Buffer::size), lane.cursor.frame];
+        }
+        out[5] = [
+            self.writes.iter().chain(&self.kept).map(|w| w.bytes.capacity() as u64).sum(),
+            self.spare.iter().map(|v| v.capacity() as u64).sum(),
+        ];
+        out
+    }
+
     /// Called with the number of the present app frame before anything is
     /// written; again with the same number it does nothing.
     pub fn begin_app_frame(&mut self, app_frame: u64) {

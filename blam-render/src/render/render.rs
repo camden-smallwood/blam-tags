@@ -302,6 +302,11 @@ impl FrameStore {
         self.draws.bound_images()
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn buffer_pressure(&self) -> ([[u64; 2]; 6], [[u64; 3]; 4], [u64; 4]) {
+        (self.uploads.pressure(), self.draws.heap_pressure(), self.draws.other_pressure(&self.uploads))
+    }
+
     /// Distinct live upload, retained draw, query and timing buffers. The
     /// same upload may be referenced by several stages' kept bind groups.
     pub(crate) fn buffer_bytes(&self) -> u64 {

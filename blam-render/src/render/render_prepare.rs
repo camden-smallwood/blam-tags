@@ -1526,6 +1526,40 @@ pub(crate) struct DrawStore {
 }
 
 impl DrawStore {
+    /// GPU capacity, addressable span and live bytes for each block heap,
+    /// followed by the instance rows. Excludes retired buffers in groups.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn heap_pressure(&self) -> [[u64; 3]; 4] {
+        let block = |heap: &Blocks| [
+            heap.buffer.as_ref().map_or(0, wgpu::Buffer::size), heap.bytes.len() as u64, u64::from(heap.live),
+        ];
+        let rows = [
+            self.rows.buffer.as_ref().map_or(0, wgpu::Buffer::size),
+            self.rows.held.len() as u64 * u64::from(ROW),
+            u64::from(self.rows.slots + self.rows.copies) * u64::from(ROW),
+        ];
+        [block(&self.still), block(&self.moving), block(&self.placed), rows]
+    }
+
+    /// Additional draw backings beyond the current ring and heap handles,
+    /// by vertex, index, uniform and storage usage (including static storage).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn other_pressure(&self, uploads: &UploadRing) -> [u64; 4] {
+        #[allow(clippy::mutable_key_type, reason = "wgpu buffers compare by stable handle")]
+        let mut seen: HashSet<_> = uploads.buffers().collect();
+        seen.extend([&self.still.buffer, &self.moving.buffer, &self.placed.buffer, &self.rows.buffer].into_iter().flatten());
+        let mut totals = [0; 4];
+        for buffer in self.buffers().filter(|b| seen.insert(*b)) {
+            let flags = buffer.usage();
+            let at = if flags.contains(wgpu::BufferUsages::VERTEX) { 0 }
+                else if flags.contains(wgpu::BufferUsages::INDEX) { 1 }
+                else if flags.contains(wgpu::BufferUsages::UNIFORM) { 2 }
+                else { 3 };
+            totals[at] += buffer.size();
+        }
+        totals
+    }
+
     /// Persistent material groups only. Brief groups can also contain graph
     /// targets, which are accounted separately by the view and target pool.
     #[cfg(feature = "test-support")]
