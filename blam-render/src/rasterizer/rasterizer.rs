@@ -279,6 +279,16 @@ impl Gpu {
         }
     }
 
+    /// Current Metal resource allocation on this device, independent of
+    /// the renderer's logical cache accounting and the system's budget.
+    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    pub fn metal_allocated(&self) -> Option<usize> {
+        use objc2_metal::MTLDevice as _;
+        // SAFETY: only query an allocation counter while holding the guard.
+        let device = unsafe { self.device.as_hal::<wgpu::hal::api::Metal>() }?;
+        Some(device.raw_device().currentAllocatedSize())
+    }
+
     /// A buffer holding `contents` (padded with zeros to whole words), for
     /// `usage` and `COPY_DST`: made unmapped and written through the queue,
     /// so the contents reach it before the next submission.
