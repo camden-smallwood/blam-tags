@@ -219,24 +219,26 @@ impl Buffers {
 
     #[cfg(feature = "test-support")]
     fn note_ranges(&mut self, mesh: &MeshDesc) {
-        let mut note = |id, start, len| {
-            if let Some(buffer) = self.held.get(&id).and_then(|held| held.buffer.as_ref().ok()) {
-                self.requested_pages
-                    .entry(id)
-                    .or_insert_with(|| RequestedPage { bytes: buffer.size(), ranges: Vec::new() })
-                    .ranges
-                    .push((start, start + len));
-            }
-        };
         let streams = mesh.streams.iter().filter_map(|stream| stream.data.as_ref());
         for range in std::iter::once(&mesh.vertices).chain(streams) {
             if !range.bytes().is_empty() {
-                note(range.buffer.id(), u64::from(range.offset), u64::from(range.len));
+                self.note_range(range.buffer.id(), u64::from(range.offset), u64::from(range.len));
             }
         }
         if fits(&mesh.indices) {
             let width = index_bytes(mesh.indices.format);
-            note(mesh.indices.buffer.id(), u64::from(mesh.indices.first) * width, u64::from(mesh.indices.count) * width);
+            self.note_range(mesh.indices.buffer.id(), u64::from(mesh.indices.first) * width, u64::from(mesh.indices.count) * width);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn note_range(&mut self, id: BufferId, start: u64, len: u64) {
+        if let Some(buffer) = self.held.get(&id).and_then(|held| held.buffer.as_ref().ok()) {
+            self.requested_pages
+                .entry(id)
+                .or_insert_with(|| RequestedPage { bytes: buffer.size(), ranges: Vec::new() })
+                .ranges
+                .push((start, start + len));
         }
     }
 
@@ -498,6 +500,17 @@ impl MeshCache {
             IndexFormat::U32 => wgpu::IndexFormat::Uint32,
         };
         Ok(GpuMesh { vertices, indices, index_format, first_index, streams, layout: mesh.layout_id() })
+    }
+
+    /// A single vertex stream whose draw supplies its own frame indices.
+    pub(crate) fn vertex_only(&mut self, gpu: &Gpu, range: &VertexRange) -> Result<MeshBinding, CreateError> {
+        let binding = self.vertices(gpu, Some(range), 0)?;
+        #[cfg(feature = "test-support")]
+        if *TRACE_RESIDENCY && binding.size != 0 {
+            self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner)
+                .note_range(range.buffer.id(), binding.offset, binding.size);
+        }
+        Ok(binding)
     }
 
     /// `range`, or at least `zeros` bytes of zero where it has no bytes.

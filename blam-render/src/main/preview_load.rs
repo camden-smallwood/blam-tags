@@ -736,6 +736,12 @@ pub struct ScenePart {
 /// Whatever a layer keeps that names meshes, materials or instances.
 pub trait LayerOutput: Any + Send + Sync {
     fn rebase(&mut self, at: SceneBase);
+
+    /// Skip whole-mesh speculation for layers whose warm pass uploads
+    /// only a subset of the scene's CPU buffers.
+    fn preload_meshes(&self) -> bool {
+        true
+    }
 }
 
 /// The outputs of all layers, rebased, for [`GameLoad::finish`].
@@ -954,8 +960,10 @@ impl Schedule<'_> {
             LoadError::Cancelled => LoadError::Cancelled,
             LoadError::Failed(why) => LoadError::Failed(format!("{}: {why}", spec.name)),
         })?;
-        for mesh in &part.scene.meshes {
-            self.cx.sink.mesh(&mesh.desc);
+        if part.output.as_deref().is_none_or(LayerOutput::preload_meshes) {
+            for mesh in &part.scene.meshes {
+                self.cx.sink.mesh(&mesh.desc);
+            }
         }
         // Empty until now: a layer is taken from the waiting ones once.
         let _ = made.set(MadeLayer { name: spec.name, part, took: since.elapsed() });

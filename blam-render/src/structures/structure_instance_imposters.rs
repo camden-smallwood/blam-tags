@@ -727,6 +727,12 @@ impl InstanceImposters {
 /// The scene slots of the structure are final from the start; the layer's own
 /// slots and materials move.
 impl LayerOutput for InstanceImposters {
+    fn preload_meshes(&self) -> bool {
+        // Only Reach can bind resident index runs. The later games build
+        // every draw's indices in run_indices; warm their vertices instead.
+        self.form != Some(ImposterForm::Halo4)
+    }
+
     fn rebase(&mut self, at: SceneBase) {
         for entry in &mut self.entries {
             entry.slot += at.instance;

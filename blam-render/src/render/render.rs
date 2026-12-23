@@ -271,7 +271,7 @@ impl FrameStore {
     pub fn begin_app_frame(&mut self, app_frame: u64) {
         self.app_frame = app_frame;
         self.uploads.begin_app_frame(app_frame);
-        self.draws.trim(app_frame);
+        self.draws.trim(app_frame, &self.uploads);
         self.screens.trim(app_frame);
         self.kept.trim(app_frame);
     }

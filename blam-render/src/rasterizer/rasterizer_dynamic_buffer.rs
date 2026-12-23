@@ -202,10 +202,16 @@ impl Cursor {
         Some(offset)
     }
 
-    /// Parts with room for all of this app frame and `size` bytes more, at
-    /// least twice as large. The caller goes on in another buffer.
+    /// Keep doubling small parts. Large variable-length index lists can
+    /// cross a power of two by very little; reserve in quarter steps there.
     fn grow(&mut self, size: u64) {
-        self.part = (self.frame + size).next_power_of_two().max(self.part * 2);
+        let needed = self.frame + size;
+        self.part = if needed > 1 << 20 {
+            let target = needed.max(self.part + self.part / 4);
+            target.next_multiple_of(target.next_power_of_two() / 8)
+        } else {
+            needed.next_power_of_two().max(self.part * 2)
+        };
         self.used = 0;
     }
 
@@ -219,7 +225,7 @@ impl Cursor {
             return false;
         }
         self.quiet = 0;
-        self.part /= 2;
+        self.part = (self.part / 2).max(SMALLEST_PART).next_multiple_of(u64::from(UNIFORM_ALIGNMENT));
         true
     }
 }
@@ -240,8 +246,7 @@ struct Write {
     turn: u64,
 }
 
-/// Buffers for what one app frame writes: three frames of room, doubled when
-/// short. One per view.
+/// Buffers for what one app frame writes: three frames of room. One per view.
 ///
 /// When the room runs out in the middle of a frame the ring goes on in a second
 /// buffer. What was handed out before stays valid: every [`RingSlice`] holds
@@ -256,6 +261,9 @@ pub(crate) struct UploadRing {
     /// For buffers that are not the ring's ([`Self::write_kept_as`]).
     kept: Vec<Write>,
     spare: Vec<Vec<u8>>,
+    /// Large index writes should not make each small staging list grow to
+    /// the size of the scene as the order of writes changes between frames.
+    index_spare: Vec<u8>,
     /// Why the last [`Self::flush`] lost bytes, for the next caller that can
     /// hand an error on.
     failure: Option<CreateError>,
@@ -270,6 +278,7 @@ impl UploadRing {
             writes: Vec::new(),
             kept: Vec::new(),
             spare: Vec::new(),
+            index_spare: Vec::new(),
             failure: None,
         }
     }
@@ -289,7 +298,7 @@ impl UploadRing {
         }
         out[5] = [
             self.writes.iter().chain(&self.kept).map(|w| w.bytes.capacity() as u64).sum(),
-            self.spare.iter().map(|v| v.capacity() as u64).sum(),
+            self.spare.iter().map(|v| v.capacity() as u64).sum::<u64>() + self.index_spare.capacity() as u64,
         ];
         out
     }
@@ -302,9 +311,12 @@ impl UploadRing {
         }
         self.app_frame = Some(app_frame);
         self.turn += 1;
-        for lane in &mut self.lanes {
+        for (at, lane) in self.lanes.iter_mut().enumerate() {
             if lane.cursor.next_frame() {
                 lane.buffer = None;
+                if at == RingUse::Index as usize && self.index_spare.capacity() as u64 > lane.cursor.part {
+                    self.index_spare = Vec::new();
+                }
             }
         }
         // A frame that was never submitted leaves its writes here. Once its
@@ -385,7 +397,11 @@ impl UploadRing {
                 (buffer, offset)
             }
         };
-        let bytes = self.fill(whole as usize, initial);
+        let bytes = if matches!(category, UploadCategory::FrameIndices) {
+            Self::filled(std::mem::take(&mut self.index_spare), whole as usize, initial)
+        } else {
+            self.fill(whole as usize, initial)
+        };
         Ok(Reserved { write: Write { buffer, offset, bytes, category, turn }, size: size as usize })
     }
 
@@ -418,8 +434,23 @@ impl UploadRing {
     /// Use the source bytes directly as the initial data when supplied, so a
     /// slice written in full only needs its alignment padding zeroed.
     fn fill<'a>(&mut self, size: usize, initial: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
-        let mut bytes = self.spare.pop().unwrap_or_default();
-        bytes.reserve(size);
+        let bytes = if size > SMALLEST_PART as usize {
+            // Reuse the smallest adequate staging list for a large write.
+            self.spare.iter().enumerate().filter(|(_, bytes)| bytes.capacity() >= size)
+                .min_by_key(|(_, bytes)| bytes.capacity()).map(|(i, _)| i)
+                .map(|i| self.spare.swap_remove(i)).or_else(|| self.spare.pop()).unwrap_or_default()
+        } else {
+            self.spare.pop().unwrap_or_default()
+        };
+        Self::filled(bytes, size, initial)
+    }
+
+    fn filled<'a>(mut bytes: Vec<u8>, size: usize, initial: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+        if size > bytes.capacity() && size > SMALLEST_PART as usize {
+            bytes.reserve_exact(size.next_multiple_of(size.next_power_of_two() / 8));
+        } else {
+            bytes.reserve(size);
+        }
         for part in initial {
             bytes.extend_from_slice(part);
         }
@@ -496,12 +527,15 @@ impl UploadRing {
 
     fn recycle(&mut self, run: impl IntoIterator<Item = Write>) {
         for write in run {
-            if self.spare.len() == SPARE_LISTS {
-                return;
-            }
             let mut bytes = write.bytes;
             bytes.clear();
-            self.spare.push(bytes);
+            if matches!(write.category, UploadCategory::FrameIndices) {
+                if bytes.capacity() > self.index_spare.capacity() {
+                    self.index_spare = bytes;
+                }
+            } else if self.spare.len() < SPARE_LISTS {
+                self.spare.push(bytes);
+            }
         }
     }
 }
@@ -685,6 +719,22 @@ mod tests {
         assert_eq!(cursor.take(1, 512), Some(SMALLEST_PART * 2));
         cursor.grow(SMALLEST_PART * 5);
         assert_eq!(cursor.part, SMALLEST_PART * 8);
+    }
+
+    #[test]
+    fn large_turns_keep_three_aligned_regions_without_a_power_of_two_jump() {
+        let mut cursor = Cursor { part: 4 << 20, ..Cursor::NEW };
+        cursor.grow((4 << 20) + 256);
+        assert_eq!(cursor.part, 5 << 20);
+        for turn in 0..FRAMES {
+            assert_eq!(cursor.take(turn, 5 << 20), Some(turn * (5 << 20)));
+            assert!(!cursor.next_frame());
+        }
+        for _ in 0..10 * SHRINK_AFTER {
+            cursor.next_frame();
+            assert!(cursor.part.is_multiple_of(u64::from(UNIFORM_ALIGNMENT)));
+        }
+        assert_eq!(cursor.part, SMALLEST_PART);
     }
 
     #[test]

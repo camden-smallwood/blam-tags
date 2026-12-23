@@ -1362,6 +1362,10 @@ type MadeGroup = Result<wgpu::BindGroup, String>;
 /// The bind groups of a view by what they hold.
 struct Groups {
     kept: Table<GroupKey, MadeGroup>,
+    /// Uniform groups can refer to several heaps at once. Once a heap or
+    /// ring is replaced, those bindings cannot be reused by a later frame.
+    uniforms: Table<GroupKey, MadeGroup>,
+    uniform_sizes: [u64; 5],
     /// Those that hold a target of the frame or a part of the ring.
     brief: Table<GroupKey, MadeGroup>,
     /// The depth of a target, without its stencil.
@@ -1370,13 +1374,39 @@ struct Groups {
 
 impl Groups {
     fn new() -> Self {
-        Self { kept: Table::new(), brief: Table::new(), depths: Table::new() }
+        Self { kept: Table::new(), uniforms: Table::new(), uniform_sizes: [0; 5], brief: Table::new(), depths: Table::new() }
+    }
+
+    fn follow_uniforms(&mut self, written: &Written) {
+        let active = [&written.views, &written.draws, &written.still, &written.moving, &written.objects];
+        let sizes = active.map(|slot| slot.as_ref().map_or(0, |(buffer, _)| buffer.size()));
+        if self.uniform_sizes == sizes {
+            return;
+        }
+        self.uniform_sizes = sizes;
+        // This table is separate from textures and storage, so growth
+        // touches only the comparatively few uniform layouts. Prepared
+        // frames and submitted commands keep their own group handles.
+        for row in &mut self.uniforms.rows {
+            if row.key.parts.iter().any(|part| matches!(part, Part::Buffer(buffer, ..)
+                if !active.iter().any(|slot| slot.as_ref().is_some_and(|(current, _)| current == buffer))))
+            {
+                row.used = 0;
+            }
+        }
+        self.uniforms.sweep(1, drop);
     }
 
     /// `bindings` are those of `parts`. `brief`: they are of this frame, or of
     /// one of the next few.
     fn get(&mut self, gpu: &Gpu, layout: &GroupLayout, bindings: &[u32], parts: Vec<Part>, brief: bool, now: u64) -> Result<wgpu::BindGroup, CreateError> {
         let table = if brief { &mut self.brief } else { &mut self.kept };
+        Self::get_in(table, gpu, layout, bindings, parts, now)
+    }
+
+    fn get_in(
+        table: &mut Table<GroupKey, MadeGroup>, gpu: &Gpu, layout: &GroupLayout, bindings: &[u32], parts: Vec<Part>, now: u64,
+    ) -> Result<wgpu::BindGroup, CreateError> {
         let key = GroupKey { layout: layout.id, parts };
         let at = match table.find(&key, now) {
             Some(at) => at,
@@ -1577,7 +1607,7 @@ impl DrawStore {
         let dynamic = self.dynamic.values().flat_map(|slice| {
             std::iter::once(&slice.vertices.buffer).chain(slice.indices.iter().map(|(indices, _)| &indices.buffer))
         });
-        let groups = self.groups.kept.rows.iter().chain(&self.groups.brief.rows).flat_map(|row| &row.key.parts)
+        let groups = self.groups.kept.rows.iter().chain(&self.groups.uniforms.rows).chain(&self.groups.brief.rows).flat_map(|row| &row.key.parts)
             .filter_map(|part| if let Part::Buffer(buffer, ..) = part { Some(buffer) } else { None });
         heaps.chain(dynamic).chain(groups).chain(self.index_cache.iter().map(|kept| &kept.slice.buffer))
     }
@@ -1703,8 +1733,11 @@ impl DrawStore {
     }
 
     /// Bind groups nobody used for 120 app frames go.
-    pub fn trim(&mut self, app_frame: u64) {
+    pub fn trim(&mut self, app_frame: u64, uploads: &UploadRing) {
         self.app_frame = app_frame;
+        if self.index_cache.as_ref().is_some_and(|cached| !uploads.has_index_slice(cached.turn, &cached.slice)) {
+            self.index_cache = None;
+        }
         let since = app_frame.saturating_sub(KEPT_BRIEF_FRAMES);
         self.groups.brief.sweep(since, drop);
         self.groups.depths.sweep(since, drop);
@@ -1724,6 +1757,7 @@ impl DrawStore {
             return;
         }
         self.next_sweep = app_frame + SWEEP_EVERY;
+        self.dynamic.retain(|_, entry| uploads.holds(entry.turn));
         // Many of these are made for one frame alone.
         self.laid.sweep(since, drop);
         let since = app_frame.saturating_sub(KEPT_FRAMES);
@@ -1736,6 +1770,7 @@ impl DrawStore {
         });
         self.objects.sweep(since, |block| self.placed.give_back(block.place));
         self.groups.kept.sweep(since, drop);
+        self.groups.uniforms.sweep(since, drop);
     }
 
     /// Another world starts anew. After an edit a mesh may hang on other nodes,
@@ -2184,6 +2219,9 @@ impl DrawStore {
         let Gathered { draws, written, .. } = gathered;
         let (blocks_written, blocks_kept) = (written.blocks_written, written.blocks_kept);
         let warms = cx.warm;
+        if !warms {
+            self.groups.follow_uniforms(&written);
+        }
         let indices = if warms {
             IndexBindings::default()
         } else {
@@ -2333,14 +2371,26 @@ impl Binder<'_> {
         // whatever is missing is on its way at once.
         let meshless = drawn.planned.effect.is_some()
             && drawn.planned.pass.pass.layout == *PLACEHOLDER_LAYOUT;
+        // Only the instance-imposter pass in the Halo 4 family streams
+        // every index run. Leave mesh indices available to other passes,
+        // picking and tools, and fall back to the normal path on any
+        // nonstandard layout or a real resident-index draw.
+        let id = drawn.planned.mesh;
+        let vertex_only = !meshless && self.work.stage(drawn.stage).id == StageId::Imposters
+            && matches!(self.work.world.assets.game, Some(blam_tags::game::GameId::Halo4 | blam_tags::game::GameId::Halo2Amp))
+            && (self.need == Need::Warm || matches!(drawn.planned.indices, PlannedIndices::Frame(_)))
+            && self.work.dynamic.get(id).is_none()
+            && self.work.world.mesh(id).desc.streams.is_empty()
+            && self.work.world.mesh(id).desc.facial.is_none();
         if self.need == Need::Warm {
             // Keep shared static geometry ready for camera turns. Dynamic
             // streams and bind groups belong only to a submitted frame.
-            let id = drawn.planned.mesh;
             if !meshless && !self.mesh_places.contains_key(&(id, None)) {
                 let desc = &self.work.world.mesh(id).desc;
                 let streamed = self.work.dynamic.get(id).is_some_and(|made| made.indices.is_some()) && desc.streams.is_empty();
-                if !streamed && matches!(self.caches.meshes.get(self.gpu, desc), MeshLookup::OutOfMemory) {
+                if vertex_only {
+                    self.caches.meshes.vertex_only(self.gpu, &desc.vertices)?;
+                } else if !streamed && matches!(self.caches.meshes.get(self.gpu, desc), MeshLookup::OutOfMemory) {
                     return Err(CreateError::OutOfMemory);
                 }
                 self.mesh_places.insert((id, None), 0);
@@ -2354,7 +2404,13 @@ impl Binder<'_> {
             }
             return Ok(None);
         }
-        let mesh = if meshless { None } else { Some(self.mesh(drawn.planned.mesh, drawn.slot)?) };
+        // Touch the live backing even on an attempt awaiting a texture.
+        let vertex = if vertex_only {
+            Some(self.caches.meshes.vertex_only(self.gpu, &self.work.world.mesh(id).desc.vertices)?)
+        } else {
+            None
+        };
+        let mesh = if meshless || vertex_only { None } else { Some(self.mesh(id, drawn.slot)?) };
         let at = self.answer(drawn)?;
         let Ok(answer) = &self.answers[at] else { return Ok(None) };
         let (layout, waits) = (Arc::clone(&answer.layout), answer.waits);
@@ -2400,7 +2456,16 @@ impl Binder<'_> {
                 return Err(CreateError::Invalid(format!("it draws the indices {range:?} of the frame's {}", self.work.plan.indices.len())));
             }
         };
-        let vertices = mesh.map_or(0..0, |mesh| mesh.vertices.clone());
+        let vertices = if let Some(binding) = vertex {
+            if binding.size == 0 {
+                return Ok(None);
+            }
+            let at = self.vertices.len();
+            self.vertices.push((binding.buffer.as_ref().clone(), binding.offset..binding.offset + binding.size));
+            at..at + 1
+        } else {
+            mesh.map_or(0..0, |mesh| mesh.vertices.clone())
+        };
 
         let rows = self.rows(&layout)?;
         let (blocks, offsets, offset_count) = self.blocks(drawn, &layout)?;
@@ -2841,7 +2906,7 @@ impl Binder<'_> {
                     Part::Buffer(wgpu::Buffer::clone(buffer), 0, NonZeroU64::new(u64::from(sizes[*lifetime as usize])))
                 };
                 let parts = bound_blocks().map(part).collect();
-                let group = self.groups.get(self.gpu, layout, &places, parts, false, self.work.now)?;
+                let group = Groups::get_in(&mut self.groups.uniforms, self.gpu, layout, &places, parts, self.work.now)?;
                 self.block_groups.insert(key, group.clone());
                 group
             }
@@ -2862,6 +2927,24 @@ fn formats_of(gpu: &Gpu, compiled: &CompiledFrame, recipe: &FrameDesc, view_size
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_groups_follow_the_current_heaps_even_when_only_one_grows() {
+        let Some(gpu) = crate::harness::device::gpu_for("uniform_groups_follow_the_current_heaps") else { return };
+        let make = |bytes| kept_buffer(gpu, "uniform", bytes, wgpu::BufferUsages::UNIFORM, 4096).unwrap();
+        let first = make(256);
+        let stable = make(512);
+        let mut written = Written { still: Some((first.clone(), 0)), moving: Some((stable.clone(), 0)), ..Written::default() };
+        let mut groups = Groups::new();
+        groups.follow_uniforms(&written);
+        let key = |buffer: &wgpu::Buffer| GroupKey { layout: 1, parts: vec![Part::Buffer(buffer.clone(), 0, NonZeroU64::new(256))] };
+        groups.uniforms.add(key(&first), Err("old".into()), 1);
+        groups.uniforms.add(key(&stable), Err("unchanged".into()), 1);
+        written.still = Some((make(1024), 0));
+        groups.follow_uniforms(&written);
+        assert!(groups.uniforms.find(&key(&first), 2).is_none());
+        assert_eq!(groups.uniforms.find(&key(&stable), 2), Some(0));
+    }
 
     #[test]
     fn ce_snapshots_ignore_refused_writes_and_keep_untouched_registers() {
