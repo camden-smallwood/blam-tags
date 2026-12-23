@@ -901,13 +901,12 @@ impl Reads for ConciseCoordinates {
     const FIELDS: &'static [Want] = &[Want::new("texcoord")];
 }
 
-/// `per_instance_lightmap_texcoords`, all in one buffer.
+/// `per_instance_lightmap_texcoords`, in pages of whole instance rows.
 fn read_instance_coordinates(root: &TagStruct<'_>, tags: &Tags) -> Result<Vec<VertexRange>, TagLoadError> {
     let Some(block) = root.field_path("imported geometry/per_instance_lightmap_texcoords").and_then(|f| f.as_block()) else {
         return Ok(Vec::new());
     };
-    let mut bytes = Vec::new();
-    let mut ends = Vec::with_capacity(block.len());
+    let mut pages = InstanceUvPages { ranges: Vec::with_capacity(block.len()), ..InstanceUvPages::default() };
     for row in block.iter() {
         let mut rows = Rows::of::<RawCoordinates>(&row, "texture coordinates", Some(tags))?.filter(|rows| rows.len() > 0);
         if rows.is_none() {
@@ -915,25 +914,56 @@ fn read_instance_coordinates(root: &TagStruct<'_>, tags: &Tags) -> Result<Vec<Ve
         }
         if let Some(rows) = &rows {
             let [coordinates] = rows.cells();
-            bytes.reserve(rows.len() * 8);
-            for v in 0..rows.len() {
-                for component in coordinates.reals::<2>(v) {
-                    bytes.extend_from_slice(&component.to_le_bytes());
-                }
+            pages.push((0..rows.len()).map(|vertex| coordinates.reals::<2>(vertex)));
+        } else {
+            pages.push(std::iter::empty());
+        }
+    }
+    Ok(pages.finish())
+}
+
+#[derive(Default)]
+struct InstanceUvPages {
+    bytes: Vec<u8>,
+    ends: Vec<u32>,
+    ranges: Vec<VertexRange>,
+}
+
+impl InstanceUvPages {
+    const PAGE_BYTES: usize = 512 * 1024;
+
+    fn push(&mut self, coordinates: impl ExactSizeIterator<Item = [f32; 2]>) {
+        let len = coordinates.len() * size_of::<[f32; 2]>();
+        // A single oversized row needs its own page. Empty rows still occupy
+        // their original instance slots at the current end of the page.
+        if len != 0 && !self.bytes.is_empty() && len > Self::PAGE_BYTES.saturating_sub(self.bytes.len()) {
+            self.flush();
+        }
+        self.bytes.reserve(len);
+        for coordinate in coordinates {
+            for component in coordinate {
+                self.bytes.extend_from_slice(&component.to_le_bytes());
             }
         }
-        ends.push(bytes.len() as u32);
+        self.ends.push(self.bytes.len() as u32);
     }
-    bytes.shrink_to_fit();
-    let buffer = GeometryBuffer::new(bytes);
-    let mut start = 0;
-    Ok(ends
-        .into_iter()
-        .map(|end| {
-            let offset = std::mem::replace(&mut start, end);
-            VertexRange { buffer: buffer.clone(), offset, len: end - offset }
-        })
-        .collect())
+
+    fn flush(&mut self) {
+        self.bytes.shrink_to_fit();
+        let buffer = GeometryBuffer::new(std::mem::take(&mut self.bytes));
+        let mut offset = 0;
+        for end in self.ends.drain(..) {
+            self.ranges.push(VertexRange { buffer: buffer.clone(), offset, len: end - offset });
+            offset = end;
+        }
+    }
+
+    fn finish(mut self) -> Vec<VertexRange> {
+        if !self.ends.is_empty() {
+            self.flush();
+        }
+        self.ranges
+    }
 }
 
 /// A block of single numbers.
@@ -1637,6 +1667,61 @@ impl LightmapBsp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_uv_pages_keep_rows_offsets_and_exact_bytes() {
+        let mut pages = InstanceUvPages::default();
+        let vertices_per_page = InstanceUvPages::PAGE_BYTES / 8;
+        pages.push(std::iter::empty());
+        pages.push(std::iter::repeat_n([0.5, 0.25], vertices_per_page - 1));
+        pages.push(std::iter::once([-0.0, f32::from_bits(0x3f80_0001)]));
+        pages.push(std::iter::empty());
+        pages.push(std::iter::once([1.0, -2.0]));
+        pages.push(std::iter::empty());
+        let ranges = pages.finish();
+
+        assert_eq!(ranges.len(), 6);
+        assert_eq!(ranges[0].buffer.bytes().len(), InstanceUvPages::PAGE_BYTES);
+        assert_eq!(ranges[4].buffer.bytes().len(), 8);
+        assert_ne!(ranges[0].buffer.id(), ranges[4].buffer.id());
+        assert!(ranges[..4].iter().all(|range| range.buffer.id() == ranges[0].buffer.id()));
+        assert_eq!(ranges[5].buffer.id(), ranges[4].buffer.id());
+        let locations: Vec<_> = ranges.iter().map(|range| (range.offset as usize, range.len as usize)).collect();
+        let page = InstanceUvPages::PAGE_BYTES;
+        assert_eq!(locations, [(0, 0), (0, page - 8), (page - 8, 8), (page, 0), (0, 8), (8, 0)]);
+        assert_eq!(ranges[2].bytes(), &[0, 0, 0, 128, 1, 0, 128, 63]);
+        assert_eq!(ranges[4].bytes(), &[0, 0, 128, 63, 0, 0, 0, 192]);
+    }
+
+    #[test]
+    fn an_oversized_instance_uv_row_has_its_own_page() {
+        let mut pages = InstanceUvPages::default();
+        let vertices = InstanceUvPages::PAGE_BYTES / 8 + 1;
+        pages.push(std::iter::once([0.0, 1.0]));
+        pages.push(std::iter::repeat_n([1.0, 0.0], vertices));
+        pages.push(std::iter::once([0.0, 1.0]));
+        let ranges = pages.finish();
+
+        assert_eq!(ranges.len(), 3);
+        assert!(ranges.iter().all(|range| range.offset == 0 && range.bytes().len() == range.buffer.bytes().len()));
+        assert_eq!(ranges[1].bytes().len(), vertices * 8);
+        assert_eq!(ranges[0].bytes().len(), 8);
+        assert_eq!(ranges[2].bytes().len(), 8);
+        assert_ne!(ranges[0].buffer.id(), ranges[1].buffer.id());
+        assert_ne!(ranges[1].buffer.id(), ranges[2].buffer.id());
+    }
+
+    #[test]
+    fn empty_instance_uv_rows_keep_their_slots_without_backing_bytes() {
+        let mut pages = InstanceUvPages::default();
+        pages.push(std::iter::empty());
+        pages.push(std::iter::empty());
+        let ranges = pages.finish();
+
+        assert_eq!(ranges.len(), 2);
+        assert!(ranges.iter().all(|range| range.offset == 0 && range.is_empty() && range.buffer.bytes().is_empty()));
+        assert_eq!(ranges[0].buffer.id(), ranges[1].buffer.id());
+    }
 
     fn block(vertices: usize) -> PerVertexBlock {
         // 1.0 in every half.

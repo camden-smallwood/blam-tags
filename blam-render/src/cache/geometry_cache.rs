@@ -162,6 +162,8 @@ pub struct RangePressure {
     /// (Buffer ID, distinct requested bytes, allocation bytes) for each page
     /// with over 1 MiB of slack, largest slack first.
     pub large_slack_pages: Vec<(BufferId, u64, u64)>,
+    /// Half-open intervals for the optional offline vertex packing replay.
+    pub large_ranges: Vec<(BufferId, Vec<(u64, u64)>)>,
 }
 
 #[cfg(feature = "test-support")]
@@ -422,6 +424,8 @@ impl MeshCache {
             return pressure;
         }
         let buffers = self.lock();
+        static TRACE_PAGES: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("BLAM_PROFILE_VERTEX_PAGES").is_some_and(|value| value == "1"));
         for (&id, page) in &buffers.requested_pages {
             let requested = page.requested_bytes();
             let slack = page.bytes - requested;
@@ -430,6 +434,12 @@ impl MeshCache {
             pressure.largest_slack_bytes = pressure.largest_slack_bytes.max(slack);
             if slack > 1 << 20 {
                 pressure.large_slack_pages.push((id, requested, page.bytes));
+            }
+            if *TRACE_PAGES && page.bytes > 1 << 20 {
+                let mut spans = page.ranges.clone();
+                spans.sort_unstable();
+                spans.dedup();
+                pressure.large_ranges.push((id, spans));
             }
         }
         pressure.large_slack_pages.sort_unstable_by_key(|&(id, requested, bytes)| (std::cmp::Reverse(bytes - requested), id));

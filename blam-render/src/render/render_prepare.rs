@@ -359,6 +359,22 @@ fn class_of(size: u32, limit: u32) -> Option<u32> {
     (size <= limit).then(|| size.max(UNIFORM_ALIGNMENT).checked_next_power_of_two().map_or(limit, |class| class.min(limit)))
 }
 
+/// Retained object and material rows are repeated thousands of times.
+/// Subdivide large classes while keeping every dynamic offset aligned.
+fn retained_class(size: u32, limit: u32) -> Option<u32> {
+    let upper = class_of(size, limit)?;
+    let step = (upper.next_power_of_two() / 8).max(UNIFORM_ALIGNMENT);
+    Some(size.max(1).next_multiple_of(step).min(upper))
+}
+
+/// Four growth steps per doubling above 1 MiB. The contents of a growing
+/// heap must be re-uploaded, so don't grow by just one row at a time.
+fn heap_capacity(size: u64, limit: u64) -> u64 {
+    let upper = size.next_power_of_two();
+    let room = if size > 1 << 20 { size.next_multiple_of(upper / 8) } else { upper };
+    room.min(limit & !3).max(size)
+}
+
 /// Uniform blocks that outlive a frame, in one buffer, with a copy of what the
 /// buffer holds.
 struct Blocks {
@@ -472,7 +488,7 @@ fn kept_buffer(gpu: &Gpu, label: &'static str, size: u64, usage: wgpu::BufferUsa
     }
     let descriptor = wgpu::BufferDescriptor {
         label: Some(label),
-        size: size.next_power_of_two().min(limit & !3).max(size),
+        size: heap_capacity(size, limit),
         usage: usage | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     };
@@ -2032,7 +2048,7 @@ impl DrawStore {
                 let over = touched(BlockLifetime::Object);
                 let rows = pass.resolved.pass.rows;
                 let size = object_row_size(rows.family, rows.object).max(pass.block(BlockLifetime::Object));
-                let Some(size) = class_of(size, limit) else {
+                let Some(size) = retained_class(size, limit) else {
                     problems.add(work, stage, planned, &too_large(size, gpu));
                     continue;
                 };
@@ -2212,7 +2228,7 @@ impl DrawStore {
             return false;
         }
         let size = bytes.len() as u32;
-        let Some(class) = class_of(size, uniform_limit(gpu)) else {
+        let Some(class) = retained_class(size, uniform_limit(gpu)) else {
             bound.refused = Some(too_large(size, gpu));
             return false;
         };
@@ -3122,6 +3138,25 @@ mod tests {
 
     /// Few sizes, each a multiple of the offsets' alignment and none above what
     /// the device binds.
+    #[test]
+    fn retained_rows_and_heaps_leave_bounded_alignment_slack() {
+        for limit in [16_384, 50_000, 65_536] {
+            for size in 0..=limit + 1 {
+                let old = class_of(size, limit);
+                let new = retained_class(size, limit);
+                assert_eq!(old.is_some(), new.is_some());
+                if let Some(class) = new {
+                    assert!(class >= size && class <= old.unwrap());
+                    assert!(class.is_multiple_of(UNIFORM_ALIGNMENT));
+                }
+            }
+        }
+        assert_eq!(retained_class(1280, 65536), Some(1280));
+        assert_eq!(heap_capacity(2_120_448, 1 << 30), 5 << 19);
+        assert_eq!(heap_capacity(6_201_344, 1 << 30), 6 << 20);
+        assert_eq!(heap_capacity(6_201_344, 6_201_348), 6_201_348);
+    }
+
     #[test]
     fn blocks_come_in_powers_of_two_up_to_the_limit() {
         let limit = 65_536;
