@@ -212,6 +212,10 @@ impl RuntimeTags {
         let mut gone = Vec::new();
         self.0.lock().shrink(bytes, &mut gone);
         drop(gone);
+        // Dropping forms above can retire other forms in their dependency
+        // trees. Discard dead traces now, even if this kit never doubles
+        // the table again. Outstanding readers and builds keep their slots.
+        self.0.lock().prune_dead();
     }
 
     /// Forget what was made for a store (the kit was closed).
@@ -795,6 +799,10 @@ impl Table {
         if self.slots.len() < self.sweep_at.max(SWEEP_FROM) {
             return;
         }
+        self.prune_dead();
+    }
+
+    fn prune_dead(&mut self) {
         self.slots.retain(|_, slot| {
             slot.states.retain(State::is_alive);
             !slot.states.is_empty() || !slot.builds.is_empty()
@@ -1025,6 +1033,8 @@ mod tests {
         assert!(Arc::ptr_eq(&held, &kit.tags().runtime::<Beside>(OWN, &OTHER).unwrap()));
         kit.forms().trim(0);
         drop(held);
+        kit.forms().trim(0);
+        assert!(kit.forms().0.lock().slots.is_empty());
         kit.tags().runtime::<Beside>(OWN, &OTHER).unwrap();
         assert_eq!(kit.forms().stats().built, 2);
         kit.forms().forget(kit.store().id());

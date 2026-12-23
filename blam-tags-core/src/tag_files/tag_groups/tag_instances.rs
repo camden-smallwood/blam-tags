@@ -291,6 +291,7 @@ impl TagInstances {
     pub fn trim(&self, bytes: usize) {
         let freed = lock(&self.0.table).evict(bytes);
         drop(freed);
+        lock(&self.0.table).prune_dead();
     }
 
     /// Detach only this store's strong cache references. A caller closing a
@@ -657,6 +658,10 @@ impl Table {
         if self.instances.len() < self.clear_at.max(1024) {
             return;
         }
+        self.prune_dead();
+    }
+
+    fn prune_dead(&mut self) {
         self.instances.retain(|_, instance| {
             instance.running.is_some() || instance.held.as_ref().is_some_and(|held| held.tag.strong_count() > 0)
         });
@@ -1633,6 +1638,9 @@ mod tests {
         table.trim(0);
         assert_eq!((table.stats().kept, table.stats().kept_bytes), (0, 0));
         assert!(Arc::ptr_eq(&table.load(&*kit, &named("A")).unwrap().tag, &tags[0].tag), "found while it is held");
+        drop(tags);
+        table.trim(0);
+        assert!(lock(&table.0.table).instances.is_empty());
     }
 
     #[test]
