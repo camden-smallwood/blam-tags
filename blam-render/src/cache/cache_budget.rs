@@ -165,11 +165,19 @@ impl<K: Eq + Hash + Clone, V> LruStore<K, V> {
 
     /// `key`'s value, marked used this frame; counts a hit or a miss.
     pub fn get(&mut self, key: &K) -> Option<&V> {
+        self.lookup(key, true)
+    }
+
+    /// Speculative references still establish ownership, but must not
+    /// refresh visible recency or protect an entry against pressure.
+    pub(super) fn lookup(&mut self, key: &K, required: bool) -> Option<&V> {
         let frame = self.frame;
         match self.entries.get_mut(key) {
             Some(entry) => {
                 self.stats.hits += 1;
-                entry.last_used = frame;
+                if required {
+                    entry.last_used = frame;
+                }
                 entry.owners.note(self.owner);
                 Some(&entry.value)
             }
@@ -194,15 +202,23 @@ impl<K: Eq + Hash + Clone, V> LruStore<K, V> {
 
     /// [`Self::insert`] as `owners`' rather than the owner set now (a
     /// decode several tabs asked for, uploaded while another draws).
-    pub fn insert_owned(&mut self, key: K, value: V, bytes: u64, mut owners: Owners) -> &V {
+    pub fn insert_owned(&mut self, key: K, value: V, bytes: u64, owners: Owners) -> &V {
+        self.admit(key, value, bytes, owners, true)
+    }
+
+    pub(super) fn admit(&mut self, key: K, value: V, bytes: u64, mut owners: Owners, required: bool) -> &V {
+        // Frame zero precedes every real frame. Warm-only entries leave
+        // first, oldest insertion first, until a view actually uses them.
+        let mut last_used = if required { self.frame } else { 0 };
         if let Some(old) = self.entries.remove(&key) {
+            last_used = last_used.max(old.last_used);
             self.bytes -= old.bytes;
             owners.merge(&old.owners);
         }
         self.bytes += bytes;
         self.stats.inserts += 1;
-        let (frame, made) = (self.frame, self.stats.inserts);
-        &self.entries.entry(key).or_insert(LruEntry { value, bytes, last_used: frame, made, pinned: 0, owners }).value
+        let made = self.stats.inserts;
+        &self.entries.entry(key).or_insert(LruEntry { value, bytes, last_used, made, pinned: 0, owners }).value
     }
 
     /// Forget `owner` (its tab closed), evicting what no other tab uses and
@@ -531,6 +547,23 @@ impl ResourceCaches {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_only_entries_leave_before_visible_history_and_cannot_displace_another_pane() {
+        let mut store = LruStore::default();
+        store.insert(1, (), 64);
+        store.begin_frame();
+        store.admit(2, (), 64, Owners::default(), false);
+        store.admit(3, (), 64, Owners::default(), false);
+        assert!(store.get(&3).is_some());
+        assert!(store.lookup(&3, false).is_some());
+        assert!(store.lookup(&2, false).is_some());
+        assert_eq!(store.trim(128), 1);
+        assert!(!store.contains(&2));
+        assert!(store.contains(&1));
+        assert_eq!(store.trim(0), 1);
+        assert!(store.contains(&3));
+    }
 
     #[test]
     fn lru_evicts_the_oldest_unreferenced_first() {

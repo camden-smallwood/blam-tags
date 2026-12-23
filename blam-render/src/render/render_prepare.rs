@@ -54,6 +54,7 @@ use crate::rasterizer::rasterizer_stipple_odst::{STIPPLE, stipple_threshold};
 use crate::rasterizer::rasterizer_textures::GpuTexture;
 use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render::render_frame_graph::{CompiledFrame, GraphCaps, StageFormats, stage_formats};
+use crate::render::render_frame_ids::StageId;
 use crate::render::render_instance::InstanceRow;
 use crate::render::render_mesh::{MeshId, PartKind};
 use crate::render::render_plan::{DrawInstance, EffectAt, FrameIndices, FramePlan, PlannedDraw, PlannedIndices, ResolvedPass};
@@ -103,6 +104,11 @@ const GAP: u32 = 8 * 1024;
 /// The texts about draws that could not be prepared, at most.
 const MOST_PROBLEMS: usize = 16;
 
+/// Report the first lookup of each pending image in a prepare call.
+#[cfg(feature = "test-support")]
+static TRACE_WAITING_IMAGES: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("BLAM_TRACE_WAITING_IMAGES").is_some_and(|value| value == "1"));
+
 const ROW: u32 = size_of::<InstanceRow>() as u32;
 
 pub(crate) struct PrepareCx<'a> {
@@ -136,7 +142,7 @@ pub(crate) struct PreparedDraws {
     pub pending: Pending,
     /// Only for warm-up: retry the piece once its outstanding links finish.
     pub waiting_links: Vec<PipelineKey>,
-    pub waiting_stage: Option<(crate::render::render_frame_ids::StageId, &'static str)>,
+    pub waiting_stage: Option<(StageId, &'static str)>,
     pub blocks_written: u32,
     pub blocks_kept: u32,
     /// Why draws are missing for good, in the order of the plan.
@@ -2115,22 +2121,20 @@ impl DrawStore {
             streamed: HashMap::default(),
             waiting_textures: HashSet::default(),
             waiting_pipelines: HashSet::default(),
+            waiting_stage: None,
             pending: Pending::default(),
         };
         let mut stages: Vec<Vec<PreparedDraw>> = work.plan.stages.iter().map(|stage| Vec::with_capacity(stage.draws.len())).collect();
-        let mut waiting_stage = None;
         for drawn in &draws {
             match binder.draw(drawn) {
                 Ok(Some(draw)) => stages[usize::from(drawn.stage)].push(draw),
-                Ok(None) if waiting_stage.is_none() && binder.pending != Pending::default() => {
-                    waiting_stage = Some((work.stage(drawn.stage).id, drawn.planned.pass.pass.vertex.label()));
-                }
                 Ok(None) => {}
                 Err(CreateError::Invalid(why)) => problems.add(work, drawn.stage, drawn.planned, &why),
                 Err(CreateError::OutOfMemory) => return Err(CreateError::OutOfMemory),
             }
         }
         let pending = binder.pending;
+        let waiting_stage = binder.waiting_stage;
         let waiting_links = if warms && pending.textures == 0 && pending.meshes == 0 {
             binder.waiting_pipelines.into_iter().collect()
         } else {
@@ -2202,10 +2206,15 @@ struct Binder<'a> {
     streamed: HashMap<usize, RingSlice, Quick>,
     waiting_textures: HashSet<TextureKey, Quick>,
     waiting_pipelines: HashSet<PipelineKey, Quick>,
+    waiting_stage: Option<(StageId, &'static str)>,
     pending: Pending,
 }
 
 impl Binder<'_> {
+    fn note_wait(&mut self, drawn: &Drawn<'_>) {
+        self.waiting_stage.get_or_insert_with(|| (self.work.stage(drawn.stage).id, drawn.planned.pass.pass.vertex.label()));
+    }
+
     /// `None`: something is still on its way, or the draw shows nothing.
     fn draw(&mut self, drawn: &Drawn<'_>) -> Result<Option<PreparedDraw>, CreateError> {
         if self.pipeline_only {
@@ -2215,7 +2224,9 @@ impl Binder<'_> {
             debug_assert_eq!(self.need, Need::Warm);
             let bindings = &self.passes.get(drawn.pass).shape.bindings;
             let layout = self.layouts.get(self.gpu, bindings, |_| false)?;
-            self.pipeline(drawn, &layout)?;
+            if self.pipeline(drawn, &layout)?.is_none() {
+                self.note_wait(drawn);
+            }
             return Ok(None);
         }
         // All three are asked for before one of them may end the draw, so that
@@ -2227,10 +2238,13 @@ impl Binder<'_> {
         let Ok(answer) = &self.answers[at] else { return Ok(None) };
         let (layout, waits) = (Arc::clone(&answer.layout), answer.waits);
         let (textures, storage) = (answer.textures.clone(), answer.storage.clone());
-        let Some(pipeline) = self.pipeline(drawn, &layout)? else { return Ok(None) };
-        if waits {
-            return Ok(None);
-        }
+        let pipeline = match self.pipeline(drawn, &layout)? {
+            Some(pipeline) if !waits => pipeline,
+            _ => {
+                self.note_wait(drawn);
+                return Ok(None);
+            }
+        };
 
         let bound = self.bounds.get(drawn.bound);
         if let Some(why) = drawn.refused.or(bound.refused.as_deref()) {
@@ -2427,6 +2441,11 @@ impl Binder<'_> {
                         waits = true;
                         if self.waiting_textures.insert(texture.key.clone()) {
                             self.pending.textures += 1;
+                            #[cfg(feature = "test-support")]
+                            if *TRACE_WAITING_IMAGES {
+                                let stage = self.work.stage(drawn.stage).id;
+                                eprintln!("waiting image: frame {} {:?} {}: {:?}", self.work.now, self.need, stage.name(), texture.key);
+                            }
                         }
                         continue;
                     }

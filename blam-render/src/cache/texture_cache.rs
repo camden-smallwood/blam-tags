@@ -402,6 +402,7 @@ struct Finished {
 
 struct Running {
     bytes: u64,
+    need: Need,
     wanted: bool,
 }
 
@@ -417,8 +418,9 @@ struct Work {
     warm: VecDeque<Job>,
     /// Running generations, marked false when their owner no longer needs them.
     running: HashMap<u64, Running>,
-    finished: VecDeque<Finished>,
-    /// Bytes of what is being made and of `finished`.
+    finished_visible: VecDeque<Finished>,
+    finished_warm: VecDeque<Finished>,
+    /// Bytes of what is being made and of both finished queues.
     held: u64,
     closed: bool,
 }
@@ -427,19 +429,19 @@ impl Work {
     /// The next job, unless it does not fit beside what is held. A job that
     /// exceeds its budget can go alone, including when it was only warmed.
     fn next_job(&mut self) -> Option<Job> {
-        let (queue, max_bytes, max_jobs) = if self.visible.is_empty() {
-            (&mut self.warm, AT_WORK / 2, JOBS_AT_WORK / 2)
+        let (queue, need, max_bytes, max_jobs) = if self.visible.is_empty() {
+            (&mut self.warm, Need::Warm, AT_WORK / 2, JOBS_AT_WORK / 2)
         } else {
-            (&mut self.visible, AT_WORK, JOBS_AT_WORK)
+            (&mut self.visible, Need::Visible, AT_WORK, JOBS_AT_WORK)
         };
         let bytes = charge(queue.front()?.bytes);
-        let jobs = self.running.len() + self.finished.len();
+        let jobs = self.running.len() + self.finished_visible.len() + self.finished_warm.len();
         if jobs >= max_jobs || (jobs > 0 && self.held + bytes > max_bytes) {
             return None;
         }
         let job = queue.pop_front()?;
         self.held += bytes;
-        self.running.insert(job.generation, Running { bytes: job.bytes, wanted: true });
+        self.running.insert(job.generation, Running { bytes: job.bytes, need, wanted: true });
         Some(job)
     }
 
@@ -451,7 +453,11 @@ impl Work {
         }
         let bytes = made.as_ref().map_or(0, |texture| running.bytes.max(gpu_bytes(&texture.texture)));
         self.held += charge(bytes);
-        self.finished.push_back(Finished { key, generation, bytes, made });
+        let finished = match running.need {
+            Need::Visible => &mut self.finished_visible,
+            Need::Warm => &mut self.finished_warm,
+        };
+        finished.push_back(Finished { key, generation, bytes, made });
         true
     }
 }
@@ -538,10 +544,17 @@ impl Workers {
         self.shared.wake.notify_one();
     }
 
-    /// A warmed request is drawn by now.
+    /// A warmed request is drawn by now. Keep its generation and reservation
+    /// whether it is queued, running or waiting to be published.
     fn hurry(&self, generation: u64) {
         let mut work = lock(&self.shared.work);
-        if let Some(at) = work.warm.iter().position(|job| job.generation == generation)
+        if let Some(running) = work.running.get_mut(&generation) {
+            running.need = Need::Visible;
+        } else if let Some(at) = work.finished_warm.iter().position(|done| done.generation == generation)
+            && let Some(done) = work.finished_warm.remove(at)
+        {
+            work.finished_visible.push_back(done);
+        } else if let Some(at) = work.warm.iter().position(|job| job.generation == generation)
             && let Some(job) = work.warm.remove(at)
         {
             work.visible.push_back(job);
@@ -554,7 +567,7 @@ impl Workers {
     /// in an upload drops its result without waiting for another frame.
     fn cancel(&self, gone: impl Fn(u64) -> bool) {
         let mut work = lock(&self.shared.work);
-        let Work { visible, warm, running, finished, held, .. } = &mut *work;
+        let Work { visible, warm, running, finished_visible, finished_warm, held, .. } = &mut *work;
         visible.retain(|job| !gone(job.generation));
         warm.retain(|job| !gone(job.generation));
         for (generation, running) in running {
@@ -562,33 +575,39 @@ impl Workers {
                 running.wanted = false;
             }
         }
-        finished.retain(|done| {
-            let stays = !gone(done.generation);
-            if !stays {
-                *held -= charge(done.bytes);
-            }
-            stays
-        });
+        for finished in [finished_visible, finished_warm] {
+            finished.retain(|done| {
+                let stays = !gone(done.generation);
+                if !stays {
+                    *held -= charge(done.bytes);
+                }
+                stays
+            });
+        }
         drop(work);
         self.shared.wake.notify_all();
     }
 
-    /// What is finished, the first and then more until `most` bytes. The hook
+    /// What is finished, visible results first. Take the first result even if
+    /// it exceeds `most`, then stop before exceeding that many bytes. The hook
     /// is called for what stays behind: a paused view may have used up the
     /// workers' own call while it still shows the picture before.
     fn take(&self, most: u64) -> Vec<Finished> {
         let mut work = lock(&self.shared.work);
         let mut taken = Vec::new();
         let mut bytes = 0u64;
-        while let Some(next) = work.finished.front().map(|next| next.bytes) {
-            if !taken.is_empty() && bytes.saturating_add(next) > most {
+        loop {
+            let finished = if work.finished_visible.is_empty() { &mut work.finished_warm } else { &mut work.finished_visible };
+            let Some(next) = finished.front() else { break };
+            if !taken.is_empty() && bytes.saturating_add(next.bytes) > most {
                 break;
             }
-            bytes = bytes.saturating_add(next);
-            work.held -= charge(next);
-            taken.extend(work.finished.pop_front());
+            let done = finished.pop_front().expect("the front result fits");
+            bytes = bytes.saturating_add(done.bytes);
+            work.held -= charge(done.bytes);
+            taken.push(done);
         }
-        let more = !work.finished.is_empty();
+        let more = !work.finished_visible.is_empty() || !work.finished_warm.is_empty();
         drop(work);
         if !taken.is_empty() {
             self.shared.wake.notify_all();
@@ -705,7 +724,7 @@ impl TextureCache {
         if need == Need::Visible && let Some(keys) = &mut self.requested && !keys.contains(&texture.key) {
             keys.insert(texture.key.clone());
         }
-        if let Some(held) = self.held.get(&texture.key) {
+        if let Some(held) = self.held.lookup(&texture.key, need == Need::Visible) {
             return held.lookup(kind);
         }
         self.ask(texture, kind, need)
@@ -731,7 +750,7 @@ impl TextureCache {
         };
         if self.workers.is_none() {
             let gpu = self.gpu.clone();
-            return self.make_here(&gpu, texture, kind, tries);
+            return self.make_here(&gpu, texture, kind, tries, need);
         }
         let mut owners = self.forget(&texture.key);
         owners.note(self.owner);
@@ -768,12 +787,12 @@ impl TextureCache {
         owners
     }
 
-    fn make_here(&mut self, gpu: &Gpu, texture: &MaterialTexture, kind: TextureKind, tries: u32) -> TextureLookup {
+    fn make_here(&mut self, gpu: &Gpu, texture: &MaterialTexture, kind: TextureKind, tries: u32, need: Need) -> TextureLookup {
         let mut owners = self.forget(&texture.key);
         owners.note(self.owner);
         let made = make(gpu, &*texture.source, || true);
-        self.settle(texture.key.clone(), made, owners, tries);
-        if let Some(held) = self.held.get(&texture.key) {
+        self.settle(texture.key.clone(), made, owners, tries, need);
+        if let Some(held) = self.held.lookup(&texture.key, need == Need::Visible) {
             return held.lookup(kind);
         }
         // Nothing is noted of a cancelled one: the next draw asks again.
@@ -781,11 +800,11 @@ impl TextureCache {
     }
 
     /// Notes how a request ended.
-    fn settle(&mut self, key: TextureKey, made: Result<CachedTexture, TextureFault>, owners: Owners, tries: u32) {
+    fn settle(&mut self, key: TextureKey, made: Result<CachedTexture, TextureFault>, owners: Owners, tries: u32, need: Need) {
         let state = match made {
             Ok(texture) => {
                 let bytes = gpu_bytes(&texture.texture);
-                self.held.insert_owned(key, Arc::new(texture), bytes, owners);
+                self.held.admit(key, Arc::new(texture), bytes, owners, need == Need::Visible);
                 return;
             }
             Err(TextureFault::Cancelled) => return,
@@ -822,7 +841,7 @@ impl TextureCache {
                 }
             },
         };
-        self.make_here(gpu, texture, kind, tries)
+        self.make_here(gpu, texture, kind, tries, Need::Visible)
     }
 
     /// Takes over what the workers finished, up to 96 MiB a call except that
@@ -840,13 +859,13 @@ impl TextureCache {
             // Its tab may have closed, and the same key been asked for again,
             // while the worker was at it: a request takes its own answer only.
             let Entry::Occupied(waiting) = self.waiting.entry(key) else { continue };
-            let State::Asked { generation: asked, tries, .. } = waiting.get().state else { continue };
+            let State::Asked { generation: asked, tries, need } = waiting.get().state else { continue };
             if asked != generation {
                 continue;
             }
             let (key, Waiting { owners, .. }) = waiting.remove_entry();
             new |= !matches!(made, Err(TextureFault::Cancelled));
-            self.settle(key, made, owners, tries);
+            self.settle(key, made, owners, tries, need);
         }
         new
     }
@@ -1230,20 +1249,52 @@ mod tests {
     }
 
     #[test]
+    fn promoting_a_running_or_finished_texture_changes_publication_order() {
+        let workers = Workers { shared: Arc::default(), threads: Vec::new() };
+        for generation in 1..=5 {
+            workers.ask(job(generation, 1), Need::Warm);
+        }
+        let mut work = lock(&workers.shared.work);
+        for _ in 1..=4 {
+            let started = work.next_job().unwrap();
+            assert!(work.finish(started.key, started.generation, Err(TextureFault::OutOfMemory)));
+        }
+        let running = work.next_job().unwrap();
+        assert_eq!(running.generation, 5);
+        drop(work);
+
+        workers.hurry(2);
+        workers.hurry(4);
+        workers.hurry(running.generation);
+        let mut work = lock(&workers.shared.work);
+        assert_eq!(work.held, 5, "promotion does not change reservations");
+        assert!(work.finish(running.key, running.generation, Err(TextureFault::OutOfMemory)));
+        drop(work);
+
+        workers.cancel(|generation| matches!(generation, 3 | 4));
+        assert_eq!(lock(&workers.shared.work).held, 3, "both finished queues release cancelled reservations");
+        let order: Vec<_> = workers.take(0).into_iter().map(|done| done.generation).collect();
+        assert_eq!(order, [2, 5, 1]);
+        assert_eq!(lock(&workers.shared.work).held, 0);
+    }
+
+    #[test]
     fn a_ready_texture_is_charged_for_its_gpu_bytes_when_the_estimate_is_low() {
         let Some(gpu) = gpu_for("a_ready_texture_is_charged_for_its_gpu_bytes_when_the_estimate_is_low") else { return };
         let workers = Workers { shared: Arc::default(), threads: Vec::new() };
-        for generation in [1, 2] {
-            workers.ask(job(generation, 1), Need::Visible);
+        for (generation, need) in [(1, Need::Warm), (2, Need::Visible)] {
+            workers.ask(job(generation, 1), need);
             let started = lock(&workers.shared.work).next_job().unwrap();
             let made = make(gpu, &*started.source, || true);
             assert!(made.is_ok());
             assert!(lock(&workers.shared.work).finish(started.key, started.generation, made));
         }
         assert_eq!(lock(&workers.shared.work).held, 128);
-        assert_eq!(workers.take(1).len(), 1, "one over-budget texture still goes through");
+        let first: Vec<_> = workers.take(1).into_iter().map(|done| done.generation).collect();
+        assert_eq!(first, [2], "only the over-budget visible texture goes through");
         assert_eq!(lock(&workers.shared.work).held, 64);
-        assert_eq!(workers.take(64).len(), 1);
+        let next: Vec<_> = workers.take(64).into_iter().map(|done| done.generation).collect();
+        assert_eq!(next, [1]);
         assert_eq!(lock(&workers.shared.work).held, 0);
     }
 
@@ -1518,7 +1569,9 @@ mod tests {
         open.send(()).expect("the worker waits");
         hear(&heard);
         let workers = cache.workers.as_ref().expect("it has one");
-        assert_eq!(lock(&workers.shared.work).finished.len(), 1, "the cancelled upload was dropped on its worker");
+        let work = lock(&workers.shared.work);
+        assert_eq!(work.finished_visible.len() + work.finished_warm.len(), 1, "the cancelled upload was dropped on its worker");
+        drop(work);
         assert!(cache.upload_finished(gpu));
         assert_eq!(color(gpu, &cache.get(&old, TextureKind::D2, Need::Visible)), RED);
         assert_eq!(cache.release(OwnerId(20)), Released { entries: 1, bytes: 64 });
