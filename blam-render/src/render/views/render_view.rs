@@ -146,9 +146,52 @@ impl TrimPressure {
     }
 }
 
+/// Exact tombstones: one mask for each occupied block of owner IDs. Gaps are
+/// left clear because this viewport need not see every ID, or see them in order.
+#[derive(Default)]
+struct ReleasedOwners {
+    blocks: HashMap<u64, u64>,
+}
+
+impl ReleasedOwners {
+    fn block_and_bit(OwnerId(id): OwnerId) -> (u64, u64) {
+        let width = u64::from(u64::BITS);
+        (id / width, 1u64 << (id % width))
+    }
+
+    fn insert(&mut self, owner: OwnerId) {
+        let (block, bit) = Self::block_and_bit(owner);
+        *self.blocks.entry(block).or_default() |= bit;
+    }
+
+    fn contains(&self, owner: OwnerId) -> bool {
+        let (block, bit) = Self::block_and_bit(owner);
+        self.blocks.get(&block).is_some_and(|mask| mask & bit != 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn released_owners_share_blocks_without_marking_gaps() {
+        let mut gone = ReleasedOwners::default();
+        for id in [u64::MAX, 127, 64, 63, 0, 2, 127] {
+            gone.insert(OwnerId(id));
+        }
+        for id in (4..63).rev().step_by(2) {
+            gone.insert(OwnerId(id));
+        }
+
+        assert_eq!(gone.blocks.len(), 3);
+        for id in 0..=128 {
+            let released = matches!(id, 63 | 64 | 127) || (id <= 62 && id % 2 == 0);
+            assert_eq!(gone.contains(OwnerId(id)), released, "owner {id}");
+        }
+        assert!(gone.contains(OwnerId(u64::MAX)));
+        assert!(!gone.contains(OwnerId(u64::MAX - 1)));
+    }
 
     #[test]
     fn a_lower_budget_nudges_stationary_panes_once_even_if_they_cannot_fit() {
@@ -194,8 +237,8 @@ pub struct ViewportResources {
     hud_panes: Vec<HudPane>,
     /// Closed tabs, noted from any thread.
     released: Arc<Mutex<Vec<OwnerId>>>,
-    /// Closed tabs whose loads may still send something.
-    gone: HashSet<OwnerId>,
+    /// Closed tabs whose packets or loads may still arrive.
+    gone: ReleasedOwners,
     /// Tabs of which nothing is in the caches because all their panes sleep.
     asleep: HashSet<OwnerId>,
     sink: RequestSink,
@@ -385,7 +428,7 @@ impl ViewportResources {
             hud: None,
             hud_panes: Vec::new(),
             released: Arc::default(),
-            gone: HashSet::new(),
+            gone: ReleasedOwners::default(),
             asleep: HashSet::new(),
             sink,
             requests,
@@ -582,7 +625,7 @@ impl ViewportResources {
         let mut started = None;
         let mut exhausted = false;
         for (owner, request) in self.requests.take() {
-            if self.gone.contains(&owner) || self.asleep.contains(&owner) {
+            if self.gone.contains(owner) || self.asleep.contains(&owner) {
                 continue;
             }
             self.caches.set_owner(Some(owner));
@@ -627,7 +670,7 @@ impl ViewportResources {
     /// and stops only that world in that view. The picture shown before stays
     /// until the new one is whole.
     pub fn prepare(&mut self, packet: &FramePacket, _encoder: &mut wgpu::CommandEncoder) {
-        if self.gone.contains(&packet.owner) {
+        if self.gone.contains(packet.owner) {
             return;
         }
         if let Err(why) = &self.blit {
@@ -852,7 +895,7 @@ impl ViewportResources {
     /// the app's pass. What of it could not be made, each said once.
     pub fn prepare_hud(&mut self, frame: &HudFrame<'_>) -> Vec<String> {
         let (id, owner) = (frame.view, frame.owner);
-        if owner.is_some_and(|owner| self.gone.contains(&owner)) {
+        if owner.is_some_and(|owner| self.gone.contains(owner)) {
             return Vec::new();
         }
         let at = self.hud_panes.iter().position(|pane| pane.id == id).unwrap_or_else(|| {
