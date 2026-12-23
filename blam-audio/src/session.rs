@@ -566,7 +566,7 @@ struct Request {
 }
 
 /// Where a piece that ran into its queued successor left off: its clip and
-/// end (the successor reads that tail before its start) and how far the
+/// end (the successor copies one tail frame at startup) and how far the
 /// cursor ran past the end. Only the queued piece named here continues it.
 #[derive(Debug, Clone)]
 struct Carry {
@@ -1090,7 +1090,7 @@ impl Request {
                         if let Some(previous) = &c.state {
                             voice.continue_render_state(previous);
                         }
-                        voice.continue_from(c.clip, c.end, c.phase);
+                        voice.continue_from(&c.clip, c.end, c.phase);
                         if let Some(head) = c.head {
                             voice.set_head(head);
                         }
@@ -5914,6 +5914,41 @@ mod tests {
         assert_eq!(consumed(&fb, a, 0), Some(first + 1088));
         assert_eq!(started(&fb, a, 1), Some(first + 1089));
         assert_eq!(consumed(&fb, a, 1), Some(first + 2176));
+    }
+
+    #[test]
+    fn a_playing_successor_does_not_pin_the_retired_clips_pcm() {
+        use crate::media::{ClipState, LibraryConfig};
+
+        let budget = 18_000; // Exactly the two queued mono PCM clips.
+        let library = MediaLibrary::new(LibraryConfig { workers: 0, budget });
+        let mut s = AudioSession::new(SessionConfig::default(), MediaService::new(library.clone()));
+        let first = media("first", 1000);
+        let second = media("second", 8000);
+        let a = rid(W1, 1);
+        let ops = vec![
+            register(&first),
+            register(&second),
+            start(a, role(W1, 1), 0, vec![piece(0, first.id, PieceKind::Loop), piece(1, second.id, PieceKind::Loop)], true),
+        ];
+        s.submit(batch(W1, 1, 0, 1, ops)).unwrap();
+        let mut fb = Vec::new();
+        render(&mut s, 4, &mut fb);
+        let end = consumed(&fb, a, 0).unwrap();
+        assert_eq!(started(&fb, a, 1), Some(end + 1));
+        assert_eq!(consumed(&fb, a, 1), None);
+
+        // A second owner still keeps the first recording alive under pressure.
+        let ClipState::Ready(other_owner) = library.clip(&planned(&first), None) else { panic!("first clip is missing") };
+        let pcm = Arc::downgrade(&other_owner.samples);
+        assert!(matches!(library.clip(&planned(&media("pressure", 500)), None), ClipState::Ready(_)));
+        assert!(matches!(s.media().state(first.id), MediaState::Ready(_)));
+
+        drop(other_owner);
+        assert!(matches!(library.clip(&planned(&media("more pressure", 700)), None), ClipState::Ready(_)));
+        assert!(pcm.upgrade().is_none());
+        assert!(matches!(s.media().state(second.id), MediaState::Ready(_)));
+        assert!(library.stats().cached_bytes <= budget);
     }
 
     #[test]

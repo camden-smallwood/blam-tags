@@ -493,14 +493,13 @@ fn sample_with_head(clip: &Clip, head: Option<&[f32]>, frame: u64, channel: usiz
     clip.sample(frame, channel)
 }
 
-/// A neighbouring piece's clip a voice reads across its seam.
+/// The next piece's clip a voice reads across its seam.
 #[derive(Debug, Clone)]
 struct Neighbor {
     clip: Arc<Clip>,
-    /// Next: the frame the next piece starts at. Previous: the previous
-    /// piece's end (exclusive).
+    /// The frame the next piece starts at.
     frame: u64,
-    /// The neighbour's identity (next only).
+    /// The next piece's identity.
     generation: QueueGeneration,
     seq: u32,
     /// The next piece's crosslapped opening (Halo CE Ogg), read in place of
@@ -590,7 +589,9 @@ pub struct Voice {
     pan_from: PanInputs,
     pan_to: PanInputs,
     next: Option<Neighbor>,
-    prev: Option<Neighbor>,
+    /// The one source frame Hermite can read before `origin`. Keep it even
+    /// after crossing the seam so a device rewind can replay that boundary.
+    prev_frame: Option<[f32; MAX_MIX_CHANNELS]>,
     /// Mix frames of the first and last frames this voice rendered.
     pub first_frame: Option<u64>,
     pub last_frame: Option<u64>,
@@ -653,7 +654,7 @@ impl Voice {
             pan_from: PanInputs::default(),
             pan_to: PanInputs::default(),
             next: None,
-            prev: None,
+            prev_frame: None,
             first_frame: None,
             last_frame: None,
             clip,
@@ -1156,12 +1157,13 @@ impl Voice {
 
     /// Continue a seam: this voice follows a piece that ended at
     /// `prev_end` of `prev_clip` and ran `carry` past it. The cursor starts
-    /// `carry` into this piece, and frames before the piece's start read the
-    /// previous piece's tail.
-    pub fn continue_from(&mut self, prev_clip: Arc<Clip>, prev_end: u64, carry: Phase) {
+    /// `carry` into this piece. Keep just the sample frame the interpolator
+    /// can read from its predecessor, including after a rewind to `origin`.
+    pub fn continue_from(&mut self, prev_clip: &Clip, prev_end: u64, carry: Phase) {
         let frame = self.origin.saturating_add(carry.frame).min(self.end);
         self.phase = Phase { frame, fraction: if frame < self.end { carry.fraction.clamp(0.0, 0.999_999_999_999) } else { 0.0 } };
-        self.prev = Some(Neighbor { clip: prev_clip, frame: prev_end, generation: QueueGeneration(0), seq: 0, head: None });
+        let tail = prev_end.saturating_sub(1);
+        self.prev_frame = Some(std::array::from_fn(|channel| prev_clip.sample(tail, channel)));
     }
 
     /// Render up to `frames` frames into `out` (interleaved in the voice's
@@ -1279,17 +1281,16 @@ impl Voice {
         let end = self.end;
         let origin = self.origin;
         let clip: &Clip = &self.clip;
-        let (next, prev, head) = (&self.next, &self.prev, self.head.as_deref());
+        let (next, prev_frame, head) = (&self.next, &self.prev_frame, self.head.as_deref());
         let read = move |f: i64, c: usize| -> f32 {
             if f >= end as i64 {
                 let Some(n) = next else { return 0.0 };
                 let k = n.frame.saturating_add((f - end as i64) as u64);
                 if k >= n.clip.frames { 0.0 } else { n.sample(k, c) }
             } else if f < origin as i64
-                && let Some(p) = prev
+                && let Some(tail) = prev_frame
             {
-                let back = (origin as i64 - f) as u64;
-                if back > p.frame { p.clip.sample(0, c) } else { p.clip.sample(p.frame - back, c) }
+                tail[c]
             } else if f < 0 {
                 sample_with_head(clip, head, 0, c)
             } else {
@@ -1821,13 +1822,38 @@ mod tests {
         let p = a.render(&mut seamed, &mut send, 400, [&c, &c], true, 0);
         assert!(p.finished);
         let mut b = Voice::new(&Piece { seq: 1, ..piece() }, QueueGeneration(0), Arc::clone(&second));
-        b.continue_from(Arc::clone(&first), a.end(), a.overshoot());
+        b.continue_from(&first, a.end(), a.overshoot());
         let off = p.frames * MIX_CHANNELS;
         let q = b.render(&mut seamed[off..], &mut send, 400 - p.frames, [&c, &c], true, p.frames as u64);
         assert_eq!(p.frames + q.frames, n);
         for (x, y) in reference.iter().zip(seamed.iter()).take(n * MIX_CHANNELS) {
             assert!((x - y).abs() < 1e-6, "{x} vs {y}");
         }
+    }
+
+    #[test]
+    fn a_seam_can_rewind_without_holding_the_predecessors_pcm() {
+        let previous = samples_clip(vec![0.5, -0.5], 24_000, 2);
+        let pcm = Arc::downgrade(&previous.samples);
+        let next = samples_clip(vec![0.0; 32], 24_000, 2);
+        // At a nonzero origin the interpolator must read the saved tail,
+        // not the frame before the selected start in the successor's clip.
+        let mut voice = Voice::new(&Piece { start_frame: 1, ..piece() }, QueueGeneration(0), next);
+        voice.continue_from(&previous, 1, Phase { frame: 0, fraction: 0.5 });
+        drop(previous);
+        assert!(pcm.upgrade().is_none());
+
+        let c = controls();
+        let (mut out, mut send) = ([0.0; 8], [0.0; 8]);
+        voice.render(&mut out, &mut send, 4, [&c, &c], false, 0);
+        assert_eq!(voice.rewind(100, 0.0), 5);
+        assert_eq!(voice.phase(), Phase::at(1));
+        voice.render(&mut out, &mut send, 4, [&c, &c], true, 0);
+
+        let gains = pan::stereo_matrix(voice.output().law, 2, &c.spatial);
+        let left = crate::resample::hermite(0.5, 0.0, 0.0, 0.0, 0.5) * gains[0];
+        let right = crate::resample::hermite(-0.5, 0.0, 0.0, 0.0, 0.5) * gains[1];
+        assert_eq!(out, [0.0, 0.0, left, right, 0.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -2387,7 +2413,7 @@ mod tests {
         assert!(p.finished);
         let mut b = Voice::new(&Piece { seq: 1, ..piece() }, QueueGeneration(0), Arc::clone(&second));
         b.set_pitch_limits(PitchLimits::WWISE);
-        b.continue_from(Arc::clone(&first), a.end(), a.overshoot());
+        b.continue_from(&first, a.end(), a.overshoot());
         b.continue_render_state(&a);
         let q = b.render(&mut seamed[p.frames * MIX_CHANNELS..], &mut send, 1000 - p.frames, [&c, &c], true, p.frames as u64);
         assert_eq!(p.frames + q.frames, n);
@@ -2545,7 +2571,7 @@ mod tests {
         let p = a.render(&mut seamed, &mut send, 400, [&c, &c], true, 0);
         let mut b = Voice::new(&Piece { seq: 1, ..piece() }, QueueGeneration(0), Arc::clone(&second));
         b.set_head(head);
-        b.continue_from(Arc::clone(&first), a.end(), a.overshoot());
+        b.continue_from(&first, a.end(), a.overshoot());
         let q = b.render(&mut seamed[p.frames * MIX_CHANNELS..], &mut send, 400 - p.frames, [&c, &c], true, p.frames as u64);
         assert_eq!(p.frames + q.frames, n);
         for (x, y) in reference.iter().zip(seamed.iter()).take(n * MIX_CHANNELS) {
