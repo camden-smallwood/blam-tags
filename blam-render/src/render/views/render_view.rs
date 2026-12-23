@@ -51,7 +51,7 @@ use crate::render::render_record::make_target;
 use crate::render::render_stages::{FrameHook, HdrFormat, HookContext, TargetRef};
 use crate::render::render_target_pool::TargetPool;
 use crate::render::render_visibility::VisibleLevel;
-use crate::render::render_world::{LevelAssets, WorldId};
+use crate::render::render_world::{LevelAssets, WorldId, WorldKind};
 use crate::render::views::render_view_frame::{ExposureValue, FramePacket, OwnerId, ViewFeedback, ViewFrame, ViewId, ViewProblem, ViewReport};
 use crate::render::views::render_view_present::PresentGate;
 
@@ -1121,9 +1121,14 @@ impl HostedView {
     ) -> Tried {
         if !self.gate.shown()
             && let Some(warm) = &packet.warm
-            && !self.store.warm(cx, packet, warm, WARM_TIME)
         {
-            return Tried::Warming;
+            let ready = self.store.warm(cx, packet, warm, WARM_TIME);
+            if packet.assets.kind == WorldKind::Level {
+                // The first label can enter the frustum on a turn. Prepare
+                // its depth probe while the other pipelines are linking.
+                self.labels.prepare(cx.gpu);
+            }
+            if !ready { return Tried::Warming; }
         }
         let ldr = match self.picture_of(cx.gpu, blit, size) {
             Ok(ldr) => ldr,

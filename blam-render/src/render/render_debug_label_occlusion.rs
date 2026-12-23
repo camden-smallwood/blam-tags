@@ -128,11 +128,22 @@ pub struct LabelProbe(Mutex<Probe>);
 #[derive(Default)]
 struct Probe {
     asked: Option<Arc<ProbeRequest>>,
-    /// Made with the first request: most views never draw a label.
+    /// Made while a level warms, or on demand in other views.
     test: Option<Test>,
+    attempted: bool,
 }
 
 impl LabelProbe {
+    /// A failed warm-up is optional: the first real request retries and
+    /// reports any error to the view.
+    pub(crate) fn prepare(&self, gpu: &Gpu) {
+        let mut probe = self.probe();
+        if !probe.attempted && probe.test.is_none() {
+            probe.attempted = true;
+            probe.test = create(gpu, || Test::new(gpu)).ok();
+        }
+    }
+
     /// What the view's next frames test, each frame anew: something may have
     /// moved in front of a label though the labels and the camera rest. `None`
     /// tests nothing.
@@ -140,8 +151,7 @@ impl LabelProbe {
         self.probe().asked = request;
     }
 
-    /// Bytes held by the staging row and the readback ring. The test is lazy,
-    /// so a view that has never tested a label has no buffer allocation.
+    /// Bytes held by the staging row and the readback ring.
     pub(crate) fn buffer_bytes(&self) -> u64 {
         self.probe().test.as_ref().map_or(0, |test| test.row.size() + test.ring.buffer_bytes())
     }
@@ -373,11 +383,13 @@ mod tests {
             multiview_mask: None,
         }));
         let request = Arc::new(ProbeRequest { anchors: vec![[10.0, 0.5, 0.2], [3.0, -0.5, 0.2], [5.0, 0.2, 0.1], [3.0, 50.0, 0.0]], key: 7 });
-        let mut test = Test::new(gpu);
-        test.record(gpu, &mut encoder, &depth, &view, Arc::clone(&request));
+        let probe = LabelProbe::default();
+        probe.prepare(gpu);
+        probe.probe().test.as_mut().expect("warm label test").record(gpu, &mut encoder, &depth, &view, Arc::clone(&request));
         gpu.queue.submit([encoder.finish()]);
         gpu.wait_idle();
-        let probe = LabelProbe(Mutex::new(Probe { asked: None, test: Some(test) }));
+        // Repeated warm calls must not discard an outstanding answer.
+        probe.prepare(gpu);
         let answers = probe.collect(gpu);
         assert_eq!(answers, [LabelVisibility { key: 7, anchors: request.anchors.clone().into(), visible: vec![false, true, true, false] }]);
     }
