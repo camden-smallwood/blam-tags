@@ -41,6 +41,18 @@ impl TagBytes {
         Self::placed(bytes, 0)
     }
 
+    /// Move an independently read range into an owned consumer. A shared
+    /// buffer or a slice of a whole tag must only expose the selected bytes.
+    pub fn into_vec(self) -> Vec<u8> {
+        if self.start == 0 && self.len as usize == self.buffer.bytes.len() {
+            return match Arc::try_unwrap(self.buffer) {
+                Ok(buffer) => buffer.bytes,
+                Err(shared) => shared.bytes.clone(),
+            };
+        }
+        self.to_vec()
+    }
+
     /// Bytes that lie at `at` in their tag's file.
     pub(crate) fn placed(bytes: Vec<u8>, at: u64) -> Self {
         let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
@@ -196,6 +208,19 @@ mod tests {
 
     fn file(len: usize) -> TagBytes {
         TagBytes::of((0..len).map(|i| i as u8).collect())
+    }
+
+    #[test]
+    fn owned_ranges_move_but_shared_slices_stay_independent() {
+        let bytes = vec![1, 2, 3, 4];
+        let pointer = bytes.as_ptr();
+        let moved = TagBytes::placed(bytes, 512).into_vec();
+        assert_eq!(pointer, moved.as_ptr());
+        let original = TagBytes::of(moved);
+        assert_eq!(original.clone().into_vec(), [1, 2, 3, 4]);
+        let part = original.part(1..3).unwrap();
+        drop(original);
+        assert_eq!(part.into_vec(), [2, 3]);
     }
 
     #[test]

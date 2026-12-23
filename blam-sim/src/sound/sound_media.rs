@@ -199,6 +199,13 @@ impl TagSamples {
     /// The bytes of `pieces`, and their hash.
     fn gather(&self, pieces: &[TagDataAt]) -> Result<(InlineSamples, u64), TagLoadError> {
         let mut hasher = StableHasher::default();
+        // A single inline stream (including concatenated H2 Opus chunks)
+        // already has the final byte order. Keep the source range allocation.
+        if let [at] = pieces {
+            let bytes = self.store.read_data(at)?.into_vec();
+            hash_piece(&mut hasher, &bytes);
+            return Ok((InlineSamples { pieces: vec![bytes.len()], bytes }, hasher.finish()));
+        }
         let mut out = InlineSamples { bytes: Vec::with_capacity(pieces.iter().map(TagDataAt::len).sum()), pieces: Vec::with_capacity(pieces.len()) };
         for at in pieces {
             let bytes = self.store.read_data(at)?;

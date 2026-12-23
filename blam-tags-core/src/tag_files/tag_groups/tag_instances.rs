@@ -293,6 +293,28 @@ impl TagInstances {
         drop(freed);
     }
 
+    /// Detach only this store's strong cache references. A caller closing a
+    /// kit can destroy its trees alongside the catalog on a worker. Retain
+    /// weak identity and any in-flight parse for readers still using it.
+    pub fn take_store(&self, store: StoreId) -> Vec<Arc<TagFile>> {
+        let mut table = lock(&self.0.table);
+        let Table { instances, kept, kept_bytes, .. } = &mut *table;
+        let mut retired = Vec::new();
+        kept.retain(|_, key| {
+            if key.store != store {
+                return true;
+            }
+            if let Some(held) = instances.get_mut(key).and_then(|instance| instance.held.as_mut())
+                && let Some((_, tag)) = held.kept.take()
+            {
+                *kept_bytes = kept_bytes.saturating_sub(held.bytes.unwrap_or(0));
+                retired.push(tag);
+            }
+            false
+        });
+        retired
+    }
+
     pub fn stats(&self) -> TagInstancesStats {
         let table = lock(&self.0.table);
         TagInstancesStats {
@@ -1564,6 +1586,26 @@ mod tests {
 
     fn store(kit: &Arc<Kit>, instances: TagInstances, open: &OpenTags) -> TagStore {
         TagStore::new(Arc::clone(kit) as Arc<dyn TagFilesBackend>, instances, open.clone())
+    }
+
+    #[test]
+    fn retiring_one_store_preserves_other_kits_and_live_readers() {
+        let first = Kit::new("retiring-kit");
+        let second = Kit::new("surviving-kit");
+        first.write("a", b"one");
+        second.write("a", b"two");
+        let table = instances(64 << 20);
+        drop(table.load(&*second, &named("a")).unwrap());
+        let bytes = table.stats().kept_bytes;
+        let held = table.load(&*first, &named("a")).unwrap();
+        let retired = table.take_store(first.store_id());
+        assert_eq!(retired.len(), 1);
+        drop(retired);
+        assert_eq!((table.stats().kept, table.stats().kept_bytes), (1, bytes));
+        assert!(table.take_store(first.store_id()).is_empty());
+        drop(table.load(&*second, &named("a")).unwrap());
+        assert!(Arc::ptr_eq(&held.tag, &table.load(&*first, &named("a")).unwrap().tag));
+        assert_eq!((first.parses(), second.parses()), (1, 1));
     }
 
     #[test]

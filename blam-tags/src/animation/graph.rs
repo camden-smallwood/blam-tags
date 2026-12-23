@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::game::{Game, GameId};
+use crate::game::GameId;
 use crate::io::slice::{f32_at, i16_at};
 use crate::io::Endian::Le;
 use crate::math::{RealOrientation, RealPoint3d};
@@ -67,6 +67,8 @@ pub struct ModelAnimationGraph {
     pub clips: Vec<GraphClip>,
     /// The graph this one inherits from.
     pub parent: Option<String>,
+    /// The `pcaa` tag for this graph's own clips in Halo 4 and Halo 2 Anniversary.
+    pub pca_animation: Option<Box<str>>,
     pub inheritance: InheritanceFlags,
     /// Halo CE to ODST: `blend screens`. Reach and later: `NEW blend screens`,
     /// which is the block the overlay groups count.
@@ -112,6 +114,7 @@ impl Default for ModelAnimationGraph {
             modes: Vec::new(),
             clips: Vec::new(),
             parent: None,
+            pca_animation: None,
             inheritance: InheritanceFlags::default(),
             blend_screens: Vec::new(),
             suspensions: Vec::new(),
@@ -677,17 +680,17 @@ impl ModelAnimationGraph {
             GameId::HaloReach | GameId::CampaignEvolved => Variations::Named,
             GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => Variations::NamedAndSummed,
         };
-        Self::read_packed(root, game.generation(), variations)
+        Self::read_packed(root, game, variations)
     }
 
     /// Halo 2 and later.
-    fn read_packed(root: TagStruct<'_>, game: Game, variations: Variations) -> Result<Self, AnimationError> {
+    fn read_packed(root: TagStruct<'_>, game: GameId, variations: Variations) -> Result<Self, AnimationError> {
         let top = top_level(&root).ok_or(AnimationError::NotAnAnimationGraph)?;
         let definitions = root.descend(top).ok_or(AnimationError::NotAnAnimationGraph)?;
         let content = root.descend("content");
         let nodes = read_skeleton(root);
 
-        let groups = read_groups(root, game, None)?;
+        let groups = read_groups(root, game.generation(), None)?;
         let mut sections: Arc<[String]> = Arc::from(Vec::new());
         let mut clips: Vec<GraphClip> = groups.iter().map(|group| read_clip(group, &mut sections)).collect();
         let weights: Vec<f32> = groups.iter().map(|group| group.element.read_real("weight").unwrap_or(0.0)).collect();
@@ -756,11 +759,20 @@ impl ModelAnimationGraph {
             Variations::Named | Variations::NamedAndSummed => Vec::new(),
         };
 
+        let pca_animation = if matches!(game, GameId::Halo4 | GameId::Halo2Amp) {
+            root.holder_of("pca animation")
+                .and_then(|holder| holder.reference("pca animation"))
+                .filter(|tag| tag.group == u32::from_be_bytes(*b"pcaa"))
+                .map(|tag| Box::from(tag.name))
+        } else {
+            None
+        };
         let bones = definitions.field("skeleton nodes").and_then(|field| field.as_block());
         let mut graph = Self {
             modes: block_in_content("modes").map(|modes| elements(&modes, GraphMode::from_struct)).unwrap_or_default(),
             clips,
             parent: read_parent(&root, top),
+            pca_animation,
             inheritance: InheritanceFlags(
                 definitions.field("inheritance flags").and_then(|field| field.flag_bits()).unwrap_or(0) as u32,
             ),

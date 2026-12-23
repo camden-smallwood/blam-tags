@@ -71,8 +71,6 @@ struct Entry {
     /// The `blay` payload behind the identifier.
     bytes: Box<[u8]>,
     layout: Arc<TagLayout>,
-    /// [`SharedLayouts::clock`] when it was last asked for.
-    asked: AtomicU64,
 }
 
 impl Entry {
@@ -81,44 +79,45 @@ impl Entry {
     }
 }
 
+struct Bucket {
+    entries: Arc<Vec<Arc<Entry>>>,
+    /// [`SharedLayouts::clock`] when this hash was last asked for.
+    asked: u64,
+}
+
 struct SharedLayouts {
-    by_hash: HashMap<u64, Vec<Arc<Entry>>>,
+    by_hash: HashMap<u64, Bucket>,
     /// Bytes held, and how many may be.
     held: usize,
     budget: usize,
-    /// Goes up by one per question, so an entry's last one orders them.
+    /// Goes up by one per question, so a bucket's last one orders them.
     clock: u64,
+    parsed: u64,
 }
 
 impl SharedLayouts {
     fn new(budget: usize) -> Self {
-        Self { by_hash: HashMap::new(), held: 0, budget, clock: 0 }
+        Self { by_hash: HashMap::new(), held: 0, budget, clock: 0, parsed: 0 }
     }
 
     /// The entries that may be of the hashed bytes, to be compared by the
     /// caller, who then need not hold the lock.
-    fn candidates(&mut self, hash: u64) -> Vec<Arc<Entry>> {
+    fn candidates(&mut self, hash: u64) -> Option<Arc<Vec<Arc<Entry>>>> {
         self.clock += 1;
-        let found = self.by_hash.get(&hash).cloned().unwrap_or_default();
-        for entry in &found {
-            entry.asked.store(self.clock, Ordering::Relaxed);
-        }
-        found
+        let bucket = self.by_hash.get_mut(&hash)?;
+        bucket.asked = self.clock;
+        Some(Arc::clone(&bucket.entries))
     }
 
-    /// Keep `entry`, unless another thread has kept the same bytes meanwhile:
-    /// then that layout is the shared one. Answers the layout, and the entries
-    /// let go for it, which the caller drops once the lock is free.
-    fn keep(&mut self, hash: u64, entry: Entry) -> (Arc<TagLayout>, Vec<Arc<Entry>>) {
+    /// Keep a newly parsed entry after the caller's recheck under the parse
+    /// stripe. Return the evicted buckets to drop once the locks are free.
+    fn keep(&mut self, hash: u64, entry: Arc<Entry>) -> Vec<Bucket> {
         self.clock += 1;
-        entry.asked.store(self.clock, Ordering::Relaxed);
-        let same = self.by_hash.entry(hash).or_default();
-        if let Some(kept) = same.iter().find(|kept| kept.is_of(entry.endian, &entry.bytes)) {
-            return (Arc::clone(&kept.layout), Vec::new());
-        }
-        let layout = Arc::clone(&entry.layout);
+        self.parsed += 1;
         self.held += entry.bytes.len();
-        same.push(Arc::new(entry));
+        let bucket = self.by_hash.entry(hash).or_insert_with(|| Bucket { entries: Arc::default(), asked: 0 });
+        bucket.asked = self.clock;
+        Arc::make_mut(&mut bucket.entries).push(entry);
 
         let mut gone = Vec::new();
         while self.held > self.budget {
@@ -126,23 +125,90 @@ impl SharedLayouts {
             let oldest = self
                 .by_hash
                 .iter()
-                .filter_map(|(&hash, entries)| {
-                    entries.iter().map(|entry| entry.asked.load(Ordering::Relaxed)).min().map(|asked| (asked, hash))
-                })
+                .map(|(&hash, bucket)| (bucket.asked, hash))
                 .min();
-            let Some(entries) = oldest.and_then(|(_, hash)| self.by_hash.remove(&hash)) else {
+            let Some(bucket) = oldest.and_then(|(_, hash)| self.by_hash.remove(&hash)) else {
                 break;
             };
-            self.held -= entries.iter().map(|entry| entry.bytes.len()).sum::<usize>();
-            gone.extend(entries);
+            self.held -= bucket.entries.iter().map(|entry| entry.bytes.len()).sum::<usize>();
+            gone.push(bucket);
         }
-        (layout, gone)
+        gone
     }
 }
 
-fn shared_layouts() -> &'static Mutex<SharedLayouts> {
-    static SHARED: OnceLock<Mutex<SharedLayouts>> = OnceLock::new();
-    SHARED.get_or_init(|| Mutex::new(SharedLayouts::new(SHARED_LAYOUT_BYTES)))
+const PARSE_STRIPES: usize = 64;
+
+struct SharedLayoutCache {
+    layouts: Mutex<SharedLayouts>,
+    parse_locks: [Mutex<()>; PARSE_STRIPES],
+    direct_hits: AtomicU64,
+    raced_hits: AtomicU64,
+}
+
+impl SharedLayoutCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            layouts: Mutex::new(SharedLayouts::new(budget)),
+            parse_locks: [const { Mutex::new(()) }; PARSE_STRIPES],
+            direct_hits: AtomicU64::new(0),
+            raced_hits: AtomicU64::new(0),
+        }
+    }
+
+    fn find(&self, hash: u64, endian: Endian, bytes: &[u8], raced: bool) -> Option<Arc<TagLayout>> {
+        let candidates = locked(&self.layouts).candidates(hash)?;
+        let entry = candidates.iter().find(|entry| entry.is_of(endian, bytes))?;
+        let hits = if raced { &self.raced_hits } else { &self.direct_hits };
+        hits.fetch_add(1, Ordering::Relaxed);
+        Some(Arc::clone(&entry.layout))
+    }
+
+    fn read(&self, input: &mut Cursor<'_>) -> Result<(Arc<TagLayout>, SingleTagFileLayoutIdentifier), TagReadError> {
+        let Some((identifier, bytes, end)) = split_layout_chunk(input) else {
+            return parse_layout(input);
+        };
+        let endian = input.endian();
+        let hash = chunk_hash(bytes);
+        if let Some(layout) = self.find(hash, endian, bytes, false) {
+            input.seek(end)?;
+            return Ok((layout, identifier));
+        }
+
+        // The parser only reads and validates this chunk; it cannot re-enter
+        // the cache. A hash's stripe serializes insertion, including collisions.
+        let stripe = locked(&self.parse_locks[hash as usize % PARSE_STRIPES]);
+        if let Some(layout) = self.find(hash, endian, bytes, true) {
+            input.seek(end)?;
+            return Ok((layout, identifier));
+        }
+
+        let (layout, identifier) = parse_layout(input)?;
+        let entry = Arc::new(Entry { endian, bytes: Box::from(bytes), layout: Arc::clone(&layout) });
+        let gone = locked(&self.layouts).keep(hash, entry);
+        drop(stripe);
+        drop(gone);
+        Ok((layout, identifier))
+    }
+
+    fn stats(&self) -> [u64; 4] {
+        let layouts = locked(&self.layouts);
+        let raced = self.raced_hits.load(Ordering::Relaxed);
+        [self.direct_hits.load(Ordering::Relaxed) + raced, layouts.parsed, raced, layouts.held as u64]
+    }
+}
+
+fn shared_layouts() -> &'static SharedLayoutCache {
+    static SHARED: OnceLock<SharedLayoutCache> = OnceLock::new();
+    SHARED.get_or_init(|| SharedLayoutCache::new(SHARED_LAYOUT_BYTES))
+}
+
+/// Process-wide cache counters: `[hits, parsed, raced_hits, held_serialized_bytes]`.
+/// Hits include those found on recheck after an initial miss. `parsed` counts
+/// successful cache-eligible parses, and held bytes exclude the per-tag identifiers.
+#[doc(hidden)]
+pub fn shared_layout_stats() -> [u64; 4] {
+    shared_layouts().stats()
 }
 
 /// A fast hash of a chunk's bytes; a match is confirmed by comparing them.
@@ -182,28 +248,15 @@ fn split_layout_chunk<'a>(input: &Cursor<'a>) -> Option<(SingleTagFileLayoutIden
 pub(crate) fn read_layout_shared(
     input: &mut Cursor<'_>,
 ) -> Result<(Arc<TagLayout>, SingleTagFileLayoutIdentifier), TagReadError> {
-    let endian = input.endian();
-    let chunk = split_layout_chunk(input).map(|(identifier, bytes, end)| (identifier, bytes, end, chunk_hash(bytes)));
-    if let Some((identifier, bytes, end, hash)) = chunk {
-        let candidates = locked(shared_layouts()).candidates(hash);
-        if let Some(entry) = candidates.iter().find(|entry| entry.is_of(endian, bytes)) {
-            input.seek(end)?;
-            return Ok((Arc::clone(&entry.layout), identifier));
-        }
-    }
+    shared_layouts().read(input)
+}
 
+fn parse_layout(input: &mut Cursor<'_>) -> Result<(Arc<TagLayout>, SingleTagFileLayoutIdentifier), TagReadError> {
     let mut layout = TagLayout::read(input)?;
     let identifier = layout.identifier();
     layout.root_data_size = 0;
     layout.guid = [0; 16];
-    let layout = Arc::new(layout);
-    let Some((_, bytes, _, hash)) = chunk else {
-        return Ok((layout, identifier));
-    };
-    let entry = Entry { endian, bytes: Box::from(bytes), layout, asked: AtomicU64::new(0) };
-    let (layout, gone) = locked(shared_layouts()).keep(hash, entry);
-    drop(gone);
-    Ok((layout, identifier))
+    Ok((Arc::new(layout), identifier))
 }
 
 //================================================================================
@@ -651,6 +704,64 @@ mod tests {
         assert!(!Arc::ptr_eq(&a, &c));
     }
 
+    #[test]
+    fn concurrent_reads_of_one_layout_parse_once() {
+        const READERS: usize = 8;
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo3_mcc/camera_track.json")).expect("the H3 layout");
+        let mut bytes = Vec::new();
+        layout.write(&mut bytes).expect("write to memory");
+        let input = Cursor::new(&bytes, 0, Endian::Le);
+        let (identifier, payload, _) = split_layout_chunk(&input).expect("an eligible layout chunk");
+        let cache = SharedLayoutCache::new(SHARED_LAYOUT_BYTES);
+        let start = std::sync::Barrier::new(READERS);
+
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..READERS)
+                .map(|_| scope.spawn(|| {
+                    let mut input = Cursor::new(&bytes, 0, Endian::Le);
+                    start.wait();
+                    let (layout, read_identifier) = cache.read(&mut input).expect("the layout reads");
+                    assert_eq!(input.remaining(), 0);
+                    assert_eq!(read_identifier, identifier);
+                    layout
+                }))
+                .collect();
+            let mut layouts = readers.into_iter().map(|reader| reader.join().expect("the reader finishes"));
+            let first = layouts.next().expect("at least one reader");
+            assert!(layouts.all(|layout| Arc::ptr_eq(&first, &layout)));
+        });
+
+        let [hits, parsed, raced, held] = cache.stats();
+        assert_eq!((hits, parsed, held), ((READERS - 1) as u64, 1, payload.len() as u64));
+        assert!(raced <= hits);
+    }
+
+    #[test]
+    fn collision_bucket_snapshots_share_storage_and_hits_match_bytes_and_endian() {
+        let layout = TagLayout::from_json(crate::test_kits::definition("halo3_mcc/camera_track.json")).expect("the H3 layout");
+        let cache = SharedLayoutCache::new(20);
+        let little = Arc::new(layout.clone());
+        let big = Arc::new(layout);
+
+        let snapshot = {
+            let mut shared = locked(&cache.layouts);
+            let entry = Arc::new(Entry { endian: Endian::Le, bytes: Box::from([1, 2]), layout: Arc::clone(&little) });
+            assert!(shared.keep(1, entry).is_empty());
+            let snapshot = shared.candidates(1).expect("the first entry");
+            assert!(Arc::ptr_eq(&snapshot, &shared.candidates(1).expect("the same bucket")));
+
+            let collision = Arc::new(Entry { endian: Endian::Be, bytes: Box::from([1, 2]), layout: Arc::clone(&big) });
+            assert!(shared.keep(1, collision).is_empty());
+            snapshot
+        };
+
+        assert_eq!(snapshot.len(), 1, "inserting a collision leaves the old snapshot intact");
+        assert!(cache.find(1, Endian::Le, &[1, 3], false).is_none());
+        assert!(Arc::ptr_eq(&cache.find(1, Endian::Le, &[1, 2], false).expect("little endian"), &little));
+        assert!(Arc::ptr_eq(&cache.find(1, Endian::Be, &[1, 2], true).expect("big endian"), &big));
+        assert_eq!(cache.stats(), [2, 2, 1, 4]);
+    }
+
     /// Over budget, the layout that was asked for longest ago goes, not the one
     /// that was read first.
     #[test]
@@ -658,18 +769,20 @@ mod tests {
         let layout = Arc::new(
             TagLayout::from_json(crate::test_kits::definition("halo3_mcc/camera_track.json")).expect("the H3 layout"),
         );
-        let entry = |byte: u8| Entry {
+        let entry = |byte: u8| Arc::new(Entry {
             endian: Endian::Le,
             bytes: Box::from([byte; 10]),
             layout: Arc::clone(&layout),
-            asked: AtomicU64::new(0),
-        };
+        });
         let mut shared = SharedLayouts::new(20);
-        assert!(shared.keep(1, entry(1)).1.is_empty());
-        assert!(shared.keep(2, entry(2)).1.is_empty());
-        assert_eq!(shared.candidates(1).len(), 1);
-        let (_, gone) = shared.keep(3, entry(3));
-        assert_eq!(gone.iter().map(|entry| entry.bytes[0]).collect::<Vec<_>>(), [2]);
-        assert_eq!((shared.candidates(1).len(), shared.candidates(2).len(), shared.held), (1, 0, 20));
+        assert!(shared.keep(1, entry(1)).is_empty());
+        assert!(shared.keep(2, entry(2)).is_empty());
+        assert!(shared.candidates(1).is_some());
+        let gone = shared.keep(3, entry(3));
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].entries[0].bytes[0], 2);
+        assert!(shared.candidates(1).is_some());
+        assert!(shared.candidates(2).is_none());
+        assert_eq!(shared.held, 20);
     }
 }

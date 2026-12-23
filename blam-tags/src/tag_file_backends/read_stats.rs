@@ -136,6 +136,13 @@ pub fn interval_snapshot() -> IntervalSnapshot {
     tracking.intervals.as_ref().map_or_else(IntervalSnapshot::default, Intervals::snapshot)
 }
 
+/// Cumulative phase sample without cloning and sorting every file generation.
+/// Only completed reads contribute; snapshot after the load has drained.
+pub fn interval_kinds() -> Vec<KindIntervals> {
+    let tracking = INTERVALS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    tracking.intervals.as_ref().map_or_else(Vec::new, Intervals::by_kind)
+}
+
 /// Stop recording, return the final totals, and release all interval history.
 /// Drain workers first to include their reads.
 pub fn stop_interval_tracking() -> IntervalSnapshot {
@@ -207,8 +214,12 @@ impl Intervals {
         }
     }
 
+    fn by_kind(&self) -> Vec<KindIntervals> {
+        self.kinds.iter().map(|(&group_tag, &totals)| KindIntervals { group_tag, totals }).collect()
+    }
+
     fn snapshot(&self) -> IntervalSnapshot {
-        let by_kind = self.kinds.iter().map(|(&group_tag, &totals)| KindIntervals { group_tag, totals }).collect();
+        let by_kind = self.by_kind();
         let mut by_generation: Vec<_> = self.generations.iter().map(|((asset, _), generation)| GenerationIntervals {
             generation: generation.id,
             group_tag: asset.group_tag,

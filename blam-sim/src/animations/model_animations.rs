@@ -74,6 +74,7 @@ impl RuntimeTag for ModelAnimationGraph {
         self.clips.capacity() * size_of::<GraphClip>()
             + self.clips.iter().map(|clip| clip.name.capacity()).sum::<usize>()
             + self.nodes.nodes.capacity() * size_of::<blam_tags::animation::SkeletonNode>()
+            + self.pca_animation.as_deref().map_or(0, str::len)
             + mode_bytes(&self.modes)
     }
 }
@@ -87,9 +88,9 @@ impl RuntimeTag for AnimationGraphChain {
         let first = cx.runtime::<ModelAnimationGraph>(cx.key(), &())?;
         let mut parent = first.parent.clone();
         let mut seen = HashSet::from([cx.key().clone()]);
+        let mut facial = vec![facial_of(cx, &first)?];
         let mut graphs = vec![first];
         let mut depths = vec![0];
-        let mut facial = vec![facial_of(cx, cx.key(), game)?];
         let mut maps = vec![GraphInheritance { remap: None, z_scale: 1.0, root_only: false }];
         let mut root_only = false;
         for depth in 1..=MAX_PARENTS {
@@ -123,7 +124,7 @@ impl RuntimeTag for AnimationGraphChain {
                 1.0
             };
             maps.push(GraphInheritance { remap, z_scale: if z_scale.is_finite() { z_scale } else { 1.0 }, root_only: scales_root && root_only });
-            facial.push(facial_of(cx, &key, game)?);
+            facial.push(facial_of(cx, &graph)?);
             graphs.push(graph);
             depths.push(depth);
         }
@@ -144,19 +145,11 @@ impl RuntimeTag for AnimationGraphChain {
     }
 }
 
-fn facial_of(cx: &BuildContext<'_>, owner: &TagKey, game: GameId) -> Result<Option<Arc<FacialModel>>, TagLoadError> {
-    if !matches!(game, GameId::Halo4 | GameId::Halo2Amp) {
-        return Ok(None);
-    }
-    // Resolve the PCA reference from the graph that owns the animation
-    // (Halo 4 MCC Sapien 0x14063D690), even on a merged child chain.
-    let graph = cx.skim(owner)?;
-    let root = graph.root();
-    let Some(pca) = root.holder_of("pca animation").and_then(|holder| holder.reference("pca animation"))
-        .filter(|tag| tag.group == u32::from_be_bytes(*b"pcaa")) else {
-        return Ok(None);
-    };
-    match cx.runtime::<FacialModel>(pca, &()) {
+fn facial_of(cx: &BuildContext<'_>, owner: &ModelAnimationGraph) -> Result<Option<Arc<FacialModel>>, TagLoadError> {
+    // The graph form carries the reference from its own version. Resolve it
+    // for the clip's owner (Halo 4 MCC Sapien 0x14063D690) even in a merged chain.
+    let Some(pca) = owner.pca_animation.as_deref() else { return Ok(None) };
+    match cx.runtime::<FacialModel>((b"pcaa", pca), &()) {
         Ok(face) => Ok(Some(face)),
         Err(error @ (TagLoadError::Changed { .. } | TagLoadError::Cancelled)) => Err(error),
         Err(error) => {
@@ -703,6 +696,73 @@ mod tests {
         let maps = vec![GraphInheritance { remap: None, z_scale: 1.0, root_only: false }; graphs.len()];
         let depths = (0..graphs.len()).collect();
         AnimationGraphChain::of(game, graphs, depths, maps)
+    }
+
+    #[test]
+    fn facial_dependencies_follow_each_owners_graph_version_without_a_second_skim() {
+        use blam_tags::{OpenTags, StringIdData, TagFieldData, TagFile, TagReferenceData, TagVersion};
+        use crate::tag_files::test_kits::{definitions_root, documents_in, open_document};
+
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let open = OpenTags::default();
+            let kit = documents_in(game, &open);
+            let definitions = definitions_root().join(game.as_str());
+            let new_tag = |name: &str| TagFile::new(definitions.join(name)).unwrap();
+            let set_reference = |tag: &mut TagFile, field: &str, group: &[u8; 4], name: &str| {
+                tag.root_mut().field_path_mut(field).unwrap().set(TagFieldData::TagReference(TagReferenceData {
+                    group_tag_and_name: Some((u32::from_be_bytes(*group), name.to_owned())),
+                })).unwrap();
+            };
+            let graph = |pca, parent| {
+                let mut tag = new_tag("model_animation_graph.json");
+                let mut root = tag.root_mut();
+                root.field_path_mut("definitions/skeleton nodes").unwrap().as_block_mut().unwrap().add_element();
+                root.field_path_mut("definitions/skeleton nodes[0]/name").unwrap()
+                    .set(TagFieldData::StringId(StringIdData { string: "root".into() })).unwrap();
+                set_reference(&mut tag, "definitions/pca data/pca animation", b"pcaa", pca);
+                if let Some(parent) = parent {
+                    set_reference(&mut tag, "definitions/parent animation graph", b"jmad", parent);
+                }
+                tag
+            };
+            let face = || {
+                let mut tag = new_tag("pca_animation.json");
+                set_reference(&mut tag, "RenderModel", b"mode", "render");
+                tag
+            };
+            open_document(&kit, &open, *b"mode", "render", new_tag("render_model.json"));
+            open_document(&kit, &open, *b"pcaa", "old face", face());
+            open_document(&kit, &open, *b"jmad", "child", graph("child face", Some("parent")));
+            open_document(&kit, &open, *b"jmad", "parent", graph("old face", None));
+            let old_job = kit.tags_with_load_stats();
+            open_document(&kit, &open, *b"jmad", "parent", graph("new face", None));
+            let new_job = kit.tags_with_load_stats();
+
+            let load = |job: &Tags| job.runtime::<AnimationGraphChain>((b"jmad", "child"), &()).unwrap();
+            let old = load(&old_job);
+            let new = load(&new_job);
+            let render = new_job.key((b"mode", "render")).unwrap();
+            let old_face = new_job.key((b"pcaa", "old face")).unwrap();
+            let new_face = new_job.key((b"pcaa", "new face")).unwrap();
+            let child_face = new_job.key((b"pcaa", "child face")).unwrap();
+            assert!(old.facial[0].is_none());
+            assert_eq!(old.facial[1].as_ref().map(|face| &face.render), Some(&render));
+            assert!(old_job.finish().get(&old_face).is_some());
+            assert_eq!(old_job.load_stats().unwrap().skim_requests, 2);
+
+            assert!(new.facial[1].is_none());
+            let reads = new_job.finish();
+            assert!(reads.get(&old_face).is_none());
+            assert!(matches!(reads.get(&new_face), Some(TagVersion::Missing)));
+            assert!(matches!(reads.get(&child_face), Some(TagVersion::Missing)));
+            assert_eq!(new_job.load_stats().unwrap().skim_requests, 1);
+
+            open_document(&kit, &open, *b"pcaa", "new face", face());
+            let repaired_job = kit.tags_with_load_stats();
+            let repaired = load(&repaired_job);
+            assert_eq!(repaired.facial[1].as_ref().map(|face| &face.render), Some(&render));
+            assert_eq!(repaired_job.load_stats().unwrap().skim_requests, 0);
+        }
     }
 
     #[test]
