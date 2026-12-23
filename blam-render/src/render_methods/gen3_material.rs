@@ -63,6 +63,8 @@ use crate::render_methods::render_method_submit::{
 };
 use crate::render_methods::shader_pass::texture_index;
 
+mod packed_probe;
+
 // ------------------------------------------------------------ what is asked
 
 /// One pass to build. The lists by use are data in
@@ -119,6 +121,7 @@ pub struct Gen3Material {
 
 /// One entry, ready: no name is looked up after this is built.
 pub struct EntryPlan {
+    probe: Option<Box<packed_probe::Probe>>,
     pub spec: &'static EntrySpec,
     pub pass: PassRef,
     pub facts: EntryFacts,
@@ -420,7 +423,8 @@ impl EntryPlan {
 
     fn same_textures(&self, old: &Self) -> bool {
         let stand_ins = || self.stand_ins.iter().zip(&old.stand_ins);
-        self.textures.len() == old.textures.len()
+        self.probe.as_ref().map(|p| &p.texture.key) == old.probe.as_ref().map(|p| &p.texture.key)
+            && self.textures.len() == old.textures.len()
             && self.textures.iter().zip(&old.textures).all(|(new, old)| match (new, old) {
                 (TextureSlotPlan::Own(new), TextureSlotPlan::Own(old)) => same_texture(new, old),
                 (TextureSlotPlan::Frames { images: new, .. }, TextureSlotPlan::Frames { images: old, .. }) => {
@@ -730,6 +734,7 @@ impl Builder<'_> {
             self.cx.passes.pass(&depth_alone(translated), form.layout, form.state, object)
         };
         EntryPlan {
+            probe: packed_probe::prepare(self, &pass, &textures),
             spec,
             pass,
             facts: EntryFacts { sharing: need.sharing, animates: need.animates, variant: self.variant(spec), copies_frame: None, instanced: false },
@@ -1759,6 +1764,14 @@ impl MaterialPasses for Gen3Material {
                     }
                 }
                 TextureSlotPlan::Extern(role, sampler) => {
+                    if *role == ExternTexture::VertexLight
+                        && let Some(probe) = &plan.probe
+                        && draw.pass.vertex.id() == plan.pass.vertex.id()
+                        && draw.overrides.and_then(|overrides| overrides.role(*role, draw.instance)).is_none()
+                    {
+                        out.packed_probe(at, &probe.texture, &probe.vertex);
+                        continue;
+                    }
                     if let Some(texture) = self.answer(stand_in, *role, *sampler, draw) {
                         out.texture(at, &texture, binding.kind);
                     }
@@ -1805,6 +1818,10 @@ impl MaterialPasses for Gen3Material {
                     TextureSlotPlan::Own(texture) => visit(texture, binding.kind),
                     TextureSlotPlan::Frames { images, .. } => images.iter().for_each(|image| visit(image, binding.kind)),
                     TextureSlotPlan::Extern(role, _) => {
+                        if *role == ExternTexture::VertexLight && let Some(probe) = &plan.probe {
+                            visit(&probe.texture, binding.kind);
+                            continue;
+                        }
                         for (_, texture) in pages.iter().flatten().filter(|(known, _)| known == role) {
                             visit(texture, binding.kind);
                         }

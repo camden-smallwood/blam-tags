@@ -822,7 +822,7 @@ struct PassInfo {
     unsupported: bool,
     problem: Option<String>,
     /// By layout, with the call that asked last.
-    pipelines: Vec<(StandardLayoutId, u64, PipelineState)>,
+    pipelines: Vec<((StandardLayoutId, ShaderId), u64, PipelineState)>,
 }
 
 /// The planner supplies the bits tested by a fade. The material still owns
@@ -1019,6 +1019,7 @@ impl Picture {
 
 /// What a material binds in one [`Scope`].
 struct Bound {
+    probe_stage: Option<Arc<ShaderStage>>,
     /// The call that asked last.
     call: u64,
     /// This call requested a worker refill. Bind it after the ready draws.
@@ -1057,6 +1058,7 @@ impl Bound {
     /// Nobody was asked yet.
     fn new(moves: bool) -> Self {
         Self {
+            probe_stage: None,
             call: 0,
             refill: false,
             moves,
@@ -1096,6 +1098,7 @@ struct BindJob<'a> {
 
 #[derive(Default)]
 struct Said {
+    probe_stage: Option<Arc<ShaderStage>>,
     material: Option<Vec<u8>>,
     pictures: Vec<Picture>,
     storage: Vec<Option<StorageData>>,
@@ -1131,6 +1134,11 @@ impl BindJob<'_> {
         };
         let pictures = pass.shape.bindings.textures.iter().map(picture).collect();
         self.said = Said {
+            // A named or indexed stage override replaced the packed image.
+            // Its bytes must still go through the ordinary shader.
+            probe_stage: bound.probe_stage.and_then(|(index, stage)| {
+                laid.and_then(|laid| laid.texture(index, self.slot)).is_none().then_some(stage)
+            }),
             material,
             pictures,
             storage: bound.storage,
@@ -1743,6 +1751,7 @@ impl DrawStore {
             });
             for job in std::mem::take(&mut gathered.binds) {
                 let bound = self.bounds.get_mut(job.bound);
+                bound.probe_stage = job.said.probe_stage;
                 bound.of_targets = job.said.pictures.iter().any(|picture| matches!(picture, Picture::Target(..)));
                 bound.pictures = job.said.pictures;
             }
@@ -2208,8 +2217,9 @@ impl DrawStore {
 
     /// Takes over what a material said. True: its block has other bytes now.
     fn keep(&mut self, job: BindJob<'_>, gpu: &Gpu) -> bool {
-        let Said { material, pictures, storage, stencil, blend, scissor, refused } = job.said;
+        let Said { material, pictures, storage, stencil, blend, scissor, refused, probe_stage } = job.said;
         let bound = self.bounds.get_mut(job.bound);
+        bound.probe_stage = probe_stage;
         let buffer = |data: &Option<StorageData>| data.as_ref().map(StorageData::allocation_id);
         let same = bound.storage.iter().map(buffer).eq(storage.iter().map(buffer));
         if !same || bound.streams {
@@ -2887,18 +2897,20 @@ impl Binder<'_> {
     fn pipeline(&mut self, drawn: &Drawn<'_>, layout: &PassLayout) -> Result<Option<Arc<wgpu::RenderPipeline>>, CreateError> {
         let call = self.work.call;
         let pass = self.passes.get_mut(drawn.pass);
-        let known = pass.pipelines.iter().position(|(id, ..)| *id == layout.id);
+        let vertex = self.bounds.get(drawn.bound).probe_stage.as_ref().unwrap_or(&pass.resolved.pass.vertex);
+        let variant = (layout.id, vertex.id());
+        let known = pass.pipelines.iter().position(|(id, ..)| *id == variant);
         let at = match known {
             Some(at) if pass.pipelines[at].1 == call || matches!(pass.pipelines[at].2, PipelineState::Ready(_)) => at,
             _ => {
-                let key = PipelineKey { bind_layout: PipelineLayoutKey::Standard { id: layout.id }, ..pass.resolved.key.clone() };
+                let key = PipelineKey { vertex: vertex.id(), bind_layout: PipelineLayoutKey::Standard { id: layout.id }, ..pass.resolved.key.clone() };
                 let state = match self.caches.pipelines.peek(&key) {
                     Some(state) => state,
                     None => {
                         let formats = self.formats.get_or_init(|| formats_of(self.gpu, self.compiled, self.recipe, self.work.frame.view.size));
                         let (color_formats, depth_format) = formats.get(usize::from(drawn.stage)).cloned().unwrap_or_default();
                         let own = &pass.resolved.pass;
-                        let (vertex, fragment) = (Arc::clone(&own.vertex), own.fragment.clone());
+                        let (vertex, fragment) = (Arc::clone(vertex), own.fragment.clone());
                         let buffers = if own.layout == *PLACEHOLDER_LAYOUT {
                             Vec::new()
                         } else {
@@ -2925,11 +2937,11 @@ impl Binder<'_> {
                     #[cfg(feature = "test-support")]
                     if *TRACE_WAITING_IMAGES && self.need == Need::Visible {
                         println!("waiting pipeline: frame {} {} {:?} {:?} {:?} {:?}",
-                            self.work.now, self.work.stage(drawn.stage).id.name(), pass.entry, pass.resolved.pass.vertex.id(),
+                            self.work.now, self.work.stage(drawn.stage).id.name(), pass.entry, vertex.id(),
                             pass.resolved.pass.fragment.as_ref().map(|shader| shader.id()), layout.id);
                     }
                 }
-                let asked = (layout.id, call, state);
+                let asked = (variant, call, state);
                 match known {
                     Some(at) => {
                         pass.pipelines[at] = asked;

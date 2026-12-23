@@ -13,8 +13,10 @@
 
 use std::num::NonZeroU64;
 use std::ops::Range;
+use std::sync::Arc;
 
 use blam_shade::interface::{BlockLifetime, TextureKind};
+use blam_shade::stage::ShaderStage;
 
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_errors::{CreateError, create};
@@ -605,6 +607,7 @@ impl Reserved {
 /// What one call of `bind` or `bind_draw` said.
 #[derive(Debug, Default)]
 pub(crate) struct Bindings {
+    pub probe_stage: Option<(u32, Arc<ShaderStage>)>,
     /// The `Material` block's bytes.
     pub material: Option<Vec<u8>>,
     /// The size of the `Draw` block, whether or not there was room for it.
@@ -677,7 +680,15 @@ impl BindingWriter<'_> {
 
     /// Texture `index` in binding order, bound with its sampler.
     pub fn texture(&mut self, index: u32, texture: &MaterialTexture, kind: TextureKind) {
+        if self.out.probe_stage.as_ref().is_some_and(|(at, _)| *at == index) {
+            self.out.probe_stage = None;
+        }
         put(&mut self.out.textures, index, (texture.clone(), kind));
+    }
+
+    pub(crate) fn packed_probe(&mut self, index: u32, texture: &MaterialTexture, stage: &Arc<ShaderStage>) {
+        self.texture(index, texture, TextureKind::D2Array);
+        self.out.probe_stage = Some((index, stage.clone()));
     }
 
     /// Storage buffer `index` in binding order.

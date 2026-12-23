@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use blam_shade::engine_constants::EngineConstant;
 use blam_shade::interface::{BlockLifetime, MAX_SAMPLERS, TextureKind, WgpuInterface};
 use blam_shade::shader_library::{PassRequest, PassResult, ShaderFault, ShaderFaultKind, ShaderFile, ShaderSession, TranslatedPass};
-use blam_shade::stage::ShaderId;
+use blam_shade::stage::{ShaderId, ShaderStage};
 use blam_sim::bitmaps::bitmap_images::{Sampler, mcc_sampler_filter};
 use blam_sim::render_methods::render_method_forms::BitmapUse;
 use blam_sim::scenario::scenario_lightmap_halo4::Halo4BspLighting;
@@ -219,6 +219,7 @@ struct PassKey {
 
 #[derive(Default)]
 struct KeptPasses {
+    probe_stages: HashMap<ShaderId, Weak<ShaderStage>>,
     by_key: HashMap<PassKey, Vec<Weak<Pass>>>,
     /// The number of entries at which the dead ones are swept out.
     sweep_at: usize,
@@ -231,6 +232,25 @@ struct KeptPasses {
 pub struct PassStore(Arc<Mutex<KeptPasses>>);
 
 impl PassStore {
+    /// The probe variant is derived from the complete translated vertex
+    /// text. Never hold the pass table lock while rewriting or hashing it.
+    pub(super) fn probe_stage(&self, original: ShaderId, make: impl FnOnce() -> Option<Arc<ShaderStage>>) -> Option<Arc<ShaderStage>> {
+        if let Some(stage) = self.0.lock().unwrap_or_else(PoisonError::into_inner).probe_stages.get(&original).and_then(Weak::upgrade) {
+            return Some(stage);
+        }
+        let made = make()?;
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.probe_stages.len() >= Self::FIRST_SWEEP {
+            kept.probe_stages.retain(|_, weak| weak.strong_count() != 0);
+        }
+        let slot = kept.probe_stages.entry(original).or_default();
+        if let Some(stage) = slot.upgrade() {
+            return Some(stage);
+        }
+        *slot = Arc::downgrade(&made);
+        Some(made)
+    }
+
     /// Entries below which nobody sweeps.
     const FIRST_SWEEP: usize = 256;
 
