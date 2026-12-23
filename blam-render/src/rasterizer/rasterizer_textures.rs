@@ -22,13 +22,15 @@
 //! multiple of 4, which wgpu refuses at creation) gets the levels decoded
 //! here, just before the texture is made.
 
+use std::borrow::Cow;
+
 use blam_sim::bitmaps::bitmap_images::ImageTexels;
 use blam_sim::bitmaps::bitmap_rules::BitmapRules;
 use blam_tags::bitmap::decode::decode_to_rgba8;
 use blam_tags::bitmap::format::mip_extent;
 use blam_tags::bitmap::{BitmapError, BitmapFormat, P8Palette};
 
-use crate::cache::texture_cache::{TextureBytes, TextureFault, TextureLevels, TextureShape};
+use crate::cache::texture_cache::{TextureFault, TextureLevels, TextureShape};
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_errors::{CreateError, create};
 
@@ -162,15 +164,12 @@ pub(crate) fn view_dimension(shape: TextureShape) -> wgpu::TextureViewDimension 
 /// scopes and its queue belong to none.
 pub(crate) fn create_texture(gpu: &Gpu, levels: &TextureLevels) -> Result<GpuTexture, TextureFault> {
     check_size(gpu, levels)?;
-    let twin;
-    let levels = if usable(gpu, levels) {
-        levels
-    } else {
-        twin = decoded(levels)?;
-        &twin
-    };
     let mips = levels.mips.clamp(1, max_mips(levels.shape, levels.width, levels.height, levels.layers));
-    let copies = copies(levels, mips)?;
+    let (format, copies) = if usable(gpu, levels) {
+        (levels.format, copies(levels, mips)?)
+    } else {
+        decoded_copies(levels, mips)?
+    };
     // The texture first and alone: writing to one that found no memory is an
     // error of its own.
     let texture = create(gpu, || {
@@ -183,7 +182,7 @@ pub(crate) fn create_texture(gpu: &Gpu, levels: &TextureLevels) -> Result<GpuTex
                 TextureShape::D3 => wgpu::TextureDimension::D3,
                 TextureShape::D2 | TextureShape::D2Array | TextureShape::Cube => wgpu::TextureDimension::D2,
             },
-            format: levels.format,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
@@ -198,7 +197,7 @@ pub(crate) fn create_texture(gpu: &Gpu, levels: &TextureLevels) -> Result<GpuTex
                     origin: wgpu::Origin3d { x: 0, y: 0, z: copy.layer },
                     aspect: wgpu::TextureAspect::All,
                 },
-                copy.bytes,
+                &copy.bytes,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(copy.row), rows_per_image: Some(copy.rows) },
                 copy.size,
             );
@@ -210,7 +209,7 @@ pub(crate) fn create_texture(gpu: &Gpu, levels: &TextureLevels) -> Result<GpuTex
         })
     })
     .map_err(fault)?;
-    Ok(GpuTexture { texture, view, format: levels.format, size: [levels.width, levels.height, levels.layers], mips })
+    Ok(GpuTexture { texture, view, format, size: [levels.width, levels.height, levels.layers], mips })
 }
 
 fn fault(error: CreateError) -> TextureFault {
@@ -231,7 +230,7 @@ pub(crate) fn decode_fault(error: BitmapError) -> TextureFault {
 struct LevelCopy<'a> {
     level: u32,
     layer: u32,
-    bytes: &'a [u8],
+    bytes: Cow<'a, [u8]>,
     row: u32,
     rows: u32,
     size: wgpu::Extent3d,
@@ -258,7 +257,7 @@ fn copies(levels: &TextureLevels, mips: u32) -> Result<Vec<LevelCopy<'_>>, Textu
             copies.push(LevelCopy {
                 level,
                 layer,
-                bytes: part(levels, layer, level, size)?,
+                bytes: Cow::Borrowed(part(levels, layer, level, size)?),
                 row,
                 rows,
                 size: wgpu::Extent3d { width, height, depth_or_array_layers: depth },
@@ -296,8 +295,9 @@ fn usable(gpu: &Gpu, levels: &TextureLevels) -> bool {
     gpu.has(needed) && levels.width.is_multiple_of(bw) && levels.height.is_multiple_of(bh)
 }
 
-/// `levels` in the format every device makes.
-fn decoded(levels: &TextureLevels) -> Result<TextureLevels, TextureFault> {
+/// Decode only the copies the device will write. Keep each decoder allocation
+/// as the copy's backing, rather than assembling a second mip chain.
+fn decoded_copies(levels: &TextureLevels, mips: u32) -> Result<(wgpu::TextureFormat, Vec<LevelCopy<'static>>), TextureFault> {
     let Some((stored, format)) = decoded_twin(levels.format) else {
         return Err(TextureFault::Unreadable(format!(
             "this device makes no {:?} texture of {}×{}",
@@ -305,38 +305,42 @@ fn decoded(levels: &TextureLevels) -> Result<TextureLevels, TextureFault> {
         )));
     };
     let layers = if levels.shape == TextureShape::D3 { 1 } else { levels.layers };
-    let mut bytes = Vec::new();
-    let mut parts = Vec::with_capacity(levels.parts.len());
+    let channels = format.block_copy_size(None).expect("decoded twins are uncompressed");
+    let mut copies = Vec::with_capacity((layers * mips) as usize);
     for layer in 0..layers {
-        for level in 0..levels.mips.max(1) {
+        for level in 0..mips {
             let (width, height) = (mip_extent(levels.width, level), mip_extent(levels.height, level));
             let one = stored.level_bytes(width, height) as usize;
-            let depth = slices(levels, level) as usize;
-            let input = part(levels, layer, level, one * depth)?;
-            let start = bytes.len();
-            for slice in 0..depth {
-                let rgba = decode_to_rgba8(stored, width, height, &input[slice * one..(slice + 1) * one], P8Palette::Halo2)
-                    .map_err(decode_fault)?;
-                let packed = pack_rgba8(rgba, format);
-                if bytes.is_empty() {
-                    bytes = packed;
-                } else {
-                    bytes.extend_from_slice(&packed);
+            let depth = slices(levels, level);
+            let input = part(levels, layer, level, one * depth as usize)?;
+            let decode = |input: &[u8]| -> Result<Vec<u8>, TextureFault> {
+                let rgba = decode_to_rgba8(stored, width, height, input, P8Palette::Halo2).map_err(decode_fault)?;
+                Ok(pack_rgba8(rgba, format))
+            };
+            let row = width * channels;
+            let bytes = if depth == 1 {
+                decode(input)?
+            } else {
+                // A volume's slices go in one write.
+                let mut bytes = Vec::new();
+                let size = (row as usize).saturating_mul(height as usize).saturating_mul(depth as usize);
+                bytes.try_reserve_exact(size).map_err(|_| TextureFault::OutOfMemory)?;
+                for slice in input.chunks_exact(one) {
+                    bytes.extend_from_slice(&decode(slice)?);
                 }
-            }
-            parts.push(start..bytes.len());
+                bytes
+            };
+            copies.push(LevelCopy {
+                level,
+                layer,
+                bytes: Cow::Owned(bytes),
+                row,
+                rows: height,
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: depth },
+            });
         }
     }
-    Ok(TextureLevels {
-        format,
-        shape: levels.shape,
-        width: levels.width,
-        height: levels.height,
-        layers: levels.layers,
-        mips: levels.mips.max(1),
-        bytes: TextureBytes::Owned(bytes),
-        parts,
-    })
+    Ok((format, copies))
 }
 
 /// The most mip levels a texture of this size has.
@@ -373,6 +377,7 @@ fn check_size(gpu: &Gpu, levels: &TextureLevels) -> Result<(), TextureFault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::texture_cache::TextureBytes;
 
     /// Mip counts stop at one texel, whatever the tag declares.
     #[test]
@@ -451,9 +456,36 @@ mod tests {
     #[test]
     fn a_format_the_device_lacks_is_decoded() {
         let volume = levels(wgpu::TextureFormat::Bc1RgbaUnormSrgb, TextureShape::D3, [4, 4, 2], &[16, 8]);
-        let out = decoded(&volume).unwrap();
-        assert_eq!((out.format, out.layers, out.mips), (wgpu::TextureFormat::Rgba8UnormSrgb, 2, 2));
-        assert_eq!(out.parts, [0..128, 128..144]);
-        assert!(decoded(&levels(wgpu::TextureFormat::Rgba8Unorm, TextureShape::D2, [4, 4, 1], &[64])).is_err());
+        let (format, out) = decoded_copies(&volume, 2).unwrap();
+        assert_eq!(format, wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(out.iter().map(|copy| (copy.layer, copy.level, copy.size.depth_or_array_layers, copy.bytes.len())).collect::<Vec<_>>(),
+            [(0, 0, 2, 128), (0, 1, 1, 16)]);
+        assert!(decoded_copies(&levels(wgpu::TextureFormat::Rgba8Unorm, TextureShape::D2, [4, 4, 1], &[64]), 1).is_err());
+    }
+
+    #[test]
+    fn fallback_reads_every_array_layer_and_mip_from_its_own_range() {
+        let mut array = levels(wgpu::TextureFormat::Rg16Snorm, TextureShape::D2Array, [2, 2, 3], &[16, 16, 16, 4, 4, 4]);
+        // Storage is mip-major and the ranges used for upload are layer-major.
+        array.parts = vec![0..16, 48..52, 16..32, 52..56, 32..48, 56..60];
+        let mut input = vec![0; 60];
+        for (index, part) in array.parts.iter().enumerate() {
+            for word in input[part.clone()].as_chunks_mut::<4>().0 {
+                word.copy_from_slice(&[0, index as u8, 0, 255 - index as u8]);
+            }
+        }
+        array.bytes = TextureBytes::Owned(input);
+        let borrowed = copies(&array, 2).unwrap();
+        let (format, decoded) = decoded_copies(&array, 2).unwrap();
+        assert_eq!(format, wgpu::TextureFormat::Rg8Snorm);
+        for (index, (copy, original)) in decoded.iter().zip(&borrowed).enumerate() {
+            let level = (index % 2) as u32;
+            let side = 2 - level;
+            assert_eq!((copy.layer, copy.level, copy.row, copy.rows), ((index / 2) as u32, level, 2 * side, side));
+            assert_eq!(&*copy.bytes, &[index as u8, 255 - index as u8].repeat((side * side) as usize));
+            assert_eq!(original.bytes.as_ptr(), array.bytes[array.parts[index].clone()].as_ptr());
+        }
+        assert_eq!(decoded.len(), 6);
+        assert_eq!(decoded_copies(&array, 1).unwrap().1.len(), 3);
     }
 }

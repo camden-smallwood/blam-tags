@@ -21,7 +21,7 @@ use blam_sim::bitmaps::bitmap_images::{ImageShape, ImageTexels, MadeImage};
 use blam_sim::bitmaps::bitmap_rules::MissingBitmap;
 use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
 use blam_sim::tag_files::{TagKit, TagLoadError, Tags};
-use blam_tags::bitmap::xbox360::XenonTiling;
+use blam_tags::bitmap::xbox360::{TextureType, XenonTiling, interleaved_level_data, level_data};
 use blam_tags::bitmap::{BitmapCurve, BitmapFault, BitmapFormat, BitmapHeader, BitmapType, PixelEncoding, StoredLevel, decode_level};
 use blam_tags::game::GameId;
 use blam_tags::{TagBytes, TagDataAt, TagKey};
@@ -65,7 +65,7 @@ struct Known {
     /// Keys of made pictures by their address, so that a picture is hashed
     /// once. A `Weak` keeps the address taken: no other picture gets it while
     /// the entry is here.
-    made: HashMap<usize, (Weak<MadeImage>, TextureKey)>,
+    made: HashMap<usize, (Weak<MadeImage>, TextureKey, Weak<Picture>)>,
     sweep_at: usize,
 }
 
@@ -76,7 +76,7 @@ impl Known {
             return;
         }
         self.bitmaps.retain(|_, source| source.strong_count() > 0);
-        self.made.retain(|_, (image, _)| image.strong_count() > 0);
+        self.made.retain(|_, (image, _, source)| image.strong_count() > 0 || source.strong_count() > 0);
         self.sweep_at = 2 * (self.bitmaps.len() + self.made.len());
     }
 }
@@ -130,15 +130,24 @@ impl TextureTable {
     /// A picture our own code made. Equal pictures are one texture.
     pub fn made(&self, image: &Arc<MadeImage>, sampler: SamplerState) -> MaterialTexture {
         let address = Arc::as_ptr(image) as usize;
-        let known = self.known().made.get(&address).map(|(_, key)| key.clone());
-        let key = known.unwrap_or_else(|| {
-            let key = made_key(image);
-            let mut known = self.known();
-            known.sweep();
-            known.made.insert(address, (Arc::downgrade(image), key.clone()));
-            key
+        let key = {
+            let known = self.known();
+            let entry = known.made.get(&address);
+            if let Some((key, source)) = entry.and_then(|(_, key, source)| source.upgrade().map(|source| (key, source))) {
+                return MaterialTexture { key: key.clone(), sampler, source };
+            }
+            entry.map(|(_, key, _)| key.clone())
+        };
+        let key = key.unwrap_or_else(|| made_key(image));
+        let mut known = self.known();
+        known.sweep();
+        let (_, _, source) = known.made.entry(address).or_insert_with(|| (Arc::downgrade(image), key.clone(), Weak::new()));
+        let source = source.upgrade().unwrap_or_else(|| {
+            let picture = Arc::new(Picture::new(Arc::clone(image)));
+            *source = Arc::downgrade(&picture);
+            picture
         });
-        MaterialTexture { key, sampler, source: Arc::new(Picture(Arc::clone(image))) }
+        MaterialTexture { key, sampler, source }
     }
 
     /// One texel of `rgba` in every layer of `kind`.
@@ -156,8 +165,8 @@ impl TextureTable {
     /// The cube that normalizes a vector by sampling it, for Halo CE's and Halo
     /// 2's passes.
     pub fn normalization(sampler: SamplerState) -> MaterialTexture {
-        static CUBE: LazyLock<Arc<MadeImage>> = LazyLock::new(|| Arc::new(normalization_cube()));
-        MaterialTexture { key: TextureKey::of_made("vector normalization", 0), sampler, source: Arc::new(Picture(Arc::clone(&CUBE))) }
+        static CUBE: LazyLock<Arc<Picture>> = LazyLock::new(|| Arc::new(Picture::new(Arc::new(normalization_cube()))));
+        MaterialTexture { key: TextureKey::of_made("vector normalization", 0), sampler, source: CUBE.clone() }
     }
 
     /// The first image of a flat map that the shader reads as signed numbers,
@@ -456,16 +465,13 @@ impl StoredBitmap {
                 let range = rebase_parts(&mut wanted);
                 self.converted(self.data(&pixels.at.part(range))?, &levels, wanted, upload)?
             }
-            PixelEncoding::Tiled(tiling) => {
-                let (bytes, places) = self.untiled(tiling, &levels)?;
-                self.converted(bytes, &levels, of_layers(&places, &layers), upload)?
-            }
+            PixelEncoding::Tiled(tiling) => self.untiled(tiling, &levels, &layers, upload)?,
             PixelEncoding::Plate { .. } => {
                 let sheet = self.data(&pixels.at)?;
                 let (UploadAs::Stored(format) | UploadAs::Decoded(format)) = upload;
-                let mut out = Packed::new(format);
-                for level in &levels {
-                    out.push(decode_level(level, &sheet).map_err(decode_fault)?.rgba);
+                let mut out = Packed::new(levels.len(), levels.iter().map(rgba_bytes))?;
+                for (index, level) in levels.iter().enumerate() {
+                    out.put(index, pack_rgba8(decode_level(level, &sheet).map_err(decode_fault)?.rgba, format));
                 }
                 (format, TextureBytes::Owned(out.bytes), out.parts)
             }
@@ -483,32 +489,41 @@ impl StoredBitmap {
         })
     }
 
-    /// An Xbox 360 image as a PC tag would store it, and where each level of
-    /// each layer lies in that, `[layer][level]`.
-    fn untiled(&self, tiling: &XenonTiling, levels: &[StoredLevel]) -> Result<(TagBytes, Vec<LevelRanges>), TextureFault> {
-        let mut bytes = Vec::new();
-        let layers = levels.first().map_or(1, |level| level.layers.max(1)) as usize;
-        let mut places = vec![Vec::new(); layers];
+    /// Read each resource buffer once and untile only the layers being uploaded.
+    /// Decoded formats need no intermediate copy of the linear mip chain.
+    fn untiled(
+        &self,
+        tiling: &XenonTiling,
+        levels: &[StoredLevel],
+        layers: &[u32],
+        upload: UploadAs,
+    ) -> Result<(wgpu::TextureFormat, TextureBytes, Vec<Range<usize>>), TextureFault> {
+        if let Some(layer) = layers.iter().find(|&&layer| layer >= tiling.surface.layer_count()) {
+            return Err(unreadable(format!("it has no layer {layer}")));
+        }
+        let (UploadAs::Stored(format) | UploadAs::Decoded(format)) = upload;
+        let decoded = matches!(upload, UploadAs::Decoded(_));
+        let lengths = levels.iter().flat_map(|level| {
+            let one = if decoded { rgba_bytes(level) } else { layer_bytes(level) };
+            std::iter::repeat_n(one, layers.len())
+        });
+        let mut out = Packed::new(layers.len() * levels.len(), lengths)?;
         let mut buffer: Option<TagBytes> = None;
+        let black = alpha_reads_black(self.kit.game());
         for (number, level) in levels.iter().enumerate() {
             // The largest level can lie in a buffer of its own; all others
             // share one.
             if buffer.is_none() || (number == 1 && tiling.secondary.is_some()) {
                 buffer = Some(self.data(&level.at)?);
             }
-            let linear = tiling.linear_level(buffer.as_deref().unwrap_or_default(), level.level).map_err(unreadable)?;
-            let one = linear.len() / layers;
-            for (layer, places) in places.iter_mut().enumerate() {
-                let start = bytes.len() + layer * one;
-                places.push(start..start + one);
-            }
-            if bytes.is_empty() {
-                bytes = linear;
-            } else {
-                bytes.extend_from_slice(&linear);
+            let buffer = buffer.as_deref().unwrap_or_default();
+            for (index, &layer) in layers.iter().enumerate() {
+                let linear = untile_layer(tiling, buffer, level.level, layer).map_err(unreadable)?;
+                let pixels = if decoded { decoded_layer(level, &linear, format, black)? } else { linear };
+                out.put(index * levels.len() + number, pixels);
             }
         }
-        Ok((TagBytes::of(bytes), places))
+        Ok((format, TextureBytes::Owned(out.bytes), out.parts))
     }
 
     /// `bytes` as they go up: as they are, or decoded. `wanted` is the place of
@@ -525,41 +540,61 @@ impl StoredBitmap {
             UploadAs::Decoded(format) => format,
         };
         let black = alpha_reads_black(self.kit.game());
-        let mut out = Packed::new(format);
-        for (place, level) in wanted.into_iter().zip(levels.iter().cycle()) {
+        let count = wanted.len();
+        let mut out = Packed::new(count, levels.iter().cycle().take(count).map(rgba_bytes))?;
+        for (index, (place, level)) in wanted.into_iter().zip(levels.iter().cycle()).enumerate() {
             let stored = bytes.get(place).ok_or_else(|| unreadable(fault_text(BitmapFault::TooShort)))?;
-            let one = StoredLevel { encoding: PixelEncoding::Plain, layers: 1, ..level.clone() };
-            let mut rgba = decode_level(&one, stored).map_err(decode_fault)?.rgba;
-            if black && level.format == BitmapFormat::A8 {
-                rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|texel| texel[..3].fill(0));
-            }
-            out.push(rgba);
+            out.put(index, decoded_layer(level, stored, format, black)?);
         }
         Ok((format, TextureBytes::Owned(out.bytes), out.parts))
     }
 }
 
-/// Decoded pictures one behind the other, in the bytes of one format.
+fn decoded_layer(level: &StoredLevel, stored: &[u8], format: wgpu::TextureFormat, black: bool) -> Result<Vec<u8>, TextureFault> {
+    let one = StoredLevel { encoding: PixelEncoding::Plain, layers: 1, ..level.clone() };
+    let mut rgba = decode_level(&one, stored).map_err(decode_fault)?.rgba;
+    if black && level.format == BitmapFormat::A8 {
+        rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|texel| texel[..3].fill(0));
+    }
+    Ok(pack_rgba8(rgba, format))
+}
+
+/// Like `XenonTiling::linear_level`, but with one PC layer selected.
+fn untile_layer(tiling: &XenonTiling, buffer: &[u8], level: u32, layer: u32) -> Result<Vec<u8>, blam_tags::bitmap::BitmapError> {
+    // Xbox 360 and PC tags exchange the second and third cube faces.
+    let layer = if tiling.surface.texture_type == TextureType::CubeMap { CUBE_FACES[layer as usize] } else { layer };
+    let (primary, secondary) = if level == 0 && tiling.surface.high_res_in_secondary { (&[][..], buffer) } else { (buffer, &[][..]) };
+    match &tiling.pair {
+        Some(([first, second], current)) => interleaved_level_data([first, second], *current, primary, secondary, level, layer),
+        None => level_data(&tiling.surface, primary, secondary, level, layer),
+    }
+}
+
+/// One allocation for a chain, with upload ranges in layer-major order even
+/// when the source is read mip first.
 struct Packed {
-    format: wgpu::TextureFormat,
     bytes: Vec<u8>,
     parts: Vec<Range<usize>>,
 }
 
 impl Packed {
-    fn new(format: wgpu::TextureFormat) -> Self {
-        Self { format, bytes: Vec::new(), parts: Vec::new() }
+    fn new(count: usize, lengths: impl Iterator<Item = usize>) -> Result<Self, TextureFault> {
+        let mut bytes = Vec::new();
+        if count > 1 {
+            let length = lengths.fold(0usize, usize::saturating_add);
+            bytes.try_reserve_exact(length).map_err(|_| TextureFault::OutOfMemory)?;
+        }
+        Ok(Self { bytes, parts: vec![0..0; count] })
     }
 
-    fn push(&mut self, rgba: Vec<u8>) {
+    fn put(&mut self, index: usize, pixels: Vec<u8>) {
         let start = self.bytes.len();
-        let packed = pack_rgba8(rgba, self.format);
-        if start == 0 {
-            self.bytes = packed;
+        if self.parts.len() == 1 {
+            self.bytes = pixels;
         } else {
-            self.bytes.extend_from_slice(&packed);
+            self.bytes.extend_from_slice(&pixels);
         }
-        self.parts.push(start..self.bytes.len());
+        self.parts[index] = start..self.bytes.len();
     }
 }
 
@@ -580,7 +615,11 @@ fn read_fault(error: TagLoadError) -> TextureFault {
 
 /// Bytes of one face or layer of a level; of a volume, of all its slices.
 fn layer_bytes(level: &StoredLevel) -> usize {
-    level.format.level_bytes(level.width, level.height) as usize * level.depth.max(1) as usize
+    (level.format.level_bytes(level.width, level.height) as usize).saturating_mul(level.depth.max(1) as usize)
+}
+
+fn rgba_bytes(level: &StoredLevel) -> usize {
+    (level.width as usize).saturating_mul(level.height as usize).saturating_mul(level.depth.max(1) as usize).saturating_mul(4)
 }
 
 /// Byte ranges for the mip levels of one face or layer.
@@ -628,56 +667,100 @@ fn rebase_parts(parts: &mut [Range<usize>]) -> Range<usize> {
 // ---------------------------------------------------------------------------
 // Pictures of ours
 
-/// A picture our own code made.
-struct Picture(Arc<MadeImage>);
-
-impl std::fmt::Debug for Picture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let MadeImage { shape, width, height, texels, levels } = &*self.0;
-        write!(f, "Picture({shape:?} {width}x{height}, {texels:?}, {} levels)", levels.len())
-    }
+/// A picture our own code made. Its layout stays the same after packing.
+struct Picture {
+    shape: TextureShape,
+    size: [u32; 3],
+    format: wgpu::TextureFormat,
+    mips: u32,
+    len: usize,
+    parts: Vec<Range<usize>>,
+    pixels: Mutex<PicturePixels>,
 }
 
-impl TextureSource for Picture {
-    fn load(&self) -> Result<TextureLevels, TextureFault> {
-        let MadeImage { shape, width, height, texels, levels } = &*self.0;
-        let format = rgba8_format(*texels);
-        let (shape, layers) = match *shape {
+enum PicturePixels {
+    Image(Arc<MadeImage>),
+    Packed(TagBytes),
+}
+
+impl Picture {
+    fn new(image: Arc<MadeImage>) -> Self {
+        let (shape, layers) = match image.shape {
             ImageShape::Flat => (TextureShape::D2, 1),
             ImageShape::Cube => (TextureShape::Cube, 6),
             ImageShape::Volume { depth } => (TextureShape::D3, depth),
             ImageShape::Array { layers } => (TextureShape::D2Array, layers),
         };
-        let signed = matches!(texels, ImageTexels::Signed);
-        let bytes = if levels.len() == 1 && !signed {
-            TextureBytes::Picture(Arc::clone(&self.0))
-        } else {
-            let mut packed = Vec::with_capacity(self.bytes());
-            for level in levels {
-                if signed {
-                    packed.extend(level.iter().map(|byte| byte.wrapping_sub(128)));
-                } else {
-                    packed.extend_from_slice(level);
-                }
-            }
-            TextureBytes::Owned(packed)
-        };
         // A volume's slices go up together.
         let apart = if shape == TextureShape::D3 { 1 } else { layers.max(1) as usize };
-        let mut parts = Vec::with_capacity(apart * levels.len());
-        for layer in 0..apart {
-            let mut start = 0;
-            for level in levels {
-                let one = level.len() / apart;
-                parts.push(start + layer * one..start + (layer + 1) * one);
-                start += level.len();
+        let mut parts = vec![0..0; apart * image.levels.len()];
+        let mut start = 0;
+        for (mip, level) in image.levels.iter().enumerate() {
+            let one = level.len() / apart;
+            for layer in 0..apart {
+                parts[layer * image.levels.len() + mip] = start + layer * one..start + (layer + 1) * one;
             }
+            start += level.len();
         }
-        Ok(TextureLevels { format, shape, width: *width, height: *height, layers, mips: levels.len() as u32, bytes, parts })
+        Self {
+            shape,
+            size: [image.width, image.height, layers],
+            format: rgba8_format(image.texels),
+            mips: image.levels.len() as u32,
+            len: start,
+            parts,
+            pixels: Mutex::new(PicturePixels::Image(image)),
+        }
+    }
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [width, height, _] = self.size;
+        write!(f, "Picture({:?} {width}x{height}, {:?}, {} levels)", self.shape, self.format, self.mips)
+    }
+}
+
+impl TextureSource for Picture {
+    fn load(&self) -> Result<TextureLevels, TextureFault> {
+        let mut pixels = self.pixels.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = match &*pixels {
+            PicturePixels::Packed(bytes) => TextureBytes::Shared(bytes.clone()),
+            PicturePixels::Image(image) if self.mips == 1 && image.texels != ImageTexels::Signed => TextureBytes::Picture(Arc::clone(image)),
+            PicturePixels::Image(image) => {
+                let mut packed = Vec::new();
+                packed.try_reserve_exact(self.len).map_err(|_| TextureFault::OutOfMemory)?;
+                for level in &image.levels {
+                    if image.texels == ImageTexels::Signed {
+                        packed.extend(level.iter().map(|byte| byte.wrapping_sub(128)));
+                    } else {
+                        packed.extend_from_slice(level);
+                    }
+                }
+                // TagBytes has 32-bit offsets. Keep the owned representation
+                // for an image larger than it can hold.
+                if packed.len() > u32::MAX as usize {
+                    return Ok(self.levels(TextureBytes::Owned(packed)));
+                }
+                // TextureBytes exposes contiguous bytes; pack disjoint mips once
+                // and let this source's original image go.
+                let packed = TagBytes::of(packed);
+                *pixels = PicturePixels::Packed(packed.clone());
+                TextureBytes::Shared(packed)
+            }
+        };
+        Ok(self.levels(bytes))
     }
 
     fn bytes(&self) -> usize {
-        self.0.levels.iter().map(Vec::len).sum()
+        self.len
+    }
+}
+
+impl Picture {
+    fn levels(&self, bytes: TextureBytes) -> TextureLevels {
+        let [width, height, layers] = self.size;
+        TextureLevels { format: self.format, shape: self.shape, width, height, layers, mips: self.mips, bytes, parts: self.parts.clone() }
     }
 }
 
@@ -824,14 +907,31 @@ mod tests {
     fn a_made_picture_goes_up_whole() {
         let level = |texels: usize, first: u8| (0..6).flat_map(|face| [first + face; 4].repeat(texels)).collect::<Vec<u8>>();
         let cube = MadeImage { shape: ImageShape::Cube, width: 2, height: 2, texels: ImageTexels::Srgb, levels: vec![level(4, 10), level(1, 20)] };
-        let up = Picture(Arc::new(cube.clone())).load().unwrap();
+        let source = Picture::new(Arc::new(cube.clone()));
+        let up = source.load().unwrap();
         assert_eq!((up.format, up.layers, up.mips, up.parts.len()), (wgpu::TextureFormat::Rgba8UnormSrgb, 6, 2, 12));
-        assert_eq!((part(&up, 2 * 3), part(&up, 2 * 3 + 1)), (&[13u8; 16][..], &[23u8; 4][..]));
+        for face in 0..6 {
+            assert_eq!(up.parts[face * 2], face * 16..(face + 1) * 16);
+            assert_eq!(up.parts[face * 2 + 1], 96 + face * 4..96 + (face + 1) * 4);
+            assert_eq!(part(&up, face * 2), &[10 + face as u8; 16]);
+            assert_eq!(part(&up, face * 2 + 1), &[20 + face as u8; 4]);
+        }
+        let packed = up.bytes.as_ptr();
+        drop(up);
+        assert_eq!(source.load().unwrap().bytes.as_ptr(), packed);
 
-        let volume = MadeImage { shape: ImageShape::Volume { depth: 2 }, width: 1, height: 1, texels: ImageTexels::Signed, levels: vec![vec![128, 0, 255, 128, 129, 127, 1, 2]] };
-        let up = Picture(Arc::new(volume)).load().unwrap();
-        assert_eq!((up.shape, up.layers, up.mips), (TextureShape::D3, 2, 1));
+        let volume = MadeImage {
+            shape: ImageShape::Volume { depth: 2 },
+            width: 1,
+            height: 1,
+            texels: ImageTexels::Signed,
+            levels: vec![vec![128, 0, 255, 128, 129, 127, 1, 2], vec![130, 0, 255, 128]],
+        };
+        let up = Picture::new(Arc::new(volume)).load().unwrap();
+        assert_eq!((up.shape, up.layers, up.mips, up.format), (TextureShape::D3, 2, 2, wgpu::TextureFormat::Rgba8Snorm));
+        assert_eq!(up.parts, [0..8, 8..12]);
         assert_eq!(part(&up, 0), [0, 128, 127, 0, 1, 255, 129, 130]);
+        assert_eq!(part(&up, 1), [2, 128, 127, 0]);
 
         let mut other = cube.clone();
         other.levels[1][0] ^= 1;
@@ -839,20 +939,51 @@ mod tests {
         assert_ne!(made_key(&cube), made_key(&other));
     }
 
-    /// The middle of each face points along the face's axis.
     #[test]
-    fn an_unsigned_picture_and_first_decoded_level_keep_the_original_allocation() {
+    fn an_unsigned_picture_and_single_decoded_part_keep_the_original_allocation() {
         let image = Arc::new(normalization_cube());
         let ptr = image.levels[0].as_ptr();
-        let upload = Picture(image).load().unwrap();
+        let upload = Picture::new(image).load().unwrap();
         assert_eq!(upload.bytes.as_ptr(), ptr);
-        let mut decoded = Packed::new(wgpu::TextureFormat::Rgba8Unorm);
         let rgba = vec![1; 4096];
+        let mut decoded = Packed::new(1, [rgba.len()].into_iter()).unwrap();
         let ptr = rgba.as_ptr();
-        decoded.push(rgba);
+        decoded.put(0, rgba);
         assert_eq!(decoded.bytes.as_ptr(), ptr);
     }
 
+    #[test]
+    fn tiled_selection_preserves_gpu_cube_order_and_reuses_the_chain_allocation() {
+        use blam_tags::bitmap::xbox360::{EndianSwap, SurfaceDef};
+        let surface = SurfaceDef {
+            width: 32, height: 32, depth: 1, texture_type: TextureType::CubeMap, bits_per_pixel: 8,
+            block_width: 1, block_height: 1, tiled: false, endian_swap: EndianSwap::None,
+            mipmap_count: 1, high_res_in_secondary: true,
+        };
+        let tiling = XenonTiling { surface, pair: None, secondary: None };
+        let base: Vec<u8> = (0..6u8).flat_map(|face| vec![face; 0x2000]).collect();
+        let tail = vec![7; 0xc000];
+        let mut packed = Packed::new(12, [1024; 6].into_iter().chain([256; 6])).unwrap();
+        let ptr = packed.bytes.as_ptr();
+        for (mip, buffer) in [&base[..], &tail[..]].into_iter().enumerate() {
+            let reference = tiling.linear_level(buffer, mip as u32).unwrap();
+            let one = reference.len() / 6;
+            for (face, layer) in CUBE_FACES.into_iter().enumerate() {
+                let layer_bytes = untile_layer(&tiling, buffer, mip as u32, layer).unwrap();
+                let start = layer as usize * one;
+                assert_eq!(layer_bytes, &reference[start..start + one]);
+                packed.put(face * 2 + mip, layer_bytes);
+            }
+        }
+        assert_eq!(packed.bytes.as_ptr(), ptr);
+        for face in 0..6 {
+            assert_eq!(packed.parts[face * 2], face * 1024..(face + 1) * 1024);
+            assert_eq!(packed.parts[face * 2 + 1], 6144 + face * 256..6144 + (face + 1) * 256);
+            assert_eq!(packed.bytes[packed.parts[face * 2].start], face as u8);
+        }
+    }
+
+    /// The middle of each face points along the face's axis.
     #[test]
     fn the_normalization_cube_points_outward() {
         let up = TextureTable::normalization(SamplerState::point_clamp()).source.load().unwrap();

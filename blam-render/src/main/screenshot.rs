@@ -84,20 +84,31 @@ fn snapshot_tiles(size: [i32; 2], limit: i32, margin: i32) -> Result<Vec<Snapsho
     Ok(tiles)
 }
 
-/// `tile`'s kept inside, from `image` (the tile drawn, `image_width` pixels wide, top row first), into
-/// `rgba`, the whole image's, top row first: GL's `place_tile`.
-fn place_tile(rgba: &mut [u8], size: [i32; 2], tile: &SnapshotTile, image: &[u8], stride: usize, bottom_first: bool) {
+/// Copy the mapped kept rows into `rgba`, top row first. A single tile
+/// initializes the reserved output directly; tiled rows go to their offsets.
+fn place_tile(rgba: &mut Vec<u8>, size: [i32; 2], tile: &SnapshotTile, image: &[u8], stride: usize, bottom_first: bool) {
     let (width, height) = (size[0] as usize, size[1] as usize);
-    let [drawn_x, drawn_y, _, drawn_h] = tile.drawn.map(|edge| edge as usize);
     let [kept_x, kept_y, kept_w, kept_h] = tile.kept.map(|edge| edge as usize);
-    let drawn_top = drawn_y + drawn_h;
-    for row in 0..kept_h {
-        let from_bottom = kept_y + kept_h - 1 - row;
-        let whole_row = height - 1 - from_bottom;
-        let tile_row = if bottom_first { from_bottom - drawn_y } else { drawn_top - 1 - from_bottom };
-        let from = tile_row * stride + (kept_x - drawn_x) * 4;
-        let to = (whole_row * width + kept_x) * 4;
-        rgba[to..to + kept_w * 4].copy_from_slice(&image[from..from + kept_w * 4]);
+    let top = height - kept_y - kept_h;
+    let row_bytes = kept_w * 4;
+    let rows = (0..kept_h).map(|row| {
+        let tile_row = if bottom_first { kept_h - 1 - row } else { row };
+        let from = tile_row * stride;
+        &image[from..from + row_bytes]
+    });
+    if tile.kept == [0, 0, size[0], size[1]] {
+        if !bottom_first && stride == row_bytes {
+            rgba.extend_from_slice(image);
+        } else {
+            for row in rows {
+                rgba.extend_from_slice(row);
+            }
+        }
+    } else {
+        for (row, pixels) in rows.enumerate() {
+            let to = ((top + row) * width + kept_x) * 4;
+            rgba[to..to + row_bytes].copy_from_slice(pixels);
+        }
     }
 }
 
@@ -324,7 +335,9 @@ impl Capture {
         let mut rgba = Vec::new();
         rgba.try_reserve_exact(bytes).map_err(|err| format!("allocating the snapshot: {err}"))?;
         let TilePlan { tiles, frames, whole } = plan_tiles(world, state, input, &request, caps)?;
-        rgba.resize(bytes, 0);
+        if tiles.len() > 1 {
+            rgba.resize(bytes, 0);
+        }
         Ok(Self {
             size, tiles, frames, whole, bloom: Vec::new(), matte: None, rgba,
             readback: None, done: 0, app_frame: None, accounted: None, device: caps.device,
@@ -365,7 +378,7 @@ impl Capture {
         }
         let frames = self.frames.get_mut(&drawn_size(&tile)).ok_or("no frame for the snapshot tile")?;
         if let Some(layers) = render_layers(lent, frames, self.size, &tile, &self.bloom, false)? {
-            self.readback = Some(TileReadback::record(lent.gpu, &layers, &mut self.matte)?);
+            self.readback = Some(TileReadback::record(lent.gpu, &layers, &tile, &mut self.matte)?);
         }
         Ok(self.progress())
     }
@@ -440,6 +453,8 @@ fn tile_margin(limit: u32) -> u32 {
 /// A conservative estimate from the actual attachments of this recipe.
 /// Live texture and mesh caches are evictable; the snapshot needs its
 /// drawing surfaces, a row-aligned readback and, for a matte, three LDRs.
+/// Budget the drawn extent even though only the kept rectangle is copied so
+/// planning still chooses the same tiles.
 fn tile_bytes(recipes: &[Recipe], caps: &GraphCaps, background: SnapshotBackground) -> u64 {
     recipes.iter().map(|recipe| {
         let frame = &recipe.packet.frame;
@@ -612,16 +627,16 @@ fn tile_window(whole: [i32; 2], tile: &SnapshotTile) -> [f32; 4] {
 fn render_layers(
     lent: &mut Lent<'_>, frames: &mut [Recipe], whole: [i32; 2], tile: &SnapshotTile,
     bloom: &[Option<GpuTexture>], capture: bool,
-) -> Result<Option<Vec<GpuTexture>>, String> {
+) -> Result<Option<[Option<GpuTexture>; 2]>, String> {
     let owner = frames[0].packet.owner;
     lent.caches.set_owner(Some(owner));
     let drawn = catch_unwind(AssertUnwindSafe(|| {
-        let mut outputs = Vec::with_capacity(frames.len());
+        let mut outputs = [None, None];
         for (layer, recipe) in frames.iter_mut().enumerate() {
             let Some(output) = render_tile(lent, recipe, whole, tile, bloom.get(layer).and_then(Option::as_ref), capture)? else {
                 return Ok(None);
             };
-            outputs.push(output);
+            outputs[layer] = Some(output);
         }
         Ok(Some(outputs))
     }));
@@ -799,12 +814,12 @@ struct TileReadback {
 }
 
 impl TileReadback {
-    fn record(gpu: &Gpu, layers: &[GpuTexture], matte: &mut Option<Matte>) -> Result<Self, String> {
+    fn record(gpu: &Gpu, layers: &[Option<GpuTexture>; 2], tile: &SnapshotTile, matte: &mut Option<Matte>) -> Result<Self, String> {
         let recorded = create(gpu, || catch_unwind(AssertUnwindSafe(|| {
             let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("snapshot read-back") });
             let (picture, bottom_first) = match layers {
-                [picture] => (picture.clone(), true),
-                [black, white] => {
+                [Some(picture), None] => (picture.clone(), true),
+                [Some(black), Some(white)] => {
                     let size = [black.size[0], black.size[1]];
                     let out = make_target(gpu, "snapshot matte", LDR_FORMAT, size, PICTURE_USAGE)?;
                     matte.get_or_insert_with(|| Matte::new(gpu)).record(gpu, &mut encoder, black, white, &out);
@@ -812,14 +827,21 @@ impl TileReadback {
                 }
                 _ => return Err(CreateError::Invalid("the snapshot has no background layers".into())),
             };
-            let [width, height, ..] = picture.size;
+            // The matte has already flipped the drawn texture. Copy the
+            // kept rectangle in that texture's row order, without margins.
+            let [drawn_x, drawn_y, _, drawn_h] = tile.drawn;
+            let [kept_x, kept_y, kept_w, kept_h] = tile.kept;
+            let x = (kept_x - drawn_x) as u32;
+            let bottom = kept_y - drawn_y;
+            let y = (if bottom_first { bottom } else { drawn_h - bottom - kept_h }) as u32;
+            let (width, height) = (kept_w as u32, kept_h as u32);
             let stride = readback_stride(width);
             let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("snapshot read-back"), size: readback_bytes([width, height]),
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
             });
             encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo { texture: &picture.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyTextureInfo { texture: &picture.texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
                 wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None } },
                 wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             );
@@ -836,7 +858,7 @@ impl TileReadback {
         }
     }
 
-    fn collect(&self, gpu: &Gpu, rgba: &mut [u8], size: [i32; 2], tile: &SnapshotTile) -> Result<bool, String> {
+    fn collect(&self, gpu: &Gpu, rgba: &mut Vec<u8>, size: [i32; 2], tile: &SnapshotTile) -> Result<bool, String> {
         gpu.device.poll(wgpu::PollType::Poll).map_err(|error| error.to_string())?;
         match self.mapped.load(Ordering::Acquire) {
             0 => Ok(false),
@@ -882,15 +904,65 @@ mod tests {
     }
 
     #[test]
-    fn padded_tile_rows_are_placed_top_first() {
-        let tile = SnapshotTile { drawn: [0, 0, 3, 2], kept: [1, 0, 2, 2] };
+    fn whole_image_is_initialized_top_first_without_row_padding() {
+        let rect = [0, 0, 2, 2];
+        let tile = SnapshotTile { drawn: rect, kept: rect };
         let mut padded = vec![0; 2 * 256];
-        padded[4..12].fill(7);
-        padded[260..268].fill(9);
-        let mut rgba = [0; 24];
-        place_tile(&mut rgba, [3, 2], &tile, &padded, 256, true);
-        assert_eq!(&rgba[4..12], &[9; 8]);
-        assert_eq!(&rgba[16..24], &[7; 8]);
+        padded[..8].fill(7);
+        padded[256..264].fill(9);
+        for (bottom_first, expected) in [(true, [[9; 8], [7; 8]]), (false, [[7; 8], [9; 8]])] {
+            let mut rgba = Vec::with_capacity(16);
+            place_tile(&mut rgba, [2, 2], &tile, &padded, 256, bottom_first);
+            assert_eq!(rgba.as_slice(), expected.as_flattened());
+        }
+        let mut rgba = Vec::with_capacity(16);
+        place_tile(&mut rgba, [2, 2], &tile, &[7; 16], 8, false);
+        assert_eq!(rgba, [7; 16]);
+    }
+
+    #[test]
+    fn cropped_readback_keeps_the_same_pixels_in_scene_and_matte() {
+        let Some(gpu) = crate::harness::device::gpu_for("cropped_readback_keeps_the_same_pixels_in_scene_and_matte") else { return };
+        let tile = SnapshotTile { drawn: [10, 20, 70, 6], kept: [13, 21, 4, 2] };
+        let mut pixels = Vec::new();
+        for y in 0..6 {
+            for x in 0..70 {
+                pixels.extend_from_slice(&[x, y, 0, 255]);
+            }
+        }
+        let texture = |pixels: &[u8]| {
+            let picture = make_target(gpu, "test snapshot", LDR_FORMAT, [70, 6], PICTURE_USAGE).unwrap();
+            gpu.queue.write_texture(
+                picture.texture.as_image_copy(),
+                pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(70 * 4), rows_per_image: None },
+                wgpu::Extent3d { width: 70, height: 6, depth_or_array_layers: 1 },
+            );
+            picture
+        };
+        let clear_at = (2 * 70 + 3) * 4;
+        pixels[clear_at..clear_at + 4].copy_from_slice(&[0, 0, 0, 255]);
+        let black = texture(&pixels);
+        pixels[clear_at..clear_at + 4].fill(255);
+        let white = texture(&pixels);
+        for (layers, clear) in [([Some(black.clone()), None], [0, 0, 0, 255]), ([Some(black), Some(white)], [0; 4])] {
+            let readback = TileReadback::record(gpu, &layers, &tile, &mut None).unwrap();
+            assert_eq!(readback.buffer.size(), 256 * 2);
+            gpu.device.poll(wgpu::PollType::Wait {
+                submission_index: None, timeout: Some(std::time::Duration::from_secs(5)),
+            }).unwrap();
+            let mut rgba = vec![0xFE; 80 * 26 * 4];
+            assert!(readback.collect(gpu, &mut rgba, [80, 26], &tile).unwrap());
+            let mut expected = vec![0xFE; rgba.len()];
+            for (row, y) in [(3, 2), (4, 1)] {
+                for (column, x) in [(13, 3), (14, 4), (15, 5), (16, 6)] {
+                    let at = (row * 80 + column) * 4;
+                    let pixel = if (x, y) == (3, 2) { clear } else { [x, y, 0, 255] };
+                    expected[at..at + 4].copy_from_slice(&pixel);
+                }
+            }
+            assert_eq!(rgba, expected);
+        }
     }
 
     #[test]

@@ -689,8 +689,9 @@ pub(crate) fn pack_vertex(layout: LevelVertexLayout, rounding: &TexcoordRounding
     }
 }
 
-/// `out`: one element of the stream.
-pub(crate) fn pack_stream(stream: VertexStream, vertex: &VertexIn, out: &mut [u8]) {
+/// Packs one vertex's auxiliary data. `out` must be one stream element wide
+/// ([`VertexStream::table`]'s stride).
+pub fn pack_stream(stream: VertexStream, vertex: &VertexIn, out: &mut [u8]) {
     debug_assert_eq!(out.len(), stream.table().stride as usize);
     let mut out = Packer { rest: out };
     match stream {

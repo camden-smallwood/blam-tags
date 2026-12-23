@@ -14,7 +14,7 @@ use blam_tags::{Column, Reads, TagDataAt, TagLoadError, TagStruct};
 use crate::geometry::geometry_definitions::undrawn;
 use crate::geometry::geometry_definitions_halo1::model_mesh_reader_halo1;
 use crate::geometry::geometry_definitions_halo2::{
-    H2Prt, lightmap_mesh_reader_halo2, model_mesh_reader_halo2, structure_mesh_reader_halo2, transfer_mesh_reader_halo2,
+    H2Prt, add_transfer_halo2, lightmap_mesh_reader_halo2, model_mesh_reader_halo2, structure_mesh_reader_halo2,
 };
 use crate::objects::object_definitions::ObjectModel;
 use crate::structures::structures_halo1::Halo1DrawnBsp;
@@ -110,12 +110,10 @@ impl RuntimeTag for RenderGeometry {
                 match group {
                     STRUCTURE => convert(cx, &*structure_mesh_reader_halo2(&root), params),
                     HALO2_LIGHTMAP => convert(cx, &*lightmap_mesh_reader_halo2(&root), params),
-                    _ => {
-                        let mut geometry = convert(cx, &*model_mesh_reader_halo2(&root), params)?;
-                        if let Some(transfer) = transfer_mesh_reader_halo2(&root) {
-                            add_transfer(cx, &mut geometry, &*transfer, params)?;
-                        }
-                        Ok(geometry)
+                _ => {
+                    let mut geometry = convert(cx, &*model_mesh_reader_halo2(&root), params)?;
+                    add_transfer_halo2(&root, &mut geometry, &params.meshes, |note| cx.note(note));
+                    Ok(geometry)
                     }
                 }
             }
@@ -198,28 +196,6 @@ fn conversion_is_large(reader: &dyn MeshReader, meshes: &GeometryMeshes) -> bool
         GeometryMeshes::All => (0..reader.mesh_count()).any(enough),
         GeometryMeshes::Of(meshes) => meshes.iter().copied().map(usize::from).any(enough),
     }
-}
-
-/// Puts the stream that `reader` makes of a Halo 2 model's transfer data
-/// beside the vertices it belongs to.
-///
-/// It has a row for each vertex of the tag. A mesh that was split for its
-/// nodes has them in another order and goes without. No kit model is split: a
-/// section with transfer data has 20 nodes at most.
-fn add_transfer(cx: &BuildContext<'_>, geometry: &mut RenderGeometry, reader: &dyn MeshReader, params: &GeometryParams) -> Result<(), TagLoadError> {
-    let tags: &Tags = cx;
-    let params = GeometryParams { meshes: params.meshes.clone(), ..GeometryParams::level() };
-    let transfer = build_render_geometry(reader, &params, 1, &|note| tags.note(note))?;
-    for (number, (mesh, transfer)) in geometry.meshes.iter_mut().zip(&transfer.meshes).enumerate() {
-        let [source] = &*transfer.pieces else { continue };
-        match &mut *mesh.pieces {
-            [piece] if piece.vertex_count == source.vertex_count => {
-                piece.streams = piece.streams.iter().chain(&source.streams).cloned().collect();
-            }
-            _ => tags.note(format!("mesh {number}: split for its nodes, so it is drawn without its transfer data")),
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn same_geometry(geometry: &RenderGeometry, old: &RenderGeometry) -> bool {

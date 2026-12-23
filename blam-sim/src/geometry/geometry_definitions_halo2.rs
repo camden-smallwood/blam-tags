@@ -21,10 +21,9 @@
 use std::collections::HashMap;
 
 use blam_tags::render_geometry::{
-    GeometryMeshFlags, LevelVertexLayout, MeshFault, MeshLighting, MeshPlan, MeshReader, MeshWriter, TexcoordRounding, VertexIn, VertexStream,
-    halo2_section_reader, halo2_section_reader_with_info,
+    GeometryBuffer, GeometryMeshes, GeometryPiece, LevelVertexLayout, MeshReader, RenderGeometry, VertexIn, VertexRange, VertexStream,
+    halo2_section_reader, halo2_section_reader_with_info, vertex_layout::pack_stream,
 };
-use blam_tags::render_model::MeshVertexType;
 use blam_tags::{Reads, TagStruct, Want};
 
 use crate::geometry::render_geometry::Rows;
@@ -346,70 +345,87 @@ impl TransferInfo {
     }
 }
 
-/// The transfer data of a model's vertices, which the tag keeps apart from
-/// them: the same meshes with the same vertices as
-/// [`model_mesh_reader_halo2`]'s, and nothing but [`VertexStream::Halo2Prt`].
-struct TransferMeshes<'a> {
-    stored: Rows<'a, 1>,
-    /// By mesh: how many vertices, and where their data starts.
-    meshes: Vec<Option<(u32, SectionTransfer)>>,
+struct TransferRun<'a> {
+    piece: &'a mut GeometryPiece,
+    source: SectionTransfer,
+    len: u32,
 }
 
-/// `None` for a model whose vertices have no transfer data.
-pub(crate) fn transfer_mesh_reader_halo2<'a>(root: &TagStruct<'a>) -> Option<Box<dyn MeshReader + 'a>> {
-    let info = root.descend("PRT info[0]")?;
-    let TransferInfo { sections, .. } = TransferInfo::read(&info)?;
-    let vertices = |section: &TagStruct<'_>| {
-        let block = section.field_path("section data[0]/section/raw vertices")?.as_block()?;
-        u32::try_from(block.len()).ok()
-    };
-    let meshes = root
-        .elements("sections")
-        .iter()
-        .enumerate()
-        .map(|(number, section)| Some((vertices(section)?, *sections.get(&number)?)))
-        .collect();
-    Some(Box::new(TransferMeshes { stored: Rows::of::<RawTransferField>(&info, "raw_pca_data"), meshes }))
-}
+/// Put transfer directly beside the model's vertices. The transfer rows are
+/// in tag vertex order, so only attach them to single pieces of the same size.
+pub(crate) fn add_transfer_halo2(root: &TagStruct<'_>, geometry: &mut RenderGeometry, wanted: &GeometryMeshes, mut note: impl FnMut(String)) {
+    let Some(info) = root.descend("PRT info[0]") else { return };
+    let Some(TransferInfo { sections, .. }) = TransferInfo::read(&info) else { return };
+    let stored = Rows::of::<RawTransferField>(&info, "raw_pca_data");
+    let stride = VertexStream::Halo2Prt.table().stride;
+    const PAGE_BYTES: u32 = 64 * 1024 * 1024;
+    let mut runs = Vec::new();
+    let mut page_len = 0;
 
-impl MeshReader for TransferMeshes<'_> {
-    fn mesh_count(&self) -> usize {
-        self.meshes.len()
-    }
-
-    fn plan(&self, mesh: usize) -> Option<MeshPlan> {
-        let (vertices, _) = (*self.meshes.get(mesh)?)?;
-        Some(MeshPlan {
-            vertex_type: MeshVertexType::World,
-            layout: LevelVertexLayout::Plain,
-            texcoord: TexcoordRounding::None,
-            lighting: MeshLighting::Probe,
-            flags: GeometryMeshFlags::default(),
-            rigid_node: None,
-            vertices,
-            streams: vec![VertexStream::Halo2Prt],
-            parts: Vec::new(),
-            subparts: Vec::new(),
-            subpart_lights: Vec::new(),
-            node_maps: Vec::new(),
-        })
-    }
-
-    /// A vertex behind the end of the data gets cluster 0 at no weight.
-    fn write(&self, mesh: usize, out: &mut MeshWriter<'_>) -> Result<(), MeshFault> {
-        let Some(&Some((vertices, SectionTransfer { first, first_cluster }))) = self.meshes.get(mesh) else { return Ok(()) };
-        for vertex in 0..vertices {
-            let mut prt = [0.0; 9];
-            let start = (vertex as usize).checked_mul(VERTEX_FLOATS).and_then(|step| first.checked_add(step));
-            if let Some(start) = start.filter(|start| start.checked_add(VERTEX_FLOATS).is_some_and(|end| end <= self.stored.len())) {
-                for (at, value) in prt.iter_mut().take(VERTEX_FLOATS).enumerate() {
-                    *value = self.stored.real(0, start + at);
-                }
-                prt[0] += first_cluster as f32;
-            }
-            out.vertex(vertex, &VertexIn { prt, ..VertexIn::default() });
+    for (number, (mesh, section)) in geometry.meshes.iter_mut().zip(root.elements("sections")).enumerate() {
+        if let GeometryMeshes::Of(wanted) = wanted
+            && !u16::try_from(number).is_ok_and(|number| wanted.binary_search(&number).is_ok())
+        {
+            continue;
         }
-        Ok(())
+        let Some(&source) = sections.get(&number) else { continue };
+        let Some(vertices) = section.field_path("section data[0]/section/raw vertices").and_then(|field| field.as_block()) else { continue };
+        let Ok(count) = u32::try_from(vertices.len()) else { continue };
+        if count == 0 {
+            continue;
+        }
+        let piece = match &mut *mesh.pieces {
+            [piece] if piece.vertex_count == count => piece,
+            _ => {
+                note(format!("mesh {number}: split for its nodes, so it is drawn without its transfer data"));
+                continue;
+            }
+        };
+        let Some(len) = count.checked_mul(stride) else {
+            note(format!("mesh {number}: its transfer stream exceeds the buffer range"));
+            continue;
+        };
+        if page_len != 0 && len > PAGE_BYTES.saturating_sub(page_len) {
+            pack_transfer_page(&stored, &mut runs, page_len);
+            page_len = 0;
+        }
+        runs.push(TransferRun { piece, source, len });
+        page_len += len;
+    }
+    pack_transfer_page(&stored, &mut runs, page_len);
+}
+
+fn pack_transfer_page(stored: &Rows<'_, 1>, runs: &mut Vec<TransferRun<'_>>, len: u32) {
+    if runs.is_empty() {
+        return;
+    }
+    let stream = VertexStream::Halo2Prt;
+    let mut bytes = vec![0; len as usize];
+    let mut elements = bytes.chunks_exact_mut(stream.table().stride as usize);
+    for run in runs.iter() {
+        let SectionTransfer { first, first_cluster } = run.source;
+        for (vertex, element) in elements.by_ref().take(run.piece.vertex_count as usize).enumerate() {
+            let start = vertex.checked_mul(VERTEX_FLOATS).and_then(|step| first.checked_add(step));
+            let Some(start) = start.filter(|start| start.checked_add(VERTEX_FLOATS).is_some_and(|end| end <= stored.len())) else {
+                // A missing row gets cluster 0 with zero weights.
+                continue;
+            };
+            let mut prt = [0.0; 9];
+            for (at, value) in prt.iter_mut().take(VERTEX_FLOATS).enumerate() {
+                *value = stored.real(0, start + at);
+            }
+            prt[0] += first_cluster as f32;
+            pack_stream(stream, &VertexIn { prt, ..VertexIn::default() }, element);
+        }
+    }
+    let buffer = GeometryBuffer::new(bytes);
+    let mut offset = 0;
+    for TransferRun { piece, len, .. } in runs.drain(..) {
+        let range = VertexRange { buffer: buffer.clone(), offset, len };
+        let mut streams = std::mem::take(&mut piece.streams).into_vec();
+        streams.push((stream, range));
+        piece.streams = streams.into_boxed_slice();
+        offset += len;
     }
 }
 
@@ -473,6 +489,84 @@ pub fn h2_prt_lighting(prt: &H2Prt, probes: &H2Probes, transform: &[f32; 12], ti
 #[cfg(test)]
 mod prt_tests {
     use super::*;
+
+    #[test]
+    fn model_transfer_packs_only_compatible_selected_pieces_into_the_same_page() {
+        use blam_tags::render_geometry::{GeometryParams, build_render_geometry};
+        use blam_tags::{TagFieldData, TagFile};
+        use std::sync::Arc;
+
+        fn add_rows(tag: &mut TagFile, path: &str, count: usize) {
+            let mut root = tag.root_mut();
+            let mut field = root.field_path_mut(path).unwrap();
+            let mut block = field.as_block_mut().unwrap();
+            for _ in 0..count {
+                block.add_element();
+            }
+        }
+
+        let mut tag = TagFile::new(blam_tags::test_kits::definition("halo2_mcc/render_model.json")).unwrap();
+        add_rows(&mut tag, "sections", 5);
+        for section in 0..5 {
+            let section = format!("sections[{section}]/section data");
+            add_rows(&mut tag, &section, 1);
+            add_rows(&mut tag, &format!("{section}[0]/section/raw vertices"), 2);
+        }
+        add_rows(&mut tag, "PRT info", 1);
+        let mut set = |path: &str, value| tag.root_mut().field_path_mut(path).unwrap().set(value).unwrap();
+        set("PRT info[0]/SH Order", TagFieldData::ShortInteger(3));
+        set("PRT info[0]/num of clusters", TagFieldData::ShortInteger(1));
+        set("PRT info[0]/pca vectors per cluster", TagFieldData::ShortInteger(4));
+        add_rows(&mut tag, "PRT info[0]/cluster basis", CLUSTER_VECTOR * (PCA_VECTORS + 1));
+        add_rows(&mut tag, "PRT info[0]/lod info", 2);
+        add_rows(&mut tag, "PRT info[0]/lod info[0]/section info", 1);
+        add_rows(&mut tag, "PRT info[0]/lod info[1]/section info", 4);
+        for section in 1..5 {
+            let path = format!("PRT info[0]/lod info[1]/section info[{}]/section index", section - 1);
+            tag.root_mut().field_path_mut(&path).unwrap().set(TagFieldData::LongInteger(section)).unwrap();
+        }
+        add_rows(&mut tag, "PRT info[0]/raw_pca_data", VERTEX_FLOATS);
+        for (row, value) in [2.0, 0.25, -0.5, 0.75, 1.0].into_iter().enumerate() {
+            let path = format!("PRT info[0]/raw_pca_data[{row}]/raw pca data");
+            tag.root_mut().field_path_mut(&path).unwrap().set(TagFieldData::Real(value)).unwrap();
+        }
+
+        let root = tag.root();
+        let mut geometry = build_render_geometry(&*model_mesh_reader_halo2(&root), &GeometryParams::model(64, false), 1, &|note| panic!("{note}")).unwrap();
+        let first = &mut geometry.meshes[0].pieces[0];
+        let vertices = first.vertices.buffer.id();
+        let indices = first.indices.buffer.id();
+        let original_stream = VertexRange::from(vec![1, 2, 3, 4]);
+        first.streams = Box::new([(VertexStream::Halo2Bones, original_stream.clone())]);
+        let piece = geometry.meshes[2].pieces[0].clone();
+        geometry.meshes[2].pieces = Box::new([piece.clone(), piece]);
+        geometry.meshes[4].pieces[0].vertex_count = 1;
+
+        let mut notes = Vec::new();
+        add_transfer_halo2(&root, &mut geometry, &GeometryMeshes::Of(Arc::from([0, 1, 2, 4])), |note| notes.push(note));
+        assert_eq!(
+            notes,
+            [
+                "mesh 2: split for its nodes, so it is drawn without its transfer data",
+                "mesh 4: split for its nodes, so it is drawn without its transfer data",
+            ]
+        );
+        let first = &geometry.meshes[0].pieces[0];
+        assert_eq!(first.vertices.buffer.id(), vertices);
+        assert_eq!(first.indices.buffer.id(), indices);
+        assert_eq!(first.streams[0].1.buffer.id(), original_stream.buffer.id());
+        let first = first.stream(VertexStream::Halo2Prt).unwrap();
+        let second = geometry.meshes[1].pieces[0].stream(VertexStream::Halo2Prt).unwrap();
+        assert_eq!(first.buffer.id(), second.buffer.id());
+        assert_eq!(first.offset, 0);
+        assert_eq!(second.offset, first.len);
+        let floats = |range: &VertexRange| {
+            range.bytes().as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect::<Vec<_>>()
+        };
+        assert_eq!(floats(first), [2.0, 0.25, -0.5, 0.75, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(floats(second), [3.0, 0.25, -0.5, 0.75, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!(geometry.meshes[2..].iter().flat_map(|mesh| &mesh.pieces).all(|piece| piece.stream(VertexStream::Halo2Prt).is_none()));
+    }
 
     /// SH lighting rotated into a model's frame is the light
     /// seen from that frame: a directional light along `d` in the world
