@@ -38,8 +38,9 @@
 //! All imposters of a BSP share one vertex buffer with positions in the world,
 //! so neighbors with the same material and stencil reference are one draw: the
 //! first of them leads and draws the triangles of all. Reach uses the BSP's
-//! index buffer for contiguous runs; other runs use [`ViewIndices`]. The order
-//! is the game's: polygons, then cards.
+//! index buffer for contiguous runs; its backing packs materials together in
+//! entry order when that creates adjacency. Other runs use [`ViewIndices`].
+//! The draw order is the game's: polygons, then cards.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -302,6 +303,8 @@ pub struct InstanceImposters {
     bsps: Vec<BspImposters>,
     /// By scene slot of the structure's pieces: the entry that stands in.
     stands_in: Vec<Option<u32>>,
+    /// Original placement layout, retained only for the Reach span census.
+    profiled_spans: Vec<ProfiledSpan>,
     runs: RunStore,
     /// Reach.
     wetness: ImposterWetness,
@@ -318,6 +321,7 @@ impl InstanceImposters {
             entries: Vec::new(),
             bsps: Vec::new(),
             stands_in: Vec::new(),
+            profiled_spans: Vec::new(),
             runs: RunStore::default(),
             wetness: ImposterWetness::default(),
             id: next_revision(),
@@ -374,19 +378,34 @@ impl InstanceImposters {
         if placed.is_empty() {
             return;
         }
-        let mut vertices: Vec<u8> = Vec::new();
-        let mut indices: Vec<u32> = Vec::new();
+        let vertex_count: usize = placed.iter().map(|(imposter, _)| imposter.vertices.len()).sum();
+        let mut vertices = Vec::with_capacity(vertex_count * IMPOSTER_STRIDE as usize);
         let mut ranges = Vec::with_capacity(placed.len());
         for (imposter, _) in placed {
-            let base = (vertices.len() / IMPOSTER_STRIDE as usize) as u32;
-            let first = indices.len() as u32;
+            ranges.push(((vertices.len() / IMPOSTER_STRIDE as usize) as u32, 0));
             vertices.extend(imposter_vertices(&imposter.vertices));
-            indices.extend(imposter.triangles.iter().flatten().map(|index| base + index));
-            ranges.push((first, indices.len() as u32 - first));
         }
         let vertices = GeometryBuffer::new(vertices);
-        let shared = IndexRange::new(&indices);
+        // The Kiva census found too few additional complete runs to pay
+        // for sorting in ordinary loads. Keep this a measurement option.
+        let order = if self.form == Some(ImposterForm::Reach) && profile_spans() { index_pack_order(placed) } else { None };
+        let (shared, ranges) = pack_indices(placed, ranges, order.as_deref());
         let layout = imposter_layout();
+
+        if self.form == Some(ImposterForm::Reach) && profile_spans() {
+            let mut sizes = BTreeMap::new();
+            for &(imposter, material) in placed {
+                if usize::from(imposter.group) < groups.len() {
+                    *sizes.entry((imposter.group, index_class(imposter, material))).or_default() += 1;
+                }
+            }
+            let mut original_first = 0;
+            for (&(imposter, material), &(_, count)) in placed.iter().zip(&ranges) {
+                let group_class_size = sizes.get(&(imposter.group, index_class(imposter, material))).copied().unwrap_or(0);
+                self.profiled_spans.push(ProfiledSpan { original_first, group_class_size });
+                original_first += count;
+            }
+        }
 
         let first_entry = self.entries.len();
         for (&(imposter, material), (first, count)) in placed.iter().zip(ranges) {
@@ -577,8 +596,12 @@ impl InstanceImposters {
             runs.iter().filter(|run| run[0].reference.is_some()).map(|run| (self.entries[run[0].at].slot, run[0].byte)).collect();
         bytes.sort_unstable();
         let stipple = (!bytes.is_empty()).then(|| StippleDraw { mode: form.stipple(), bytes: bytes.into() });
+        let profile = form == ImposterForm::Reach && profile_spans();
+        if profile {
+            self.report_span_eligibility(&runs);
+        }
         let indices = self.runs.kept(self.run_revision(&runs), |revision| self.run_indices(&runs, revision));
-        if form == ImposterForm::Reach && profile_spans() {
+        if profile {
             indices.report(self.id);
         }
         Some(stage_of(view, leaders, DrawStage {
@@ -639,11 +662,16 @@ impl InstanceImposters {
     /// in the same order without a gap. The shared indices already address
     /// the BSP's vertex buffer; the binder adds the leader's first index.
     fn contiguous_count(&self, run: &[Pick]) -> Option<u32> {
+        self.contiguous_count_at(run, |at| self.entries[at].indices.first)
+    }
+
+    fn contiguous_count_at(&self, run: &[Pick], first: impl Fn(usize) -> u32) -> Option<u32> {
         let leader = &self.entries[run[0].at].indices;
-        let mut end = leader.first;
+        let start = first(run[0].at);
+        let mut end = start;
         for pick in run {
             let span = &self.entries[pick.at].indices;
-            if span.first != end || span.count == 0 || span.format != leader.format || span.buffer.id() != leader.buffer.id() {
+            if first(pick.at) != end || span.count == 0 || span.format != leader.format || span.buffer.id() != leader.buffer.id() {
                 return None;
             }
             end = end.checked_add(span.count)?;
@@ -652,7 +680,45 @@ impl InstanceImposters {
             IndexFormat::U16 => 2,
             IndexFormat::U32 => 4,
         };
-        (u64::from(end) * stride <= leader.buffer.bytes().len() as u64).then_some(end - leader.first)
+        (u64::from(end) * stride <= leader.buffer.bytes().len() as u64).then_some(end - start)
+    }
+
+    fn span_counts(&self, runs: &[&[Pick]], first: impl Fn(usize) -> u32) -> SpanCounts {
+        let mut counts = SpanCounts::default();
+        for &run in runs {
+            if let Some(count) = self.contiguous_count_at(run, &first) {
+                counts.material_runs += 1;
+                counts.material_bytes += u64::from(count) * 4;
+            }
+            if run[0].reference.is_some() {
+                continue;
+            }
+            // A whole-state group/class must have every placed member together
+            // in the run. This is geometric eligibility, not a visibility decision.
+            for span in run.chunk_by(|a, b| (a.card, self.entries[a.at].imposter.group) == (b.card, self.entries[b.at].imposter.group)) {
+                if span.len() == self.profiled_spans[span[0].at].group_class_size
+                    && let Some(count) = self.contiguous_count_at(span, &first)
+                {
+                    counts.group_spans += 1;
+                    counts.group_bytes += u64::from(count) * 4;
+                }
+            }
+        }
+        counts
+    }
+
+    fn report_span_eligibility(&self, runs: &[&[Pick]]) {
+        let original = self.span_counts(runs, |at| self.profiled_spans[at].original_first);
+        let backing = self.span_counts(runs, |at| self.entries[at].indices.first);
+        // Like the upload plan, count unpadded u32 bytes. Group subspans can
+        // overlap material runs and need not be separate draws.
+        eprintln!(
+            "imposter_span_eligibility layer={} original_material_runs={} original_material_bytes={} \
+             backing_material_runs={} backing_material_bytes={} original_group_spans={} original_group_bytes={} \
+             backing_group_spans={} backing_group_bytes={}",
+            self.id, original.material_runs, original.material_bytes, backing.material_runs, backing.material_bytes,
+            original.group_spans, original.group_bytes, backing.group_spans, backing.group_bytes,
+        );
     }
 }
 
@@ -718,6 +784,45 @@ impl Pick {
     }
 }
 
+fn index_class(imposter: &InstanceImposter, material: MaterialId) -> (bool, u32) {
+    (imposter.kind == InstanceImposterKind::Card, material.0)
+}
+
+/// Storage order only. Increasing entry ordinal within a class is the order
+/// `stage` picks for every compatible run, regardless of which entries show.
+fn index_pack_order(placed: &[(&InstanceImposter, MaterialId)]) -> Option<Vec<usize>> {
+    let class = |at: usize| {
+        let (imposter, material) = placed[at];
+        index_class(imposter, material)
+    };
+    // A second transition is necessary for any class to recur.
+    (1..placed.len()).filter(|&at| class(at) != class(at - 1)).nth(1)?;
+    let mut order: Vec<_> = (0..placed.len()).collect();
+    order.sort_unstable_by_key(|&at| (class(at), at));
+    // Every old within-class neighbor stays adjacent. Keep the old layout
+    // if no pair that can draw together gains adjacency.
+    order.windows(2).any(|pair| pair[1] != pair[0] + 1 && class(pair[0]) == class(pair[1])).then_some(order)
+}
+
+/// One BSP backing, with ranges returned in the unchanged logical entry order.
+fn pack_indices(
+    placed: &[(&InstanceImposter, MaterialId)],
+    mut ranges: Vec<(u32, u32)>,
+    order: Option<&[usize]>,
+) -> (IndexRange, Vec<(u32, u32)>) {
+    let mut indices = Vec::with_capacity(placed.iter().map(|(imposter, _)| imposter.triangles.len() * 3).sum());
+    // Each ordinal is visited once. Reuse its temporary vertex base slot
+    // for the final index range, including on the unpermuted path.
+    for ordinal in 0..placed.len() {
+        let at = order.map_or(ordinal, |order| order[ordinal]);
+        let first = indices.len() as u32;
+        let base = ranges[at].0;
+        indices.extend(placed[at].0.triangles.iter().flatten().map(|index| base + index));
+        ranges[at] = (first, indices.len() as u32 - first);
+    }
+    (IndexRange::new(&indices), ranges)
+}
+
 /// The stage that draws `shown`, `draw` with what every such stage selects.
 fn stage_of(view: &View, shown: Vec<(u32, f32)>, draw: DrawStage) -> StageDesc {
     let mut visible = VisibleSet::default();
@@ -738,6 +843,19 @@ fn stage_of(view: &View, shown: Vec<(u32, f32)>, draw: DrawStage) -> StageDesc {
 
 /// How many lists made for a view are kept: those of a few views.
 pub(super) const KEPT_LISTS: usize = 8;
+
+struct ProfiledSpan {
+    original_first: u32,
+    group_class_size: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SpanCounts {
+    material_runs: usize,
+    material_bytes: u64,
+    group_spans: usize,
+    group_bytes: u64,
+}
 
 #[derive(Clone)]
 struct ImposterRuns {
@@ -1174,20 +1292,21 @@ mod tests {
         let (leaders, draw) = stage_draw(&[(0, 1.0), (1, 1.0), (2, 1.0)]);
         assert_eq!(leaders, [(0, 1.0), (1, 1.0)]);
         assert!(draw.stipple.is_none(), "whole ones need no pattern");
-        let indices = draw.indices.expect("runs");
-        assert_eq!(indices.runs, [(0, 0, 0..6)]);
-        assert_eq!(indices.indices, [0, 1, 2, 6, 7, 8], "the polygon run skips the card in the BSP buffer");
+        assert!(draw.indices.is_none(), "the interleaved card no longer separates the polygons");
+        assert_eq!(layer.entries[0].indices.first, 0);
+        assert_eq!(layer.entries[1].indices.first, 6);
+        assert_eq!(layer.entries[2].indices.first, 3);
         let mesh = draw.mesh_indices.expect("resident runs");
-        assert_eq!(mesh.0, [(1, 0, 0..3)], "the card is already a contiguous span");
+        assert_eq!(mesh.0, [(0, 0, 0..6), (1, 0, 0..3)]);
 
         let (_, again) = stage_draw(&[(0, 1.0), (1, 1.0), (2, 1.0)]);
-        assert!(Arc::ptr_eq(&indices, &again.indices.expect("runs")), "the same picture copies nothing");
         assert!(Arc::ptr_eq(&mesh, &again.mesh_indices.expect("resident runs")));
 
         // A run spanning two adjacent entries keeps the original leader and
         // extends its mesh range rather than adding a draw.
         let adjacent = [(imposter(0, 0, CARD), 1), (imposter(1, 0, POLYGON), 0), (imposter(2, 0, POLYGON), 0)];
         let adjacent_layer = self::layer(GameId::HaloReach, &adjacent, &[]);
+        assert_eq!(adjacent_layer.entries[0].indices.first, 0, "already adjacent classes need no repack");
         let stage = adjacent_layer.stage(&view_at(0.0), &[(1, 1.0), (2, 1.0)], None).unwrap();
         let visible = stage.view.as_ref().and_then(|view| view.visible.as_ref()).unwrap();
         assert_eq!(visible.instances, [(1, 1.0)]);
@@ -1200,6 +1319,104 @@ mod tests {
         assert_eq!(leaders.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), [0, 2, 1]);
         assert_eq!(draw.stipple.map(|stipple| stipple.bytes.to_vec()), Some(vec![(2, 200)]));
         assert!(layer.stage(&view_at(0.0), &[], None).is_none());
+    }
+
+    #[test]
+    fn span_census_compares_the_same_selection_and_requires_a_complete_group_class() {
+        let placed = [
+            (imposter(0, 0, POLYGON), 0),
+            (imposter(1, 0, CARD), 1),
+            (imposter(2, 0, POLYGON), 0),
+            (imposter(3, 1, POLYGON), 0),
+        ];
+        let mut layer = layer(GameId::HaloReach, &placed, &[group(&[0, 1, 2], 0.0), group(&[3], 0.0)]);
+        layer.profiled_spans = [2, 1, 2, 1].into_iter().enumerate().map(|(at, group_class_size)| {
+            ProfiledSpan { original_first: at as u32 * 3, group_class_size }
+        }).collect();
+        let pick = |at, card| Pick { card, material: card as u32, reference: None, at, alpha: 1.0, byte: 0 };
+        let polygons = [pick(0, false), pick(2, false), pick(3, false)];
+        let cards = [pick(1, true)];
+        let whole = [&polygons[..], &cards[..]];
+        let original = layer.span_counts(&whole, |at| layer.profiled_spans[at].original_first);
+        let packed = layer.span_counts(&whole, |at| layer.entries[at].indices.first);
+        assert_eq!(original, SpanCounts { material_runs: 1, material_bytes: 12, group_spans: 2, group_bytes: 24 });
+        assert_eq!(packed, SpanCounts { material_runs: 2, material_bytes: 48, group_spans: 3, group_bytes: 48 });
+
+        let partial = [pick(0, false), pick(3, false)];
+        assert_eq!(
+            layer.span_counts(&[&partial], |at| layer.entries[at].indices.first),
+            SpanCounts { material_runs: 0, material_bytes: 0, group_spans: 1, group_bytes: 12 },
+        );
+    }
+
+    #[test]
+    fn packing_keeps_each_entry_and_run_in_primitive_order() {
+        let mut placed = [
+            (imposter(0, 0, POLYGON), 2),
+            (imposter(1, 0, CARD), 3),
+            (imposter(2, 1, POLYGON), 1),
+            (imposter(3, 0, POLYGON), 2),
+            (imposter(4, 1, CARD), 3),
+            (imposter(5, 1, POLYGON), 2),
+        ];
+        placed[0].0.triangles.push([2, 1, 0]);
+        placed[3].0.triangles.push([1, 0, 2]);
+        let input: Vec<_> = placed.iter().map(|(imposter, material)| (imposter, MaterialId(*material))).collect();
+        let order = index_pack_order(&input).unwrap();
+        assert_eq!(order, [2, 0, 3, 5, 1, 4]);
+        for (last_base, format) in [(15, IndexFormat::U16), (65_536, IndexFormat::U32)] {
+            let bases = [0, 3, 6, 9, 12, last_base].map(|base| (base, 0));
+            let (original, original_ranges) = pack_indices(&input, bases.to_vec(), None);
+            let (packed, packed_ranges) = pack_indices(&input, bases.to_vec(), Some(&order));
+            assert_eq!((original.format, packed.format), (format, format));
+            assert_eq!(original.buffer.bytes().len(), packed.buffer.bytes().len());
+            for ((original_first, original_count), (packed_first, packed_count)) in original_ranges.into_iter().zip(packed_ranges) {
+                let before = IndexRange { first: original_first, count: original_count, ..original.clone() };
+                let after = IndexRange { first: packed_first, count: packed_count, ..packed.clone() };
+                assert!(before.iter().eq(after.iter()));
+            }
+        }
+
+        let groups = [group(&[0, 1, 3], 0.0), group(&[2, 4, 5], 0.0)];
+        let packed = layer(GameId::HaloReach, &placed, &groups);
+        let mut original = layer(GameId::HaloReach, &placed, &groups);
+        let (backing, ranges) = pack_indices(&input, [0, 3, 6, 9, 12, 15].map(|base| (base, 0)).to_vec(), None);
+        for (entry, (first, count)) in original.entries.iter_mut().zip(ranges) {
+            entry.indices = IndexRange { first, count, ..backing.clone() };
+        }
+        let commands = |layer: &InstanceImposters, shown: &[(u32, f32)]| {
+            let stage = layer.stage(&view_at(0.0), shown, None).unwrap();
+            let leaders = &stage.view.as_ref().unwrap().visible.as_ref().unwrap().instances;
+            let StageKind::Draw(draw) = stage.kind else { panic!("a draw") };
+            let by_leader = leaders.iter().map(|&(slot, alpha)| {
+                let resident = draw.mesh_indices.iter().flat_map(|mesh| &mesh.0).find(|(leader, _, _)| *leader == slot);
+                let indices = if let Some((_, _, range)) = resident {
+                    let entry = layer.entries.iter().find(|entry| entry.slot == slot).unwrap();
+                    let span = IndexRange { first: entry.indices.first + range.start, count: range.end - range.start, ..entry.indices.clone() };
+                    span.iter().collect::<Vec<_>>()
+                } else {
+                    let view = draw.indices.as_ref().unwrap();
+                    let (_, _, range) = view.runs.iter().find(|(leader, _, _)| *leader == slot).unwrap();
+                    view.indices[range.start as usize..range.end as usize].to_vec()
+                };
+                (slot, alpha, indices)
+            }).collect::<Vec<_>>();
+            (by_leader, draw.stipple.map(|stipple| stipple.bytes.to_vec()))
+        };
+        for visible in 1..(1u32 << placed.len()) {
+            for faded in [false, true] {
+                let shown: Vec<_> = (0..placed.len() as u32)
+                    .filter(|&at| visible & (1 << at) != 0)
+                    .map(|at| (at, if faded && at % 2 == 1 { alpha_beside(200) } else { 1.0 }))
+                    .collect();
+                assert_eq!(commands(&packed, &shown), commands(&original, &shown), "{shown:?}");
+            }
+        }
+
+        let stage = packed.stage(&view_at(0.0), &[(0, 1.0), (5, 1.0)], None).unwrap();
+        let StageKind::Draw(draw) = stage.kind else { panic!("a draw") };
+        assert!(draw.mesh_indices.is_none(), "packing must not draw member 3 through the hole");
+        assert_eq!(draw.indices.unwrap().indices, [0, 1, 2, 2, 1, 0, 15, 16, 17]);
     }
 
     /// The layer's own numbers move with it, those of the structure do not.
