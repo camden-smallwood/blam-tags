@@ -317,13 +317,24 @@ impl ViewportResources {
     /// drawn. The app does not draw a still view: when memory runs over
     /// meanwhile, those are asked for one frame first.
     fn end_app_frame(&mut self) {
-        let (targets, buffers) = self.frame_bytes();
-        self.caches.note_frame_bytes(targets, buffers);
-        let held = self.caches.held().total();
-        self.trimmed = self.trimmed.min(held);
-        let over = held > self.caches.budget.limit_bytes && held >= self.trimmed.saturating_add(TRIM_STEP);
-
         let now = self.app_frame;
+        let (targets, buffers) = self.frame_bytes();
+        let mut held = self.caches.held();
+        held.targets = targets;
+        held.buffers = buffers;
+        let budget = self.caches.budget.limit_bytes;
+        let excess = held.total().saturating_sub(budget);
+        if excess > 0 {
+            let views = &self.views;
+            held.targets -= self.targets.reclaim_idle(excess, |id| {
+                views.iter().any(|view| view.id == id && view.seen == ViewUse::Visible && view.last.app_frame != now)
+            });
+        }
+        self.caches.note_frame_bytes(held.targets, buffers);
+        let held = held.total();
+        self.trimmed = self.trimmed.min(held);
+        let over = held > budget && held >= self.trimmed.saturating_add(TRIM_STEP);
+
         let drawn = self.views.iter().all(|view| view.seen != ViewUse::Visible || view.last.app_frame == now)
             && self.hud_panes.iter().all(|pane| pane.seen != ViewUse::Visible || pane.drawn == now);
         if drawn || (over && self.nudged) {
@@ -597,13 +608,19 @@ impl ViewportResources {
 
     /// Notes what became of a frame, for the view and for the app.
     fn conclude(&mut self, at: usize, packet: &FramePacket, size: [u32; 2], tried: Tried) {
-        let (held, pending) = self.caches.pipelines.held_and_pending();
-        let decoding = self.caches.textures.pending();
         let (memory, app_frame) = (self.memory(), self.app_frame);
         let view = &mut self.views[at];
+        // Gate counts freeze at first display. Avoid walking the pipeline
+        // cache under the workers' lock on every subsequent camera frame.
+        let (pending, decoding) = if view.gate.shown() {
+            (0, 0)
+        } else {
+            let (held, pending) = self.caches.pipelines.held_and_pending();
+            view.gate.note_shaders(held, pending);
+            (pending, self.caches.textures.pending())
+        };
         let settled = packet.frame.exposure.settled;
         view.last = LastFrame { frame: Arc::downgrade(&packet.frame), app_frame, whole: matches!(tried, Tried::Whole(_)) };
-        view.gate.note_shaders(held, pending);
         match tried {
             Tried::Warming => {
                 view.gate.note(&FrameStats::default(), false, settled, pending, decoding);

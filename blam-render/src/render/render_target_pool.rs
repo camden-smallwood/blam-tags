@@ -111,13 +111,27 @@ impl TargetPool {
         self.views.retain(|size| size.view != view);
     }
 
+    /// Give back enough idle scratch to cover `excess`, or as much as is
+    /// available. Keep history, this app frame's targets, and the scratch of
+    /// visible panes that did not draw. Other holders keep their texture refs.
+    pub fn reclaim_idle(&mut self, excess: u64, keep_view: impl Fn(ViewId) -> bool) -> u64 {
+        let now = self.app_frame;
+        let mut freed = 0;
+        self.entries.retain(|entry| {
+            if freed >= excess || entry.app_frame == now || crosses_frames(entry.id) || keep_view(entry.view) {
+                return true;
+            }
+            let bytes = entry.bytes();
+            freed += bytes;
+            bytes == 0
+        });
+        freed
+    }
+
     /// The memory of all textures, about; one that never leaves the tiles has
     /// none.
     pub fn held_bytes(&self) -> u64 {
-        self.entries.iter().map(|entry| PhysicalTarget {
-            id: entry.id, version: entry.version, format: entry.texture.format,
-            size: entry.size(), usage: entry.usage, mip_levels: entry.texture.mips,
-        }.bytes()).sum()
+        self.entries.iter().map(Entry::bytes).sum()
     }
 
     /// The texture `view` last used for the same target.
@@ -167,6 +181,13 @@ impl TargetPool {
 }
 
 impl Entry {
+    fn bytes(&self) -> u64 {
+        PhysicalTarget {
+            id: self.id, version: self.version, format: self.texture.format,
+            size: self.size(), usage: self.usage, mip_levels: self.texture.mips,
+        }.bytes()
+    }
+
     fn size(&self) -> [u32; 2] {
         [self.texture.size[0], self.texture.size[1]]
     }
@@ -249,6 +270,39 @@ mod tests {
         }
         assert_eq!(pool.entries.len(), 6);
         assert_eq!(pool.held_bytes(), 6 * 8 * 8 * 4);
+    }
+
+    #[test]
+    fn pressure_reclaims_only_idle_scratch_until_it_has_enough() {
+        let Some(gpu) = gpu_for("pressure_reclaims_only_idle_scratch_until_it_has_enough") else { return };
+        let mut pool = TargetPool::new();
+        let current = target(TargetRef::Hdr, [8, 8]);
+        let idle = [TargetId::Behind, TargetId::MirrorColor].map(|id| target(TargetRef::Frame(id), [16, 16]));
+        let kept = [
+            TargetRef::Ldr,
+            TargetRef::Frame(TargetId::PreviousPicture),
+            TargetRef::Frame(TargetId::Exposure),
+        ].map(|id| target(id, [8, 8]));
+        let still = target(TargetRef::Hdr, [4, 4]);
+
+        pool.begin_app_frame(1);
+        textures(&mut pool, gpu, LEFT, &idle);
+        let history = textures(&mut pool, gpu, LEFT, &kept);
+        let right = textures(&mut pool, gpu, RIGHT, std::slice::from_ref(&still));
+        pool.begin_app_frame(2);
+        let left = textures(&mut pool, gpu, LEFT, std::slice::from_ref(&current));
+
+        let before = pool.held_bytes();
+        assert_eq!(pool.reclaim_idle(0, |_| false), 0);
+        let reclaimed = pool.reclaim_idle(1, |view| view == RIGHT);
+        assert_eq!(reclaimed, idle[0].bytes());
+        assert_eq!(pool.held_bytes(), before - reclaimed);
+        assert_eq!(pool.reclaim_idle(u64::MAX, |view| view == RIGHT), idle[1].bytes());
+        assert!(idle.iter().all(|target| pool.own(LEFT, target).is_none()));
+        assert_eq!(pool.reclaim_idle(u64::MAX, |view| view == RIGHT), 0);
+        assert_eq!(textures(&mut pool, gpu, LEFT, &kept), history);
+        assert_eq!(textures(&mut pool, gpu, LEFT, &[current]), left);
+        assert_eq!(textures(&mut pool, gpu, RIGHT, &[still]), right);
     }
 
     #[test]
