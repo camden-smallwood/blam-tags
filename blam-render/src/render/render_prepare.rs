@@ -1493,6 +1493,18 @@ pub(crate) struct DrawStore {
 }
 
 impl DrawStore {
+    /// Persistent material groups only. Brief groups can also contain graph
+    /// targets, which are accounted separately by the view and target pool.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn bound_images(&self) -> impl Iterator<Item = &wgpu::Texture> {
+        let groups = self.groups.kept.rows.iter().flat_map(|row| &row.key.parts);
+        let bounds = self.bounds.rows.iter().filter_map(|row| row.value.texture_group.as_ref()).flat_map(|(_, parts, _)| parts);
+        groups.chain(bounds).filter_map(|part| match part {
+            Part::View(view) => Some(view.texture()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn buffers(&self) -> impl Iterator<Item = &wgpu::Buffer> {
         let heaps = [&self.still.buffer, &self.moving.buffer, &self.placed.buffer, &self.rows.buffer].into_iter().filter_map(Option::as_ref);
         let dynamic = self.dynamic.values().flat_map(|slice| {

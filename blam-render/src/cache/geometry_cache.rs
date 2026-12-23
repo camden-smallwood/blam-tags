@@ -152,6 +152,8 @@ struct Buffers {
     held: HashMap<BufferId, HeldBuffer>,
     bytes: u64,
     made: u64,
+    #[cfg(any(test, feature = "test-support"))]
+    retired_bytes: u64,
 }
 
 impl Buffers {
@@ -283,6 +285,23 @@ impl MeshCache {
         (buffers.held.len(), unused, buffers.made)
     }
 
+    /// Bytes of source geometry: [protected this frame, untouched this frame,
+    /// created over the cache lifetime, retired over the cache lifetime].
+    /// Counts whole GPU buffers once per allocation, including re-uploads,
+    /// with the same frame stamp as eviction (including fresh preloads).
+    /// The shared zero fallback is separate and excluded from all four values.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pressure(&self) -> [u64; 4] {
+        let buffers = self.lock();
+        let untouched = buffers.held.values().filter(|b| b.last_used < self.frame).map(HeldBuffer::bytes).sum::<u64>();
+        [
+            buffers.bytes - untouched,
+            untouched,
+            buffers.bytes + buffers.retired_bytes,
+            buffers.retired_bytes,
+        ]
+    }
+
     /// Lets go of the longest unused buffers until at most `bytes` are held.
     /// Nothing the present app frame used goes: then more is held.
     pub fn free_down_to(&mut self, bytes: u64) -> Released {
@@ -348,6 +367,10 @@ impl MeshCache {
             return;
         }
         let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            buffers.retired_bytes += released.bytes;
+        }
         self.meshes.retain(|_, meshes| {
             meshes.retain(|mesh| mesh.places.buffers().all(|id| buffers.held.contains_key(&id)));
             !meshes.is_empty()

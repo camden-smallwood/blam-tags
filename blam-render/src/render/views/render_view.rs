@@ -182,7 +182,32 @@ pub struct Residency {
     pub views: usize,
 }
 
+/// One app-frame sample. Geometry and worker fields are breakdowns of
+/// existing allocations and reservations; do not add them all together.
+#[cfg(feature = "test-support")]
+pub struct FramePressure {
+    pub frame: u64,
+    pub residency: Residency,
+    pub idle_scratch: u64,
+    pub bound_only: u64,
+    pub geometry: [u64; 4],
+    pub workers: [u64; 10],
+}
+
 impl ViewportResources {
+    #[cfg(feature = "test-support")]
+    pub fn frame_pressure(&self) -> FramePressure {
+        let images = self.views.iter().flat_map(|view| view.store.bound_images());
+        FramePressure {
+            frame: self.app_frame,
+            residency: self.residency(),
+            idle_scratch: self.targets.idle_scratch_bytes(),
+            bound_only: self.caches.textures.bound_only_bytes(images),
+            geometry: self.caches.meshes.pressure(),
+            workers: self.caches.textures.pressure(),
+        }
+    }
+
     /// Fixed test limit, including targets. Normal eviction and protection
     /// of resources being drawn are unchanged.
     #[cfg(any(test, feature = "test-support"))]
@@ -1149,7 +1174,7 @@ impl HostedView {
 
     fn frame_bytes(&self) -> (u64, u64) {
         let stored_buffers = self.store.buffer_bytes();
-        let targets = self.store.held_bytes().saturating_sub(stored_buffers)
+        let targets = self.store.target_bytes()
             + self.picture.iter().chain(&self.held).chain(&self.spare).map(Picture::bytes).sum::<u64>();
         (targets, stored_buffers + self.meter.buffer_bytes() + self.labels.buffer_bytes())
     }

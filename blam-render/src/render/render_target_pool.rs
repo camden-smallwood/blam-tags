@@ -134,6 +134,11 @@ impl TargetPool {
         self.entries.iter().map(Entry::bytes).sum()
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn idle_scratch_bytes(&self) -> u64 {
+        self.entries.iter().filter(|entry| entry.app_frame != self.app_frame && !crosses_frames(entry.id)).map(Entry::bytes).sum()
+    }
+
     /// The texture `view` last used for the same target.
     fn own(&self, view: ViewId, target: &PhysicalTarget) -> Option<usize> {
         self.entries.iter().position(|entry| entry.view == view && entry.id == target.id && entry.version == target.version && entry.fits(target))

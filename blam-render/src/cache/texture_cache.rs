@@ -13,6 +13,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{Deref, Range};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(feature = "test-support")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 
@@ -52,6 +54,10 @@ const TRY_AGAIN: u64 = 120;
 #[cfg(feature = "test-support")]
 static TRACE_IMAGES: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("BLAM_TRACE_WAITING_IMAGES").is_some_and(|value| value == "1"));
+
+#[cfg(feature = "test-support")]
+static TRACE_RESIDENCY: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("BLAM_FRAME_RESIDENCY").is_some_and(|value| value == "1"));
 
 fn image_event(frame: u64, action: &str, key: &TextureKey, bytes: u64) {
     #[cfg(feature = "test-support")]
@@ -425,6 +431,10 @@ struct Running {
     bytes: u64,
     need: Need,
     wanted: bool,
+    /// Logical backing bytes, set by the worker as soon as it holds a GPU
+    /// result, even while it is still outside the work lock.
+    #[cfg(feature = "test-support")]
+    completed_gpu_bytes: Option<Arc<AtomicU64>>,
 }
 
 /// One oversized job consumes the entire budget (and then some), without a
@@ -462,7 +472,13 @@ impl Work {
         }
         let job = queue.pop_front()?;
         self.held += bytes;
-        self.running.insert(job.generation, Running { bytes: job.bytes, need, wanted: true });
+        self.running.insert(job.generation, Running {
+            bytes: job.bytes,
+            need,
+            wanted: true,
+            #[cfg(feature = "test-support")]
+            completed_gpu_bytes: (*TRACE_RESIDENCY).then(Arc::default),
+        });
         Some(job)
     }
 
@@ -503,6 +519,8 @@ impl Shared {
     /// A worker's life.
     fn run(&self, gpu: &Gpu) {
         loop {
+            #[cfg(feature = "test-support")]
+            let completed_gpu_bytes;
             let job = {
                 let mut work = lock(&self.work);
                 loop {
@@ -510,6 +528,14 @@ impl Shared {
                         return;
                     }
                     if let Some(job) = work.next_job() {
+                        #[cfg(feature = "test-support")]
+                        {
+                            completed_gpu_bytes = if *TRACE_RESIDENCY {
+                                work.running[&job.generation].completed_gpu_bytes.clone()
+                            } else {
+                                None
+                            };
+                        }
                         break job;
                     }
                     work = self.wake.wait(work).unwrap_or_else(PoisonError::into_inner);
@@ -520,6 +546,10 @@ impl Shared {
                 let work = lock(&self.work);
                 !work.closed && work.running.get(&generation).is_some_and(|running| running.wanted)
             });
+            #[cfg(feature = "test-support")]
+            if let (Some(bytes), Ok(texture)) = (&completed_gpu_bytes, &made) {
+                bytes.store(gpu_bytes(&texture.texture), Ordering::Relaxed);
+            }
             drop(source);
             let mut work = lock(&self.work);
             let held = work.held;
@@ -681,6 +711,8 @@ pub struct TextureCache {
     reservations: usize,
     #[cfg(feature = "test-support")]
     frame_uses: std::collections::HashSet<u64>,
+    #[cfg(feature = "test-support")]
+    evicted_pending: Option<Arc<AtomicU64>>,
     #[cfg(any(test, feature = "test-support"))]
     requested: Option<std::collections::HashSet<TextureKey>>,
     gpu: Gpu,
@@ -711,6 +743,8 @@ impl TextureCache {
             reservations: 0,
             #[cfg(feature = "test-support")]
             frame_uses: Default::default(),
+            #[cfg(feature = "test-support")]
+            evicted_pending: (*TRACE_RESIDENCY).then(Arc::default),
             #[cfg(any(test, feature = "test-support"))]
             requested: std::env::var_os("BABOON_RESIDENCY").map(|_| Default::default()),
             gpu: gpu.clone(),
@@ -975,6 +1009,74 @@ impl TextureCache {
         (self.held.len(), self.held.reclaimable_bytes(), self.held.stats.evicted_bytes, self.held.stats.inserts)
     }
 
+    /// Visible/warm reserved bytes (0–1); queued bytes/count (2–3), running
+    /// bytes/count (4–5), finished bytes/count (6–7); the finished results'
+    /// logical GPU backing bytes (8); and evicted bytes awaiting a queue
+    /// completion callback (9). All zero unless frame residency is enabled.
+    ///
+    /// Reservations overlap the work stages and only cover wanted requests.
+    /// Queued and running bytes are load estimates. Finished bytes are the
+    /// greater of the load estimate and the backing size; faults count as
+    /// finished with zero bytes. A successful result still on a worker counts
+    /// as finished as soon as the worker records its backing size. Evicted
+    /// bytes can overlap backings still held by material bindings.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn pressure(&self) -> [u64; 10] {
+        let mut pressure = [0u64; 10];
+        let Some(evicted_pending) = &self.evicted_pending else { return pressure };
+        for waiting in self.waiting.values() {
+            if let State::Asked { need, reserved, .. } = waiting.state {
+                let slot = match need {
+                    Need::Visible => 0,
+                    Need::Warm => 1,
+                };
+                pressure[slot] = pressure[slot].saturating_add(reserved);
+            }
+        }
+        if let Some(workers) = &self.workers {
+            let work = lock(&workers.shared.work);
+            for job in work.visible.iter().chain(&work.warm) {
+                pressure[2] = pressure[2].saturating_add(job.bytes);
+                pressure[3] += 1;
+            }
+            for running in work.running.values() {
+                let gpu_bytes = running.completed_gpu_bytes.as_ref().map_or(0, |bytes| bytes.load(Ordering::Relaxed));
+                if gpu_bytes == 0 {
+                    pressure[4] = pressure[4].saturating_add(running.bytes);
+                    pressure[5] += 1;
+                } else {
+                    pressure[6] = pressure[6].saturating_add(running.bytes.max(gpu_bytes));
+                    pressure[7] += 1;
+                    pressure[8] = pressure[8].saturating_add(gpu_bytes);
+                }
+            }
+            for done in work.finished_visible.iter().chain(&work.finished_warm) {
+                pressure[6] = pressure[6].saturating_add(done.bytes);
+                pressure[7] += 1;
+                if let Ok(texture) = &done.made {
+                    pressure[8] = pressure[8].saturating_add(gpu_bytes(&texture.texture));
+                }
+            }
+        }
+        pressure[9] = evicted_pending.load(Ordering::Relaxed);
+        pressure
+    }
+
+    /// Texture backings still named by persistent material groups, but
+    /// absent from this cache. Count a texture once across views and panes.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn bound_only_bytes<'a>(&'a self, views: impl Iterator<Item = &'a wgpu::Texture>) -> u64 {
+        #[allow(clippy::mutable_key_type, reason = "wgpu textures hash by handle identity")]
+        let mut known: std::collections::HashSet<_> = self.held.inventory()
+            .map(|(_, value, ..)| &value.texture.texture)
+            .chain(self.zeros.iter().filter_map(OnceLock::get).map(|value| &value.texture.texture))
+            .collect();
+        views.filter(|texture| known.insert(*texture)).map(|texture| {
+            let size = texture.size();
+            texture_bytes(texture.format(), [size.width, size.height, size.depth_or_array_layers], texture.mip_level_count(), texture.dimension())
+        }).sum()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn texture_allocations(&self, top: usize) -> TextureAllocationReport {
         let mut entries: Vec<_> = self.held.inventory().collect();
@@ -1038,6 +1140,18 @@ impl TextureCache {
     fn note_freed(&mut self, released: Released) -> Released {
         if released.entries > 0 {
             self.freed += 1;
+            #[cfg(feature = "test-support")]
+            if let Some(evicted_pending) = &self.evicted_pending {
+                // Count the batch until the queue reports completion. This
+                // estimates GPU retention; it does not hold texture handles
+                // or measure when the driver frees an allocation.
+                let evicted_pending = Arc::clone(evicted_pending);
+                let bytes = released.bytes;
+                evicted_pending.fetch_add(bytes, Ordering::Relaxed);
+                self.gpu.queue.on_submitted_work_done(move || {
+                    evicted_pending.fetch_sub(bytes, Ordering::Relaxed);
+                });
+            }
         }
         released
     }

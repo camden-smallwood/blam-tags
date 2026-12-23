@@ -292,10 +292,14 @@ impl FrameStore {
         self.targets.iter().rev().find(|(id, _)| *id == target).map(|(_, texture)| texture)
     }
 
-    /// GPU allocations owned by this view, beside the pool's textures.
-    pub fn held_bytes(&self) -> u64 {
+    /// GPU targets owned by this view, beside the pool's textures.
+    pub(crate) fn target_bytes(&self) -> u64 {
         self.kept.bytes() + self.previous.as_ref().map_or(0, |previous| texture_bytes(previous.format, [previous.size[0], previous.size[1]]))
-            + self.buffer_bytes()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn bound_images(&self) -> impl Iterator<Item = &wgpu::Texture> {
+        self.draws.bound_images()
     }
 
     /// Distinct live upload, retained draw, query and timing buffers. The
