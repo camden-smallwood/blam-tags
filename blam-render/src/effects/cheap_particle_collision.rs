@@ -1,6 +1,6 @@
 //! Read back the focused view's depth and two packed normal channels.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use blam_sim::effects::cheap_particles_reach::CheapCollisionSurface;
@@ -35,9 +35,38 @@ fn capture(@builtin(global_invocation_id) at: vec3<u32>) {
 
 #[derive(Debug)]
 struct Capture {
+    program: Arc<CollisionProgram>,
     out: Arc<CheapCollisionSurface>,
     generation: u64,
     step: u64,
+}
+
+/// Shared by the warm frame and the live views of this particle pool.
+/// Only the program is reusable; the capture buffers belong to each view.
+#[derive(Debug, Default)]
+pub(super) struct CollisionProgram(Mutex<Option<(u64, Option<wgpu::ComputePipeline>)>>);
+
+impl CollisionProgram {
+    fn get(&self, gpu: &Gpu) -> Option<wgpu::ComputePipeline> {
+        let mut cached = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((id, program)) = &*cached && *id == gpu.id {
+            return program.clone();
+        }
+        let program = pipeline(gpu);
+        *cached = Some((gpu.id, program.clone()));
+        program
+    }
+}
+
+impl FrameHook for CollisionProgram {
+    fn warm(&self, gpu: &Gpu, _: wgpu::TextureFormat) {
+        let _ = self.get(gpu);
+    }
+
+    fn record(&self, _: &mut HookContext<'_>) -> Result<(), String> {
+        // Warm-only hook: no simulation step or capture surface is required.
+        Ok(())
+    }
 }
 
 struct CaptureBuffers {
@@ -55,18 +84,15 @@ impl Drop for Pending {
 
 #[derive(Default)]
 struct CaptureGpu {
-    /// A rejected pipeline is kept as such, so this device falls back to
-    /// world geometry without retrying the same unsupported operation.
-    pipeline: Option<Option<wgpu::ComputePipeline>>,
     buffers: Option<CaptureBuffers>,
     pending: Arc<AtomicBool>,
     recorded: Option<(WorldId, u64)>,
 }
 
-pub(super) fn capture_stage(out: Arc<CheapCollisionSurface>, generation: u64, step: u64) -> StageDesc {
+pub(super) fn capture_stage(program: Arc<CollisionProgram>, out: Arc<CheapCollisionSurface>, generation: u64, step: u64) -> StageDesc {
     StageDesc {
         reads: vec![(TargetRef::Depth, Read::Sample), (NORMAL, Read::Sample)],
-        ..StageDesc::hook(StageId::CheapParticles, Arc::new(Capture { out, generation, step }))
+        ..StageDesc::hook(StageId::CheapParticles, Arc::new(Capture { program, out, generation, step }))
     }
 }
 
@@ -98,7 +124,7 @@ impl FrameHook for Capture {
         if cache.recorded == Some((world, frame)) || cache.pending.load(Ordering::Acquire) {
             return Ok(());
         }
-        let Some(pipeline) = cache.pipeline.get_or_insert_with(|| pipeline(gpu)).clone() else { return Ok(()) };
+        let Some(pipeline) = self.program.get(gpu) else { return Ok(()) };
         if cache.buffers.as_ref().is_none_or(|buffers| buffers.packed.size() != bytes) {
             let buffer = |label, usage| gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label), size: bytes, usage, mapped_at_creation: false,

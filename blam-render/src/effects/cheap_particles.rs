@@ -69,6 +69,7 @@ fn cheap_fs(i: CheapOut) -> @location(0) vec4<f32> {
 #[derive(Clone)]
 pub struct CheapParticles {
     instance: u32,
+    collision: Arc<collision::CollisionProgram>,
 }
 
 impl CheapParticles {
@@ -99,7 +100,7 @@ impl CheapParticles {
             .build()
             .map_err(LoadError::Failed)?;
         let instance = stream_instance(sink, Arc::new(StreamPass(pass)));
-        Ok(Some(Self { instance }))
+        Ok(Some(Self { instance, collision: Arc::default() }))
     }
 
     fn stage<G: FeatureGame>(&self, cx: &FrameContext<'_>, rows: &[[f32; 4]]) -> StageDesc {
@@ -159,7 +160,7 @@ impl FrameFeature<Halo4Game> for CheapParticles {
         if let Some((surface, step)) = cx.sim.effects.cheap.collision_capture(&cx.input.view) {
             // Both opaque targets are ready here; water and transparent
             // depth writes later in the frame do not replace both together.
-            out.push(Halo4Slot::StaticLighting, collision::capture_stage(surface.clone(), surface.generation(), step));
+            out.push(Halo4Slot::StaticLighting, collision::capture_stage(self.collision.clone(), surface.clone(), surface.generation(), step));
         }
         if let Some(stage) = self.live::<Halo4Game>(cx) {
             out.push(Halo4Slot::CheapParticles, stage);
@@ -167,6 +168,7 @@ impl FrameFeature<Halo4Game> for CheapParticles {
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
+        out.push(Halo4Slot::StaticLighting, StageDesc::hook(StageId::CheapParticles, self.collision.clone()));
         out.push(Halo4Slot::CheapParticles, self.stage::<Halo4Game>(cx, &WARM_TRIANGLE));
     }
 }
