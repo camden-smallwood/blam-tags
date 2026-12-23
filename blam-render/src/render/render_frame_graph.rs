@@ -157,6 +157,9 @@ pub struct GraphError {
 pub struct CompiledFrame {
     pub targets: Vec<PhysicalTarget>,
     pub nodes: Vec<Node>,
+    /// Earlier logical rows whose scratch texture can be used again. The
+    /// destination keeps its own ID and bindings throughout recording.
+    pub(crate) reuse: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -882,7 +885,7 @@ impl<'a> Builder<'a> {
             rows: Vec::new(),
             version_bytes: 0,
             draw_passes: 0,
-            compiled: CompiledFrame { targets: Vec::new(), nodes: Vec::new() },
+            compiled: CompiledFrame { targets: Vec::new(), nodes: Vec::new(), reuse: Vec::new() },
         }
     }
 
@@ -914,7 +917,71 @@ impl<'a> Builder<'a> {
             }
         }
         self.mark_transient();
+        self.plan_scratch(stages, lives, outputs);
         self.compiled
+    }
+
+    /// Reuse only frame-local color textures with identical descriptors.
+    /// A stage reading A while writing B needs two textures even if this
+    /// is A's last read. Include size-only bindings and copies in the span.
+    fn plan_scratch(&mut self, stages: &[StageUses], lives: &[Life], outputs: Targets) {
+        if cfg!(feature = "test-support") && std::env::var_os("BLAM_DISTINCT_TARGETS").is_some() {
+            return;
+        }
+        let mut spans = vec![(usize::MAX, 0); self.states.len()];
+        let mut excluded = outputs;
+        for (s, (stage, life)) in stages.iter().zip(lives).enumerate() {
+            if !life.runs {
+                continue;
+            }
+            for &(t, usage) in &stage.uses {
+                let (first, last) = &mut spans[t];
+                if *first == usize::MAX {
+                    // A conditional copy between draws may never execute.
+                    let replaces = matches!(usage, Use::Clear | Use::Overwrite)
+                        || (usage == Use::CopyTo && stage.role == Role::Copies);
+                    if !replaces {
+                        excluded |= bit(t);
+                    }
+                    *first = s;
+                }
+                *last = s;
+                if stage.role == Role::Hook || self.keeps(s) {
+                    excluded |= bit(t);
+                }
+            }
+        }
+        // Each slot holds one or more disjoint intervals. Use their union's
+        // bounding interval, so a third row cannot overlap either occupant.
+        let mut slots: Vec<(usize, usize, usize)> = Vec::new();
+        for (row, target) in self.compiled.targets.iter().enumerate() {
+            let TargetRef::Frame(id) = target.id else { continue };
+            if matches!(id, TargetId::PreviousPicture | TargetId::Exposure)
+                || target.mip_levels != 1 || target.format.is_depth_stencil_format()
+                || target.usage.contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
+                || self.rows[row].kept
+            {
+                continue;
+            }
+            let Some(t) = self.recipe.number(target.id) else { continue };
+            let (first, last) = spans[t];
+            if excluded & bit(t) != 0 || first == usize::MAX || self.states[t].versions.len() != 1 {
+                continue;
+            }
+            let available = slots.iter().position(|&(other, start, end)| {
+                let previous = &self.compiled.targets[other];
+                (end < first || last < start) && target.size == previous.size
+                    && target.format == previous.format && target.usage == previous.usage
+            });
+            if let Some(slot) = available {
+                let (other, start, end) = &mut slots[slot];
+                *start = (*start).min(first);
+                *end = (*end).max(last);
+                self.compiled.reuse.push((row, *other));
+            } else {
+                slots.push((row, first, last));
+            }
+        }
     }
 
     fn keeps(&self, s: usize) -> bool {
@@ -1318,6 +1385,25 @@ mod tests {
 
     fn row(compiled: &CompiledFrame, id: TargetRef) -> Option<&PhysicalTarget> {
         compiled.targets.iter().find(|target| target.id == id)
+    }
+
+    #[test]
+    fn scratch_colors_reuse_only_after_the_last_reader_and_never_over_outputs() {
+        let [a, b, c] = [TargetId::Spare0, TargetId::Spare1, TargetId::BloomFull];
+        let [x, y, z] = [a, b, c].map(TargetRef::Frame);
+        let mut chain = frame(vec![whole(a), whole(b), whole(c)], vec![
+            cleared(draw(&[x], None)),
+            overwrites(full_screen(&[y], &[x])),
+            overwrites(full_screen(&[z], &[y])),
+            overwrites(full_screen(&[TargetRef::Ldr], &[z])),
+        ]);
+        let compiled = compile(&chain);
+        let reused: Vec<_> = compiled.reuse.iter().map(|&(new, old)| (compiled.targets[new].id, compiled.targets[old].id)).collect();
+        assert_eq!(reused, [(z, x)]);
+        let output = FrameOutputs { exposure: Some(a), ..Default::default() };
+        assert!(FrameGraph::compile(&chain, &PlannedReads::default(), &output, &caps()).unwrap().reuse.is_empty());
+        chain.stages[2].targets.inputs.push(x);
+        assert!(compile(&chain).reuse.is_empty(), "reading x in the pass writing z forbids sharing");
     }
 
     fn reads(stage: usize, targets: &[TargetRef]) -> PlannedReads {

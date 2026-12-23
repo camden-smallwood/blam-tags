@@ -218,6 +218,9 @@ pub struct LevelVisibility {
 struct Kept {
     index: Arc<RowIndex>,
     objects: ObjectPartition,
+    /// Per-walk deduplication scratch, reused by the next view under the lock.
+    seen: SlotBits,
+    owners_seen: SlotBits,
 }
 
 impl LevelVisibility {
@@ -326,7 +329,8 @@ impl LevelVisibility {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         if !kept.index.is_of(world) {
             let index = RowIndex::new(world, self);
-            *kept = Kept { objects: ObjectPartition::new(index.owners.len()), index: Arc::new(index) };
+            kept.objects = ObjectPartition::new(index.owners.len());
+            kept.index = Arc::new(index);
         }
         kept
     }
@@ -338,24 +342,26 @@ impl LevelVisibility {
     /// What `region` lets one see, each instance once.
     fn collect(&self, world: WorldRef<'_>, input: &ViewInput, region: &VisibilityRegion, limit: WalkLimit, outside: bool) -> VisibleSet {
         let mut kept = self.kept(world);
-        let Kept { index, objects } = &mut *kept;
+        let Kept { index, objects, seen, owners_seen } = &mut *kept;
         let index: &RowIndex = index;
         objects.update(&self.portals, world.objects, &index.owners);
+        seen.clear();
+        owners_seen.clear();
         let mut found = Found {
             culler: Culler::new(world, input, &input.view, Some(index)),
             far: limit.far,
             structure_far: limit.far.filter(|_| !limit.portals),
-            seen: SlotBits::default(),
+            seen,
             instances: Vec::new(),
         };
-        let mut owners_seen = SlotBits::default();
+        let pieces_first = self.pieces_first();
         let nothing = ClusterRows::default();
         for reached in &region.clusters {
             let volumes = region.cluster_volumes(reached);
             let placed = world.instances.placed_in(reached.cluster);
             let rows = index.clusters.get(&reached.cluster).unwrap_or(&nothing);
             let mut own = [&rows.structure, &rows.pieces, &rows.others];
-            if self.pieces_first() {
+            if pieces_first {
                 own.swap(0, 1);
                 for &slot in placed {
                     if world.instance(slot).tags.intersects(DrawableTags::INSTANCE) {
@@ -654,7 +660,7 @@ struct Found<'a> {
     /// stopped at the limit: what lies behind one that is near enough is taken
     /// whole.
     structure_far: Option<f32>,
-    seen: SlotBits,
+    seen: &'a mut SlotBits,
     instances: Vec<(u32, f32)>,
 }
 
@@ -1123,7 +1129,7 @@ mod tests {
             let level = level(rules, PortalGraph::default(), None);
             let mut index = RowIndex::new(parts(&world), &level);
             index.spheres = vec![stored, stored, stored, stored, None];
-            *level.kept.lock().expect("no test panicked here") = Kept { objects: ObjectPartition::new(0), index: Arc::new(index) };
+            *level.kept.lock().expect("no test panicked here") = Kept { index: Arc::new(index), ..Kept::default() };
             let set = level.collect(parts(&world), &input(view([0.0; 3])), &region, WalkLimit::default(), false);
             // 0 is in no list; 2 only in that of a cluster whose volume its
             // sphere is outside of; 3 fails there too and is seen through the
@@ -1298,6 +1304,32 @@ mod tests {
         assert!(partition.within(at(3)).is_empty());
         assert_eq!(partition.within(at(4)), [0]);
         assert_eq!(partition.within(at(5)), [1]);
+    }
+
+    #[test]
+    fn moving_the_camera_clears_and_reuses_deduplication_sets() {
+        let world = tunnel_world(4.1, None);
+        let level = world.assets.visibility.as_deref().expect("the tunnel");
+        // The same object can be reached through both clusters.
+        let region = region(&[(3, &[]), (4, &[])]);
+        let collect = |x| {
+            let input = input(view([x, 0.0, 0.0]));
+            let limit = WalkLimit { far: Some(2.0), portals: false };
+            slots(&level.collect(parts(&world), &input, &region, limit, false))
+        };
+        assert_eq!(collect(3.0), [0]);
+        let capacities = {
+            let kept = level.kept(parts(&world));
+            assert!(kept.seen.contains(0) && kept.owners_seen.contains(0));
+            (kept.seen.0.capacity(), kept.owners_seen.0.capacity())
+        };
+        assert!(collect(1.0).is_empty());
+        {
+            let kept = level.kept(parts(&world));
+            assert!(!kept.seen.contains(0) && !kept.owners_seen.contains(0));
+            assert_eq!((kept.seen.0.capacity(), kept.owners_seen.0.capacity()), capacities);
+        }
+        assert_eq!(collect(2.5), [0]);
     }
 
     #[test]

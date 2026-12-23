@@ -373,7 +373,8 @@ impl FrameStore {
             Err(CreateError::OutOfMemory) => return Ok((FrameState::OutOfMemory("the targets of the frame".to_owned()), stats)),
             Err(CreateError::Invalid(_)) => return Err(vec![refused("wgpu refused a target of the frame")]),
         };
-        stats.targets_bytes = compiled.targets.iter().map(PhysicalTarget::bytes).sum();
+        stats.targets_bytes = compiled.targets.iter().map(PhysicalTarget::bytes).sum::<u64>()
+            - compiled.reuse.iter().map(|&(row, _)| compiled.targets[row].bytes()).sum::<u64>();
 
         // Stages without a node, and those whose targets hold their content,
         // ask for nothing.
@@ -670,7 +671,12 @@ fn targets_of(
 ) -> Result<Vec<GpuTexture>, CreateError> {
     let mut own = kept.acquire(cx.gpu, compiled, recipe, frame, app_frame)?;
     let mut shared = Vec::new();
-    for (target, own) in compiled.targets.iter().zip(&mut own) {
+    let mut reuse = compiled.reuse.iter().copied().peekable();
+    for (row, (target, own)) in compiled.targets.iter().zip(&mut own).enumerate() {
+        if reuse.next_if(|&(at, _)| at == row).is_some() {
+            debug_assert!(own.is_none());
+            continue;
+        }
         match (target.id, &wanted.scene) {
             (TargetRef::Ldr, _) => *own = Some(out.ldr.clone()),
             (TargetRef::Hdr, Some((hdr, _))) => *own = Some(hdr.clone()),
@@ -684,8 +690,16 @@ fn targets_of(
     }
     cx.targets.note_size(packet.view, out.size);
     let mut shared = cx.targets.acquire(cx.gpu, packet.view, &shared)?.into_iter();
-    let targets: Option<Vec<GpuTexture>> = own.into_iter().map(|own| own.or_else(|| shared.next())).collect();
-    targets.ok_or_else(|| CreateError::Invalid("a target is missing".to_owned()))
+    let mut targets: Vec<GpuTexture> = Vec::with_capacity(own.len());
+    let mut reuse = compiled.reuse.iter().copied().peekable();
+    for (row, own) in own.into_iter().enumerate() {
+        if let Some((_, earlier)) = reuse.next_if(|&(at, _)| at == row) {
+            targets.push(targets[earlier].clone());
+        } else {
+            targets.push(own.or_else(|| shared.next()).ok_or_else(|| CreateError::Invalid("a target is missing".to_owned()))?);
+        }
+    }
+    Ok(targets)
 }
 
 /// The last whole picture of this view. A new one is black, as wgpu clears it:

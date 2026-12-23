@@ -869,7 +869,13 @@ fn plan_recipe(
     };
     let mut found: Vec<Vec<Found>> = stages.iter().map(|_| Vec::new()).collect();
     for (chunk, mut gathered) in chunks.iter().zip(gathered) {
-        found[chunk.stage].append(&mut gathered.found);
+        let stage = &mut found[chunk.stage];
+        // A stage with one nonempty chunk can use that chunk's buffer directly.
+        if stage.is_empty() {
+            *stage = gathered.found;
+        } else {
+            stage.append(&mut gathered.found);
+        }
         for request in gathered.requests {
             passes.resolve(world.assets, request);
         }
@@ -886,7 +892,12 @@ fn plan_recipe(
 /// The stages' draws in one plan. A view's index list goes in once, whatever
 /// the number of stages that draw from it.
 fn join(count: usize, stages: &[Stage<'_>], drawn: Vec<Drawn>) -> FramePlan {
-    let mut plan = FramePlan { stages: std::iter::repeat_with(PlannedStage::default).take(count).collect(), instances: Vec::new(), indices: Vec::new() };
+    let instances = drawn.iter().map(|stage| stage.instances.len()).sum();
+    let mut plan = FramePlan {
+        stages: std::iter::repeat_with(PlannedStage::default).take(count).collect(),
+        instances: Vec::with_capacity(instances),
+        indices: Vec::new(),
+    };
     let mut copied: Vec<(&Arc<ViewIndices>, u32)> = Vec::new();
     for (stage, mut drawn) in stages.iter().zip(drawn) {
         let first_instance = plan.instances.len() as u32;
@@ -1119,8 +1130,10 @@ impl<'a> Planner<'a> {
                     Halo2Node::Group(group) => emitter.group_boundary(group),
                 }
             }
+        } else if let Some(order) = self.order(passes, stage, found, &items) {
+            order.into_iter().for_each(|at| emitter.draw(&items[at]));
         } else {
-            self.order(passes, stage, found, &items).into_iter().for_each(|at| emitter.draw(&items[at]));
+            items.iter().for_each(|item| emitter.draw(item));
         }
         emitter.out
     }
@@ -1180,37 +1193,44 @@ impl<'a> Planner<'a> {
         queues.into_iter().flatten().take(capacity).collect()
     }
 
-    /// The order `items` draw in: indices into them. Fewer than there are where
-    /// the game's own list is full.
-    fn order(&self, passes: &ResolvedPasses, stage: &Stage<'_>, found: &[Found], items: &[Item<'_>]) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..items.len()).collect();
-        match stage.draw.order {
-            DrawOrder::ShadowedTransparents { .. } | DrawOrder::AsListed | DrawOrder::Halo2Transparents => {}
+    /// The sort's indices into `items`, or `None` to draw the list directly.
+    fn order(&self, passes: &ResolvedPasses, stage: &Stage<'_>, found: &[Found], items: &[Item<'_>]) -> Option<Vec<usize>> {
+        let order = match stage.draw.order {
+            DrawOrder::ShadowedTransparents { .. } | DrawOrder::AsListed | DrawOrder::Halo2Transparents => return None,
             DrawOrder::StateSorted => {
                 // Halo CE's runs already follow lightmap and material.
                 let of_runs = |item: &Item<'_>| item.found.run.is_some() && self.world.instance(item.found.slot).tags == DrawableTags::STRUCTURE;
-                if !items.iter().any(of_runs) {
-                    self.state_order(stage, items, &mut order);
+                if items.iter().any(of_runs) {
+                    return None;
                 }
+                let mut order: Vec<_> = (0..items.len()).collect();
+                self.state_order(stage, items, &mut order);
+                order
             }
-            DrawOrder::FrontToBack => self.front_to_back(stage, items, &mut order),
+            DrawOrder::FrontToBack => {
+                let mut order: Vec<_> = (0..items.len()).collect();
+                self.front_to_back(stage, items, &mut order);
+                order
+            }
             DrawOrder::BackToFront => {
                 let waters = |item: &Item<'_>| item.sort.layer == HALO1_WATER || item.sort.layer == HALO1_DRAW_BEFORE_WATER;
                 let halo1 = self.world.assets.game == Some(GameId::HaloCe);
-                order = if halo1 && items.iter().any(waters) {
+                let order = if halo1 && items.iter().any(waters) {
                     self.halo1_water_order(passes, stage, found, items)
                 } else {
                     self.back_to_front(stage, items)
                 };
                 if halo1 {
-                    order = linked_halo1_order(order, |at| {
+                    linked_halo1_order(order, |at| {
                         let found = &items[at].found;
                         if found.effect.is_some() {
                             return None;
                         }
                         let link = self.mesh(found).parts[usize::from(found.part)].ce_link?;
                         Some((self.owner(found.slot), link))
-                    });
+                    })
+                } else {
+                    order
                 }
             }
             DrawOrder::ClusterTwoPass => {
@@ -1222,10 +1242,12 @@ impl<'a> Planner<'a> {
                 // pipeline, a near card could come after the far ones it covers
                 // and darken them.
                 let keys = self.cluster_keys(items);
+                let mut order: Vec<_> = (0..items.len()).collect();
                 order.sort_by_key(|&at| (keys[at], at));
+                order
             }
-        }
-        order
+        };
+        Some(order)
     }
 
     /// What draws alike lies together: pipelines as they first appear, so that
@@ -1922,5 +1944,67 @@ fn draws_a_list(pass: &ResolvedPass) -> bool {
     match pass.key.state.polygon.topology() {
         wgpu::PrimitiveTopology::PointList | wgpu::PrimitiveTopology::LineList | wgpu::PrimitiveTopology::TriangleList => true,
         wgpu::PrimitiveTopology::LineStrip | wgpu::PrimitiveTopology::TriangleStrip => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blam_shade::engine_constants::ConstantFamily;
+    use blam_shade::stage::ShaderStage;
+    use crate::render_methods::render_method_submit::{ObjectRows, PassRows, ViewVariant};
+
+    #[test]
+    fn joined_stages_keep_their_instance_ranges_and_share_view_indices() {
+        let view = View::default();
+        let visible = VisibleSet::default();
+        let indices = Arc::new(ViewIndices { indices: vec![10, 11, 12], runs: Vec::new(), revision: 0 });
+        let draw = DrawStage { indices: Some(indices), ..DrawStage::default() };
+        let desc = StageDesc::draw(StageId::Transparents, draw.clone());
+        let stage = |index| Stage {
+            index, desc: &desc, draw: &draw, view: &view, visible: &visible,
+            asks: Asks { whole: 0, faded: None, pre_pass: None }, effect_question: None,
+        };
+        let pass = Arc::new(Pass {
+            vertex: ShaderStage::wgsl("plan join test", "@vertex fn vs() {}", "vs"),
+            fragment: None,
+            layout: VertexLayoutId(0),
+            interface: None,
+            state: PassState::opaque(),
+            rows: PassRows { family: ConstantFamily::Plain, object: ObjectRows::None },
+        });
+        let pass = Arc::new(ResolvedPass {
+            entry: draw.entry,
+            key: pipeline_key(&pass, TargetSetId(0), None),
+            blocks: block_sizes(&pass),
+            pass,
+            facts: EntryFacts { sharing: Sharing::Draw, animates: false, variant: ViewVariant(0), copies_frame: None, instanced: false },
+            reads: Arc::default(),
+            frame_copy: None,
+            ce_writer: false,
+        });
+        let planned = |instances, indices| PlannedDraw {
+            mesh: MeshId(0), part: 0, material: MaterialId(0), pass: Arc::clone(&pass),
+            instances, indices: PlannedIndices::Frame(indices), stream: None, stencil: None, copy_before: 0, effect: None,
+        };
+        let drawn = |slot, own| Drawn {
+            draws: vec![planned(0..2, 0..3), planned(1..2, 3..6)],
+            instances: vec![DrawInstance { slot, fade: 1.0 }, DrawInstance { slot: slot + 1, fade: 0.5 }],
+            indices: own,
+            ..Drawn::default()
+        };
+        let plan = join(3, &[stage(0), stage(2)], vec![drawn(3, vec![1, 2, 3]), drawn(8, vec![4, 5, 6])]);
+
+        let instances: Vec<_> = plan.instances.iter().map(|row| (row.slot, row.fade)).collect();
+        assert_eq!(instances, [(3, 1.0), (4, 0.5), (8, 1.0), (9, 0.5)]);
+        assert!(plan.stages[1].draws.is_empty());
+        for (index, slots, own) in [(0, 0..2, 3..6), (2, 2..4, 6..9)] {
+            let draws = &plan.stages[index].draws;
+            assert_eq!(draws[0].instances, slots);
+            assert_eq!(draws[1].instances, slots.start + 1..slots.end);
+            assert_eq!(draws[0].indices, PlannedIndices::Frame(0..3));
+            assert_eq!(draws[1].indices, PlannedIndices::Frame(own));
+        }
+        assert_eq!(plan.indices, [10, 11, 12, 1, 2, 3, 4, 5, 6]);
     }
 }

@@ -3,8 +3,9 @@
 //! A frame's targets hold nothing that the next frame needs
 //! ([`render_frame_graph`](crate::render::render_frame_graph)), so a texture
 //! serves every view and every target of its format, size and usage: two
-//! previews of one size take the memory of one. Within one frame no texture
-//! stands for two targets. What is still wanted when the frame is through, LDR,
+//! previews of one size take the memory of one. The frame graph also shares
+//! compatible scratch colors whose lifetimes do not intersect. What is still
+//! wanted when the frame is through, LDR,
 //! [`TargetId::PreviousPicture`] and the exposure, belongs to its view alone.
 //!
 //! That rests on one promise of the host: the encoders of a view are submitted
