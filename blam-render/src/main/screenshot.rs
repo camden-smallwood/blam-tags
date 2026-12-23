@@ -977,7 +977,7 @@ mod tests {
         let packed = GraphCaps {
             backend: wgpu::Backend::Vulkan, size, hdr: wgpu::TextureFormat::Rg11b10Ufloat,
             depth: wgpu::TextureFormat::Depth32Float, unorm16: true, packed_hdr: true,
-            transient: false, uniform_limit: 65536,
+            transient: false, view_formats: false, uniform_limit: 65536,
         };
         let wide = GraphCaps { hdr: wgpu::TextureFormat::Rgba16Float, packed_hdr: false, ..packed };
         let recipe = FrameDesc { hdr: HdrFormat::Packed, ..FrameDesc::default() };

@@ -57,6 +57,8 @@ pub struct GraphCaps {
     pub packed_hdr: bool,
     /// A target that lives inside one pass takes no memory.
     pub transient: bool,
+    /// Linear and sRGB views of the same texture can be made.
+    pub view_formats: bool,
     pub uniform_limit: u64,
 }
 
@@ -71,6 +73,7 @@ impl GraphCaps {
             unorm16: gpu.unorm16_targets(),
             packed_hdr: gpu.packed_hdr_targets(),
             transient: gpu.info.transient_saves_memory == Some(true),
+            view_formats: gpu.view_formats(),
             uniform_limit: gpu.limits.max_uniform_buffer_binding_size,
         }
     }
@@ -96,6 +99,8 @@ pub struct PhysicalTarget {
     pub size: [u32; 2],
     pub mip_levels: u32,
     pub usage: wgpu::TextureUsages,
+    /// Another logical scratch format on this row's backing, if it owns one.
+    pub(crate) alternate_view: Option<wgpu::TextureFormat>,
 }
 
 impl PhysicalTarget {
@@ -853,6 +858,15 @@ struct Row {
     shared: bool,
 }
 
+struct ScratchSlot {
+    row: usize,
+    first: usize,
+    last: usize,
+    /// Raw texture copies should keep the backing's format equal to the
+    /// logical format. Every occupant must be copy-free to share two views.
+    copy_free: bool,
+}
+
 struct Builder<'a> {
     recipe: &'a Recipe<'a>,
     caps: &'a GraphCaps,
@@ -921,7 +935,7 @@ impl<'a> Builder<'a> {
         self.compiled
     }
 
-    /// Reuse only frame-local color textures with identical descriptors.
+    /// Reuse only frame-local color textures with compatible descriptors.
     /// A stage reading A while writing B needs two textures even if this
     /// is A's last read. Include size-only bindings and copies in the span.
     fn plan_scratch(&mut self, stages: &[StageUses], lives: &[Life], outputs: Targets) {
@@ -930,6 +944,7 @@ impl<'a> Builder<'a> {
         }
         let mut spans = vec![(usize::MAX, 0); self.states.len()];
         let mut excluded = outputs;
+        let mut copied = 0;
         for (s, (stage, life)) in stages.iter().zip(lives).enumerate() {
             if !life.runs {
                 continue;
@@ -946,6 +961,9 @@ impl<'a> Builder<'a> {
                     *first = s;
                 }
                 *last = s;
+                if matches!(usage, Use::CopyFrom | Use::CopyTo) {
+                    copied |= bit(t);
+                }
                 if stage.role == Role::Hook || self.keeps(s) {
                     excluded |= bit(t);
                 }
@@ -953,8 +971,9 @@ impl<'a> Builder<'a> {
         }
         // Each slot holds one or more disjoint intervals. Use their union's
         // bounding interval, so a third row cannot overlap either occupant.
-        let mut slots: Vec<(usize, usize, usize)> = Vec::new();
-        for (row, target) in self.compiled.targets.iter().enumerate() {
+        let mut slots: Vec<ScratchSlot> = Vec::new();
+        for row in 0..self.compiled.targets.len() {
+            let target = &self.compiled.targets[row];
             let TargetRef::Frame(id) = target.id else { continue };
             if matches!(id, TargetId::PreviousPicture | TargetId::Exposure)
                 || target.mip_levels != 1 || target.format.is_depth_stencil_format()
@@ -968,18 +987,30 @@ impl<'a> Builder<'a> {
             if excluded & bit(t) != 0 || first == usize::MAX || self.states[t].versions.len() != 1 {
                 continue;
             }
-            let available = slots.iter().position(|&(other, start, end)| {
-                let previous = &self.compiled.targets[other];
-                (end < first || last < start) && target.size == previous.size
-                    && target.format == previous.format && target.usage == previous.usage
-            });
+            let format = target.format;
+            let copy_free = copied & bit(t) == 0;
+            let available = slots.iter_mut().filter(|slot| {
+                let previous = &self.compiled.targets[slot.row];
+                if !(slot.last < first || last < slot.first) || target.size != previous.size || target.usage != previous.usage {
+                    return false;
+                }
+                if format == previous.format && previous.alternate_view.is_none() {
+                    return true;
+                }
+                self.caps.view_formats && slot.copy_free && copy_free
+                    && (format == previous.format || rgba8_view_pair(format, previous.format))
+            }).min_by_key(|slot| self.compiled.targets[slot.row].format != format);
             if let Some(slot) = available {
-                let (other, start, end) = &mut slots[slot];
-                *start = (*start).min(first);
-                *end = (*end).max(last);
-                self.compiled.reuse.push((row, *other));
+                let previous = &mut self.compiled.targets[slot.row];
+                if previous.format != format {
+                    previous.alternate_view = Some(format);
+                }
+                slot.first = slot.first.min(first);
+                slot.last = slot.last.max(last);
+                slot.copy_free &= copy_free;
+                self.compiled.reuse.push((row, slot.row));
             } else {
-                slots.push((row, first, last));
+                slots.push(ScratchSlot { row, first, last, copy_free });
             }
         }
     }
@@ -1204,7 +1235,7 @@ impl<'a> Builder<'a> {
         let row = self.compiled.targets.len() as u16;
         let Declared { id, format, size, mip_levels } = self.recipe.targets[t];
         let state = &mut self.states[t];
-        self.compiled.targets.push(PhysicalTarget { id, version: state.versions.len() as u16, format, size, mip_levels, usage: SHARED_USAGE });
+        self.compiled.targets.push(PhysicalTarget { id, version: state.versions.len() as u16, format, size, mip_levels, usage: SHARED_USAGE, alternate_view: None });
         self.rows.push(Row::default());
         state.versions.push(row);
         state.current = state.versions.len() - 1;
@@ -1279,6 +1310,11 @@ impl<'a> Builder<'a> {
     }
 }
 
+fn rgba8_view_pair(a: wgpu::TextureFormat, b: wgpu::TextureFormat) -> bool {
+    use wgpu::TextureFormat::{Rgba8Unorm, Rgba8UnormSrgb};
+    matches!((a, b), (Rgba8Unorm, Rgba8UnormSrgb) | (Rgba8UnormSrgb, Rgba8Unorm))
+}
+
 fn color_of([r, g, b, a]: [f64; 4]) -> wgpu::Color {
     wgpu::Color { r, g, b, a }
 }
@@ -1313,6 +1349,7 @@ mod tests {
             unorm16: true,
             packed_hdr: true,
             transient: true,
+            view_formats: false,
             uniform_limit: 64 << 10,
         }
     }
@@ -1404,6 +1441,41 @@ mod tests {
         assert!(FrameGraph::compile(&chain, &PlannedReads::default(), &output, &caps()).unwrap().reuse.is_empty());
         chain.stages[2].targets.inputs.push(x);
         assert!(compile(&chain).reuse.is_empty(), "reading x in the pass writing z forbids sharing");
+    }
+
+    #[test]
+    fn linear_and_srgb_scratch_need_disjoint_uses_and_view_format_support() {
+        let [albedo, composited] = [TargetId::Albedo, TargetId::Composited].map(TargetRef::Frame);
+        let mut frame = frame(vec![
+            TargetDesc::full(TargetId::Albedo, TextureFormat::Rgba8UnormSrgb),
+            TargetDesc::full(TargetId::Composited, TextureFormat::Rgba8Unorm),
+        ], vec![
+            cleared(draw(&[albedo], None)),
+            overwrites(full_screen(&[TargetRef::Hdr], &[albedo])),
+            overwrites(full_screen(&[composited], &[TargetRef::Hdr])),
+            overwrites(full_screen(&[TargetRef::Ldr], &[composited])),
+        ]);
+        let caps = GraphCaps { view_formats: true, ..caps() };
+        let compile = |frame: &FrameDesc| compile_as(frame, &PlannedReads::default(), &caps);
+        let compiled = compile(&frame);
+        let (root, alias) = (compiled.target_at(0, albedo).unwrap(), compiled.target_at(2, composited).unwrap());
+        assert_eq!(compiled.reuse, [(alias, root)]);
+        assert_eq!(compiled.targets[root].format, TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(compiled.targets[root].alternate_view, Some(TextureFormat::Rgba8Unorm));
+        assert_eq!(compiled.targets[alias].format, TextureFormat::Rgba8Unorm);
+        assert_eq!(compiled.targets[alias].alternate_view, None);
+
+        let unsupported = GraphCaps { view_formats: false, ..caps.clone() };
+        assert!(compile_as(&frame, &PlannedReads::default(), &unsupported).reuse.is_empty());
+        let kept = FrameOutputs { exposure: Some(TargetId::Albedo), ..FrameOutputs::default() };
+        assert!(FrameGraph::compile(&frame, &PlannedReads::default(), &kept, &caps).unwrap().reuse.is_empty());
+
+        frame.stages[3] = StageDesc::copy(StageId::FrameCopy, composited, TargetRef::Ldr);
+        assert!(compile(&frame).reuse.is_empty(), "a raw copy keeps its scratch format");
+
+        frame.stages[3] = overwrites(full_screen(&[TargetRef::Ldr], &[composited]));
+        frame.stages[2].targets.inputs.push(albedo);
+        assert!(compile(&frame).reuse.is_empty(), "the last read cannot share its pass's output");
     }
 
     fn reads(stage: usize, targets: &[TargetRef]) -> PlannedReads {

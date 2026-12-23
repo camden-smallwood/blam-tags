@@ -206,6 +206,71 @@ fn refused(gpu: &Gpu, caches: &mut ResourceCaches, world: &RenderWorld, stages: 
     draw_until_ready(gpu, &packet(world, 1, frame(world, stages)), caches, out).errors
 }
 
+#[test]
+fn shared_rgba8_scratch_uses_each_logical_sampling_view() {
+    let Some(gpu) = gpu_for("shared_rgba8_scratch_uses_each_logical_sampling_view") else { return };
+    if !gpu.view_formats() || cfg!(feature = "test-support") && std::env::var_os("BLAM_DISTINCT_TARGETS").is_some() {
+        return;
+    }
+    use wgpu::TextureFormat::{Rgba8Unorm, Rgba8UnormSrgb, Rgba16Float};
+    let [albedo, composited, linear_sample] = [TargetId::Albedo, TargetId::Composited, TargetId::Spare0].map(TargetRef::Frame);
+    let srgb_clear = StageDesc {
+        targets: TargetSet { color: vec![albedo], ..TargetSet::default() },
+        ..cleared([0.25, 0.0, 0.0, 1.0])
+    };
+    let sample = fragment(r"
+@group(0) @binding(0) var image: texture_2d<f32>;
+@fragment fn fs() -> @location(0) vec4<f32> { return textureLoad(image, vec2<i32>(0), 0); }
+");
+    let fill = fragment(r"
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.5, 0.0, 0.0, 1.0); }
+");
+    let combine = fragment(r"
+@group(0) @binding(0) var from_srgb: texture_2d<f32>;
+@group(0) @binding(1) var from_linear: texture_2d<f32>;
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(textureLoad(from_srgb, vec2<i32>(0), 0).r, textureLoad(from_linear, vec2<i32>(0), 0).r, 0.0, 1.0);
+}
+");
+    let stage = |shader, inputs, to| StageDesc {
+        content: Content::Overwrite,
+        ..screen(StageId::Composite, shader, None, inputs, to)
+    };
+    let recipe = FrameDesc {
+        targets: vec![
+            TargetDesc::full(TargetId::Albedo, Rgba8UnormSrgb),
+            TargetDesc::full(TargetId::Composited, Rgba8Unorm),
+            TargetDesc::full(TargetId::Spare0, Rgba16Float),
+        ],
+        stages: vec![
+            srgb_clear,
+            stage(&sample, vec![albedo], TargetRef::Hdr),
+            stage(&fill, vec![], composited),
+            stage(&sample, vec![composited], linear_sample),
+            stage(&combine, vec![TargetRef::Hdr, linear_sample], TargetRef::Ldr),
+        ],
+        shaders: vec![sample, fill, combine],
+        ..FrameDesc::default()
+    };
+    let mut caches = ResourceCaches::new(gpu, Budget::of(gpu));
+    let out = SceneTargets::new(gpu, SIZE);
+    let world = empty_world();
+    let (picture, stats) = still(gpu, &mut caches, &world, recipe.clone(), &out);
+    let [srgb, linear, blue, alpha] = pixel(&picture, CENTER);
+    assert!(srgb.abs_diff(64) <= 1 && linear.abs_diff(128) <= 1, "{srgb}, {linear}");
+    assert_eq!([blue, alpha], [0, 255]);
+
+    let packet = packet(&world, 1, frame(&world, recipe));
+    let (separate, saved) = draw_target_until_ready(gpu, &packet, &mut caches, &out, TargetId::Albedo);
+    assert!(separate.errors.is_empty(), "{:?}", separate.errors);
+    assert_eq!(picture, read_back_rgba8(gpu, &out.ldr));
+    let saved = saved.expect("the captured albedo has its own texture");
+    assert_eq!(saved.texture.format(), Rgba8UnormSrgb);
+    let stored = pixel(&read_back_rgba8(gpu, &saved), CENTER);
+    assert!(stored[0].abs_diff(137) <= 1, "{stored:?}");
+    assert_eq!(separate.targets_bytes - stats.targets_bytes, u64::from(SIZE[0]) * u64::from(SIZE[1]) * 4);
+}
+
 /// What the app keeps for all of its views, driven by hand.
 struct Host {
     gpu: &'static Gpu,
@@ -306,6 +371,7 @@ fn passes_of(stages: Vec<StageDesc>) -> Vec<Range<u16>> {
         unorm16: true,
         packed_hdr: true,
         transient: false,
+        view_formats: false,
         uniform_limit: 1 << 16,
     };
     let out = FrameOutputs { depth: true, ..FrameOutputs::default() };

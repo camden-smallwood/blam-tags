@@ -16,10 +16,10 @@
 //! that take turns, each time.
 
 use crate::rasterizer::rasterizer_errors::CreateError;
-use crate::rasterizer::{Gpu, GpuTexture};
+use crate::rasterizer::Gpu;
 use crate::render::render_frame_graph::PhysicalTarget;
 use crate::render::render_frame_ids::TargetId;
-use crate::render::render_record::make_mip_target;
+use crate::render::render_record::{TargetViews, make_target_views};
 use crate::render::render_stages::TargetRef;
 use crate::render::views::render_view_frame::ViewId;
 
@@ -41,7 +41,7 @@ pub(crate) struct TargetPool {
 
 /// One texture and its last use.
 struct Entry {
-    texture: GpuTexture,
+    texture: TargetViews,
     usage: wgpu::TextureUsages,
     view: ViewId,
     id: TargetRef,
@@ -69,7 +69,7 @@ impl TargetPool {
     ///
     /// When memory runs out, everything no view has used in this app frame is
     /// let go of and the texture is asked for once more.
-    pub fn acquire(&mut self, gpu: &Gpu, view: ViewId, targets: &[PhysicalTarget]) -> Result<Vec<GpuTexture>, CreateError> {
+    pub fn acquire(&mut self, gpu: &Gpu, view: ViewId, targets: &[PhysicalTarget]) -> Result<Vec<TargetViews>, CreateError> {
         if let Some(size) = targets.iter().find(|target| matches!(target.id, TargetRef::Hdr | TargetRef::Ldr | TargetRef::Depth)).map(|target| target.size) {
             self.note_size(view, size);
         }
@@ -83,7 +83,7 @@ impl TargetPool {
                 (entry.view, entry.id, entry.version, entry.app_frame) = (view, target.id, target.version, self.app_frame);
             }
         }
-        let held: Vec<Option<GpuTexture>> = found.iter().map(|place| place.map(|place| self.entries[place].texture.clone())).collect();
+        let held: Vec<Option<TargetViews>> = found.iter().map(|place| place.map(|place| self.entries[place].texture.clone())).collect();
         held.into_iter().zip(targets).map(|(texture, target)| texture.map_or_else(|| self.make(gpu, view, target), Ok)).collect()
     }
 
@@ -154,8 +154,8 @@ impl TargetPool {
         free.min_by_key(|(_, entry)| entry.app_frame).map(|(at, _)| at)
     }
 
-    fn make(&mut self, gpu: &Gpu, view: ViewId, target: &PhysicalTarget) -> Result<GpuTexture, CreateError> {
-        let create = || make_mip_target(gpu, label(target.id), target.format, target.size, target.usage, target.mip_levels);
+    fn make(&mut self, gpu: &Gpu, view: ViewId, target: &PhysicalTarget) -> Result<TargetViews, CreateError> {
+        let create = || make_target_views(gpu, label(target.id), target.format, target.size, target.usage, target.mip_levels, target.alternate_view);
         let texture = match create() {
             Err(CreateError::OutOfMemory) => {
                 let now = self.app_frame;
@@ -188,17 +188,19 @@ impl TargetPool {
 impl Entry {
     fn bytes(&self) -> u64 {
         PhysicalTarget {
-            id: self.id, version: self.version, format: self.texture.format,
-            size: self.size(), usage: self.usage, mip_levels: self.texture.mips,
+            id: self.id, version: self.version, format: self.texture.primary.format,
+            size: self.size(), usage: self.usage, mip_levels: self.texture.primary.mips, alternate_view: None,
         }.bytes()
     }
 
     fn size(&self) -> [u32; 2] {
-        [self.texture.size[0], self.texture.size[1]]
+        [self.texture.primary.size[0], self.texture.primary.size[1]]
     }
 
     fn fits(&self, target: &PhysicalTarget) -> bool {
-        self.texture.format == target.format && self.size() == target.size && self.usage == target.usage && self.texture.mips == target.mip_levels
+        self.texture.primary.format == target.format && self.size() == target.size && self.usage == target.usage
+            && self.texture.primary.mips == target.mip_levels
+            && target.alternate_view.is_none_or(|format| self.texture.alternate.as_ref().is_some_and(|view| view.format == format))
     }
 }
 
@@ -232,11 +234,11 @@ mod tests {
     const USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TEXTURE_BINDING);
 
     fn target(id: TargetRef, size: [u32; 2]) -> PhysicalTarget {
-        PhysicalTarget { id, version: 0, format: wgpu::TextureFormat::Rgba8Unorm, size, usage: USAGE, mip_levels: 1 }
+        PhysicalTarget { id, version: 0, format: wgpu::TextureFormat::Rgba8Unorm, size, usage: USAGE, mip_levels: 1, alternate_view: None }
     }
 
     fn textures(pool: &mut TargetPool, gpu: &Gpu, view: ViewId, targets: &[PhysicalTarget]) -> Vec<wgpu::Texture> {
-        pool.acquire(gpu, view, targets).expect("small textures").into_iter().map(|made| made.texture).collect()
+        pool.acquire(gpu, view, targets).expect("small textures").into_iter().map(|made| made.primary.texture).collect()
     }
 
     /// Two views of different size draw in turn, one with many targets: both

@@ -106,7 +106,7 @@ type CopyPipelines = Arc<[Arc<wgpu::RenderPipeline>]>;
 /// equal ones are always the same objects.
 struct KeptGroup {
     layout: GroupLayout,
-    textures: Vec<wgpu::Texture>,
+    views: Vec<wgpu::TextureView>,
     /// The ring's buffer and the bytes bound of it.
     constants: Option<(wgpu::Buffer, u64)>,
     group: wgpu::BindGroup,
@@ -212,7 +212,7 @@ impl ScreenStages {
                 .find(|shader| shader.id() == fragment)
                 .ok_or_else(|| invalid("its shader is not among the frame's"))?,
         };
-        let inputs: Option<Vec<&wgpu::Texture>> = desc.targets.inputs.iter().map(|&id| Some(&texture_of(cx, stage, id)?.texture)).collect();
+        let inputs: Option<Vec<&GpuTexture>> = desc.targets.inputs.iter().map(|&id| texture_of(cx, stage, id)).collect();
         let Some(inputs) = inputs else { return Err(invalid("it reads a target the frame does not have")) };
         let rows = screen.constants.as_deref().unwrap_or_default();
         let constants = match binding {
@@ -236,8 +236,8 @@ impl ScreenStages {
         let texel_reads = if desc.content == crate::render::render_stages::Content::Overwrite {
             let names = self.texture_names.entry(fragment.id()).or_insert_with(|| screen_texture_names(&fragment));
             let sizes: Vec<_> = names.iter().filter_map(|(binding, name)| {
-                let size = inputs.get(*binding as usize)?.size();
-                Some((name.clone(), [size.width, size.height]))
+                let [width, height, _] = inputs.get(*binding as usize)?.size;
+                Some((name.clone(), [width, height]))
             }).collect();
             (!sizes.is_empty()).then(|| TexelReads { fragment: Arc::clone(&fragment), sizes })
         } else {
@@ -302,8 +302,8 @@ impl ScreenStages {
         }
         let with_stencil = source.format.has_stencil_aspect() && dest.format.has_stencil_aspect();
         let Some(pipelines) = self.copy_pipelines(cx.gpu, dest.format, with_stencil, caches, pending)? else { return Ok(None) };
-        let depth = self.group(cx.gpu, GroupLayout::CopiedDepth, &[&source.texture], None)?;
-        let stencil = if with_stencil { Some(self.group(cx.gpu, GroupLayout::CopiedStencil, &[&source.texture], None)?) } else { None };
+        let depth = self.group(cx.gpu, GroupLayout::CopiedDepth, &[source], None)?;
+        let stencil = if with_stencil { Some(self.group(cx.gpu, GroupLayout::CopiedStencil, &[source], None)?) } else { None };
         let label = cx.recipe.stages[usize::from(stage)].id.name();
         let copy = DepthCopy { label, to: dest.clone(), pipelines, depth, stencil };
         Ok(Some(PreparedScreen {
@@ -386,18 +386,18 @@ impl ScreenStages {
         Ok(made)
     }
 
-    /// The group of `textures` and, behind them, `constants`: a buffer and how
-    /// much of it is bound.
+    /// The group of logical texture views and, behind them, `constants`: a
+    /// buffer and how much of it is bound.
     fn group(
         &mut self,
         gpu: &Gpu,
         layout: GroupLayout,
-        textures: &[&wgpu::Texture],
+        textures: &[&GpuTexture],
         constants: Option<(&wgpu::Buffer, u64)>,
     ) -> Result<wgpu::BindGroup, CreateError> {
         let same = |kept: &&mut KeptGroup| {
             kept.layout == layout
-                && kept.textures.iter().eq(textures.iter().copied())
+                && kept.views.iter().eq(textures.iter().map(|texture| &texture.view))
                 && kept.constants.as_ref().map(|(buffer, size)| (buffer, *size)) == constants
         };
         if let Some(kept) = self.groups.iter_mut().find(same) {
@@ -406,9 +406,13 @@ impl ScreenStages {
         }
         let bound = self.layout(gpu, layout)?;
         let group = create(gpu, || {
-            let view = |texture: &wgpu::Texture| {
-                let aspect = layout.aspect(texture.format());
-                texture.create_view(&wgpu::TextureViewDescriptor { label: Some("screen stage input"), aspect, ..Default::default() })
+            let view = |texture: &GpuTexture| {
+                let aspect = layout.aspect(texture.format);
+                if aspect == wgpu::TextureAspect::All {
+                    texture.view.clone()
+                } else {
+                    texture.texture.create_view(&wgpu::TextureViewDescriptor { label: Some("screen stage input"), aspect, ..Default::default() })
+                }
             };
             let views: Vec<wgpu::TextureView> = textures.iter().copied().map(view).collect();
             let mut resources: Vec<wgpu::BindingResource<'_>> = views.iter().map(wgpu::BindingResource::TextureView).collect();
@@ -421,7 +425,7 @@ impl ScreenStages {
         })?;
         self.groups.push(KeptGroup {
             layout,
-            textures: textures.iter().map(|&texture| texture.clone()).collect(),
+            views: textures.iter().map(|texture| texture.view.clone()).collect(),
             constants: constants.map(|(buffer, size)| (buffer.clone(), size)),
             group: group.clone(),
             used: self.app_frame,
@@ -781,6 +785,7 @@ mod tests {
             unorm16: true,
             packed_hdr: true,
             transient: false,
+            view_formats: false,
             uniform_limit: 65536,
         };
         let plain = wgpu::TextureFormat::Depth32Float;

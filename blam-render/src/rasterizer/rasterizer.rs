@@ -69,8 +69,8 @@ pub struct Gpu {
     pub limits: wgpu::Limits,
     unorm16_targets: bool,
     packed_hdr_targets: bool,
-    /// What the device was made on: Direct3D 12 answers for the memory of a
-    /// process there and not on the device.
+    view_formats: bool,
+    /// What the device was made on, for driver memory queries.
     #[cfg_attr(not(windows), expect(dead_code, reason = "only Direct3D 12 asks the adapter"))]
     adapter: wgpu::Adapter,
     /// The limit [`crate::cache::Budget::of`] last gave for this device, 0
@@ -137,6 +137,10 @@ mod ce_device_carry_tests {
 }
 
 impl Gpu {
+    pub(crate) fn view_formats(&self) -> bool {
+        self.view_formats
+    }
+
     /// The features the renderer asks for, where the adapter has them.
     ///
     /// Among them `ADDRESS_MODE_CLAMP_TO_BORDER` and, for an adapter without
@@ -252,6 +256,7 @@ impl Gpu {
             limits,
             unorm16_targets,
             packed_hdr_targets,
+            view_formats: adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::VIEW_FORMATS),
             adapter: adapter.clone(),
             driver_budget: Arc::default(),
             ce_carry: Arc::default(),

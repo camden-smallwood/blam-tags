@@ -104,6 +104,9 @@ pub struct FrameStats {
     pub blocks_kept: u32,
     /// Memory of the frame's own targets.
     pub targets_bytes: u64,
+    /// Logical bytes avoided by a linear/sRGB view on earlier scratch.
+    #[cfg(feature = "test-support")]
+    pub dual_view_bytes: u64,
     /// CPU microseconds until the frame graph was done, for finding and
     /// writing what the draws bind, and for recording.
     pub plan_us: u32,
@@ -394,6 +397,12 @@ impl FrameStore {
         };
         stats.targets_bytes = compiled.targets.iter().map(PhysicalTarget::bytes).sum::<u64>()
             - compiled.reuse.iter().map(|&(row, _)| compiled.targets[row].bytes()).sum::<u64>();
+        #[cfg(feature = "test-support")]
+        {
+            stats.dual_view_bytes = compiled.reuse.iter()
+                .filter(|&&(row, root)| compiled.targets[row].format != compiled.targets[root].format)
+                .map(|&(row, _)| compiled.targets[row].bytes()).sum();
+        }
 
         // Stages without a node, and those whose targets hold their content,
         // ask for nothing.
@@ -572,7 +581,9 @@ impl FrameStore {
             self.history.warm(cx.gpu);
         }
         let Some(work) = &mut self.warming.left else { return true };
+        let room = cx.caches.textures.reserve_targets(work.target_cost);
         let whole = work.go_on(cx, packet, warm, &mut self.screens, self.app_frame, started, budget);
+        cx.caches.textures.set_room(room);
         if whole {
             self.warming.left = None;
         }
@@ -698,6 +709,8 @@ fn targets_of(
     compiled: &CompiledFrame,
     out: &ViewOutput,
 ) -> Result<Vec<GpuTexture>, CreateError> {
+    use crate::render::render_record::TargetViews;
+
     let mut own = kept.acquire(cx.gpu, compiled, recipe, frame, app_frame)?;
     let mut shared = Vec::new();
     let mut reuse = compiled.reuse.iter().copied().peekable();
@@ -719,16 +732,18 @@ fn targets_of(
     }
     cx.targets.note_size(packet.view, out.size);
     let mut shared = cx.targets.acquire(cx.gpu, packet.view, &shared)?.into_iter();
-    let mut targets: Vec<GpuTexture> = Vec::with_capacity(own.len());
+    let mut targets: Vec<TargetViews> = Vec::with_capacity(own.len());
     let mut reuse = compiled.reuse.iter().copied().peekable();
     for (row, own) in own.into_iter().enumerate() {
         if let Some((_, earlier)) = reuse.next_if(|&(at, _)| at == row) {
-            targets.push(targets[earlier].clone());
+            let format = compiled.targets[row].format;
+            let texture = targets[earlier].get(format).ok_or_else(|| CreateError::Invalid("a scratch target view is missing".to_owned()))?;
+            targets.push(TargetViews::single(texture.clone()));
         } else {
-            targets.push(own.or_else(|| shared.next()).ok_or_else(|| CreateError::Invalid("a target is missing".to_owned()))?);
+            targets.push(own.map(TargetViews::single).or_else(|| shared.next()).ok_or_else(|| CreateError::Invalid("a target is missing".to_owned()))?);
         }
     }
-    Ok(targets)
+    Ok(targets.into_iter().map(|views| views.primary).collect())
 }
 
 /// The last whole picture of this view. A new one is black, as wgpu clears it:
@@ -848,6 +863,7 @@ struct Warming {
 }
 
 struct WarmWork {
+    target_cost: u64,
     /// A warm pass can cover a larger set of images than the device budget.
     /// Once eviction starts, finish linking and defer misses to actual draws.
     initial_trims: u64,
@@ -911,16 +927,28 @@ impl WarmWork {
         };
         let screens = (0u16..).zip(stages).filter(|(_, stage)| bindable(stage)).map(|(index, _)| index).collect();
         let mut images = warm.images.clone();
+        // The graph already counts one LDR picture. The whole-frame gate
+        // keeps its displayed predecessor during preparation of the next.
         let target_cost = compiled.targets.iter().map(PhysicalTarget::bytes).sum::<u64>()
-            - compiled.reuse.iter().map(|&(row, _)| compiled.targets[row].bytes()).sum::<u64>();
+            - compiled.reuse.iter().map(|&(row, _)| compiled.targets[row].bytes()).sum::<u64>()
+            + compiled.targets.iter().find(|target| target.id == TargetRef::Ldr).map_or(0, PhysicalTarget::bytes);
         if cx.caches.textures.opening_is_tight(target_cost) && !images.is_empty() {
-            let priorities = opening_images(packet);
+            let mut priorities = opening_images(packet);
+            // Small feature images (flares, particle sheets and atlases)
+            // may have no placed mesh to give them a distance. Rank them
+            // behind nearby geometry but ahead of unranked large images.
+            for (image, _) in &images {
+                if image.source.backing_bytes() <= 1 << 20 {
+                    priorities.entry(image.key.clone()).or_insert(1);
+                }
+            }
             images.sort_by_cached_key(|(texture, _)| std::cmp::Reverse(priorities.get(&texture.key).copied().unwrap_or_default()));
             cx.caches.textures.prefer_opening(priorities, &images, target_cost);
         }
         #[cfg(feature = "test-support")]
         let images = predicted_images(packet, images);
         Some(Self {
+            target_cost,
             initial_trims: cx.caches.textures.trims(),
             pieces: pieces_of(plan, stages), screens, images, sets, compiled, targets, recipe,
             draws: DrawStore::new(), uploads: UploadRing::new(),

@@ -29,7 +29,7 @@ use blam_sim::render::render_view::View;
 use blam_tags::math::floating_point_tools::half_to_f32;
 
 use crate::cache::cache_budget::{Budget, Released};
-use crate::cache::texture_cache::{Need, TextureCache};
+use crate::cache::texture_cache::TextureCache;
 use crate::cache::ResourceCaches;
 use crate::interface::chud::chud_rasterizer::{HudFrame, HudRenderer, HudViewReport};
 use crate::main::load_pool::{LoadPool, Request, RequestQueue, RequestSink, panic_detail};
@@ -570,7 +570,7 @@ impl ViewportResources {
             self.caches.set_owner(Some(owner));
             match request {
                 Request::Texture { texture, kind } => {
-                    self.caches.textures.get(&texture, kind, Need::Warm);
+                    self.caches.textures.hint(&texture, kind);
                 }
                 Request::Stage(stage) => self.caches.pipelines.stage_arrived(&stage),
                 Request::Mesh(mesh) => {

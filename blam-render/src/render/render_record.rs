@@ -807,12 +807,34 @@ pub(crate) fn make_target(
     size: [u32; 2],
     usage: wgpu::TextureUsages,
 ) -> Result<GpuTexture, CreateError> {
-    make_mip_target(gpu, label, format, size, usage, 1)
+    make_target_views(gpu, label, format, size, usage, 1, None).map(|views| views.primary)
 }
 
-pub(crate) fn make_mip_target(
+/// Views with distinct logical formats of one allocated target.
+#[derive(Clone)]
+pub(crate) struct TargetViews {
+    pub primary: GpuTexture,
+    pub alternate: Option<GpuTexture>,
+}
+
+impl TargetViews {
+    pub fn single(primary: GpuTexture) -> Self {
+        Self { primary, alternate: None }
+    }
+
+    pub fn get(&self, format: wgpu::TextureFormat) -> Option<&GpuTexture> {
+        if self.primary.format == format {
+            Some(&self.primary)
+        } else {
+            self.alternate.as_ref().filter(|view| view.format == format)
+        }
+    }
+}
+
+pub(crate) fn make_target_views(
     gpu: &Gpu, label: &str, format: wgpu::TextureFormat, size: [u32; 2], usage: wgpu::TextureUsages, mip_levels: u32,
-) -> Result<GpuTexture, CreateError> {
+    alternate: Option<wgpu::TextureFormat>,
+) -> Result<TargetViews, CreateError> {
     create(gpu, || {
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -822,10 +844,16 @@ pub(crate) fn make_mip_target(
             dimension: wgpu::TextureDimension::D2,
             format,
             usage,
-            view_formats: &[],
+            view_formats: alternate.as_slice(),
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        GpuTexture { texture, view, format, size: [size[0], size[1], 1], mips: mip_levels }
+        let size = [size[0], size[1], 1];
+        let alternate = alternate.map(|format| {
+            let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() });
+            GpuTexture { texture: texture.clone(), view, format, size, mips: mip_levels }
+        });
+        let primary = GpuTexture { texture, view, format, size, mips: mip_levels };
+        TargetViews { primary, alternate }
     })
 }
 

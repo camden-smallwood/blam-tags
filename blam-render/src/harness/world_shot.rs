@@ -428,6 +428,7 @@ fn graph_caps_for(hdr: HdrFormat, size: [u32; 2]) -> GraphCaps {
             unorm16: false,
             packed_hdr: false,
             transient: false,
+            view_formats: false,
             uniform_limit: 1 << 16,
         },
     }

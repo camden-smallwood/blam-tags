@@ -783,6 +783,9 @@ pub struct TextureCache {
     /// After accounting for the other caches and the views. Required
     /// requests can exceed this; speculative requests cannot.
     room: u64,
+    /// Load hints arrive before the view has allocated its frame graph.
+    /// A declined hint may still be needed by the first real draw.
+    deferred_warm: bool,
     reserved: u128,
     reservations: usize,
     /// Unspent part of the normal publication allowance, shared by all
@@ -823,6 +826,7 @@ impl TextureCache {
     pub fn new(gpu: &Gpu, workers: usize) -> Self {
         Self {
             room: u64::MAX,
+            deferred_warm: false,
             reserved: 0,
             reservations: 0,
             late_room: 0,
@@ -877,8 +881,27 @@ impl TextureCache {
         }
     }
 
-    pub(super) fn set_room(&mut self, room: u64) {
+    pub(crate) fn set_room(&mut self, room: u64) {
         self.room = room;
+    }
+
+    /// During a load the target layout and camera ranking aren't known yet.
+    /// Leave space for both before uploading large, unranked images. Keep
+    /// small effect and animation inputs eligible for longer. No limits here
+    /// apply to the warm frame's sorted list or to required draws.
+    pub(crate) fn hint(&mut self, texture: &MaterialTexture, kind: TextureKind) {
+        let room = self.room;
+        let reserve = (room / 2).min(512 << 20);
+        let small = texture.source.backing_bytes() <= 1 << 20;
+        self.room -= if small { reserve / 2 } else { reserve };
+        self.get(texture, kind, Need::Warm);
+        self.room = room;
+    }
+
+    pub(crate) fn reserve_targets(&mut self, bytes: u64) -> u64 {
+        let original = self.room;
+        self.room = original.saturating_sub(bytes);
+        original
     }
 
     fn fits(&self, bytes: u64) -> bool {
@@ -889,7 +912,7 @@ impl TextureCache {
     pub(crate) fn opening_is_tight(&mut self, targets: u64) -> bool {
         self.opening = HashMap::new();
         self.opening_visible = None;
-        !self.fits(targets)
+        self.deferred_warm || !self.fits(targets)
     }
 
     /// The opening camera can influence speculative placement only.
@@ -921,7 +944,7 @@ impl TextureCache {
         self.opening = selected;
         if missing > 0 {
             let reserved = self.reserved.min(u128::from(self.room)) as u64;
-            let limit = self.room.saturating_sub(reserved).saturating_sub(missing);
+            let limit = self.room.saturating_sub(targets).saturating_sub(reserved).saturating_sub(missing);
             self.trim_images(limit, true);
         }
     }
@@ -987,6 +1010,7 @@ impl TextureCache {
         // work. Charge one byte even for a missing or zero-sized estimate.
         let reserved = texture.source.backing_bytes().max(1);
         if need == Need::Warm && !self.fits(reserved) {
+            self.deferred_warm = true;
             image_event(self.now(), "skip", &texture.key, reserved);
             // A warm binding is never submitted. Do not create a failed
             // cache entry or an OOM retry timer for a declined hint.
@@ -1118,7 +1142,7 @@ impl TextureCache {
     /// Only overlap requests with draw preparation after a real trim.
     /// On a device without workers an early lookup would block the caller.
     pub(crate) fn overlap_refills(&self) -> bool {
-        self.trims != 0 && self.workers.is_some() && self.late_room != 0
+        (self.trims != 0 || self.deferred_warm) && self.workers.is_some() && self.late_room != 0
     }
 
     /// Called once the real material bindings and their overrides are known.
@@ -1416,6 +1440,9 @@ impl TextureCache {
         }
         let before = self.held.bytes();
         let entries = self.held.release(owner) as u32;
+        if self.held.bytes() == 0 && self.waiting.is_empty() {
+            self.deferred_warm = false;
+        }
         self.note_freed(Released { entries, bytes: before - self.held.bytes() })
     }
 
@@ -2043,6 +2070,27 @@ mod tests {
         assert!(cache.upload_finished(gpu));
         assert_eq!(color(gpu, &cache.get(&old, TextureKind::D2, Need::Visible)), RED);
         assert_eq!(cache.release(OwnerId(20)), Released { entries: 1, bytes: 64 });
+    }
+
+    #[test]
+    fn hints_leave_target_room_without_preventing_visible_promotion() {
+        let Some(gpu) = gpu_for("warm_target_room") else { return };
+        let mut cache = TextureCache::new(gpu, 0);
+        cache.set_room(256);
+        cache.set_owner(Some(OwnerId(7)));
+        for key in 1..=4 {
+            cache.hint(&flat(key, RED), TextureKind::D2);
+        }
+        assert_eq!(cache.held_bytes(), 192);
+        assert_eq!(cache.room, 256);
+        assert!(cache.opening_is_tight(64));
+        let before = cache.reserve_targets(64);
+        let missing = flat(4, RED);
+        assert!(matches!(cache.get(&missing, TextureKind::D2, Need::Warm), TextureLookup::Deferred));
+        assert!(matches!(cache.get(&missing, TextureKind::D2, Need::Visible), TextureLookup::Ready(_)));
+        cache.set_room(before);
+        assert_eq!(cache.release(OwnerId(7)).bytes, 256);
+        assert!(!cache.opening_is_tight(64));
     }
 
     #[test]
