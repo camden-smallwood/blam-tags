@@ -599,7 +599,7 @@ impl AdmissionState {
         }
         // Counted: incumbents of the same definition on a compatible channel.
         let tag = self.matches(|ch, o| ch.kind.accepts(c) && o.definition == definition);
-        let owner: Vec<usize> = tag.iter().copied().filter(|&i| self.channels()[i].occupant.as_ref().is_some_and(&same_owner)).collect();
+        let owner: Vec<usize> = tag.iter().copied().filter(|&i| self.channels()[i].occupant.as_ref().is_some_and(same_owner)).collect();
         if owner.iter().any(|&i| self.channels()[i].occupant.as_ref().is_some_and(|o| (now_ms - o.started_ms).abs() < SAME_MOMENT_MS)) {
             return Admission::Refused(StopReason::DuplicateStart);
         }
@@ -633,7 +633,7 @@ impl AdmissionState {
             return self.search(c);
         }
         let tag = self.matches(|_, o| o.definition == definition);
-        let owner: Vec<usize> = tag.iter().copied().filter(|&i| self.channels()[i].occupant.as_ref().is_some_and(&same_owner)).collect();
+        let owner: Vec<usize> = tag.iter().copied().filter(|&i| self.channels()[i].occupant.as_ref().is_some_and(same_owner)).collect();
         let full = |limit: u16, list: &Vec<usize>| limit > 0 && list.len() >= usize::from(limit);
         let group = if full(c.rules.max_per_object, &owner) {
             Some((StopReason::PerObject, owner))
@@ -667,7 +667,7 @@ impl AdmissionState {
         let same_owner = |o: &Occupant| c.owner.is_some() && o.candidate.owner == c.owner;
         let one_shots = |o: &Occupant| !o.candidate.looping;
         let tag = self.matches(|_, o| one_shots(o) && o.definition == definition);
-        let owner_tag: Vec<usize> = tag.iter().copied().filter(|&i| self.channels()[i].occupant.as_ref().is_some_and(&same_owner)).collect();
+        let owner_tag: Vec<usize> = tag.iter().copied().filter(|&i| self.channels()[i].occupant.as_ref().is_some_and(same_owner)).collect();
         if owner_tag.iter().any(|&i| self.channels()[i].occupant.as_ref().is_some_and(|o| (now_ms - o.started_ms).abs() < SAME_MOMENT_MS)) {
             return Admission::Refused(StopReason::DuplicateStart);
         }
@@ -675,7 +675,7 @@ impl AdmissionState {
         // class counts.
         let in_class = |o: &Occupant| c.class.is_some() && o.candidate.class == c.class && c.subpriority >= 0.0 && o.candidate.subpriority >= 0.0;
         let class = self.matches(|_, o| one_shots(o) && in_class(o));
-        let owner_class: Vec<usize> = class.iter().copied().filter(|&i| self.channels()[i].occupant.as_ref().is_some_and(&same_owner)).collect();
+        let owner_class: Vec<usize> = class.iter().copied().filter(|&i| self.channels()[i].occupant.as_ref().is_some_and(same_owner)).collect();
         // Speech groups by speaker (the attachment chain's root,
         // reach-speech.md), not by the exact owner.
         let same_speaker = |o: &Occupant| c.speaker_or_owner().is_some() && o.candidate.speaker_or_owner() == c.speaker_or_owner();

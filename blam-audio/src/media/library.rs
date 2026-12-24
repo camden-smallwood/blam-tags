@@ -656,6 +656,9 @@ impl MediaLibrary {
             };
             self.shared.answered.fetch_add(1, Ordering::Release);
             drop(state);
+            // A worker has no asker to answer. It lets go of the clip before it
+            // wakes anyone, or their `release_inactive` finds the clip in use.
+            let answer = if here { answer } else { Answer::Pending };
             for wake in job.into_iter().flat_map(|job| job.wakes) {
                 wake();
             }

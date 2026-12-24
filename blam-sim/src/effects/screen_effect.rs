@@ -196,7 +196,7 @@ impl Gen3ScreenSettings {
     pub fn blur(&self) -> Option<f32> {
         let [horizontal, vertical] = self.blur;
         let steps = (horizontal.max(vertical) * BLUR_BLEND).min(BLUR_STEPS).floor();
-        (steps > 0.0).then(|| steps / BLUR_STEPS)
+        (steps > 0.0).then_some(steps / BLUR_STEPS)
     }
 
     /// How much wider the view is than the preview's lens, by
@@ -1208,7 +1208,7 @@ mod tests {
     /// elements that live as long as their parent effect.
     #[test]
     fn each_pass_of_an_event_makes_one() {
-        let every_half = |at: f64| (at >= 0.0).then(|| at % 0.5);
+        let every_half = |at: f64| (at >= 0.0).then_some(at % 0.5);
         let passes = |longest: f64, before: Option<f64>| -> Vec<i64> {
             passes_since(every_half, 3.1 - longest, before, 3.1).into_iter().map(|begun| (begun * 10.0).round() as i64).collect()
         };

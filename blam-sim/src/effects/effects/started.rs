@@ -1716,7 +1716,7 @@ impl Run {
             let frame = |place: &PlaceAt| frame_of(&self.effect.host, place, cx.flights, cx.states);
             let medium = match part.conditions.create_in {
                 CreateIn::AirOnly | CreateIn::WaterOnly => {
-                    let place = places.first().map(&frame);
+                    let place = places.first().map(frame);
                     match (place, cx.around) {
                         (Some(place), Some(around)) if around.underwater([place[9], place[10], place[11]]) => Medium::Water,
                         _ => Medium::Air,

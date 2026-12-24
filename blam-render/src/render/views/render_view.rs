@@ -170,77 +170,6 @@ impl ReleasedOwners {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn released_owners_share_blocks_without_marking_gaps() {
-        let mut gone = ReleasedOwners::default();
-        for id in [u64::MAX, 127, 64, 63, 0, 2, 127] {
-            gone.insert(OwnerId(id));
-        }
-        for id in (4..63).rev().step_by(2) {
-            gone.insert(OwnerId(id));
-        }
-
-        assert_eq!(gone.blocks.len(), 3);
-        for id in 0..=128 {
-            let released = matches!(id, 63 | 64 | 127) || (id <= 62 && id % 2 == 0);
-            assert_eq!(gone.contains(OwnerId(id)), released, "owner {id}");
-        }
-        assert!(gone.contains(OwnerId(u64::MAX)));
-        assert!(!gone.contains(OwnerId(u64::MAX - 1)));
-    }
-
-    #[test]
-    fn a_lower_budget_nudges_stationary_panes_once_even_if_they_cannot_fit() {
-        let held = TRIM_STEP * 4;
-        let mut pressure = TrimPressure { trimmed: held, budget: held, nudged: false };
-        assert_eq!(pressure.action(held, held, false), TrimAction::Wait);
-        assert!(pressure.nudge_for_budget_cut(held, held - 1));
-        assert!(!pressure.nudge_for_budget_cut(held, held - 1));
-        assert!(pressure.nudged);
-        assert_eq!(pressure.action(held, held - 1, true), TrimAction::Trim);
-        assert!(!pressure.nudged);
-        assert_eq!(pressure.action(held, held - 1, false), TrimAction::Wait);
-        assert_eq!(pressure.action(held, held - 2, false), TrimAction::Nudge);
-        assert_eq!(pressure.action(held, held - 2, false), TrimAction::Trim, "the existing fallback still trims");
-        pressure.trimmed = held;
-        assert_eq!(pressure.action(held, held - 2, false), TrimAction::Wait);
-    }
-
-    #[test]
-    fn a_budget_cut_with_headroom_does_not_wake_stationary_panes() {
-        let held = TRIM_STEP * 4;
-        let mut pressure = TrimPressure { trimmed: held, budget: held + 2, nudged: false };
-        assert!(!pressure.nudge_for_budget_cut(held, held + 1));
-        assert_eq!(pressure.action(held, held + 1, false), TrimAction::Wait);
-        assert_eq!(pressure.action(held + TRIM_STEP, held + 1, false), TrimAction::Nudge, "growth still wakes the panes");
-        assert_eq!(pressure.action(held, held + 1, false), TrimAction::Wait, "pressure went away before the trim");
-        assert!(!pressure.nudged);
-    }
-
-    /// What a whole frame was drawn without, in the view's report: failed
-    /// pipelines and errors together; nothing for a clean frame. A frame that
-    /// goes on clears a fatal problem and keeps a partial one.
-    #[test]
-    fn the_failure_note_reads_the_frame_stats() {
-        assert_eq!(left_out(&FrameStats { draws: 4, ..FrameStats::default() }), None);
-        let failed = FrameStats { pipelines_failed: 2, errors: vec!["bad".to_owned()], ..FrameStats::default() };
-        assert_eq!(left_out(&failed), Some(ViewProblem::Partial("2 draws cannot be drawn; bad".to_owned())));
-        let errors_only = FrameStats { errors: vec!["one".to_owned(), "two".to_owned()], ..FrameStats::default() };
-        assert_eq!(left_out(&errors_only), Some(ViewProblem::Partial("one; two".to_owned())));
-
-        let mut report = ViewReport { problem: Some(ViewProblem::Fatal("no".to_owned())), ..ViewReport::default() };
-        goes_on(&mut report);
-        assert_eq!(report.problem, None);
-        report.problem = Some(ViewProblem::Partial("some".to_owned()));
-        goes_on(&mut report);
-        assert_eq!(report.problem, Some(ViewProblem::Partial("some".to_owned())));
-    }
-}
-
 /// All GPU state of the previews, kept by the app beside its painter.
 pub struct ViewportResources {
     gpu: Gpu,
@@ -1663,5 +1592,76 @@ impl Blit {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn released_owners_share_blocks_without_marking_gaps() {
+        let mut gone = ReleasedOwners::default();
+        for id in [u64::MAX, 127, 64, 63, 0, 2, 127] {
+            gone.insert(OwnerId(id));
+        }
+        for id in (4..63).rev().step_by(2) {
+            gone.insert(OwnerId(id));
+        }
+
+        assert_eq!(gone.blocks.len(), 3);
+        for id in 0..=128 {
+            let released = matches!(id, 63 | 64 | 127) || (id <= 62 && id % 2 == 0);
+            assert_eq!(gone.contains(OwnerId(id)), released, "owner {id}");
+        }
+        assert!(gone.contains(OwnerId(u64::MAX)));
+        assert!(!gone.contains(OwnerId(u64::MAX - 1)));
+    }
+
+    #[test]
+    fn a_lower_budget_nudges_stationary_panes_once_even_if_they_cannot_fit() {
+        let held = TRIM_STEP * 4;
+        let mut pressure = TrimPressure { trimmed: held, budget: held, nudged: false };
+        assert_eq!(pressure.action(held, held, false), TrimAction::Wait);
+        assert!(pressure.nudge_for_budget_cut(held, held - 1));
+        assert!(!pressure.nudge_for_budget_cut(held, held - 1));
+        assert!(pressure.nudged);
+        assert_eq!(pressure.action(held, held - 1, true), TrimAction::Trim);
+        assert!(!pressure.nudged);
+        assert_eq!(pressure.action(held, held - 1, false), TrimAction::Wait);
+        assert_eq!(pressure.action(held, held - 2, false), TrimAction::Nudge);
+        assert_eq!(pressure.action(held, held - 2, false), TrimAction::Trim, "the existing fallback still trims");
+        pressure.trimmed = held;
+        assert_eq!(pressure.action(held, held - 2, false), TrimAction::Wait);
+    }
+
+    #[test]
+    fn a_budget_cut_with_headroom_does_not_wake_stationary_panes() {
+        let held = TRIM_STEP * 4;
+        let mut pressure = TrimPressure { trimmed: held, budget: held + 2, nudged: false };
+        assert!(!pressure.nudge_for_budget_cut(held, held + 1));
+        assert_eq!(pressure.action(held, held + 1, false), TrimAction::Wait);
+        assert_eq!(pressure.action(held + TRIM_STEP, held + 1, false), TrimAction::Nudge, "growth still wakes the panes");
+        assert_eq!(pressure.action(held, held + 1, false), TrimAction::Wait, "pressure went away before the trim");
+        assert!(!pressure.nudged);
+    }
+
+    /// What a whole frame was drawn without, in the view's report: failed
+    /// pipelines and errors together; nothing for a clean frame. A frame that
+    /// goes on clears a fatal problem and keeps a partial one.
+    #[test]
+    fn the_failure_note_reads_the_frame_stats() {
+        assert_eq!(left_out(&FrameStats { draws: 4, ..FrameStats::default() }), None);
+        let failed = FrameStats { pipelines_failed: 2, errors: vec!["bad".to_owned()], ..FrameStats::default() };
+        assert_eq!(left_out(&failed), Some(ViewProblem::Partial("2 draws cannot be drawn; bad".to_owned())));
+        let errors_only = FrameStats { errors: vec!["one".to_owned(), "two".to_owned()], ..FrameStats::default() };
+        assert_eq!(left_out(&errors_only), Some(ViewProblem::Partial("one; two".to_owned())));
+
+        let mut report = ViewReport { problem: Some(ViewProblem::Fatal("no".to_owned())), ..ViewReport::default() };
+        goes_on(&mut report);
+        assert_eq!(report.problem, None);
+        report.problem = Some(ViewProblem::Partial("some".to_owned()));
+        goes_on(&mut report);
+        assert_eq!(report.problem, Some(ViewProblem::Partial("some".to_owned())));
     }
 }

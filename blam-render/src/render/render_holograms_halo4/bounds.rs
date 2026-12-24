@@ -183,9 +183,8 @@ pub(super) fn screen_of(view: &View, holograms: HologramBounds) -> Option<Hologr
     let project = |point| {
         let [x, y, _, w] = view.clip(point);
         let depth = view.depth_of(point);
-        (w > 1.0e-4 && depth > 1.0e-4).then(|| {
-            ([(x / w * 0.5 + 0.5) * width as f32, (y / w * 0.5 + 0.5) * height as f32], depth)
-        })
+        (w > 1.0e-4 && depth > 1.0e-4)
+            .then_some(([(x / w * 0.5 + 0.5) * width as f32, (y / w * 0.5 + 0.5) * height as f32], depth))
     };
     let inside = (0..3).all(|axis| bounds[0][axis] <= basis.eye[axis] && basis.eye[axis] <= bounds[1][axis]);
     let vertical_fov = 2.0 * view.projection[1][1].abs().recip().atan();

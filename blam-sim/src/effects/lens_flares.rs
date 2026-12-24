@@ -1028,7 +1028,7 @@ impl FlareCamera {
     /// view's edges, and its clip w; none behind the eye.
     pub fn on_screen(&self, [x, y, z]: [f32; 3]) -> Option<([f32; 2], f32)> {
         let [x, y, _, w] = mat_vec(&self.clip, [x, y, z, 1.0]);
-        (w > 0.0).then(|| ([x / w, y / w], w))
+        (w > 0.0).then_some(([x / w, y / w], w))
     }
 
     /// Twice the way from a flare to the middle of the screen, at its depth:

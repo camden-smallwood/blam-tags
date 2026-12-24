@@ -440,7 +440,7 @@ mod tests {
         // Clusters [0,10), [10,20), [20,30); cubemaps at 15, 100 (outside),
         // 5, 16.
         let bounds = [b(0.0, 10.0), b(10.0, 20.0), b(20.0, 30.0)];
-        let at = |q: RealPoint3d| (q.x >= 0.0 && q.x < 30.0).then(|| (q.x / 10.0) as u16);
+        let at = |q: RealPoint3d| (q.x >= 0.0 && q.x < 30.0).then_some((q.x / 10.0) as u16);
         let r = build(&[p(15.0), p(100.0), p(5.0), p(16.0)], &bounds, &at).unwrap();
         assert_eq!(r.assigned, [Some(0), None, Some(1), Some(2)]);
         assert_eq!(r.clusters[1].iter().map(|c| c.scenario_cubemap_index).collect::<Vec<_>>(), [0, 3]);

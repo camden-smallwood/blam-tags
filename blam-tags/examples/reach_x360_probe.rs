@@ -162,7 +162,7 @@ fn track_distance(
             count += 1;
         }
     }
-    (count > 0).then(|| total / count as f32)
+    (count > 0).then_some(total / count as f32)
 }
 
 /// What [`track_distance`] compares in this run, for the harnesses' labels.

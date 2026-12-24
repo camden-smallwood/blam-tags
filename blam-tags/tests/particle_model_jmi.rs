@@ -83,7 +83,7 @@ fn face_normal_agreement(jms: &JmsFile) -> Option<f32> {
         total += (0..3).map(|k| (fnl[k] / fl) * (vn[k] / vl)).sum::<f32>() as f64;
         n += 1;
     }
-    (n > 0).then(|| (total / n as f64) as f32)
+    (n > 0).then_some((total / n as f64) as f32)
 }
 
 /// Read a tag, routing Halo 2's classic format through the JSON

@@ -126,6 +126,15 @@ fn shadow_fade(pixels: f32, color: [f32; 3]) -> f32 {
     ((pixels - 30.0) / 15.0).clamp(0.0, 1.0) * ((dark - 0.19) / 0.11).clamp(0.0, 1.0)
 }
 
+/// The game's receiver reads the map from its top row (`v = 0.5 − 0.5·left`).
+/// The casters' translated vertex stage turns y at its end, so our map's rows
+/// run up: its `v` is one minus the game's.
+fn map_rows_up(mut constants: [[f32; 4]; 5]) -> [[f32; 4]; 5] {
+    let [x, y, z, w] = constants[1];
+    constants[1] = [-x, -y, -z, 1.0 - w];
+    constants
+}
+
 fn shadow_volume(matrix: &Halo1ShadowMatrix) -> ReceiverVolume {
     // Tag Test 0x830720 → 0x894360: the sphere for BSP splits and
     // cluster discovery is independent of the oriented receiver box.
@@ -186,7 +195,7 @@ impl FrameFeature<Halo1Game> for Halo1Shadows {
             }).unwrap_or([1.0; 3]);
             let [r, g, b] = halo1_shadow_color_sent(color, draw.alpha);
             let material = CeReceiverMaterial { kind: CeReceiverKind::Shadow, spot: false };
-            let overrides = material.draw(matrix.receiver_constants(), [1.0 - r, 1.0 - g, 1.0 - b, 1.0], None);
+            let overrides = material.draw(map_rows_up(matrix.receiver_constants()), [1.0 - r, 1.0 - g, 1.0 - b, 1.0], None);
             let indices = self.walls.receivers(&shadow_volume(&matrix), view.surfaces.as_deref(), &mut ReceiverGather::default()).indices;
             StageDesc {
                 targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
@@ -423,6 +432,62 @@ mod tests {
                 }
             }
             assert!(drawn, "{scenario}: no caster's shadow darkened the picture");
+        }
+
+        /// A shadow has its caster's shape and heading. From straight above
+        /// Blood Gulch's warthogs, what a shadow darkens lies along the line
+        /// of its warthog, moved by the sun. A map read upside down turns the
+        /// shadow across it.
+        #[test]
+        fn a_warthogs_shadow_lies_along_it() {
+            let scenario = r"levels\test\bloodgulch\bloodgulch";
+            let Some(mut shot) = WorldShot::level(GameId::HaloCe, scenario, None) else { return };
+            let casters: Vec<([f32; 3], [f32; 2], [f32; 3])> = {
+                let states = &shot.preview.world.objects;
+                states.objects().iter().filter_map(|(object, row)| match &states.row(object).light {
+                    ObjectLight::Halo1(light) if row.parent.is_none() && light.casts_shadow && light.sphere.1 == 1.1 => {
+                        Some((light.sphere.0, [row.transform[0], row.transform[1]], light.lighting.shadow_vector))
+                    }
+                    _ => None,
+                }).collect()
+            };
+            assert!(!casters.is_empty(), "{scenario}: no warthog casts");
+            const HEIGHT: f32 = 6.0;
+            // A hair off straight down, which has no up.
+            const PITCH: f32 = -1.55;
+            let mut middles = Vec::new();
+            for (center, heading, sun) in casters {
+                let above = [center[0], center[1], center[2] + HEIGHT];
+                let looking = input(&shot, above, 0.0, PITCH);
+                let with = shot.draw(&looking);
+                let without = shot.draw_changed(&looking, |frame| frame.stages.stages.retain(|stage| !SHADOW.contains(&stage.id)));
+                let projection = looking.view.projection;
+                // Where the sun moves the middle of the caster to on the ground.
+                let moved = [0, 1].map(|axis| -sun[axis] / sun[2] * 0.6);
+                let mut across = Vec::new();
+                for (at, (a, b)) in with.ldr.as_chunks::<4>().0.iter().zip(without.ldr.as_chunks::<4>().0).enumerate() {
+                    if i32::from(b[1]) - i32::from(a[1]) < 8 {
+                        continue;
+                    }
+                    // Up is +x and right is -y; the picture's rows run up.
+                    let (column, row) = (at % SIZE[0] as usize, at / SIZE[0] as usize);
+                    let depth = HEIGHT + 0.6;
+                    let x = (2.0 * (row as f32 + 0.5) / SIZE[1] as f32 - 1.0) / projection[1][1] * depth + depth / -PITCH.tan();
+                    let y = -(2.0 * (column as f32 + 0.5) / SIZE[0] as f32 - 1.0) / projection[0][0] * depth;
+                    across.push(((x - moved[0]) * heading[1] - (y - moved[1]) * heading[0]).abs());
+                }
+                if across.len() < 200 {
+                    continue;
+                }
+                across.sort_by(f32::total_cmp);
+                let middle = across[across.len() / 2];
+                println!("warthog at {center:?} heading {heading:?}: the middle dark pixel is {middle} off its line");
+                middles.push(middle);
+            }
+            assert!(!middles.is_empty(), "{scenario}: no warthog's shadow was seen");
+            // About 0.22; 0.51 with the map upside down.
+            let mean = middles.iter().sum::<f32>() / middles.len() as f32;
+            assert!(mean < 0.35, "{scenario}: the shadows lie {mean} off their warthogs' lines");
         }
 
         /// The game shadows only the objects its walk renders: from a10's

@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn images_come_by_checksum_and_points_spread_over_clusters() {
         let bounds = [b(0.0, 10.0), b(10.0, 20.0), b(20.0, 30.0)];
-        let at = |q: RealPoint3d| (q.x >= 0.0 && q.x < 30.0).then(|| (q.x / 10.0) as u16);
+        let at = |q: RealPoint3d| (q.x >= 0.0 && q.x < 30.0).then_some((q.x / 10.0) as u16);
         let a = ScenarioCubemap { position: p(5.0, 0.0, 0.0), reference_points: vec![p(15.0, 0.0, 0.0), p(6.0, 0.0, 0.0)], ..ScenarioCubemap::default() };
         let unmatched = ScenarioCubemap { position: p(25.0, 0.0, 0.0), ..ScenarioCubemap::default() };
         let other_bsp = ScenarioCubemap { position: p(25.0, 0.0, 0.0), manual_bsps: BspMask(0b10), ..ScenarioCubemap::default() };
@@ -493,7 +493,7 @@ mod tests {
     #[test]
     fn an_instance_takes_the_nearest_reference_point_of_its_cluster() {
         let bounds = [b(0.0, 10.0), b(10.0, 20.0)];
-        let at = |q: RealPoint3d| (q.x >= 0.0 && q.x < 20.0).then(|| (q.x / 10.0) as u16);
+        let at = |q: RealPoint3d| (q.x >= 0.0 && q.x < 20.0).then_some((q.x / 10.0) as u16);
         let a = ScenarioCubemap { position: p(1.0, 0.0, 0.0), reference_points: vec![p(9.0, 0.0, 0.0)], ..ScenarioCubemap::default() };
         let c = ScenarioCubemap { position: p(11.0, 0.0, 0.0), ..ScenarioCubemap::default() };
         let regs = [registration_point(cubemap_position_checksum(a.position)), registration_point(cubemap_position_checksum(c.position))];
