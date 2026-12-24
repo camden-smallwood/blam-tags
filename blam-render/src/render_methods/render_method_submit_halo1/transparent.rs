@@ -182,7 +182,8 @@ fn table<const N: usize>(pairs: &[(usize, f32)]) -> [f32; N] {
     table
 }
 
-/// A stage's color function as the kit's chicago shader reads it (0x859960).
+/// A stage's color function as the kit's chicago shader reads it from c1:
+/// the switch at MCC Sapien `0x618E00`, called by `0x619160` per stage.
 fn chicago_color_table(function: ChicagoFunction) -> [f32; 12] {
     use ChicagoFunction::*;
     table(match function {
@@ -222,7 +223,8 @@ fn chicago_color_table(function: ChicagoFunction) -> [f32; 12] {
     })
 }
 
-/// The same for a stage's alpha function (0x8597B0).
+/// The same for a stage's alpha function (MCC Sapien `0x618FA0`, which
+/// clears 12 and sets the first 10).
 fn chicago_alpha_table(function: ChicagoFunction) -> [f32; 10] {
     use ChicagoFunction::*;
     table(match function {
@@ -611,5 +613,65 @@ mod tests {
         assert!(lines[0].starts_with("#define S0_CONFIGURATION 0,5,0,1,"));
         assert!(lines[1].starts_with("#define S1_CONFIGURATION 1,"));
         assert_eq!(lines[2], "main");
+    }
+
+    /// The tables the kit's chicago shader reads a stage's functions from,
+    /// as MCC Sapien's switches at `0x618E00` (color) and `0x618FA0`
+    /// (alpha) write them, case by case in the tag's option order.
+    #[test]
+    fn a_chicago_stage_reads_the_engine_tables() {
+        use ChicagoFunction::*;
+        let functions = [
+            Current, NextMap, Multiply, DoubleMultiply, Add, AddSignedCurrent, AddSignedNextMap, SubtractCurrent,
+            SubtractNextMap, BlendCurrentAlpha, BlendCurrentAlphaInverse, BlendNextMapAlpha, BlendNextMapAlphaInverse,
+        ];
+        let color: [&[(usize, f32)]; 13] = [
+            &[(3, 1.0), (10, 1.0)],
+            &[(0, 1.0), (3, 1.0), (10, 1.0)],
+            &[(0, 1.0), (10, 1.0)],
+            &[(0, 1.0), (10, 2.0)],
+            &[(0, 1.0), (3, 1.0), (8, 1.0), (9, 1.0), (10, 1.0), (11, 1.0)],
+            &[(0, 1.0), (3, 1.0), (5, 1.0), (8, 2.0), (10, 1.0), (11, -1.0)],
+            &[(3, 1.0), (5, 1.0), (6, 1.0), (8, 2.0), (10, 1.0), (11, -1.0)],
+            &[(0, 1.0), (3, 1.0), (8, 1.0), (9, 1.0), (10, 1.0), (11, -1.0)],
+            &[(3, 1.0), (4, 1.0), (8, 1.0), (9, 1.0), (10, 1.0), (11, -1.0)],
+            &[(0, 1.0), (2, 1.0), (7, 1.0), (8, 1.0), (10, 1.0), (11, 1.0)],
+            &[(2, 1.0), (4, 1.0), (7, 1.0), (8, 1.0), (10, 1.0), (11, 1.0)],
+            &[(0, 1.0), (1, 1.0), (2, 1.0), (6, 1.0), (7, 1.0), (8, 1.0), (10, 1.0), (11, 1.0)],
+            &[(1, 1.0), (2, 1.0), (4, 1.0), (6, 1.0), (7, 1.0), (8, 1.0), (10, 1.0), (11, 1.0)],
+        ];
+        let alpha: [&[(usize, f32)]; 13] = [
+            &[(2, 1.0), (8, 1.0)],
+            &[(0, 1.0), (2, 1.0), (8, 1.0)],
+            &[(0, 1.0), (8, 1.0)],
+            &[(0, 1.0), (8, 2.0)],
+            &[(0, 1.0), (2, 1.0), (6, 1.0), (7, 1.0), (8, 1.0), (9, 1.0)],
+            &[(0, 1.0), (2, 1.0), (4, 1.0), (6, 2.0), (8, 1.0), (9, -1.0)],
+            &[(2, 1.0), (4, 1.0), (5, 1.0), (6, 2.0), (8, 1.0), (9, -1.0)],
+            &[(0, 1.0), (2, 1.0), (6, 1.0), (7, 1.0), (8, 1.0), (9, -1.0)],
+            &[(2, 1.0), (3, 1.0), (6, 1.0), (7, 1.0), (8, 1.0), (9, -1.0)],
+            &[(0, 1.0), (6, 1.0), (8, 1.0), (9, 1.0)],
+            &[(3, 1.0), (6, 1.0), (8, 1.0), (9, 1.0)],
+            &[(0, 1.0), (1, 1.0), (5, 1.0), (6, 1.0), (8, 1.0), (9, 1.0)],
+            &[(1, 1.0), (3, 1.0), (5, 1.0), (6, 1.0), (8, 1.0), (9, 1.0)],
+        ];
+        for (at, function) in functions.into_iter().enumerate() {
+            assert_eq!(chicago_color_table(function), table::<12>(color[at]), "color {function:?}");
+            assert_eq!(chicago_alpha_table(function), table::<10>(alpha[at]), "alpha {function:?}");
+        }
+    }
+
+    /// The stage the game adds for the fade (0x71B7B0) follows the blend:
+    /// alpha blend fades the alpha alone, multiply toward white, double
+    /// multiply toward grey.
+    #[test]
+    fn the_fade_stage_follows_the_blend_function() {
+        let blend = |blend| generic_fade_stage(blend, FadeMode::None, 3);
+        let alpha = blend(FramebufferBlend::AlphaBlend);
+        assert!(alpha.contains(",0,0,0,0,0,0,0,0,false,0,0,0,0,0,0,11,0,9,0,"), "{alpha}");
+        let multiply = blend(FramebufferBlend::Multiply);
+        assert!(multiply.contains(",11,0,19,0,1,0,19,1,false,"), "{multiply}");
+        let double = blend(FramebufferBlend::DoubleMultiply);
+        assert!(double.contains(",11,0,19,0,2,0,19,1,false,"), "{double}");
     }
 }

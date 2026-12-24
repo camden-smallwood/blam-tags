@@ -19,8 +19,7 @@ use crate::math::random_math::Random;
 use crate::objects::object_attachments::{Carried, CarriedSource};
 use crate::objects::object_functions::names::FunctionsAt;
 use crate::objects::object_placement::ObjectIndex;
-use crate::objects::object_states::{ObjectLight, ObjectStates};
-use crate::render::render_exposure::effect_probe_intensity;
+use crate::effects::effect_lightprobe::effect_light;
 use crate::render::render_view::{View, view_frame_of};
 use crate::tag_files::Tags;
 
@@ -28,6 +27,8 @@ mod cheap_particle_emitters;
 mod cheap_particle_field;
 mod cheap_particle_type_library;
 mod collision_surface;
+#[cfg(test)]
+mod tests;
 
 pub use cheap_particle_emitters::CheapEmitterDefinition;
 pub use cheap_particle_field::CheapVertex;
@@ -46,9 +47,11 @@ const MOST_EMITTERS: usize = 200;
 /// `shader_setup_global_state` (the 360's 0x82DB2368): the shaders'
 /// `delta_time.x` is the frame's, at most this.
 const MOST_SHADER_STEP: f32 = 0.5;
-/// What `effects_submit_cheap_attachments` (the 360's 0x82EA9570) passes for
-/// an effect with no lightprobe [inferred: the game's sample is a level's
-/// lightmap].
+/// The intensity an emitter is submitted at without a lightprobe: an
+/// object's own (`c_object_renderer::render_object_attachments`, Reach Sapien
+/// 0x140BDCA0B, Halo 4 0x140C9B157, Halo 2 Anniversary 0x140C9E3D7), and an
+/// effect's that has none (Reach 0x1405C8999, Halo 4 0x140648C45, Halo 2
+/// Anniversary 0x140646B3B).
 const NO_PROBE_INTENSITY: f32 = 1.0;
 /// How long an emitter that runs since before a moment has filled the pool.
 const PRE_ROLL: f32 = 6.0;
@@ -109,6 +112,8 @@ struct Emitter<'a> {
     scale: f32,
     intensity: f32,
     random: Random,
+    /// The object it hangs on, which what it spawns is drawn with.
+    owner: Option<ObjectIndex>,
 }
 
 impl Emitter<'_> {
@@ -130,24 +135,19 @@ impl Emitter<'_> {
     }
 }
 
-/// What lights the particles of an emitter on `object`: the `get_intensity` of
-/// the effect's lightprobe, which is its object's sample. Reach's emitters ask
-/// for one only where they `requires_lighting_sample`
-/// (`s_effect_scrubber::build_flags` 0x83082A30), and one that does not packs
-/// the same lighting whatever it is.
-fn intensity_of(object: Option<ObjectIndex>, states: &ObjectStates) -> f32 {
-    match states.objects().game {
-        GameId::Halo4 | GameId::Halo2Amp => {}
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 => {
-            return NO_PROBE_INTENSITY;
-        }
+/// What lights the particles of an effect's emitter at `at`: the
+/// `get_intensity` of the effect's lightprobe (`effects_submit_cheap_attachments`,
+/// Reach Sapien 0x1405C8999, Halo 4 0x140648C45, Halo 2 Anniversary
+/// 0x140646B3B), which an effect has where a part asks for one
+/// ([`effect_light`]). An emitter that does not `requires_lighting_sample`
+/// packs the same lighting whatever it is given, so it is given 1 here even
+/// where another part of its effect made the game take a sample (which differs
+/// only for a sample of exactly 0 and no contrast, which packs a NaN).
+fn intensity_of(definition: &CheapEmitterDefinition, part: &PartAt<'_>, at: [f32; 3], cx: &WorldStep<'_>) -> f32 {
+    if !definition.requires_lighting_sample() {
+        return NO_PROBE_INTENSITY;
     }
-    match object.map(|object| &states.row(object).light) {
-        Some(ObjectLight::Halo4(light)) => effect_probe_intensity(light.sample.as_ref()),
-        Some(ObjectLight::None | ObjectLight::Halo1(_) | ObjectLight::Halo2(_) | ObjectLight::Halo3(_) | ObjectLight::Reach(_)) | None => {
-            effect_probe_intensity(None)
-        }
-    }
+    effect_light(cx.states, cx.around, Some(part.run), at).map_or(NO_PROBE_INTENSITY, |light| light.intensity)
 }
 
 /// The cheap particles of a world: one ring of [`MOST_PARTICLES`] that all its
@@ -208,6 +208,18 @@ impl CheapParticleWorld {
         }
     }
 
+    /// What `family` hangs on itself is now `carried`: it draws other
+    /// permutations. The library stays: it was made for every emitter an
+    /// object can hang.
+    pub(crate) fn rehang(&mut self, family: &[ObjectIndex], carried: Vec<Carried<CheapEmitterDefinition>>) {
+        self.carried.retain(|emitter| !family.contains(&emitter.at.object));
+        self.carried.extend(carried);
+        self.carried.sort_by_key(key_of);
+        self.randoms.retain(|(key, _)| {
+            key.run & ATTACHMENTS == 0 || !family.contains(&ObjectIndex(key.run & !ATTACHMENTS))
+        });
+    }
+
     /// As `c_player_view::render` (the 360's 0x82729774) does each frame: the
     /// emitters alive are submitted, then `s_cheap_particle_system::update`'s
     /// `update_particles` and `spawn_particles`. The first step starts a
@@ -250,8 +262,9 @@ impl CheapParticleWorld {
                 frame: now.frame,
                 functions: Some(now.functions),
                 scale: now.scales.iter().map(|scale| scale.or_zero()).product(),
-                intensity: intensity_of(now.object, states),
+                intensity: NO_PROBE_INTENSITY,
                 random: random_of(key, emitter.at.object.0),
+                owner: Some(emitter.at.object),
             });
         }
         for part in started.parts() {
@@ -266,16 +279,19 @@ impl CheapParticleWorld {
             let [a, b] = now.scales.map(|scale| scale.or_zero());
             let [by_a, by_b] = part.part.type_specific;
             let scale = (if by_a { a } else { 1.0 }) * (if by_b { b } else { 1.0 });
+            let frame = part.left.unwrap_or(now.frame);
+            let intensity = intensity_of(definition, &part, [frame[9], frame[10], frame[11]], cx);
             emitters.push(Emitter {
                 key: part.key,
                 definition,
                 part: Some(part),
-                frame: part.left.unwrap_or(now.frame),
+                frame,
                 functions: now.object.map(|_| now.functions),
                 // `attachments_update` runs the effect while its function is on.
                 scale: if a > 0.0 { scale } else { 0.0 },
-                intensity: intensity_of(now.object, states),
+                intensity,
                 random: random_of(part.key, part.run.times.seed()),
+                owner: now.object,
             });
         }
 
@@ -306,6 +322,7 @@ impl CheapParticleWorld {
             for (index, at) in submitted.iter() {
                 let emitter = &mut emitters[*index];
                 let count = emitter.definition.spawns(emitter.functions, at.scale, now, dt, &mut emitter.random);
+                field.owner = emitter.owner;
                 field.spawn(library, emitter.definition, at, count, dt, &mut emitter.random);
             }
         });
@@ -340,10 +357,17 @@ impl CheapParticleWorld {
     /// The quads of all particles as `view` sees them, two triangles each, put
     /// after what `out` holds.
     pub fn vertices(&self, view: &View, out: &mut Vec<CheapVertex>) {
+        self.vertices_shown(view, &|_| true, out);
+    }
+
+    /// [`Self::vertices`] without the particles of the objects `shown`
+    /// refuses: the pool is shared by every view, and one that hides an
+    /// object's type leaves out what its emitters spawned.
+    pub fn vertices_shown(&self, view: &View, shown: &dyn Fn(ObjectIndex) -> bool, out: &mut Vec<CheapVertex>) {
         if let Some(library) = &self.library
             && !self.field.is_empty()
         {
-            self.field.vertices(library, &view_frame_of(view), out);
+            self.field.vertices_where(library, &view_frame_of(view), shown, out);
         }
     }
 }

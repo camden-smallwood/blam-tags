@@ -1,8 +1,11 @@
 //! Kit render gates over the same worlds, cameras and renderer as the preview.
 
+use std::sync::Arc;
+
 use blam_sim::camera::flying_camera::FlyingCamera;
 use blam_sim::game::game_rules::GameRules;
-use blam_sim::objects::object_placement::ObjectType;
+use blam_sim::objects::object_functions::names::FunctionName;
+use blam_sim::objects::object_placement::{ObjectIndex, ObjectType};
 use blam_sim::render::render_view::View;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::structures::cluster_partitions::engine_point;
@@ -12,13 +15,23 @@ use crate::harness::device;
 use crate::harness::gates::{self, assert_close, compare};
 use crate::harness::world_shot::{Picture, WorldShot};
 use crate::render::render_frame_ids::StageId;
+use crate::render::render_mesh::PartKind;
+use crate::render::views::render_view_frame::GameView;
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_picking::Picked;
+use crate::render::render_stages::StageKind;
+use crate::render::render_studio::Backdrop;
 use crate::render::views::render_view_frame::{ViewFrame, ViewInput};
 
 #[path = "render_level_guardian_edit_tests.rs"]
 mod guardian_live_edit;
+
+#[path = "render_level_feature_tests.rs"]
+mod level_features;
+
+#[path = "render_level_light_tests.rs"]
+mod level_lights;
 
 const SIZE: [u32; 2] = [640, 360];
 const LSB: f32 = 1.0 / 255.0;
@@ -198,6 +211,197 @@ fn basic_object_goldens() {
     }
 }
 
+/// The opening view of an object's page over `backdrop`, `camo` with its
+/// camouflage switched on. `BABOON_TEST_SHOT_DIR`: a folder for the pictures.
+fn over_backdrop(shot: &mut WorldShot, backdrop: Backdrop, camo: bool, name: &str) -> Picture {
+    let mut input = opening_input(shot);
+    let page = Arc::make_mut(input.studio.as_mut().expect("an object's page"));
+    page.backdrop = backdrop;
+    page.switches.camo = camo;
+    let picture = draw(shot, &input, name);
+    if let Some(folder) = std::env::var_os("BABOON_TEST_SHOT_DIR") {
+        let game = shot.preview.world.assets.game.expect("a kit's world");
+        let file = std::path::Path::new(&folder).join(format!("{}-{name}.png", game.as_str()));
+        let [width, height] = picture.size;
+        let rows = picture.ldr.chunks_exact(width as usize * 4).rev();
+        let opaque: Vec<u8> = rows.flat_map(|row| row.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255])).collect();
+        image::save_buffer(&file, &opaque, width, height, image::ExtendedColorType::Rgba8).expect("the picture is written");
+    }
+    picture
+}
+
+/// A camouflaged object bends the backdrop and lets it through, instead of
+/// showing the black that its light is made over.
+#[test]
+fn a_camouflaged_object_shows_its_backdrop() {
+    const BACKDROPS: [f32; 2] = [0.1, 0.7];
+    for (game, path) in [
+        (GameId::HaloCe, r"characters\cyborg\cyborg"),
+        (GameId::Halo2, r"objects\characters\masterchief\masterchief"),
+        (GameId::Halo3, r"objects\characters\masterchief\masterchief"),
+        (GameId::Halo3Odst, r"objects\characters\marine\marine"),
+        (GameId::HaloReach, r"objects\characters\spartans\spartans"),
+        (GameId::Halo4, r"objects\characters\storm_masterchief\storm_masterchief"),
+        (GameId::Halo2Amp, r"objects\characters\storm_masterchief\storm_masterchief"),
+    ] {
+        let Some(mut shot) = WorldShot::object(game, (b"bipd", path)) else { continue };
+        let bare = over_backdrop(&mut shot, Backdrop::Theme([BACKDROPS[0]; 3]), false, "bare");
+        let [dark, light] = BACKDROPS.map(|value| over_backdrop(&mut shot, Backdrop::Theme([value; 3]), true, &format!("camo-{value}")));
+        let solid: Vec<usize> = (0..bare.depth.len()).filter(|&at| bare.depth[at] > 0.0).collect();
+        let mean = |picture: &Picture| solid.iter().map(|&at| f32::from(picture.ldr[at * 4 + 1]) / 255.0).sum::<f32>() / solid.len() as f32;
+        let [on_dark, on_light] = [&dark, &light].map(mean);
+        eprintln!("{game} {path}: {} solid, {:.3} bare, {on_dark:.3} on {}, {on_light:.3} on {}", solid.len(), mean(&bare), BACKDROPS[0], BACKDROPS[1]);
+        assert!(on_light - on_dark > 0.5 * (BACKDROPS[1] - BACKDROPS[0]), "{game} {path}: the backdrop does not show through");
+        // An even backdrop hides a bend, so the depth says that it was drawn.
+        let laid = solid.iter().filter(|&&at| light.depth[at] > 0.0).count();
+        assert!(laid * 10 > solid.len() * 9, "{game} {path}: the camouflage covers {laid} pixels of {}", solid.len());
+    }
+}
+
+/// Halo 3 and ODST sort a camouflaged object as one element of the normal
+/// layer at its middle among everybody else's see-through parts (Sapien
+/// `0x1408603D7`, ODST `0x1408D5246`), and its own parts, glass too, are drawn
+/// by that element alone (`0x140860DC0`): a group of the one list, which leaves
+/// the object's parts out, and the picture behind copied by the first group.
+#[test]
+fn a_halo3_camouflaged_object_is_one_element_of_the_see_through_sort() {
+    for game in [GameId::Halo3, GameId::Halo3Odst] {
+        let Some(mut shot) = WorldShot::object(game, (b"vehi", r"objects\vehicles\warthog\warthog")) else { continue };
+        let picture = over_backdrop(&mut shot, Backdrop::Theme([0.4; 3]), true, "camo-sort");
+        let stages = &picture.frame.stages.stages;
+        assert!(!stages.iter().any(|stage| stage.id == StageId::Camo), "{game}: the camouflage is a stage of its own");
+        let lists: Vec<_> = stages
+            .iter()
+            .filter_map(|stage| match &stage.kind {
+                StageKind::Draw(draw) if stage.id == StageId::Transparents => Some(draw),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lists.len(), 1, "{game}: the see-through parts are split");
+        let groups = &lists[0].sorted_groups;
+        assert_eq!(groups.len(), 1, "{game}: one camouflaged object");
+        let ids: Vec<StageId> = groups[0].stages.iter().map(|stage| stage.id).collect();
+        assert_eq!(ids.first(), Some(&StageId::BehindCopy), "{game}: {ids:?}");
+        assert!(ids.contains(&StageId::Camo), "{game}: {ids:?}");
+        let parts = lists[0].parts.as_ref().expect("the object's own parts are left out of the list");
+        assert!(!parts.0.is_empty() && parts.0.iter().all(|(_, parts)| parts.is_empty()));
+    }
+}
+
+/// Halo CE queues every part of a camouflaged object (MCC Sapien 0x6204E0):
+/// its `shader_model` parts sort as its camouflage, and its see-through parts
+/// (the warthog's meters and decals) wait in a list of their own (0x62099F)
+/// that is drawn with their own shaders right after the object's last
+/// camouflaged part (0x755BB2 to 0x755BF8), never on their own in the list.
+#[test]
+fn a_camouflaged_halo1_object_draws_its_see_through_parts_after_it() {
+    let Some(mut shot) = WorldShot::object(GameId::HaloCe, (b"vehi", r"vehicles\warthog\warthog")) else { return };
+    let picture = over_backdrop(&mut shot, Backdrop::Theme([0.4; 3]), true, "camo-see-through");
+    let stages = &picture.frame.stages.stages;
+    let list = stages
+        .iter()
+        .find_map(|stage| match &stage.kind {
+            StageKind::Draw(draw) if stage.id == StageId::Transparents && !draw.sorted_groups.is_empty() => Some(draw),
+            _ => None,
+        })
+        .expect("the camouflaged object is a group of the see-through list");
+    let parts = list.parts.as_ref().expect("the object's own parts are left out of the list");
+    assert!(!parts.0.is_empty() && parts.0.iter().all(|(_, parts)| parts.is_empty()));
+    let ids: Vec<StageId> = list.sorted_groups[0].stages.iter().map(|stage| stage.id).collect();
+    let camo = ids.iter().position(|id| *id == StageId::Camo).expect("the camouflage");
+    assert_eq!(ids.get(camo + 1), Some(&StageId::Transparents), "{ids:?}");
+    let StageKind::Draw(own) = &list.sorted_groups[0].stages[camo + 1].kind else { panic!("a draw") };
+    assert!(own.parts.as_ref().is_some_and(|parts| parts.0.iter().any(|(_, parts)| !parts.is_empty())), "no see-through part of its own");
+}
+
+/// Halo CE hands a unit's camouflage down to the weapon it holds, and a partial
+/// one covers the object's own look by its amount.
+#[test]
+fn a_half_camouflaged_halo1_unit_takes_its_weapon_along() {
+    const BACKDROP: Backdrop = Backdrop::Theme([0.7; 3]);
+    let Some(mut shot) = WorldShot::object(GameId::HaloCe, (b"bipd", r"characters\cyborg\cyborg")) else { return };
+    let unit = ObjectIndex(0);
+    let amount = FunctionName::of("active_camouflage");
+    let mut picture = |value: f32| {
+        Arc::make_mut(&mut shot.preview.world.objects).set_input(unit, amount, Some(value));
+        let states = &shot.preview.world.objects;
+        let held: Vec<_> = states.objects().iter().filter(|(_, row)| row.parent == Some(unit)).map(|(index, _)| index).collect();
+        assert!(!held.is_empty(), "the unit holds nothing");
+        for index in held {
+            let state = states.row(index);
+            assert_eq!((state.camo, state.camo_from), (value, (value > 0.0).then_some(unit)));
+        }
+        over_backdrop(&mut shot, BACKDROP, false, &format!("amount-{value}"))
+    };
+    let [none, half, full] = [0.0, 0.5, 1.0].map(&mut picture);
+    let solid: Vec<usize> = (0..none.depth.len()).filter(|&at| none.depth[at] > 0.0).collect();
+    let mean = |picture: &Picture| solid.iter().map(|&at| f32::from(picture.ldr[at * 4 + 1]) / 255.0).sum::<f32>() / solid.len() as f32;
+    let [none, half, full] = [&none, &half, &full].map(mean);
+    eprintln!("{none:.3} without, {half:.3} at a half, {full:.3} in full");
+    assert!((half - (none + full) / 2.0).abs() < 0.02, "{none} without, {half} at a half, {full} in full");
+}
+
+/// A surface that multiplies the picture by its color multiplies the page's
+/// color too where nothing solid is behind it: Halo 2 Anniversary's camouflage
+/// power-up has a `multiply` shell round an opaque core, and besides it only an
+/// `additive` one, which can only brighten. Counted in the light's alpha alone,
+/// the shell left the backdrop as it was.
+#[test]
+fn a_surface_that_multiplies_darkens_the_backdrop() {
+    const LIGHT: f32 = 0.7;
+    let path = r"objects\multi\powerups\h2a_activecamo_blue\h2a_activecamo";
+    let Some(mut shot) = WorldShot::object(GameId::Halo2Amp, (b"eqip", path)) else { return };
+    let picture = over_backdrop(&mut shot, Backdrop::Theme([LIGHT; 3]), false, "multiply");
+    let darker = (0..picture.depth.len())
+        .filter(|&at| picture.depth[at] == 0.0 && f32::from(picture.ldr[at * 4 + 1]) / 255.0 < LIGHT - 0.04)
+        .count();
+    eprintln!("{path}: {darker} open pixels darker than the backdrop");
+    assert!(darker > 0, "{path}: the shell leaves the backdrop as it is");
+}
+
+/// The page's color shows through an object's glass and glows, by the coverage
+/// in the picture's alpha, and never replaces them.
+#[test]
+fn an_object_alone_blends_with_its_backdrop() {
+    const DARK: f32 = 0.1;
+    const LIGHT: f32 = 0.7;
+    for (game, path) in [
+        (GameId::HaloCe, r"vehicles\warthog\warthog"),
+        (GameId::Halo2, r"objects\vehicles\warthog\warthog"),
+        (GameId::Halo3, r"objects\vehicles\warthog\warthog"),
+        (GameId::Halo3Odst, r"objects\vehicles\warthog\warthog"),
+        (GameId::HaloReach, r"objects\vehicles\human\warthog\warthog"),
+        (GameId::Halo4, r"objects\vehicles\human\storm_warthog\storm_warthog"),
+        (GameId::Halo2Amp, r"objects\vehicles\h2a_warthog\h2a_warthog"),
+    ] {
+        let Some(mut shot) = WorldShot::object(game, (b"vehi", path)) else { continue };
+        let dark = over_backdrop(&mut shot, Backdrop::Theme([DARK; 3]), false, "dark");
+        let light = over_backdrop(&mut shot, Backdrop::Theme([LIGHT; 3]), false, "light");
+        if matches!(game, GameId::HaloCe | GameId::Halo2) {
+            // Drawn over the backdrop itself, in the game's own blends.
+            continue;
+        }
+        let clear = over_backdrop(&mut shot, Backdrop::Clear, false, "clear");
+        let (mut partly, mut glowing) = (0, 0);
+        for (at, &depth) in clear.depth.iter().enumerate() {
+            let pixel = |picture: &Picture| -> [f32; 4] { std::array::from_fn(|channel| f32::from(picture.ldr[at * 4 + channel]) / 255.0) };
+            let [own, on_dark, on_light] = [&clear, &dark, &light].map(pixel);
+            let covered = own[3];
+            assert!(depth == 0.0 || covered == 1.0, "{path}: a solid pixel covers {covered}");
+            partly += usize::from(covered > 0.05 && covered < 0.95);
+            glowing += usize::from(covered < 0.05 && own[..3].iter().any(|&value| value > 0.05));
+            for channel in 0..3 {
+                for (shown, backdrop) in [(on_dark, DARK), (on_light, LIGHT)] {
+                    let wanted = (own[channel] + backdrop * (1.0 - covered)).min(1.0);
+                    assert!((shown[channel] - wanted).abs() < 2.5 * LSB, "{path}: pixel {at} is {shown:?} over {backdrop}, alone {own:?}");
+                }
+            }
+        }
+        eprintln!("{path}: {partly} pixels partly covered, {glowing} only lit");
+        assert!(partly > 0, "{path}: no glass over the backdrop");
+    }
+}
+
 #[test]
 fn switching_bsps_and_back_keeps_every_binding_valid() {
     let scenario = r"scenarios\solo\03a_oldmombasa\03a_oldmombasa";
@@ -273,10 +477,26 @@ fn cyclotrons_elevator_draws_while_any_of_it_is_on_screen() {
     assert!(!drawn(3.05 - std::f32::consts::PI, 0.3), "the elevator is behind the camera");
 }
 
+/// The indices of every effect part `stages` draw, those of the sorted groups
+/// too.
+fn effect_indices(stages: &[crate::render::render_stages::StageDesc]) -> usize {
+    stages.iter().map(|stage| match &stage.kind {
+        StageKind::Draw(draw) => {
+            let own: usize = draw.effects.iter().flat_map(|effect| &effect.draws).map(|draw| draw.indices.len()).sum();
+            own + draw.sorted_groups.iter().map(|group| effect_indices(&group.stages)).sum::<usize>()
+        }
+        _ => 0,
+    }).sum()
+}
+
+/// Hiding every object type takes the particles, beams, light volumes and
+/// sprites the objects carry out of the frame, and showing them again brings
+/// back the same draws. What stands on no object (a scenario's effects) stays,
+/// so a level can draw fewer but not more; one of the levels must draw less.
 #[test]
 fn an_objects_effects_hide_with_it_in_every_game() {
-    use std::collections::BTreeSet;
-
+    let mut fewer = Vec::new();
+    let mut loaded = 0;
     for (game, scenario) in [
         (GameId::HaloCe, r"levels\a30\a30"),
         (GameId::Halo2, r"scenarios\multi\elongation\elongation"),
@@ -287,25 +507,23 @@ fn an_objects_effects_hide_with_it_in_every_game() {
         (GameId::Halo2Amp, r"levels\sway\ca_zanzibar\ca_zanzibar"),
     ] {
         let Some(mut shot) = WorldShot::level(game, scenario, None) else { continue };
+        loaded += 1;
         let mut input = opening_input(&shot);
         input.all_clusters = true;
         drop(shot.frame(&input));
         shot.advance_to(2.0);
-        let mut effects = |input: &ViewInput| {
-            let frame = shot.frame(input);
-            let plan = shot.planned(&frame);
-            let instances = &shot.preview.world.instances;
-            plan.instances.iter().filter_map(|instance| match instances.get(instance.slot).pick.decode() {
-                Picked::Effect(object) => Some(object),
-                Picked::Nothing | Picked::Instance(_) | Picked::Object(_) | Picked::Other(_, _) => None,
-            }).collect::<BTreeSet<_>>()
-        };
-        let on = effects(&input);
+        let mut drawn = |input: &ViewInput| effect_indices(&shot.frame(input).stages.stages);
+        let on = drawn(&input);
         input.hidden = ObjectType::creation_order(game).into();
-        assert!(effects(&input).is_empty(), "{scenario} still draws a hidden object's effects");
+        let hidden = drawn(&input);
+        assert!(hidden <= on, "{scenario} draws more effects with its objects hidden: {hidden} of {on} indices");
         input.hidden = Default::default();
-        assert_eq!(effects(&input), on, "{scenario} did not restore its object effects");
+        assert_eq!(drawn(&input), on, "{scenario} did not restore its object effects");
+        if hidden < on {
+            fewer.push(scenario);
+        }
     }
+    assert!(loaded == 0 || !fewer.is_empty(), "no level drew fewer effects with its objects hidden");
 }
 
 #[test]
@@ -777,4 +995,398 @@ fn m10_rolling_instance_queries_retest_hidden_geometry() {
         }
     }
     assert!(tested, "m10's rolling tests never rejected additional covered meshes");
+}
+
+/// The stage ids of a level's warm frame. Every frame target that a stage of
+/// `checked` names is one the frame declares.
+fn warm_stage_ids(game: GameId, scenario: &str, selection: Option<BspSelection>, checked: &[StageId]) -> Option<Vec<StageId>> {
+    use crate::harness::world_shot::{graph_caps, new_view};
+    use crate::render::render_stages::TargetRef;
+
+    let shot = WorldShot::level(game, scenario, selection)?;
+    let world = &shot.preview.world;
+    let input = opening_input(&shot);
+    let warm = world.warm_frame(&mut new_view(world), &input, &graph_caps(world, SIZE)).expect("a warm frame");
+    let frame = &warm.frame.stages;
+    for stage in frame.stages.iter().filter(|stage| checked.contains(&stage.id)) {
+        let named = stage.targets.color.iter().chain(&stage.targets.depth).chain(&stage.targets.inputs).chain(stage.reads.iter().map(|(target, _)| target));
+        for target in named {
+            if let TargetRef::Frame(id) = target {
+                assert!(frame.targets.iter().any(|known| known.id == *id), "{scenario}: {:?} names {id:?}, which the warm frame does not declare", stage.id);
+            }
+        }
+    }
+    Some(frame.stages.iter().map(|stage| stage.id).collect())
+}
+
+/// Halo CE's and Halo 2's lights, object shadows and sun glow are asked for
+/// while the level loads, whether or not the opening camera sees one. The kit's
+/// bloodgulch names no sky, so Halo CE's sun is a30's (`skydusk0`, whose sun
+/// has a glow).
+#[test]
+fn warm_frames_ask_for_lights_shadows_and_the_sun() {
+    let halo1 = [StageId::DynamicLights, StageId::SpecularLights, StageId::ShadowMap, StageId::ShadowBlurAcross, StageId::ShadowApply];
+    let halo1_sun = [StageId::SunGlowMask, StageId::SunGlowCopy, StageId::SunGlowBlur, StageId::SunGlow];
+    let halo2 = [
+        StageId::LightShadowMap, StageId::LightAlbedo, StageId::LightReceivers, StageId::LightDiffuse, StageId::LightSpecular,
+        StageId::SunGlowMask, StageId::SunGlowCopy, StageId::SunGlowBlur, StageId::SunGlow,
+    ];
+    for (game, scenario, selection, wanted) in [
+        (GameId::HaloCe, r"levels\test\bloodgulch\bloodgulch", None, &halo1[..]),
+        (GameId::HaloCe, r"levels\a30\a30", None, &halo1_sun[..]),
+        (GameId::Halo2, r"scenarios\solo\03a_oldmombasa\03a_oldmombasa", Some(BspSelection::SingleBsp(1)), &halo2[..]),
+    ] {
+        let Some(ids) = warm_stage_ids(game, scenario, selection, wanted) else { continue };
+        for id in wanted {
+            assert!(ids.contains(id), "{scenario}: the warm frame has no {id:?}");
+        }
+    }
+}
+
+/// The post passes that a cluster's camera fx entry switches on are asked for
+/// while the level loads, whatever the opening cluster's entry says.
+#[test]
+fn warm_frames_ask_for_the_post_of_every_cluster() {
+    let halo3 = [
+        StageId::LightShaftsExtract, StageId::LightShaftsMarch, StageId::LightShaftsAdd,
+        StageId::SsaoMask, StageId::SsaoBlur, StageId::SsaoApply, StageId::Exposure,
+    ];
+    for (game, scenario, wanted) in [
+        (GameId::Halo3, r"levels\multi\guardian\guardian", &halo3[..]),
+        (GameId::Halo3Odst, r"levels\atlas\sc100\sc100", &[StageId::Exposure][..]),
+        (GameId::Halo4, r"levels\multi\z11_valhalla\z11_valhalla", &[StageId::Exposure, StageId::Composite][..]),
+        (GameId::Halo2Amp, r"levels\sway\ca_zanzibar\ca_zanzibar", &[StageId::Exposure, StageId::Composite][..]),
+    ] {
+        let Some(ids) = warm_stage_ids(game, scenario, None, wanted) else { continue };
+        for id in wanted {
+            assert!(ids.contains(id), "{scenario}: the warm frame has no {id:?}");
+        }
+    }
+}
+
+/// Halo CE's effect scenery runs on the level clock: from a camera above one
+/// of a10's steam jets (`scenery\emitters\steam jets\steam jets`, placed at
+/// load), the sprites of the level's particles and particle systems at one
+/// second differ from those a second later, and both moments draw some.
+#[test]
+fn ce_effect_scenery_runs_on_the_level_clock() {
+    let game = GameId::HaloCe;
+    let Some(mut shot) = WorldShot::level(game, r"levels\a10\a10", None) else { return };
+    let steam = {
+        let objects = shot.preview.world.objects.objects();
+        let found = (0u32..).zip(&objects.objects).map(|(at, _)| ObjectIndex(at)).find(|&index| {
+            objects.definition_of(index).is_some_and(|definition| definition.tag.path.eq_ignore_ascii_case(r"scenery\emitters\steam jets\steam jets"))
+        });
+        found.expect("a10 places steam jets at load")
+    };
+    // The game makes a level's new particles only in the clusters its eyes
+    // activate (Sapien 0x4B3EA0, `render_world`): the camera stands inside
+    // the level, above the jet or out along its front, looking at it.
+    let transform = shot.preview.world.objects.row(steam).transform;
+    let jet = [transform[9], transform[10], transform[11]];
+    let front = [transform[0], transform[1], transform[2]];
+    let candidates = [4.0f32, 2.0, 1.0, 0.5].into_iter().flat_map(|distance| {
+        let above = ([jet[0], jet[1], jet[2] + distance], 0.0, -1.5);
+        let out = std::array::from_fn::<f32, 3, _>(|axis| jet[axis] + front[axis] * distance);
+        let back = (-front[1]).atan2(-front[0]);
+        let pitch = (-front[2]).clamp(-1.0, 1.0).asin().clamp(-1.5, 1.5);
+        [above, (out, back, pitch)]
+    });
+    let mut chosen = None;
+    for (eye, yaw, pitch) in candidates {
+        let input = shot.input(view_at(game, eye, yaw, pitch, SIZE));
+        let frame = shot.frame(&input);
+        if frame.visible.start.is_some() {
+            chosen = Some(input);
+            break;
+        }
+    }
+    let input = chosen.expect("a camera by a10's steam jet stands inside the level");
+    let sprites = |shot: &WorldShot| {
+        let mut out = Vec::new();
+        shot.preview.world.sim.effects.classic.quads(&input.view, &mut out);
+        out.into_iter().map(|sprite| sprite.corners).collect::<Vec<_>>()
+    };
+    shot.advance_to(1.0);
+    let first = sprites(&shot);
+    shot.advance_to(2.0);
+    let later = sprites(&shot);
+    eprintln!("a10 steam: {} sprites at 1 s, {} at 2 s", first.len(), later.len());
+    assert!(!first.is_empty() && !later.is_empty(), "the steam draws");
+    assert_ne!(first, later, "the steam moves on with the clock");
+}
+
+/// a30's waterfall spray (`waterspray.particle`, whose second map is a
+/// `zsprite`) reaches the renderer with a radius: with none it would draw as a
+/// plain sprite.
+#[test]
+fn ce_a30_spray_has_a_zsprite_radius() {
+    use blam_sim::bitmaps::bitmap_group_halo1::Anchor;
+    use blam_sim::effects::classic_effects::{BigSprites, CeSprite, settle_groups};
+    let game = GameId::HaloCe;
+    let Some(mut shot) = WorldShot::level(game, r"levels\a30\a30", None) else { return };
+    let input = shot.input(view_at(game, [56.41, -58.18, 63.96], 1.75, -0.3, SIZE));
+    assert!(shot.frame(&input).visible.start.is_some(), "the camera stands inside the level");
+    shot.advance_to(1.0);
+    let mut sprites = Vec::new();
+    shot.preview.world.sim.effects.classic.quads(&input.view, &mut sprites);
+    settle_groups(&input.view, &mut sprites, &mut BigSprites::default());
+    let is_zsprite = |sprite: &&CeSprite| sprite.look.secondary.as_ref().is_some_and(|map| map.anchor == Anchor::Zsprite);
+    let radii: Vec<f32> = sprites.iter().filter(is_zsprite).filter_map(|sprite| Some(sprite.shader?.radius)).collect();
+    assert!(!radii.is_empty(), "the spray is in flight");
+    assert!(radii.iter().all(|radius| *radius > 0.0), "{radii:?}");
+}
+
+/// Halo 4 draws every placed decal (`DecalManager::RenderDecals`, neither
+/// cluster nor distance: Sapien 0x14050BEC0): from cameras around a few of
+/// `ca_warhouse`'s decals, the decals change the picture against one drawn
+/// without them. Control: the decal stages kept but given nothing to draw
+/// agree with the picture without them.
+#[test]
+fn warhouse_decals_change_the_picture() {
+    use crate::render::render_stages::StageView;
+    use crate::render::render_visibility::VisibleSet;
+    let game = GameId::Halo4;
+    let scenario = r"levels\multi\ca_warhouse\ca_warhouse";
+    let Some(mut shot) = WorldShot::level(game, scenario, None) else { return };
+    let decal_tags = DrawableTags::DECAL.union(DrawableTags::DECAL_LIT);
+    let decals: Vec<_> = shot.preview.world.instances.iter().filter(|(_, instance)| instance.tags.intersects(decal_tags)).map(|(slot, _)| slot).collect();
+    assert!(!decals.is_empty(), "ca_warhouse places decals");
+    let differing = |a: &Picture, b: &Picture| a.ldr.as_chunks::<4>().0.iter().zip(b.ldr.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+    let directions = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+    let mut best = 0;
+    'decals: for &slot in decals.iter().step_by((decals.len() / 4).max(1)).take(4) {
+        let sphere = shot.preview.world.instances.sphere(slot);
+        for direction in directions {
+            let back = sphere.radius + 2.5;
+            let eye: [f32; 3] = std::array::from_fn(|axis| sphere.center[axis] + direction[axis] * back);
+            let yaw = (-direction[1]).atan2(-direction[0]);
+            let pitch = (-direction[2]).asin().clamp(-1.5, 1.5);
+            let with = shot.input(view_at(game, eye, yaw, pitch, SIZE));
+            let mut without = shot.input(view_at(game, eye, yaw, pitch, SIZE));
+            without.layers = without.layers.without(Layer::Decals);
+            let shown = draw(&mut shot, &with, scenario);
+            let bare = draw(&mut shot, &without, scenario);
+            let changed = differing(&shown, &bare);
+            let view = with.view;
+            let empty = shot.draw_changed(&with, |frame| {
+                for stage in frame.stages.stages.iter_mut().filter(|stage| matches!(stage.id, StageId::DecalsAlbedo | StageId::DecalsLit)) {
+                    stage.view = Some(Arc::new(StageView { view, visible: Some(VisibleSet::default()), viewport: None }));
+                }
+            });
+            let agreed = differing(&empty, &bare);
+            eprintln!("decal {slot} from {direction:?}: changes {changed} px; the empty control {agreed} px");
+            assert!(agreed <= 4, "a decal stage with nothing to draw changed the picture ({agreed} px)");
+            best = best.max(changed);
+            if best >= 100 {
+                break 'decals;
+            }
+        }
+    }
+    assert!(best >= 100, "no camera saw a decal change the picture (best {best} px)");
+}
+
+/// Guardian (Halo 3) places 78 decals whose shader bump-maps before the
+/// lights (`bump_mapping` not `leave`, `render_pass` `pre_lighting`). Seen from
+/// above one of them, every relief stage draws one decal, right after an
+/// albedo stage whose last decal is that one: its color goes down first,
+/// then its normal, before the next placed decal can change what it reads.
+#[test]
+fn a_bump_decal_draws_its_normal_pass_second() {
+    let game = GameId::Halo3;
+    let scenario = r"levels\multi\guardian\guardian";
+    let Some(mut shot) = WorldShot::level(game, scenario, None) else { return };
+    let bumped: Vec<u32> = shot.preview.world.instances.iter().filter(|(_, instance)| instance.tags.intersects(DrawableTags::DECAL_BUMP)).map(|(slot, _)| slot).collect();
+    assert!(!bumped.is_empty(), "guardian places decals that bump-map before the lights");
+    let drawn = |stage: &crate::render::render_stages::StageDesc| -> Vec<u32> {
+        stage.view.as_ref().and_then(|view| view.visible.as_ref()).map_or_else(Vec::new, |visible| visible.instances.iter().map(|(slot, _)| *slot).collect())
+    };
+    let mut checked = 0;
+    for &slot in bumped.iter().take(16) {
+        let sphere = shot.preview.world.instances.sphere(slot);
+        let eye = [sphere.center[0], sphere.center[1], sphere.center[2] + sphere.radius + 1.5];
+        let input = shot.input(view_at(game, eye, 0.0, -1.5, SIZE));
+        let frame = shot.frame(&input);
+        let stages = &frame.stages.stages;
+        for (at, stage) in stages.iter().enumerate().filter(|(_, stage)| stage.id == StageId::DecalsBump) {
+            let relief = drawn(stage);
+            assert_eq!(relief.len(), 1, "one relief decal a stage: {relief:?}");
+            let before = &stages[at - 1];
+            assert_eq!(before.id, StageId::DecalsAlbedo, "the relief follows the albedo");
+            assert_eq!(drawn(before).last(), relief.first(), "its color goes down just before its relief");
+            checked += 1;
+        }
+        if checked > 0 {
+            break;
+        }
+    }
+    assert!(checked > 0, "no view above guardian's bump decals drew a relief stage");
+}
+
+/// Valhalla (Halo 4) at the cameras of the owner's shots f15-2129 (313: the
+/// ground's crack decal `cracks_tough_valhalla`; 315 and 316: the cliff's
+/// `bandage_mesa_grass2`): the pixels the decals change stay finite and lit.
+/// A decal pixel is black when its light falls under a tenth of the same
+/// pixel without decals; at most 1 in 20 may be.
+#[test]
+fn valhalla_decals_stay_lit_at_the_users_cameras() {
+    let game = GameId::Halo4;
+    let scenario = r"levels\multi\z11_valhalla\z11_valhalla";
+    let Some(mut shot) = WorldShot::level(game, scenario, None) else { return };
+    const SHOT_SIZE: [u32; 2] = [738, 473];
+    let luminance = |t: &[f32]| 0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2];
+    let cameras: [(&str, [f32; 3], f32, f32); 3] =
+        [("313", [166.18, 80.01, 5.91], -2.6195, -0.5537), ("315", [147.92, 70.04, 4.78], -2.5179, 0.9190), ("316", [149.04, 68.63, 5.30], -2.3360, 0.4032)];
+    for (name, eye, yaw, pitch) in cameras {
+        let with = shot.input(view_at(game, eye, yaw, pitch, SHOT_SIZE));
+        let mut without = shot.input(view_at(game, eye, yaw, pitch, SHOT_SIZE));
+        without.layers = without.layers.without(Layer::Decals);
+        let lit = draw(&mut shot, &with, name).hdr.expect("Halo 4 draws light");
+        let bare = draw(&mut shot, &without, name).hdr.expect("Halo 4 draws light");
+        let (mut covered, mut black, mut unfinite) = (0usize, 0usize, 0usize);
+        for (with, bare) in lit.as_chunks::<4>().0.iter().zip(bare.as_chunks::<4>().0) {
+            if with[..3].iter().any(|v| !v.is_finite()) {
+                unfinite += 1;
+                continue;
+            }
+            let (a, b) = (luminance(with), luminance(bare));
+            if (a - b).abs() <= 1e-4 {
+                continue;
+            }
+            covered += 1;
+            black += usize::from(a < 0.1 * b);
+        }
+        eprintln!("{name}: the decals change {covered} px, {black} black, {unfinite} not finite");
+        assert!(covered >= 200, "{name}: the decals changed only {covered} px: not the owner's view of a decal");
+        assert_eq!(unfinite, 0, "{name}: non-finite pixels");
+        assert!(black * 20 <= covered, "{name}: {black} of {covered} decal pixels black");
+    }
+}
+
+/// m10's ramp grates (BSP 2, instances 1953 to 1955) are cutouts: seen
+/// through them, the ramp both covers the level behind (nearer depth than the
+/// picture without the grates) and leaves it open (the same depth). A cutout
+/// drawn solid has no open pixels.
+#[test]
+fn m10_grate_cutouts_keep_their_holes() {
+    use crate::render::render_structure::InstanceOrigin;
+    const GRATE_SIZE: [u32; 2] = [784, 500];
+    let game = GameId::HaloReach;
+    let Some(mut shot) = WorldShot::level(game, M10, None) else { return };
+    let grate: Vec<u32> = (0..).zip(shot.preview.world.assets.origins.instances.iter())
+        .filter(|(_, origin)| matches!(origin, InstanceOrigin::Instance { bsp: 2, index: 1953..=1955 }))
+        .map(|(slot, _)| slot)
+        .collect();
+    assert!(!grate.is_empty(), "m10 places the ramp's grates");
+    // Rows from the top as the old shot's, the picture's from the bottom.
+    let region = |[left, top, right, bottom]: [usize; 4]| {
+        let [w, h] = GRATE_SIZE.map(|n| n as usize);
+        (top..bottom).flat_map(move |y| (left..right).map(move |x| (h - 1 - y) * w + x))
+    };
+    for [x, y, z, yaw, pitch] in [[150.71, 55.10, 0.36, -0.68, -0.46], [151.43, 51.20, -1.46, 1.07, -0.22f32]] {
+        let input = shot.input(view_at(game, [x, y, z], yaw, pitch, GRATE_SIZE));
+        let with = draw(&mut shot, &input, M10).depth;
+        let behind = shot.draw_changed(&input, |frame| {
+            Arc::make_mut(&mut frame.visible).set.instances.retain(|(slot, _)| !grate.contains(slot));
+        }).depth;
+        let ramp = || region([390, 190, 526, 275]);
+        let covered = ramp().filter(|&p| with[p] > behind[p]).count();
+        let open = ramp().filter(|&p| with[p] == behind[p] && behind[p] > 0.0).count();
+        assert!(covered > 500 && open > 500, "{x} {y} {z}: {covered} metal pixels, {open} pixels through the holes");
+    }
+}
+
+/// The lightmap of New Mombasa's second BSP has 585 images, whose rows are more
+/// bytes than a skim's payload: they once read as images without pixels, and
+/// every lightmapped wall was white.
+#[test]
+fn new_mombasas_second_bsp_is_lit() {
+    let game = GameId::Halo2;
+    let scenario = r"scenarios\solo\03b_newmombasa\03b_newmombasa";
+    let Some(mut shot) = WorldShot::level(game, scenario, Some(BspSelection::SingleBsp(1))) else { return };
+    let unread: Vec<_> = shot.preview.notes.iter().filter(|note| note.contains("lightmap_bitmaps")).collect();
+    assert!(unread.is_empty(), "{} notes: {:?}", unread.len(), unread.first());
+    let size = [1230, 784];
+    let input = shot.input(view_at(game, [233.56, 206.25, -5.15], -2.09, -0.42, size));
+    let picture = draw(&mut shot, &input, scenario);
+    if let Some(folder) = std::env::var_os("BABOON_TEST_SHOT_DIR") {
+        let rows = picture.ldr.chunks_exact(size[0] as usize * 4).rev();
+        let opaque: Vec<u8> = rows.flat_map(|row| row.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255])).collect();
+        let file = std::path::Path::new(&folder).join("halo2-newmombasa-bsp1.png");
+        image::save_buffer(&file, &opaque, size[0], size[1], image::ExtendedColorType::Rgba8).expect("the picture is written");
+    }
+    let pixels = picture.ldr.as_chunks::<4>().0;
+    let white = pixels.iter().filter(|pixel| pixel[..3].iter().all(|&channel| channel > 250)).count();
+    assert!(white * 50 < pixels.len(), "{white} of {} pixels are white", pixels.len());
+}
+
+/// The ponds of New Mombasa's park are sections of the BSP whose shader has the
+/// `water` flag. The flag only sorts them first in the one list of transparents
+/// (MCC Sapien `0xA6F910`); the stage of the water grid draws the grid alone.
+#[test]
+fn new_mombasas_ponds_are_sorted_transparents() {
+    let game = GameId::Halo2;
+    let scenario = r"scenarios\solo\03b_newmombasa\03b_newmombasa";
+    let Some(mut shot) = WorldShot::level(game, scenario, Some(BspSelection::SingleBsp(1))) else { return };
+    let size = [1230, 784];
+    let input = shot.input(view_at(game, [235.65, 152.08, -17.93], -1.645, -0.22, size));
+    let frame = shot.frame(&input);
+    let world = &shot.preview.world;
+    let mut ponds = Vec::new();
+    for (slot, instance) in world.instances.iter().filter(|(slot, _)| frame.visible.set.contains(*slot)) {
+        for part in &world.assets.meshes[instance.mesh.0 as usize].desc.parts {
+            let origin = &world.assets.materials[part.material.0 as usize].origin;
+            if part.index_count > 0 && origin.as_ref().is_some_and(|origin| format!("{origin:?}").contains("park_pond")) {
+                ponds.push((slot, part.kind));
+            }
+        }
+    }
+    assert!(!ponds.is_empty(), "no pond is in view");
+    assert!(ponds.iter().all(|(slot, _)| ponds.contains(&(*slot, PartKind::Transparent))), "{ponds:?}");
+
+    let wet = draw(&mut shot, &input, scenario);
+    let dry = shot.draw_changed(&input, |frame| frame.stages.stages.retain(|stage| stage.id != StageId::Transparents));
+    if let Some(folder) = std::env::var_os("BABOON_TEST_SHOT_DIR") {
+        for (name, picture) in [("wet", &wet), ("dry", &dry)] {
+            let rows = picture.ldr.chunks_exact(size[0] as usize * 4).rev();
+            let opaque: Vec<u8> = rows.flat_map(|row| row.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255])).collect();
+            let file = std::path::Path::new(&folder).join(format!("halo2-pond-{name}.png"));
+            image::save_buffer(&file, &opaque, size[0], size[1], image::ExtendedColorType::Rgba8).expect("the picture is written");
+        }
+    }
+    let changed = compare(&wet.ldr, &dry.ldr, 8.0 / 255.0);
+    assert!(changed.differing * 10 > changed.pixels, "the ponds change {} of {} pixels", changed.differing, changed.pixels);
+}
+
+/// a30's `valley` fog lies in the ravine. The boulders on its floor draw with
+/// `model_fogged.vsh` and sink into the fog; with the fog's plane taken from
+/// the view, the same draws are clear.
+#[test]
+fn ce_a30_boulders_sink_into_the_valley_fog() {
+    let game = GameId::HaloCe;
+    let scenario = r"levels\a30\a30";
+    let Some(mut shot) = WorldShot::level(game, scenario, None) else { return };
+    let size = [1230, 784];
+    let input = shot.input(view_at(game, [-50.65, 7.90, 84.57], -1.7, -0.6, size));
+    let whole = draw(&mut shot, &input, scenario);
+    let mut objects = |planar: bool| shot.draw_changed(&input, |frame| {
+        frame.stages.stages.retain(|stage| matches!(stage.id, StageId::Clear | StageId::Objects));
+        let GameView::Halo1(view) = &mut frame.game else { panic!("a view of Halo CE") };
+        assert_eq!(view.fog.planar.mode, 1, "the valley has a fog plane");
+        if !planar {
+            view.fog.planar.mode = 0;
+        }
+    });
+    let (fogged, clear) = (objects(true), objects(false));
+    if let Some(folder) = std::env::var_os("BABOON_TEST_SHOT_DIR") {
+        for (name, picture) in [("whole", &whole), ("fogged", &fogged), ("clear", &clear)] {
+            let rows = picture.ldr.chunks_exact(size[0] as usize * 4).rev();
+            let opaque: Vec<u8> = rows.flat_map(|row| row.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255])).collect();
+            let file = std::path::Path::new(&folder).join(format!("ce-a30-fog-{name}.png"));
+            image::save_buffer(&file, &opaque, size[0], size[1], image::ExtendedColorType::Rgba8).expect("the picture is written");
+        }
+    }
+    let changed = compare(&fogged.ldr, &clear.ldr, 8.0 / 255.0);
+    assert!(changed.differing > 2_000, "the fog changes {} of {} pixels", changed.differing, changed.pixels);
+    assert!(changed.differing * 2 < changed.pixels, "control: what is above the plane stays clear: {}", changed.differing);
 }

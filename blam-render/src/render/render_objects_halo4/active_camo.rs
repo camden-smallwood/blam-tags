@@ -13,6 +13,10 @@
 //! drawn before it still hides it. Holograms draw in their own passes,
 //! camouflaged or not.
 //!
+//! Over a lit base the camouflage is pulled toward the eye by `camo depth bias
+//! function` of `globals`, read at the object's distance ([`H4Camo::depth_bias`]):
+//! each such object draws in the state of its own pull.
+//!
 //! An object is as camouflaged as its row says ([`ObjectState::camo`]), at full
 //! while the switch of an object preview is on. In Halo 2 Anniversary two flags
 //! of the model win over both ([`CamoPolicy`], 0x140ADC370).
@@ -23,6 +27,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
+use blam_sim::effects::effect_world::EffectWorld;
 use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex};
 use blam_sim::render::render_active_camo_halo4::{CamoPolicy, H4Camo, H4CamoDraw};
 use blam_sim::render_methods::render_method_forms::DefaultImage;
@@ -33,12 +38,13 @@ use blam_tags_definitions::runtime::TagReference;
 
 use super::{H4ModelRules, H4Surface};
 use crate::main::preview_load::{LoadCx, LoadError};
+use crate::rasterizer::rasterizer_states::{DepthBiasKey, PassState};
 use crate::rasterizer::{Filter, SamplerState};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo4Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
 use crate::render::render_instance::{DrawableTags, PartChoice};
-use crate::render::render_object_layer::{ObjectLayer, ObjectSlots};
+use crate::render::render_object_layer::{ObjectLayer, ObjectSlots, object_lod_distance_in};
 use crate::render::render_object_model::{ModelPart, PartRole};
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_stages::{
@@ -49,7 +55,7 @@ use crate::render::render_world::WorldRef;
 use crate::render::views::game_views::Halo4Game;
 use crate::render::views::render_view_frame::ViewInput;
 use crate::render_methods::engine_rows::ExternTexture;
-use crate::render_methods::gen3_entries::{CAMO, CAMO_DEPTH};
+use crate::render_methods::gen3_entries::{CAMO, CAMO_DEPTH, camouflage};
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture, VertexKind};
 
 /// The lit picture as it was before the see-through things.
@@ -91,6 +97,34 @@ struct Camouflaged {
     slot: u32,
     draw: H4CamoDraw,
     parts: Arc<[u16]>,
+    /// The pull toward the eye at the object's distance, in the steps the
+    /// device takes ([`depth_bias_steps`]). Only over a lit base.
+    bias: i32,
+}
+
+impl Camouflaged {
+    /// The constant bias of its camouflage pass: the callback sets it after the
+    /// lit base (Halo 4 Sapien 0x140C9C916, H2A 0x140C9FB96) and clears it after
+    /// the camouflage (0x140C9CA8F). Without a base, none.
+    fn bias(&self) -> i32 {
+        if self.draw.has_base { self.bias } else { 0 }
+    }
+}
+
+/// The callback's bias as the device takes it (`0x140BFECB0`, H2A
+/// `0x140BFD180`): turned over for the reversed depth, times 2^24, cut toward
+/// zero; one that does not fit (or is not a number) becomes `i32::MIN`, as
+/// `cvttss2si` makes it. No slope. The game turns it over only while its depth
+/// stencil is `DXGI_FORMAT_D32_FLOAT_S8X24_UINT` (0x14: the reversed flag is
+/// set from the bound surface's format, 0x140C26351 and 0x140C26429; H2A
+/// 0x140C24FA1 and 0x140C25079), so the
+/// integer is applied by the float rule, a step 2^(exponent - 23) of the
+/// primitive's largest depth. Our depth is 32-bit float as well
+/// ([`depth_format`](crate::rasterizer::rasterizer_render_targets::depth_format)),
+/// where wgpu applies the same rule: the integer needs no conversion.
+fn depth_bias_steps(bias: f32) -> i32 {
+    let steps = -bias * 16_777_216.0;
+    if steps.is_nan() || !(-2_147_483_648.0..2_147_483_648.0).contains(&steps) { i32::MIN } else { steps as i32 }
 }
 
 impl H4ActiveCamo {
@@ -125,7 +159,7 @@ impl H4ActiveCamo {
             let row = world.instance(slot);
             let Some(object) = row.object else { continue };
             let Some(known) = self.objects.get(object.at()) else { continue };
-            let Some(amount) = known.amount(world, cx.input, object) else { continue };
+            let Some(amount) = known.amount(world, &cx.sim.effects, cx.input, object) else { continue };
             if self.camo.draw(amount, 0.0).has_base || known.parts(slot).is_none() {
                 continue;
             }
@@ -163,7 +197,7 @@ impl H4ActiveCamo {
             let row = world.instance(slot);
             let Some(object) = row.object else { continue };
             let Some(known) = self.objects.get(object.at()) else { continue };
-            let amount = if switched_on { above_zero(known.policy.amount(1.0)) } else { known.amount(world, cx.input, object) };
+            let amount = if switched_on { above_zero(known.policy.amount(1.0)) } else { known.amount(world, &cx.sim.effects, cx.input, object) };
             let (Some(amount), Some(own)) = (amount, known.parts(slot)) else { continue };
             let choice = cx.game.halo4().filter(|_| !warm).and_then(|view| view.objects.choice.get(object.at()));
             let detail = choice.map_or([1.0; 2], |lod| lod.detail);
@@ -174,7 +208,9 @@ impl H4ActiveCamo {
                 .map(|(at, _)| at)
                 .collect();
             if !parts.is_empty() {
-                found.push(Camouflaged { slot, draw: self.camo.draw(amount, cx.time), parts });
+                let distance = object_lod_distance_in(world.objects, object, &cx.input.view).unwrap_or(0.0);
+                let bias = depth_bias_steps(self.camo.depth_bias(distance));
+                found.push(Camouflaged { slot, draw: self.camo.draw(amount, cx.time), parts, bias });
             }
         }
         found.sort_unstable_by_key(|one| one.slot);
@@ -190,17 +226,22 @@ impl H4ActiveCamo {
         let mut objects: Vec<u32> = instances.filter(|slot| cx.world.instance(*slot).tags.intersects(DrawableTags::OBJECT)).collect();
         objects.sort_unstable();
         let overrides = Arc::new(overrides(&camouflaged, self.distortion.as_ref(), cx.caps.size));
-        for (slot, stage) in stages(&camouflaged, &objects, &overrides) {
+        for (slot, stage) in stages(&camouflaged, &objects, &overrides, warm) {
             out.push(slot, stage);
         }
     }
 }
 
 impl CamoObject {
-    /// `None`: not camouflaged.
-    fn amount(&self, world: WorldRef<'_>, input: &ViewInput, object: ObjectIndex) -> Option<f32> {
-        let switched_on = input.studio.as_ref().is_some_and(|studio| studio.switches.camo);
-        above_zero(self.policy.amount(if switched_on { 1.0 } else { world.objects.row(object).camo }))
+    /// `None`: not camouflaged. With what the object's effects' camo parts
+    /// add to its byte (`EffectsSubmitCamoAttachment`, Halo 4 Sapien
+    /// 0x1406483C0 into the render info's +0xE7, which the callback reads at
+    /// 0x140C9C70C; Halo 2 Anniversary 0x1406462B0), unless the page's switch
+    /// camouflages it in full.
+    fn amount(&self, world: WorldRef<'_>, effects: &EffectWorld, input: &ViewInput, object: ObjectIndex) -> Option<f32> {
+        let row = world.objects.row(object);
+        let own = if input.camouflaged() { input.camouflage(row) } else { effects.effect_camo_amount(object, input.camouflage(row)) };
+        above_zero(self.policy.amount(own))
     }
 
     /// What the parts of the object's mesh in `slot` are. `None`: not one of its
@@ -314,14 +355,16 @@ fn overrides(camouflaged: &[Camouflaged], distortion: Option<&MaterialTexture>, 
     }
     let mut textures = vec![(None, TextureSlot::Role(ExternTexture::CamoSource), MaterialTexture::frame(PICTURE, PICTURE_SAMPLER))];
     textures.extend(distortion.map(|texture| (None, TextureSlot::Name("distortionTexture_texture"), texture.clone())));
-    DrawOverrides { values, textures, indices: Vec::new() }
+    DrawOverrides { values, textures, ..DrawOverrides::default() }
 }
 
-/// The copy, the depth of what has no lit base, the camouflage. `objects`: the
+/// The copy, the depth of what has no lit base, the camouflage: one draw for
+/// the objects without a pull toward the eye, one for each pull. `objects`: the
 /// slots of all visible objects, ascending; those that are not `camouflaged`
-/// draw nothing here.
-fn stages(camouflaged: &[Camouflaged], objects: &[u32], overrides: &Arc<DrawOverrides>) -> Vec<(Halo4Slot, StageDesc)> {
-    let draw = |id: StageId, entry: EntryName, takes: &dyn Fn(&Camouflaged) -> bool| {
+/// draw nothing here. `warm`: every object also draws in the state of its pull,
+/// so that the state is ready when its base shows.
+fn stages(camouflaged: &[Camouflaged], objects: &[u32], overrides: &Arc<DrawOverrides>, warm: bool) -> Vec<(Halo4Slot, StageDesc)> {
+    let draw = |id: StageId, entry: EntryName, state: Option<PassState>, takes: &dyn Fn(&Camouflaged) -> bool| {
         let parts = objects.iter().map(|slot| {
             let own = camouflaged.binary_search_by_key(slot, |one| one.slot).ok().map(|at| &camouflaged[at]);
             (*slot, own.filter(|one| takes(one)).map_or_else(Arc::default, |one| Arc::clone(&one.parts)))
@@ -337,6 +380,7 @@ fn stages(camouflaged: &[Camouflaged], objects: &[u32], overrides: &Arc<DrawOver
             } else {
                 Arc::clone(overrides)
             }),
+            state_override: state,
             ..DrawStage::default()
         };
         let targets = TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() };
@@ -344,10 +388,21 @@ fn stages(camouflaged: &[Camouflaged], objects: &[u32], overrides: &Arc<DrawOver
     };
     let mut stages = vec![(Halo4Slot::CamoCopy, StageDesc::copy(StageId::BehindCopy, TargetRef::Hdr, PICTURE))];
     if camouflaged.iter().any(|one| !one.draw.has_base) {
-        stages.push((Halo4Slot::Camo, draw(StageId::CamoDepth, CAMO_DEPTH, &|one: &Camouflaged| !one.draw.has_base)));
+        stages.push((Halo4Slot::Camo, draw(StageId::CamoDepth, CAMO_DEPTH, None, &|one: &Camouflaged| !one.draw.has_base)));
     }
-    let camo = draw(StageId::Camo, CAMO, &|_: &Camouflaged| true);
-    stages.push((Halo4Slot::Camo, StageDesc { reads: vec![(PICTURE, Read::Material)], ..camo }));
+    let pull = |one: &Camouflaged| if warm { one.bias } else { one.bias() };
+    if warm || camouflaged.iter().any(|one| one.bias() == 0) {
+        let camo = draw(StageId::Camo, CAMO, None, &|one: &Camouflaged| warm || one.bias() == 0);
+        stages.push((Halo4Slot::Camo, StageDesc { reads: vec![(PICTURE, Read::Material)], ..camo }));
+    }
+    let mut pulls: Vec<i32> = camouflaged.iter().map(pull).filter(|steps| *steps != 0).collect();
+    pulls.sort_unstable();
+    pulls.dedup();
+    for steps in pulls {
+        let state = PassState { bias: DepthBiasKey::new(steps, 0.0), ..camouflage() };
+        let camo = draw(StageId::Camo, CAMO, Some(state), &|one: &Camouflaged| pull(one) == steps);
+        stages.push((Halo4Slot::Camo, StageDesc { reads: vec![(PICTURE, Read::Material)], ..camo }));
+    }
     stages
 }
 
@@ -358,7 +413,16 @@ mod tests {
 
     fn camouflaged(slot: u32, has_base: bool) -> Camouflaged {
         let draw = H4CamoDraw { factor: [1.0, 0.8, -0.8, 0.3], transform: [1.0, 1.0, 0.5, 0.25], textured: true, has_base };
-        Camouflaged { slot, draw, parts: Arc::from([0, 2]) }
+        Camouflaged { slot, draw, parts: Arc::from([0, 2]), bias: 0 }
+    }
+
+    fn pulled(slot: u32, has_base: bool, bias: i32) -> Camouflaged {
+        Camouflaged { bias, ..camouflaged(slot, has_base) }
+    }
+
+    fn state_of(stage: &StageDesc) -> Option<&PassState> {
+        let StageKind::Draw(draw) = &stage.kind else { panic!("a draw stage") };
+        draw.state_override.as_ref()
     }
 
     fn parts_of(stage: &StageDesc) -> Vec<(u32, usize)> {
@@ -373,7 +437,7 @@ mod tests {
     #[test]
     fn the_copy_comes_first_and_a_hidden_base_gets_its_depth() {
         let overrides = Arc::new(DrawOverrides::default());
-        let made = stages(&[camouflaged(4, false), camouflaged(9, true)], &[2, 4, 9], &overrides);
+        let made = stages(&[camouflaged(4, false), camouflaged(9, true)], &[2, 4, 9], &overrides, false);
         let ids: Vec<_> = made.iter().map(|(slot, stage)| (*slot, stage.id)).collect();
         assert_eq!(ids, [(Halo4Slot::CamoCopy, StageId::BehindCopy), (Halo4Slot::Camo, StageId::CamoDepth), (Halo4Slot::Camo, StageId::Camo)]);
         assert!(Halo4Slot::CamoCopy < Halo4Slot::Transparents && Halo4Slot::Transparents < Halo4Slot::Camo && Halo4Slot::Camo < Halo4Slot::Composite);
@@ -382,8 +446,52 @@ mod tests {
         assert_eq!(made[2].1.reads, [(PICTURE, Read::Material)]);
         assert!(made.iter().all(|(_, stage)| stage.clear.is_none()), "what stands before the object hides it");
 
-        let over_base = stages(&[camouflaged(4, true)], &[4], &overrides);
+        let over_base = stages(&[camouflaged(4, true)], &[4], &overrides, false);
         assert_eq!(over_base.iter().map(|(_, stage)| stage.id).collect::<Vec<_>>(), [StageId::BehindCopy, StageId::Camo]);
+    }
+
+    /// The kit's -0.00002 of the whole depth is 335 steps toward the eye, which
+    /// is up under the reversed depth. What does not fit is `cvttss2si`'s
+    /// `i32::MIN`.
+    #[test]
+    fn the_camo_depth_bias_is_turned_over_and_cut_toward_zero() {
+        assert_eq!(depth_bias_steps(-2.0e-5), 335);
+        assert_eq!(depth_bias_steps(2.0e-5), -335);
+        assert_eq!(depth_bias_steps(0.0), 0);
+        assert_eq!(depth_bias_steps(f32::NAN), i32::MIN);
+        assert_eq!(depth_bias_steps(-1000.0), i32::MIN);
+    }
+
+    /// Over a lit base the camouflage draws in the state of its own pull: the
+    /// material's camouflage state with that constant bias and no slope. Without
+    /// a base it draws in the material's own state; two objects of one pull share
+    /// one draw. A warm frame draws every object in both.
+    #[test]
+    fn camouflage_over_a_lit_base_is_pulled_toward_the_eye() {
+        let overrides = Arc::new(DrawOverrides::default());
+        let made = stages(&[pulled(4, false, 335), pulled(6, true, 335), pulled(9, true, 335), pulled(11, true, 20)], &[4, 6, 9, 11], &overrides, false);
+        let camo: Vec<&StageDesc> = made.iter().map(|(_, stage)| stage).filter(|stage| stage.id == StageId::Camo).collect();
+        assert_eq!(camo.len(), 3);
+        assert_eq!(state_of(camo[0]), None);
+        assert_eq!(parts_of(camo[0]), [(4, 2), (6, 0), (9, 0), (11, 0)]);
+        let twenty = PassState { bias: DepthBiasKey::new(20, 0.0), ..camouflage() };
+        assert_eq!(state_of(camo[1]), Some(&twenty));
+        assert_eq!(parts_of(camo[1]), [(4, 0), (6, 0), (9, 0), (11, 2)]);
+        let kit = state_of(camo[2]).expect("a pulled state");
+        assert_eq!((kit.bias.state().constant, kit.bias.state().slope_scale), (335, 0.0));
+        assert_eq!(PassState { bias: DepthBiasKey::NONE, ..kit.clone() }, camouflage());
+        assert_eq!(parts_of(camo[2]), [(4, 0), (6, 2), (9, 2), (11, 0)]);
+        assert!(camo.iter().all(|stage| stage.reads == [(PICTURE, Read::Material)]));
+
+        let only_pulled = stages(&[pulled(6, true, 335)], &[6], &overrides, false);
+        assert_eq!(only_pulled.iter().filter(|(_, stage)| stage.id == StageId::Camo).count(), 1, "no empty draw");
+
+        let warm = stages(&[pulled(4, false, 335)], &[4], &overrides, true);
+        let camo: Vec<&StageDesc> = warm.iter().map(|(_, stage)| stage).filter(|stage| stage.id == StageId::Camo).collect();
+        assert_eq!(camo.len(), 2);
+        assert_eq!((state_of(camo[0]), parts_of(camo[0])), (None, vec![(4, 2)]));
+        assert_eq!(parts_of(camo[1]), [(4, 2)]);
+        assert_eq!(state_of(camo[1]).map(|state| state.bias), Some(DepthBiasKey::new(335, 0.0)));
     }
 
     #[test]

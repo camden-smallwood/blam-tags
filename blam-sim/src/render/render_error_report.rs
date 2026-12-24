@@ -401,4 +401,118 @@ mod tests {
         assert!(matches!(tags.finish().get(&key), Some(TagVersion::Document { revision: 1, .. })));
         assert!(Arc::ptr_eq(&reports, &load_error_reports(&loaded, &kit.tags())));
     }
+
+    /// Severity and the non-critical flag are read by their option names: a
+    /// silent report draws nothing, a warning and an error do, and a report
+    /// flagged non-critical says so. A report's own type stands over its
+    /// category's (a comment, which alone would draw nothing).
+    #[test]
+    fn reports_draw_by_their_severity_and_flag_names() {
+        let mut tag = TagFile::new(definition("halo3_mcc/render_model.json")).unwrap();
+        tag.root_mut().field_path_mut("errors").unwrap().as_block_mut().unwrap().add_element();
+        let category = tag.root().field_path("errors[0]/report type").and_then(|field| field.option_index("comment")).expect("a comment type") as i16;
+        tag.root_mut().field_path_mut("errors[0]/report type").unwrap().set(TagFieldData::ShortEnum { value: category, name: None }).unwrap();
+        for (at, (kind, non_critical)) in [("silent", false), ("warning", true), ("error", false)].into_iter().enumerate() {
+            tag.root_mut().field_path_mut("errors[0]/reports").unwrap().as_block_mut().unwrap().add_element();
+            let report = format!("errors[0]/reports[{at}]");
+            let value = tag.root().field_path(&format!("{report}/type")).and_then(|field| field.option_index(kind)).expect("the report type") as i8;
+            tag.root_mut().field_path_mut(&format!("{report}/type")).unwrap().set(TagFieldData::CharEnum { value, name: None }).unwrap();
+            if non_critical {
+                tag.root_mut().field_path_mut(&format!("{report}/flags")).unwrap().flag_mut("non-critical").unwrap().set(true).unwrap();
+            }
+            tag.root_mut().field_path_mut(&format!("{report}/vertices")).unwrap().as_block_mut().unwrap().add_element();
+        }
+        let mut preview = LoadedRenderModel::default();
+        append_model_errors(&tag, &mut preview, RenderModelLayer::Render);
+        let drawn: Vec<bool> = preview.errors.iter().map(|error| error.non_critical).collect();
+        assert_eq!(drawn, [true, false], "the warning (non-critical) and the error");
+    }
+
+    /// The reports of the shipped tag `path` of `game`'s kit, as the preview
+    /// reads them for the tag opened on its own; `None` skips.
+    fn kit_reports(game: GameId, group: [u8; 4], path: &str) -> Option<Arc<[ModelErrorPrimitive]>> {
+        use crate::tag_files::object_load::{ObjectLoadSettings, load_object};
+        let tags = crate::tag_files::test_kits::kit(game)?.tags();
+        let tag = TagReference { group: Some(u32::from_be_bytes(group)), path: path.to_owned() };
+        if !tags.exists(&tag) {
+            eprintln!("skipping: {}'s kit has no {path}", game.as_str());
+            return None;
+        }
+        let loaded = load_object(&tag, &ObjectLoadSettings::default(), &tags).unwrap_or_else(|error| panic!("{path}: {error}"));
+        Some(load_error_reports(&loaded, &tags))
+    }
+
+    fn any_of(reports: &[ModelErrorPrimitive], label: &str, shape: fn(&ModelErrorShape) -> bool) -> bool {
+        reports.iter().any(|error| error.label.eq_ignore_ascii_case(label) && shape(&error.shape))
+    }
+
+    fn face(shape: &ModelErrorShape) -> bool {
+        matches!(shape, ModelErrorShape::Face(_))
+    }
+
+    fn line(shape: &ModelErrorShape) -> bool {
+        matches!(shape, ModelErrorShape::Polyline(_))
+    }
+
+    #[test]
+    fn shipped_h3_render_errors_have_drawable_primitives() {
+        let Some(reports) = kit_reports(GameId::Halo3, *b"mode", r"levels\ui\mainmenu\objects\spartan_cheap\spartan_cheap") else { return };
+        assert!(!reports.is_empty());
+        assert!(reports.iter().any(|error| error.label.to_ascii_lowercase().contains("triangle")));
+    }
+
+    #[test]
+    fn shipped_h3_collision_open_edge_is_a_hoverable_line() {
+        let path = r"objects\levels\solo\120_halo\plates\half_girder\half_girder";
+        let Some(reports) = kit_reports(GameId::Halo3, *b"coll", path) else { return };
+        assert!(any_of(&reports, "open edge", line), "{reports:?}");
+        assert!(reports.iter().all(|error| error.layer == RenderModelLayer::Collision));
+    }
+
+    #[test]
+    fn shipped_h2_render_errors_have_drawable_faces() {
+        let Some(reports) = kit_reports(GameId::Halo2, *b"mode", r"objects\cinematics\human\cairo\cairo") else { return };
+        assert!(any_of(&reports, "duplicate triangle", face));
+    }
+
+    /// Through the `.model` that names the render model.
+    #[test]
+    fn shipped_h2_model_wrapper_keeps_referenced_render_errors() {
+        let Some(reports) = kit_reports(GameId::Halo2, *b"hlmt", r"objects\cinematics\human\cairo\cairo") else { return };
+        assert!(any_of(&reports, "duplicate triangle", face));
+    }
+
+    #[test]
+    fn shipped_h2_collision_open_edge_is_a_hoverable_line() {
+        let path = r"scenarios\objects\multi\triplicate\kiosk_monitor\kiosk_monitor";
+        let Some(reports) = kit_reports(GameId::Halo2, *b"coll", path) else { return };
+        assert!(any_of(&reports, "open edge", line));
+    }
+
+    /// Through the `.model` that names the collision model.
+    #[test]
+    fn shipped_h2_model_wrapper_resolves_collision_errors() {
+        let path = r"scenarios\objects\multi\triplicate\kiosk_monitor\kiosk_monitor";
+        let Some(reports) = kit_reports(GameId::Halo2, *b"hlmt", path) else { return };
+        assert!(reports.iter().any(|error| error.layer == RenderModelLayer::Collision && error.label.eq_ignore_ascii_case("open edge") && line(&error.shape)));
+    }
+
+    /// The branding iron's reports are all flagged non-critical.
+    #[test]
+    fn shipped_h2_non_critical_flag_is_preserved() {
+        let path = r"objects\cinematics\covenant\branding_iron\branding_iron";
+        let Some(reports) = kit_reports(GameId::Halo2, *b"mode", path) else { return };
+        assert!(!reports.is_empty());
+        assert!(reports.iter().all(|error| error.non_critical));
+    }
+
+    /// A structure BSP opened on its own shows its own import reports, on the
+    /// render layer, non-critical, in the color the tag stores.
+    #[test]
+    fn shipped_h2_structure_bsp_reports_reach_the_preview() {
+        let path = r"digsite\scenarios\multi\03_ascension\03_ascension";
+        let Some(reports) = kit_reports(GameId::Halo2, *b"sbsp", path) else { return };
+        assert!(!reports.is_empty());
+        assert!(reports.iter().all(|error| error.layer == RenderModelLayer::Render && error.non_critical && error.color == [255, 128, 0, 255]));
+    }
 }

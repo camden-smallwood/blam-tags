@@ -9,6 +9,8 @@ pub mod object_distances;
 pub mod object_types;
 #[cfg(test)]
 mod object_placement_riverworld_tests;
+#[cfg(test)]
+mod object_kit_tests;
 pub mod object_definitions;
 pub mod object_lighting_flags;
 pub mod object_change_colors;

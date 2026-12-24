@@ -63,4 +63,22 @@ mod tests {
         assert_eq!(reach_noise_offset(3, [0.0, 0.0]), [0.5, 0.0]);
         assert_eq!(reach_noise_offset(0, [0.5, 0.25]), [0.25, 0.125]);
     }
+
+    /// With `BLAM_TEST_HREK`: `rasterizer_globals`' default bitmap 15, which
+    /// the game's element labels call `monochrome noise for screen effect`
+    /// (reach_tag_test 0x1407FF650), is the kit's `monochrome_random`, and it
+    /// has a picture.
+    #[test]
+    fn kit_reach_reads_its_screen_noise_map() {
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let globals = tags.tag((b"rasg", r"globals\rasterizer_globals")).expect("the rasterizer globals");
+        let defaults = globals.root().elements("default bitmaps");
+        let noise = defaults.get(REACH_SCREEN_NOISE_BITMAP).and_then(|element| element.reference("default bitmaps")).expect("a noise bitmap");
+        assert_eq!(noise.name, r"shaders\default_bitmaps\bitmaps\monochrome_random");
+        let bitmap = tags.tag(noise).expect("the noise bitmap loads");
+        let bitmap = blam_tags::bitmap::Bitmap::new(&bitmap).expect("a bitmap");
+        let image = bitmap.image(0).expect("its first image");
+        assert!(image.width() > 0 && !image.is_volume());
+    }
 }

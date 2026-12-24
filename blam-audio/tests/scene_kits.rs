@@ -232,3 +232,96 @@ fn halo_2_anniversary_relic_sounds() {
         check_wwise(&run, "ca_relic");
     }
 }
+
+/// Post a Warthog's engine start event on its own emitter, play two seconds,
+/// post its stop event and play three more, through the kit's PC Wwise
+/// packages. The start must run its authored Play on the loop target and
+/// sound; the stop must reach that loop's live voices, and the engine must
+/// die away after it. What the posts are and which target they act on is
+/// the bank's, not ours.
+fn check_engine_start_and_stop(game: GameId, start_event: &str, stop_event: &str, loop_target: u32) {
+    use blam_audio::offline::render_offline;
+    use blam_audio::wwise::ActionOutcome;
+    use blam_sim::game::world_clock::{Tick, TickTime};
+    use blam_sim::sound::sound_banks::{BankRequest, BankScope};
+    use blam_sim::sound::sound_commands::{SoundBatch, SoundOp, VoiceParams};
+    use blam_sim::sound::sound_ids::{OwnerId, ProducerKind, RequestId, RoleId};
+    use blam_sim::sound::sound_media::{wwise_package_dir, wwise_short_id};
+
+    let Some(root) = blam_sim::tag_files::test_kits::kit_root(game) else { return };
+    let packages = wwise_package_dir(&root);
+    if !packages.join("sfxbank.pck").is_file() {
+        eprintln!("skip: {game:?} has no Wwise event bank package in {}", packages.display());
+        return;
+    }
+    let banks = Arc::new(BankRequest { packages: Arc::from(packages.as_path()), language: Some(Arc::from("english(us)")), scope: BankScope::All, packs: None });
+    let world = WorldId { slot: 1, generation: 0 };
+    let owner = OwnerId { world, slot: 1, generation: 0 };
+    let role = RoleId { owner, producer: ProducerKind::Attachment, ordinal: 12, part: 0 };
+    let (start, stop) = (RequestId { world, serial: 1 }, RequestId { world, serial: 2 });
+    let mut session = AudioSession::new(SessionConfig::default(), MediaService::deterministic());
+    session.set_world_game(world, game);
+    let post = |request, event: &str, at: u64| SoundOp::PostEvent {
+        request,
+        role,
+        at: TickTime::at(Tick(at)),
+        event_id: wwise_short_id(event),
+        event_name: event.to_owned(),
+        voice: VoiceParams::default(),
+        external: None,
+    };
+    // The RMS of the last half second of `seconds` rendered.
+    let rms = |session: &mut AudioSession, seconds: u64| {
+        let pcm = render_offline(session, seconds * u64::from(blam_audio::MIX_RATE), blam_audio::BLOCK_FRAMES);
+        assert!(pcm.iter().all(|sample| sample.is_finite()), "{game:?}: non-finite Warthog PCM");
+        let tail = &pcm[pcm.len() - pcm.len() / (2 * seconds as usize)..];
+        (tail.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / tail.len().max(1) as f64).sqrt()
+    };
+
+    let mut first = SoundBatch::new(world);
+    first.sequence = 1;
+    first.to = Tick(1);
+    first.push(SoundOp::LoadBanks(Arc::clone(&banks)));
+    first.push(post(start, start_event, 0));
+    assert!(session.submit(first).is_ok());
+    let playing = rms(&mut session, 2);
+
+    let mut second = SoundBatch::new(world);
+    second.sequence = 2;
+    second.from = Tick(120);
+    second.to = Tick(121);
+    second.push(post(stop, stop_event, 120));
+    assert!(session.submit(second).is_ok());
+    let released = rms(&mut session, 3);
+
+    let reports = session.wwise_reports(world);
+    let report = |request| reports.iter().find(|report| report.playing == request).unwrap_or_else(|| panic!("{game:?}: no Wwise report for {request:?}: {reports:#?}"));
+    let started = report(start);
+    assert!(
+        !started.voices.is_empty()
+            && started.actions.iter().any(|action| action.kind == "Play" && action.target == loop_target && action.outcome == ActionOutcome::Executed),
+        "{game:?}: {start_event} did not start its authored loop: {started:#?}"
+    );
+    let stopped = report(stop);
+    assert!(
+        stopped.actions.iter().any(|action| {
+            action.kind == "Stop"
+                && action.target == loop_target
+                && action.outcome == ActionOutcome::Executed
+                && action.detail.split_once(" voices,").is_some_and(|(count, _)| count.parse::<usize>().is_ok_and(|count| count > 0))
+        }),
+        "{game:?}: {stop_event} did not reach a live voice under the loop target: {stopped:#?}"
+    );
+    eprintln!("{game:?} Warthog engine RMS playing {playing:.7}, after the stop {released:.7}");
+    assert!(playing > 1e-4 && playing > 2.0 * released, "{game:?}: RMS playing {playing:.6}, after the stop {released:.6}");
+}
+
+#[test]
+fn halo4_warthog_engine_offline_playback() {
+    check_engine_start_and_stop(GameId::Halo4, "play_vehicles_storm_warthog_nonplayer_engine_mikecav", "play_vehicles_storm_warthog_nonplayer_engine_out_mikecav", 930_525_504);
+}
+
+#[test]
+fn h2amp_warthog_engine_offline_playback() {
+    check_engine_start_and_stop(GameId::Halo2Amp, "ca_vhcle_warthog_engine_lp_start_nonplayer", "ca_vhcle_warthog_engine_lp_stop_nonplayer", 177_979_573);
+}

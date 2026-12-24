@@ -782,3 +782,73 @@ fn kit_halo3_multiplayer_cache_load_moves_the_melee_sound() {
     assert_eq!((copy.index, copy.gain_db, copy.priority, copy.max_sounds_per_tag), (16, source.gain_db, source.priority, source.max_sounds_per_tag));
     assert_ne!(read.class(Some(16)), Some(copy), "the plain table keeps the tag's class 16");
 }
+
+/// CE `b30`: the Pelican's engine (attachment 2) is a mono loop heard from
+/// 15 to 75 units. Positional, it falls off with the inverse distance as
+/// DirectSound has it (the manager hands the device `FLT_MAX`, 0x886E60) and
+/// stops being audible past its maximum, here as the camera climbs above the
+/// craft. Its wind (attachment 3) is stereo, so CE plays it on the 2D
+/// channels with the linear scalar of 0x8875E0, 0 at its maximum of 30.
+#[test]
+fn kit_halo1_b30_pelican_fades_with_altitude_and_cuts_out_beyond_range() {
+    use crate::sound::game_sound_spatialization::{Emitter, SpatialInputs, sound_distance_bounds, spatialize};
+    use crate::sound::sound_commands::ListenerState;
+    const PELICAN: &str = r"vehicles\pelican\pelican";
+    const ENGINE: &str = r"sound\sfx\vehicles\pelican_engine";
+    let game = GameId::HaloCe;
+    let Some(loaded) = KitLevel::load(game, r"levels\b30\b30") else { return };
+    let plan = loaded.plan();
+    let owner = plan
+        .owners
+        .iter()
+        .find(|owner| {
+            matches!(owner.origin, Some(ObjectOrigin::Placed { .. }))
+                && owner.definition.as_ref().is_some_and(|definition| definition.path.eq_ignore_ascii_case(PELICAN))
+        })
+        .expect("b30 places a Pelican");
+    let looping = |ordinal: u16| {
+        let attachment = owner.attachments.iter().find(|attachment| attachment.ordinal == ordinal).unwrap_or_else(|| panic!("the Pelican has attachment {ordinal}"));
+        Arc::clone(plan.loops.of(&attachment.looping).expect("the attachment's loop is in the plan"))
+    };
+    let sound = |path: &str| Arc::clone(plan.sounds.of(&reference(*b"snd!", path)).unwrap_or_else(|| panic!("{path} is in the plan")));
+    let classes = &plan.tables.classes;
+    let heard = |sound: &SoundDefinition, distance: f32| {
+        let listener = ListenerState { position: [0.0, 0.0, distance], ..ListenerState::default() };
+        spatialize(game, sound, classes.class(sound.class), &Emitter::default(), &listener, &SpatialInputs::default())
+    };
+
+    let engine_loop = looping(2);
+    assert!(
+        engine_loop.tracks.iter().any(|track| track.r#loop.as_deref().is_some_and(|path| path.eq_ignore_ascii_case(ENGINE))),
+        "attachment 2 loops {ENGINE}"
+    );
+    let engine = sound(ENGINE);
+    assert_eq!(engine.encoding, Some(0), "the engine recording is mono");
+    let bounds = sound_distance_bounds(game, &engine, classes.class(engine.class), None);
+    assert_eq!((bounds.minimum, bounds.maximum), (15.0, 75.0));
+    let (near, near_audible) = heard(&engine, 45.0);
+    assert!(near_audible && near.spatialized && near.gain > 0.0, "{near:?}");
+    assert!(heard(&engine, 75.0).1, "audible at its maximum");
+    let (outside, outside_audible) = heard(&engine, 76.0);
+    let (farther, _) = heard(&engine, 90.0);
+    let (high, high_audible) = heard(&engine, 528.0);
+    assert!(!outside_audible && !high_audible, "past 75 units the engine is out of range");
+    // DirectSound's levels are quantised to tenths of a dB, about 1.2 percent.
+    assert!((outside.gain / farther.gain - 90.0 / 76.0).abs() < 0.03, "{outside:?} {farther:?}");
+    assert!((near.gain / high.gain - 528.0 / 45.0).abs() / (528.0 / 45.0) < 0.03, "{near:?} {high:?}");
+
+    let wind_loop = looping(3);
+    let wind = sound(wind_loop.tracks[0].r#loop.as_deref().expect("the wind loop has a body"));
+    assert_eq!(wind.encoding, Some(1), "the wind recording is stereo");
+    let bounds = sound_distance_bounds(game, &wind, classes.class(wind.class), None);
+    assert_eq!((bounds.minimum, bounds.maximum), (3.0, 30.0));
+    let (full, _) = heard(&wind, 3.0);
+    assert!(!full.spatialized, "a stereo sample keeps its own image");
+    assert!(full.gain > 0.0 && (heard(&wind, 16.5).0.gain - full.gain * 0.5).abs() < 1e-6);
+    let at = |distance| {
+        let (voice, audible) = heard(&wind, distance);
+        (voice.gain, audible)
+    };
+    assert_eq!(at(30.0), (0.0, true));
+    assert_eq!(at(31.0), (0.0, false));
+}

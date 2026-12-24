@@ -47,7 +47,7 @@ use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
 use crate::animations::clip_poses::ObjectClips;
 use crate::animations::model_animations::{AnimationGraphChain, ClipRef};
-use crate::devices::devices::GearRates;
+use crate::devices::devices::{GearRates, PositionClipRule};
 use crate::game::game_rules::GameRules;
 use crate::items::weapons::WeaponDefinition;
 use crate::math::random_math::Random;
@@ -95,7 +95,7 @@ pub enum RestBase {
     Held { clip: ClipRef, frame: HeldFrame },
     /// The position clip at the device's position, then the power clip over
     /// it at its power.
-    Device { position: Option<ClipRef>, power: Option<ClipRef>, gear: Option<GearRates> },
+    Device { position: Option<ClipRef>, power: Option<ClipRef>, gear: Option<GearRates>, position_clip: PositionClipRule },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,16 +325,16 @@ fn device(definition: &ObjectDefinition, chain: &AnimationGraphChain) -> RestBas
     if position.is_none() && power.is_none() {
         return RestBase::Default;
     }
-    let gear = match &definition.role {
-        ObjectRole::Device(device) => device.gear,
+    let (gear, position_clip) = match &definition.role {
+        ObjectRole::Device(device) => (device.gear, device.position_clip),
         ObjectRole::Plain
         | ObjectRole::Unit(_)
         | ObjectRole::Weapon(_)
         | ObjectRole::Equipment(_)
         | ObjectRole::Projectile(_)
-        | ObjectRole::Crate(_) => None,
+        | ObjectRole::Crate(_) => (None, PositionClipRule::default()),
     };
-    RestBase::Device { position, power, gear }
+    RestBase::Device { position, power, gear, position_clip }
 }
 
 fn rest_overlays(definition: &ObjectDefinition, chain: &AnimationGraphChain, base: &RestBase) -> Vec<RestOverlay> {
@@ -648,5 +648,53 @@ mod tests {
         assert_eq!(rows[5], [0.0, 0.0, 1.0, 2.0], "the arm goes with the root");
         assert_eq!(rows[3], [1.0, 0.0, 0.0, 0.0]);
         assert!(stored_pose_rows(&nodes[..1], &stored).is_none());
+    }
+
+    /// With `BLAM_TEST_H3EK`: the head of the idle chain a graph's slots reach,
+    /// and its frames: the Forerunner ship's holds (1 frame), so it stands
+    /// still and keeps a stored pose; the control: the ghost's chain has none.
+    #[test]
+    fn the_idle_lookup_finds_each_graphs_idle() {
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let clips = ObjectClips::new(&tags);
+        let definition = |group: &[u8; 4], path: &str| tags.runtime::<ObjectDefinition>((group, path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let frames = |definition: &ObjectDefinition| {
+            let chain = clips.chain(definition)?;
+            idle(&chain, definition.kind).map(|clip| chain.clip(clip).frame_count)
+        };
+        let ship = definition(b"scen", r"objects\cinematics\forerunner\forerunner_ship\forerunner_ship");
+        assert_eq!(frames(&ship), Some(1));
+        assert!(stands_still(&ship, &clips), "a one-frame idle stands still");
+        assert_eq!(frames(&definition(b"vehi", r"objects\vehicles\ghost\ghost")), None, "no idle on the ghost's chain");
+    }
+
+    /// With `BLAM_TEST_H3EK` (and `BLAM_TEST_H2EK` for the control): a biped
+    /// placed dead without a stored pose rests in the first frame of the idle
+    /// its graphs give it, from Halo 3 on; Halo 2's lies
+    /// in its `landing_dead` near its end. A live one plays its idle.
+    #[test]
+    fn the_marine_rests_dead_in_its_idle_first_frame() {
+        let dead = PlacedState { life: Life::PlacedDead, ..PlacedState::default() };
+        for (game, path, frame) in [
+            (GameId::Halo3, r"objects\characters\marine\marine", HeldFrame::First),
+            (GameId::Halo2, r"objects\characters\marine\marine", HeldFrame::FromEnd(4)),
+        ] {
+            let Some(kit) = crate::tag_files::test_kits::kit(game) else { continue };
+            let tags = kit.tags();
+            let marine = tags.runtime::<ObjectDefinition>((b"bipd", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let chain = ObjectClips::new(&tags).chain(&marine).expect("the marine's graphs");
+            let RestBase::Held { clip, frame: held } = rest_animation(&marine, Some(&*chain), dead).base else { panic!("{game:?}: not held") };
+            assert_eq!(held, frame, "{game:?}");
+            let name = &chain.clip(clip).name;
+            if game == GameId::Halo2 {
+                // The kit's marine has only variants of it: `combat:landing_dead:var1`
+                // and `:var2`.
+                assert_eq!(name.split(':').nth(1), Some("landing_dead"), "{game:?}: {name}");
+            } else {
+                assert!(name.ends_with("idle"), "{game:?}: {name}");
+                assert!(matches!(rest_animation(&marine, Some(&*chain), PlacedState::default()).base, RestBase::Idle(_)), "control: alive it plays");
+            }
+        }
     }
 }

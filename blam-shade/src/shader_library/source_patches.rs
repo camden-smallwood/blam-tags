@@ -44,6 +44,9 @@ const CE_RIPPLE_SAMPLE_BIASED: &str = "Texture0.SampleBias(TexS0, Tex0.xy, c1.y)
 const PARTICLE_ENTRYPOINTS: &str = "fx\\entrypoints\\particle.fxh";
 const SOFT_DEPTH: &str = "depth_fade.fxh";
 const SOFT_DEPTH_DECODE: &str = "float sceneDepth = 1.0f / ((psDepthConstants.x + psDepthConstants.y) - psDepthConstants.y * depthValue.x);";
+const HALO3_SOFT_FADE: &str = "common.fx";
+const HALO3_ENTRY_POINTS: &str = "entry_points.fx";
+const HALO3_Z_TO_W: &str = "return k.y / (z - k.x);";
 
 pub static SOURCE_PATCHES: &[SourcePatch] = &[
     SourcePatch {
@@ -185,6 +188,50 @@ pub static SOURCE_PATCHES: &[SourcePatch] = &[
         anchor: SOFT_DEPTH_DECODE,
         replacement: "float sceneDepth = (baboon_soft_depth_to_distance.x + baboon_soft_depth_to_distance.y * depthValue.x) / \
                       (baboon_soft_depth_to_distance.z + baboon_soft_depth_to_distance.w * depthValue.x);",
+        count: 1,
+    },
+    // Halo 3's soft fade turns the scene's depth into distance with the game
+    // camera's planes, compiled in (`z_to_w_coeffs`: 0.0078125 and 10240). An
+    // object page draws its depth with its own camera, perspective or
+    // orthographic, so the drawing view gives the numbers: the game's own in a
+    // level. The fade itself is the game's.
+    SourcePatch {
+        dialect: Gen3Dialect::Halo3,
+        file: HALO3_SOFT_FADE,
+        anchor: "float z_to_w(float z)",
+        replacement: "float4 baboon_soft_depth_to_distance;\n\
+                      float baboon_view_distance(float4 position)\n\
+                      {\n\
+                      \tif (baboon_soft_depth_to_distance.w != 0.0f) { return position.w; }\n\
+                      \treturn (baboon_soft_depth_to_distance.x * position.w + baboon_soft_depth_to_distance.y * position.z) / \
+                      (baboon_soft_depth_to_distance.z * position.w + baboon_soft_depth_to_distance.w * position.z);\n\
+                      }\n\
+                      float z_to_w(float z)",
+        count: 1,
+    },
+    SourcePatch {
+        dialect: Gen3Dialect::Halo3,
+        file: HALO3_SOFT_FADE,
+        anchor: HALO3_Z_TO_W,
+        replacement: "return (baboon_soft_depth_to_distance.x + baboon_soft_depth_to_distance.y * z) / \
+                      (baboon_soft_depth_to_distance.z + baboon_soft_depth_to_distance.w * z);",
+        count: 1,
+    },
+    // The fade's own distance is the vertex's clip w, which an orthographic
+    // view holds at 1: there it is the distance from the same numbers. In a
+    // perspective view (`w` of the numbers not 0) it stays the clip w.
+    SourcePatch {
+        dialect: Gen3Dialect::Halo3,
+        file: HALO3_ENTRY_POINTS,
+        anchor: "float3(vertex.texcoord, vsout.position.w)",
+        replacement: "float3(vertex.texcoord, baboon_view_distance(vsout.position))",
+        count: 5,
+    },
+    SourcePatch {
+        dialect: Gen3Dialect::Halo3,
+        file: HALO3_ENTRY_POINTS,
+        anchor: "vsout.texcoord.z = vsout.position.w;",
+        replacement: "vsout.texcoord.z = baboon_view_distance(vsout.position);",
         count: 1,
     },
     // Object PCA is applied before uploading the ordinary rigid/skinned
@@ -361,6 +408,34 @@ mod tests {
         assert!(patched_particle.text.contains("pos_sample.xyz * baboon_particle_position_scale.xyz + baboon_particle_position_offset.xyz"));
         assert!(patched_particle.text.contains("uv_sample.xy * baboon_particle_uv_scale_offset.xy + baboon_particle_uv_scale_offset.zw"));
         assert!(Arc::ptr_eq(&patched(&embedded("include\\core\\model.fxh"), Arc::clone(&particle)).unwrap(), &particle));
+    }
+
+    /// Halo 3's soft fade reads the drawing view's numbers in place of the
+    /// planes compiled into `z_to_w_coeffs`, and its own distance from them in
+    /// every entry that hands it on.
+    #[test]
+    fn halo3_soft_fade_reads_the_drawing_views_depth() {
+        let include = |file: &str| ShaderFile::Include(include_tag(Gen3Dialect::Halo3, file));
+        let common = source(&format!(
+            "float2 z_to_w_coeffs()\r\n{{\r\n\tconst float zf = 0.007812500f;\r\n}}\r\n\
+             float z_to_w(float z)\r\n{{\r\n\tfloat2 k = z_to_w_coeffs();\r\n\t{HALO3_Z_TO_W}\r\n}}\r\n"
+        ));
+        let patched_common = patched(&include(HALO3_SOFT_FADE), common).unwrap();
+        assert!(patched_common.text.contains("float4 baboon_soft_depth_to_distance;"));
+        assert!(patched_common.text.contains("float baboon_view_distance(float4 position)"));
+        assert!(!patched_common.text.contains(HALO3_Z_TO_W));
+        assert_eq!(patched_common.text.matches("float z_to_w(float z)").count(), 1);
+
+        let entry = |file: &str| {
+            let lines = "vsout.texcoord = float3(vertex.texcoord, vsout.position.w);\r\n".repeat(2)
+                + &"vsout.texcoord= float3(vertex.texcoord, vsout.position.w);\r\n".repeat(3)
+                + "vsout.texcoord.z = vsout.position.w;\r\nvsout.normal.w = vsout.position.w;\r\n";
+            patched(&include(file), source(&lines)).unwrap()
+        };
+        let entries = entry(HALO3_ENTRY_POINTS);
+        assert_eq!(entries.text.matches("baboon_view_distance(vsout.position)").count(), 6);
+        assert!(entries.text.contains("vsout.normal.w = vsout.position.w;"), "only the fade's distance");
+        assert!(!entry("entry_points.hlsl").text.contains("baboon_view_distance"), "another file");
     }
 
     #[test]

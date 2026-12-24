@@ -8,3 +8,5 @@ pub mod load_pool;
 pub mod preview_load;
 pub mod preview_refresh;
 pub mod screenshot;
+#[cfg(test)]
+mod screenshot_kit_tests;

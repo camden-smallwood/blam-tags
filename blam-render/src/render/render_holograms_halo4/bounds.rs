@@ -41,13 +41,16 @@ pub struct HologramCamera {
 }
 
 /// `GetHologramScreenBounds` (X360 0x83B2DE68), `GetHologramScreenCoverage`
-/// (0x83B2E210) and `GetHologramBloomIntensityScale` (0x83B2E170) for one
-/// sphere, its centre `center` and radius `radius`. `window` maps a world
-/// point to GL pixels and its view depth, or none behind the eye; `camera`
-/// is the view it is seen from. None when nothing of it is on the picture.
+/// (0x83B2E210) and `GetHologramBloomIntensityScale` (0x83B2E170) for the
+/// holograms' sphere, its centre `center` and radius `radius`, and their
+/// world box `bounds` (`[min, max]`, see [`HologramBounds`]). `window` maps a
+/// world point to GL pixels and its view depth, or none behind the eye;
+/// `camera` is the view it is seen from. None when nothing of it is on the
+/// picture.
 pub fn hologram_screen(
     center: [f32; 3],
     radius: f32,
+    bounds: [[f32; 3]; 2],
     window: impl Fn([f32; 3]) -> Option<([f32; 2], f32)>,
     camera: HologramCamera,
 ) -> Option<HologramScreen> {
@@ -60,18 +63,7 @@ pub fn hologram_screen(
     } = camera;
     let [width, height] = size.map(|side| side as f32);
     let along = |axis: [f32; 3], by: f32| std::array::from_fn(|i| center[i] + axis[i] * by);
-    // The world box of one sphere encloses both the last frame's sphere and
-    // this one, which are the same here.
-    let corners = (0..8).map(|corner: usize| {
-        std::array::from_fn(|axis| {
-            center[axis]
-                + if corner >> axis & 1 == 1 {
-                    radius
-                } else {
-                    -radius
-                }
-        })
-    });
+    let corners = (0..8).map(|corner: usize| std::array::from_fn(|axis| bounds[corner >> axis & 1][axis]));
     let sphere = [
         along(right, radius),
         along(right, -radius),
@@ -137,9 +129,52 @@ pub fn hologram_screen(
     })
 }
 
-/// The game hands the screen shader its own upward UVs. The viewport scissor
-/// below converts those same bounds to the rasterizer's row order.
-pub(super) fn screen_of(view: &View, sphere: BoundingSphere) -> Option<HologramScreen> {
+/// The holograms of a frame together, as Sapien gathers them over the
+/// hologram objects it draws (the callback 0x140C886B0 through 0x140C88740,
+/// with 0x140C890B0 for each object's sphere): `sphere` is the running mean
+/// of the objects' centres and radii (0x140C888B4 to 0x140C88956, the n-th
+/// weighted 1 / n), and `bounds` the world box round each object's sphere
+/// (0x140C888AF) and round the last frame's mean sphere, which it starts
+/// from (0x140C8927A to 0x140C892E3); here the last frame's is taken to be
+/// this one's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HologramBounds {
+    pub sphere: BoundingSphere,
+    pub bounds: [[f32; 3]; 2],
+}
+
+impl HologramBounds {
+    /// The bounds of `spheres`, in the order the frame meets them; none
+    /// without one.
+    pub fn of(spheres: impl IntoIterator<Item = BoundingSphere>) -> Option<Self> {
+        let mut count = 0.0f32;
+        let mut mean = BoundingSphere { center: [0.0; 3], radius: 0.0 };
+        let mut bounds = [[f32::MAX; 3], [f32::MIN; 3]];
+        for sphere in spheres {
+            let [old, new] = [count / (count + 1.0), 1.0 / (count + 1.0)];
+            mean = BoundingSphere {
+                center: std::array::from_fn(|axis| mean.center[axis] * old + sphere.center[axis] * new),
+                radius: mean.radius * old + sphere.radius * new,
+            };
+            bounds = enclose_box(bounds, sphere);
+            count += 1.0;
+        }
+        (count > 0.0).then(|| Self { sphere: mean, bounds: enclose_box(bounds, mean) })
+    }
+}
+
+fn enclose_box([low, high]: [[f32; 3]; 2], sphere: BoundingSphere) -> [[f32; 3]; 2] {
+    [
+        std::array::from_fn(|axis| low[axis].min(sphere.center[axis] - sphere.radius)),
+        std::array::from_fn(|axis| high[axis].max(sphere.center[axis] + sphere.radius)),
+    ]
+}
+
+/// The game hands the screen shader its own upward UVs. The scissor
+/// ([`scissor_of`]) takes the same bounds. The camera is inside when its eye
+/// is in the box (0x140C88C94 to 0x140C88D37).
+pub(super) fn screen_of(view: &View, holograms: HologramBounds) -> Option<HologramScreen> {
+    let HologramBounds { sphere, bounds } = holograms;
     let [width, height] = view.size;
     if width == 0 || height == 0 || sphere.radius <= 0.0 || !sphere.radius.is_finite() {
         return None;
@@ -152,21 +187,41 @@ pub(super) fn screen_of(view: &View, sphere: BoundingSphere) -> Option<HologramS
             ([(x / w * 0.5 + 0.5) * width as f32, (y / w * 0.5 + 0.5) * height as f32], depth)
         })
     };
-    let inside = (0..3).all(|axis| (basis.eye[axis] - sphere.center[axis]).abs() <= sphere.radius);
+    let inside = (0..3).all(|axis| bounds[0][axis] <= basis.eye[axis] && basis.eye[axis] <= bounds[1][axis]);
     let vertical_fov = 2.0 * view.projection[1][1].abs().recip().atan();
     hologram_screen(
-        sphere.center, sphere.radius, project,
+        sphere.center, sphere.radius, bounds, project,
         HologramCamera { right: basis.right, up: basis.up, inside, vertical_fov, size: [width as i32, height as i32] },
     )
 }
 
-pub(super) fn scissor_of([x0, y0, x1, y1]: [i32; 4], height: u32) -> [u32; 4] {
+/// The scissor of a crop in GL's pixels (y up). Our targets hold the
+/// picture's bottom row first (every stage turns y), so a target's row is
+/// GL's y: the crop's rows are the scissor's as they are. The game's D3D
+/// scissor counts rows down from the top, as its window y does
+/// (`GetHologramScreenBounds`); turning the crop here as well put the
+/// scissor upside down, over the picture's mirror image of the hologram.
+pub(super) fn scissor_of([x0, y0, x1, y1]: [i32; 4]) -> [u32; 4] {
     let [x0, y0, x1, y1] = [x0.max(0), y0.max(0), x1.max(0), y1.max(0)].map(|side| side as u32);
-    [x0, height.saturating_sub(y1), x1.saturating_sub(x0), y1.saturating_sub(y0)]
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+}
+
+/// The combine's scissor of a crop of a picture `height` rows high. The
+/// combine (`final_composite_hologram`) is a shader of the kit on the screen
+/// triangle, whose texture coordinates run from the top down
+/// (`screen_postprocess`): it writes the surface with its rows turned over,
+/// GL row `r` from the surface's row `height - 1 - r`, and the composite
+/// turns them back. So what it writes of the crop lies in the crop's turned
+/// rows; the crop's own rows kept only their overlap with the turned ones
+/// (storm_cortana's head).
+pub(super) fn turned_scissor_of([x0, y0, x1, y1]: [i32; 4], height: i32) -> [u32; 4] {
+    scissor_of([x0, height - y1, x1, height - y0])
 }
 
 /// Node 0 places the offset, and node `min(1, count - 1)` scales the
-/// radius (`GetScaledBounds`, after X360 0x84A489C0).
+/// radius (`GetScaledBounds`, after X360 0x84A489C0; Halo 4 Sapien
+/// 0x140C890B0 scales the object's sphere by that node's scale at
+/// 0x140C89130 to 0x140C89162).
 pub(super) fn scaled_sphere(
     offset: [f32; 3],
     radius: f32,

@@ -106,7 +106,10 @@ impl H4VolumeFog {
                     continue;
                 }
                 let Some(material) = sink.scene.materials.get(desc.material.0 as usize) else { continue };
-                if material.passes.pass(VOLUME_FOG_DEPTH, VertexKind::World).is_none() {
+                // Only an instance's part is asked for the fog's passes
+                // (`render_instance_part`, M 0x14088D060), and an instance
+                // draws with rigid vertices: a world vertex has none.
+                if material.passes.pass(VOLUME_FOG_DEPTH, VertexKind::Rigid).is_none() {
                     continue;
                 }
                 let registers = if let Some(origin) = &material.origin {

@@ -2419,10 +2419,14 @@ mod tests {
         }
         // Halo 4's `structure_meta` tags delete some of the scenario's
         // placements and add their own objects and flags; this table keeps
-        // what the documents hold.
+        // what the documents hold. So do Halo 2's environment objects that no
+        // placement of the scenario syncs: the load creates theirs (07a's BSP
+        // exports three machines its scenario lacks), numbered from
+        // `FIRST_COPIED_ROW`, past any block.
         if model.structure_meta.is_none() {
+            use crate::scenario::scenario_constants::FIRST_COPIED_ROW;
             let mut want: BTreeMap<(ObjectType, PlacementSource), usize> = BTreeMap::new();
-            for (_, p) in model.placements.living() {
+            for (_, p) in model.placements.living().filter(|(_, p)| p.block_index < FIRST_COPIED_ROW) {
                 *want.entry((p.kind, p.source)).or_default() += 1;
             }
             let mut got: BTreeMap<(ObjectType, PlacementSource), usize> = BTreeMap::new();

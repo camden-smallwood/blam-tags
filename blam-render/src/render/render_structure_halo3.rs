@@ -36,8 +36,8 @@ use crate::render::render_transparents::TRANSPARENT_ENTRY;
 use crate::render::render_visibility::VisibleLevel;
 use crate::render_methods::engine_rows::PieceLight;
 use crate::render_methods::gen3_entries::{EntrySpec, HALO3_STRUCTURE, ODST_STRUCTURE};
-use crate::render_methods::gen3_material::Gen3Material;
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::gen3_material::{Gen3Material, unmade};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, Unmade, made_or_stand_in};
 use crate::render_methods::material_refresh::MaterialOrigin;
 use crate::render_methods::render_method_submit::{MaterialEntry, VertexKind};
 
@@ -75,11 +75,6 @@ impl StructureRules for Halo3StructureRules {
     fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, inputs: SurfaceInputs) -> Option<MaterialEntry> {
         let slot = key.shader.as_ref().map(|shader| TagReferenceAt { group: shader.group, name: shader.name.as_str() });
         let shader = surface_shader(cx.tags, slot);
-        let wants_scope_camera = match &shader {
-            SurfaceShader::Method(form) => form.method.flags.contains(GlobalRenderMethodFlags::CalculateZCamera),
-            SurfaceShader::Failed { .. } => return None,
-            SurfaceShader::Material(_) | SurfaceShader::Halo1(_) | SurfaceShader::Halo2(_) => false,
-        };
         let light = match key.place & 3 {
             1 => LightKind::PerPixel,
             2 => LightKind::PerVertex,
@@ -93,16 +88,18 @@ impl StructureRules for Halo3StructureRules {
             _ => PrtKind::None,
         };
         let entries = structure_entries(self.odst, key.place & 4 != 0);
-        match Gen3Material::new(cx, &shader, entries, light, transfer, inputs) {
-            Ok(passes) => {
-                let origin = key.shader.clone().map(|shader| MaterialOrigin { shader, place: key.at.clone() });
-                Some(MaterialEntry { passes, origin, wants_scope_camera })
-            }
-            Err(why) => {
-                cx.tags.note(why);
-                None
-            }
-        }
+        // A shader we fail to make draws its group's stand-in, as the game
+        // draws one it can't load.
+        made_or_stand_in(cx, key.shader.as_ref(), &shader, |shader| {
+            let wants_scope_camera = match shader {
+                SurfaceShader::Method(form) => form.method.flags.contains(GlobalRenderMethodFlags::CalculateZCamera),
+                SurfaceShader::Failed { .. } => return Err(Unmade::Nothing),
+                SurfaceShader::Material(_) | SurfaceShader::Halo1(_) | SurfaceShader::Halo2(_) => false,
+            };
+            let passes = unmade(cx, Gen3Material::new(cx, shader, entries, light, transfer, inputs.clone()))?;
+            let origin = key.shader.clone().map(|shader| MaterialOrigin { shader, place: key.at.clone() });
+            Ok(MaterialEntry { passes, origin, wants_scope_camera })
+        })
     }
 
     fn streams(&self, piece: &StructurePiece<'_>) -> Vec<StreamDesc> {
@@ -485,7 +482,7 @@ mod tests {
             z_near: 0.1,
             z_far: None,
         };
-        let walk = Walk { region: VisibilityRegion { clusters, volumes, overflowed: false }, projection, far: None };
+        let walk = Walk { region: VisibilityRegion { clusters, volumes, overflowed: false }, projection, far: None, roots: Vec::new() };
         VisibleLevel { walk: Some(Arc::new(walk)), ..VisibleLevel::default() }
     }
 

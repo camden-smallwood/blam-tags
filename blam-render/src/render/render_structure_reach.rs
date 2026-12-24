@@ -98,7 +98,7 @@ impl StructureRules for ReachStructureRules<'_> {
 
     fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, inputs: SurfaceInputs) -> Option<MaterialEntry> {
         let place = StructurePlace::from_number(key.place);
-        surface_material(cx, key, REACH_STRUCTURE, place.light, PrtKind::None, inputs)
+        surface_material(cx, key, REACH_STRUCTURE, place.light, PrtKind::None, &inputs)
     }
 
     /// Per-pixel instances bind their placed UV stream; clusters bind the

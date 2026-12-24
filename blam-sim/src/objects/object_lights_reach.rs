@@ -252,7 +252,7 @@ impl ReachLightDefinition {
 
     /// Whether one that an effect made changes with its age.
     pub(crate) fn ages(&self) -> bool {
-        runs_on_time(&self.color) || runs_on_time(&self.intensity)
+        (self.color.input.is_none() && !self.color.function.is_constant()) || runs_on_time(&self.intensity)
     }
 }
 
@@ -439,7 +439,9 @@ impl CheapLightDefinition {
 
     /// Whether it changes with time alone where it is attached.
     pub(crate) fn animates(&self) -> bool {
-        self.on_time && [&self.color, &self.intensity, &self.radius].iter().any(|curve| curve.as_constant().is_none())
+        // The color by the whole test with its colour stops (Halo 3 Sapien
+        // 0x140474A90), the scalars by their curves.
+        self.on_time && (!self.color.is_constant() || [&self.intensity, &self.radius].iter().any(|curve| curve.as_constant().is_none()))
     }
 }
 
@@ -662,5 +664,43 @@ mod tests {
         };
         assert_eq!(read(0), (ReachLightMethod::Inline, 2.0, 30.0, 5.0, 10.0, 160.0));
         assert_eq!(read(4), (ReachLightMethod::Screenspace, 0.0, 0.0, 0.0, 1.0, 160.0));
+    }
+
+    #[test]
+    fn a_sphere_has_no_cone_and_a_frustum_closes_at_half_its_angle() {
+        assert_eq!(cone(false, 1.0, 0.5), [-2.0, 1.0]);
+        let [cutoff, ratio] = cone(true, 1.0, 0.5);
+        assert!((cutoff - 0.5f32.cos()).abs() < 1e-6);
+        assert!((ratio - 1.0 / (0.25f32.cos() - 0.5f32.cos())).abs() < 1e-3);
+        assert_eq!(cone(true, 1.0, 1.0)[1], 1.0, "no spread falls back to 1");
+    }
+
+    /// The rotation's second row is the light's left, `up x forward`, and its
+    /// up is made square to the forward.
+    #[test]
+    fn a_lights_axes_are_its_left_and_a_square_up() {
+        let (left, up) = light_axes([1.0, 0.0, 0.0], [0.3, 0.0, 1.0]);
+        assert!((left[1] - 1.0).abs() < 1e-6 && left[0].abs() < 1e-6, "{left:?}");
+        assert!((up[2] - 1.0).abs() < 1e-6 && up[0].abs() < 1e-6, "{up:?}");
+        // Up along the forward falls back on world up.
+        let (left, _) = light_axes([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        assert!((left[1] - 1.0).abs() < 1e-6, "{left:?}");
+        // A light facing straight up falls back on world forward.
+        let (left, _) = light_axes([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
+        assert!((left[1] + 1.0).abs() < 1e-6, "{left:?}");
+    }
+
+    /// A frustum light with no field of view still hands the pass finite
+    /// rotation rows, and a light on a node posed at twice its size faces
+    /// along unit axes.
+    #[test]
+    fn a_frustum_with_no_angle_and_a_scaled_node_give_finite_unit_axes() {
+        let narrow = ReachLightDefinition { frustum: true, field_of_view: 0.0, ..light(curve(Some(1.0)), 0.0) };
+        let mut doubled = now(FunctionsAt::EMPTY, false);
+        doubled.frame = [2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 5.0, 6.0, 7.0];
+        let lit = narrow.lit(&doubled).expect("a white light gives light");
+        assert!(lit.rotation.iter().flatten().all(|value| value.is_finite()), "{:?}", lit.rotation);
+        assert_eq!(lit.forward, [1.0, 0.0, 0.0]);
+        assert!(lit.attenuation.iter().all(|value| value.is_finite()), "{:?}", lit.attenuation);
     }
 }

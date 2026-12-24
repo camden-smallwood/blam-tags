@@ -24,6 +24,7 @@ use crate::render::render_frame_slots::{Halo3Slot, Halo4Slot, ReachSlot};
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
+use crate::render::render_lights_reach::carrier_shown;
 use crate::render::render_mesh::{MeshDesc, MeshPart, StreamDesc};
 use crate::render::render_object_model::PrtKind;
 use crate::render::render_scene_patch::EditReport;
@@ -38,6 +39,7 @@ use crate::render::views::render_view_frame::GameView;
 use crate::render_methods::engine_rows::ExternTexture;
 use crate::render_methods::gen3_entries::{HALO3_WATER, WATER, WATER_DEPTH};
 use crate::render_methods::gen3_material::Gen3Material;
+use crate::render_methods::material_build::guarded_result;
 use crate::render_methods::material_refresh::MaterialOrigin;
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture, StorageData, VertexKind};
 
@@ -140,7 +142,8 @@ impl WaterFeature {
                         let key = (part.bsp, part.material, light, cube);
                         let built = materials.entry(key).or_insert_with(|| {
                             let entries = if game == WaterGame::Reach { reach::entries(light) } else { HALO3_WATER };
-                            match Gen3Material::new(build, &shader, entries, light, PrtKind::None, inputs.clone()) {
+                            let shader_key = origin.as_ref().map(|origin| &origin.shader);
+                            match guarded_result(build.tags, shader_key, || Gen3Material::new(build, &shader, entries, light, PrtKind::None, inputs.clone())) {
                                 Ok(passes) => {
                                     let displaces = can_displace(&*passes, game);
                                     let id = sink.material(MaterialEntry { passes, origin: origin.clone(), wants_scope_camera: false });
@@ -219,7 +222,15 @@ impl WaterFeature {
             underwater: self.underwater(&cx.input.view),
             ripple_center: ripple_center(&cx.input.view),
             height_buffers: self.ripples.as_ref().map_or([0; 2], |_| [reach::HEIGHT.index(), reach::SLOPE.index()]),
-            ripple_rows: self.ripples.as_ref().filter(|_| visible).and_then(Ripples::rows),
+            ripple_rows: self.ripples.as_ref().filter(|_| visible).and_then(|ripples| {
+                // The ring is shared by every view; one that hides an object's
+                // type leaves out the ripples its effects made.
+                let objects = cx.world.objects.objects();
+                match cx.sim.effects.ripples.rows_shown(|object| carrier_shown(cx.input, objects, object)) {
+                    Some(rows) => (!rows.is_empty()).then(|| StorageData::new(rows)),
+                    None => ripples.rows(),
+                }
+            }),
         }
     }
 

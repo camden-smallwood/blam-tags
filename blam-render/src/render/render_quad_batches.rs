@@ -515,6 +515,9 @@ impl QuadMaterial {
             let projection = reversed_projection(1.0, 1.0, near, far);
             values[14..].copy_from_slice(&[-projection[2][2], projection[3][2]]);
         }
+        if second == Some(Anchor::Zsprite) {
+            values[14] = ZSPRITE_NEAR;
+        }
         values
     }
 }
@@ -631,6 +634,13 @@ static STAGES: LazyLock<QuadStages> = LazyLock::new(|| {
     }
 });
 
+/// Where a zsprite's radius stops: CE Sapien's transparent geometry draw
+/// (0x754C93 to 0x754D64) sets `C_ZSPRITE_PARAMS` to {q, -q·far, radius ×
+/// `zsprite radius scale` (0 is 1), near + 0.01}, and `effect_zsprite.vsh`
+/// shortens a radius that reaches past that plane to the corner's distance
+/// from it.
+const ZSPRITE_NEAR: f32 = CameraRules::HALO1.near + 0.01;
+
 /// `Look` is [`QuadMaterial::look`]: offsets 0, 16, 32, 48, 64 bytes.
 const LOOK_WGSL: &str = r"
 struct Look {
@@ -642,7 +652,7 @@ struct Look {
     row_u: vec4<f32>,
     row_v: vec4<f32>,
     // The weight on alpha, the scale of a zsprite's radius, and CE's two
-    // flare depth coefficients.
+    // flare depth coefficients; a zsprite's near plane in z.
     shown: vec4<f32>,
 };
 @group(3) @binding(1) var<uniform> look: Look;
@@ -656,9 +666,17 @@ struct QuadOut {
     // Before the last step's turn of y.
     @location(3) clip: vec4<f32>,
     @location(4) @interpolate(flat) tint: vec4<f32>,
-    // How far a zsprite's green moves a pixel toward the eye.
-    @location(5) @interpolate(flat) toward: f32,
+    // How far a zsprite's green moves a pixel toward the eye: the corner's own
+    // radius, interpolated as `effect_zsprite.vsh`'s T2 and T3 are.
+    @location(5) toward: f32,
 };
+
+// `effect_zsprite.vsh`: a radius that reaches the near plane (`look.shown.z`)
+// from a corner `distance` away is that distance instead.
+fn zsprite_radius(radius: f32, distance: f32) -> f32 {
+    let room = distance - look.shown.z;
+    return select(radius, room, radius >= room);
+}
 ";
 
 const VERTEX_WGSL: &str = r"
@@ -783,7 +801,7 @@ fn vs_quad(@builtin(vertex_index) index: u32) -> QuadOut {
     out.uv = corner_uv(q.uv, corner);
     out.color = vec4<f32>(color.rgb, color.a * seen);
     out.unit = zsprite_unit(index);
-    out.toward = q.reach.x * look.shown.y;
+    out.toward = zsprite_radius(q.reach.x * look.shown.y, out.clip.w);
     return out;
 }
 
@@ -867,7 +885,7 @@ fn vs_corner(@builtin(vertex_index) index: u32) -> QuadOut {
     out.uv = vec2<f32>(corners[at + 3u], corners[at + 4u]);
     out.color = vec4<f32>(corners[at + 5u], corners[at + 6u], corners[at + 7u], corners[at + 8u] * corners[at + 10u] * look.shown.x);
     out.unit = zsprite_unit(index);
-    out.toward = corners[at + 9u] * look.shown.y;
+    out.toward = zsprite_radius(corners[at + 9u] * look.shown.y, out.clip.w);
     return out;
 }
 ";
@@ -965,8 +983,8 @@ struct EffectOut {
     @builtin(frag_depth) depth: f32,
 };
 
-// A zsprite's green says how far toward the eye the pixel stands, never through
-// the near plane.
+// A zsprite's green says how far toward the eye the pixel stands: the depth of
+// the point its radius times green nearer (`eff_common.h`, `oDepth = z / w`).
 @fragment
 fn fs_effect_depth(i: QuadOut) -> EffectOut {
     let sprite = effect_sprite(i);
@@ -978,7 +996,7 @@ fn fs_effect_depth(i: QuadOut) -> EffectOut {
         let ahead = normalize(vec3<f32>(m[0].w, m[1].w, m[2].w));
         // What a world unit away from the eye adds to clip z and w.
         let rate = m * vec4<f32>(ahead, 0.0);
-        let toward = min(i.toward * sprite.over.g, max((i.clip.w - 0.001) / rate.w, 0.0));
+        let toward = i.toward * sprite.over.g;
         out.depth = clamp((i.clip.z - toward * rate.z) / (i.clip.w - toward * rate.w), 0.0, 1.0);
     }
     return out;
@@ -1025,6 +1043,31 @@ mod tests {
     use blam_sim::effects::lens_flares::{FlareReflection, FlareRules};
     use crate::render_methods::render_method_submit::SortLayer;
     use std::mem::offset_of;
+
+    /// Light volumes and the later games' antennas blend as `gen3_set_blend`
+    /// under the widgets' depth state: additive keeps the target's alpha,
+    /// alpha blend writes it, tested at or nearer, never written, no face
+    /// culled. A dx9 antenna (Halo CE, Halo 2 without a spring) lays source
+    /// alpha over its inverse into color only, under the same depth state.
+    #[test]
+    fn volume_and_antenna_quads_take_the_widget_states() {
+        let additive = quad_state(QuadLook::Widget(AlphaBlendMode::Additive));
+        let alpha = quad_state(QuadLook::Widget(AlphaBlendMode::AlphaBlend));
+        assert_eq!(additive.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8, "additive keeps the target's alpha");
+        assert_eq!(alpha.write_mask[0], wgpu::ColorWrites::ALL.bits() as u8, "alpha blend writes it");
+        let antenna = quad_state(QuadLook::Antenna);
+        for state in [&additive, &alpha, &antenna] {
+            assert!(!state.depth_write);
+            assert_eq!(state.depth_compare, CompareKey::new(wgpu::CompareFunction::GreaterEqual));
+            assert_eq!(state.cull, CullKey::NONE);
+        }
+        let over = added(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::OneMinusSrcAlpha);
+        assert_eq!(antenna.blend[0], both(over));
+        assert_eq!(antenna.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
+        assert_ne!(antenna.write_mask[0], alpha.write_mask[0], "the control: gen3's alpha blend writes alpha");
+        let opaque = quad_state(QuadLook::Widget(AlphaBlendMode::Opaque));
+        assert!(!opaque.depth_write, "the widgets' state writes no depth, whatever the blend");
+    }
 
     /// The vertex stage reads the records by these offsets.
     #[test]
@@ -1129,6 +1172,86 @@ mod tests {
         let flags = QuadRecord::LATER_FLARE | QuadRecord::SIDEWAYS | QuadRecord::SIDEWAYS_GREEN | QuadRecord::GROWS | QuadRecord::GROWS_AGAIN;
         assert_eq!(quad.kind & !QuadRecord::SHAPES, flags);
         assert_eq!(quad.color[3], 2.0);
+    }
+
+    /// A flare adds `SRC_ALPHA, ONE` into color alone, never writes depth and
+    /// culls nothing; the depth hides it only when it says so (Halo 2's
+    /// `occluded by solid objects`).
+    #[test]
+    fn flare_quads_add_into_color_and_test_depth_when_asked() {
+        let open = quad_state(QuadLook::Flare { depth_tested: false });
+        let tested = quad_state(QuadLook::Flare { depth_tested: true });
+        assert_eq!(open.depth_compare, CompareKey::new(wgpu::CompareFunction::Always));
+        assert_eq!(tested.depth_compare, CompareKey::new(wgpu::CompareFunction::GreaterEqual));
+        for state in [&open, &tested] {
+            assert_eq!(state.blend[0], both(added(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::One)));
+            assert_eq!(state.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8, "alpha stays as it is");
+            assert!(!state.depth_write);
+            assert_eq!(state.cull, CullKey::NONE);
+        }
+    }
+
+    /// CE Sapien's transparent geometry draw (0x754C93 to 0x754D64) gives a
+    /// zsprite's vertex stage the frame's near plane plus 0.01 for its radius
+    /// to stop at (`effect_zsprite.vsh`); a sprite whose second map lies over
+    /// the screen leaves the slot alone.
+    #[test]
+    fn a_zsprite_stops_its_radius_short_of_the_near_plane() {
+        let look = |second| {
+            let look = QuadLook::Halo1 { blend: FramebufferBlend::AlphaBlend, nonlinear_tint: false, second, fades: FadeMode::None, writes_depth: false };
+            let white = TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::LINEAR_CLAMP);
+            let source = QuadSource { look, image: white.clone(), second: Some(white) };
+            let key = QuadKey { look, image: QuadImage(0), second: Some(QuadImage(1)) };
+            QuadMaterial::new(key, &source, None, QuadReads::View).look(1.0, 0.0)
+        };
+        assert_eq!(look(Some(Anchor::Zsprite))[14], CameraRules::HALO1.near + 0.01);
+        assert_eq!(look(Some(Anchor::WithScreenSpace))[14], 0.0, "the control");
+    }
+
+    /// Halo CE's sprite groups: tested at or nearer, never written, no face
+    /// culled, color only; `add` adds one to one, and a light volume adds or
+    /// lays itself over by its `additive` flag.
+    #[test]
+    fn the_sprite_state_is_the_group_state() {
+        let sprite = |blend| quad_state(QuadLook::Halo1 { blend, nonlinear_tint: false, second: None, fades: FadeMode::None, writes_depth: false });
+        let add = sprite(FramebufferBlend::Add);
+        assert_eq!(add.depth_compare, CompareKey::new(wgpu::CompareFunction::GreaterEqual));
+        assert!(!add.depth_write);
+        assert_eq!(add.cull, CullKey::NONE);
+        assert_eq!(add.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
+        assert_eq!(add.blend[0], both(added(wgpu::BlendFactor::One, wgpu::BlendFactor::One)));
+        assert_ne!(add.blend, sprite(FramebufferBlend::AlphaBlend).blend, "the control: another blend");
+        let additive = quad_state(QuadLook::Halo1Plain { additive: true });
+        let over = quad_state(QuadLook::Halo1Plain { additive: false });
+        assert_eq!(additive.blend[0], both(added(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::One)));
+        assert_eq!(over.blend[0], both(added(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::OneMinusSrcAlpha)));
+    }
+
+    /// A Halo 2 flare's quad carries the reflection's color and alpha and the
+    /// highlight its map runs to white by; the map's own alpha takes no part
+    /// (the translated `lens_flare.flare`). A dark reflection has alpha 0.
+    #[test]
+    fn a_halo2_flare_quad_carries_its_color_alpha_and_highlight() {
+        let sprite = FlareSprite {
+            center: [0.0; 3],
+            extent: [1.0; 2],
+            rotation: 0.0,
+            color: [1.0, 0.5, 0.25],
+            alpha: 0.5,
+            image: 0,
+            highlight: Some(0.75),
+            tint: None,
+            depth_tested: false,
+            reflection: 0,
+        };
+        let lens = LensFlareDefinition::bare(&FlareRules::HALO2, vec![FlareReflection::bare()]);
+        let quad = QuadRecord::flare(&sprite, &lens, FlareTexels::UNTESTED);
+        assert_eq!(quad.color, [1.0, 0.5, 0.25, 0.5]);
+        assert_eq!(quad.tint, [0.0, 0.375, 0.5625, 6.0]);
+        assert_eq!(quad.kind & QuadRecord::HALO2_FLARE, QuadRecord::HALO2_FLARE);
+        let dark = QuadRecord::flare(&FlareSprite { alpha: 0.0, ..sprite }, &lens, FlareTexels::UNTESTED);
+        assert_eq!(dark.color[3], 0.0);
+        assert!(fragments_wgsl().contains("i.color.a * select(t.a, 1.0, mode > 0.5)"), "Halo 2's alpha is the reflection's alone");
     }
 
     #[test]

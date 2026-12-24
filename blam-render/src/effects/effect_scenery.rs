@@ -14,6 +14,7 @@ use crate::gpu_particle::light_volume_gpu::{ClassicVolumeFeed, VolumeFeed, class
 use crate::gpu_particle::particle_block_halo4::H4Particles;
 use crate::gpu_particle::trail_material::TrailLayer;
 use crate::main::preview_load::{LoadCx, LoadError};
+use crate::render_methods::material_build::guarded_result;
 use crate::render::render_distortions::{Distortion, DistortionRules};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::TargetSize;
@@ -44,8 +45,8 @@ pub fn effect_features(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<EffectFe
     let definitions = if later { &[][..] } else { runnable.particles.as_slice() };
     let prepared = cx.map(definitions, |definition| {
         let look = &definition.look;
-        let material = match ParticleMaterial::of(&look.shader, Some(look), game, reads) {
-            Ok(material) => material.with_textures(build),
+        let material = match guarded_result(cx.tags, None, || ParticleMaterial::of(&look.shader, Some(look), game, reads).map(|material| material.with_textures(build))) {
+            Ok(material) => material,
             Err(error) => {
                 cx.note(error);
                 return Ok(None);

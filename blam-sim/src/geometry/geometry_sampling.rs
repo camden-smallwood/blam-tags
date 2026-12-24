@@ -346,6 +346,23 @@ impl StoredTexels {
         Some(self.texel_rgba8(layer, x, y, self.format)?.map(|v| f32::from(v) / 255.0))
     }
 
+    /// [`Self::texel`] with a `r5g6b5` word's channels divided by their own
+    /// largest value, 31, 63 and 31, as the Halo 4 family's CPU sampler does
+    /// (Halo 2 Anniversary Sapien `0x14053C210`, its case at `0x14053C415`;
+    /// Halo 4 Sapien `0x14053DC70`, `0x14053DE75`). [`Self::texel`] widens the
+    /// word to bytes first, which is a different number for most words.
+    pub fn texel_unorm565(&self, layer: u32, x: u32, y: u32) -> Option<[f32; 4]> {
+        if self.format != BitmapFormat::R5g6b5 {
+            return self.texel(layer, x, y);
+        }
+        if layer >= self.layers || x >= self.width || y >= self.height {
+            return None;
+        }
+        let at = layer as usize * self.level.layer_bytes + (y as usize * self.width as usize + x as usize) * size_of::<u16>();
+        let word = u16::from_le_bytes(*self.level.bytes.get(at..)?.first_chunk()?);
+        Some([f32::from(word >> 11) / 31.0, f32::from((word >> 5) & 63) / 63.0, f32::from(word & 31) / 31.0, 1.0])
+    }
+
     /// Texel `(x, y)` of `layer` as a shader reads a signed texture, each
     /// channel in `[-1, 1]`.
     ///
@@ -522,9 +539,9 @@ impl SampledBsp {
 
 /// Where the games part between a collision hit and the light there. What a
 /// lightmap texel or a vertex holds, and what lights a BSP without a lightmap,
-/// is in each game's own file: there also stands that Halo 3, ODST and Halo 4
-/// (0x140597890) blend a triangle's three vertices and Reach (0x1405287A0)
-/// takes the nearest alone.
+/// is in each game's own file: there also stands that Halo 3 and ODST blend a
+/// triangle's three vertices, and that Reach (0x1405287A0), Halo 4
+/// (0x140595900) and Halo 2 Anniversary (0x1405938B0) take the nearest alone.
 #[derive(Clone, Copy, Debug)]
 struct SampleRules {
     material: MaterialRule,

@@ -933,4 +933,117 @@ mod tests {
         assert!(frames.len() > 1, "{frames:?}");
         assert!(frames.iter().all(|frame| *frame < count));
     }
+
+    /// Zanzibar's beach puddle scrolls its `color_map` on V by a cosine of 10
+    /// seconds between -0.075 and 0.005. Sapien divides the clock by the period
+    /// (H2A 0x140C251A0); its cosine table reads 255 at phase 0 and 0 at half a
+    /// period (0x14073C730), which 0x1405A81A0 maps onto the function's output
+    /// bounds. The map wraps on U and clamps on V; the material blends by its
+    /// alpha.
+    #[test]
+    fn h2amp_zanzibar_puddle_scrolls_its_color_map_on_the_clock() {
+        let Some(kit) = kit(GameId::Halo2Amp) else { return };
+        let puddle = material(&kit, r"levels\sway\ca_zanzibar\materials\ca_zan_water_puddle_beach");
+        let submit = &puddle.submit;
+        assert_eq!(submit.scene_blend(), AlphaBlendMode::AlphaBlend);
+        let offset = submit
+            .baked
+            .functions
+            .iter()
+            .find(|function| function.parameter == "color_map" && function.function.kind == MaterialFunctionType::OffsetV)
+            .expect("the color map's V offset");
+        assert_eq!(offset.function.time_period, 10.0);
+        let level = AnimationOwner::Level { number: 0.0, interpolators: FunctionsAt::EMPTY };
+        for (time, v) in [(0.0, 0.005), (5.0, -0.075)] {
+            let transform = submit.register_at(u16::from(offset.register_index), 0, time, level, &MaterialRules::H2A);
+            assert_eq!(transform[..3], [1.0, 1.0, 0.0], "at {time} s");
+            assert!((transform[3] - v).abs() < 1e-6, "V at {time} s: {}, the game's {v}", transform[3]);
+        }
+        let map = submit.textures().iter().find(|texture| texture.parameter == "color_map").expect("the color map");
+        assert!(map.bitmap.contains("ca_zan_water_beach_diff"), "{}", map.bitmap);
+        assert_eq!((map.address_u, map.address_v), (0, 1), "wrap on U, clamp on V");
+    }
+
+    /// Halo 2 Anniversary's `initial_spawn_point` (ca_relic's shore, which
+    /// Sapien draws blue): one change color, whose only weighted initial
+    /// permutation is blue, reaches `ps_material_object_parameters[0]` blue
+    /// with w 1. The control is the second slot, which the object lacks:
+    /// white with w 0. (Ported from Baboon `next/games/halo4/objects.rs`.)
+    #[test]
+    fn h2amp_spawn_points_take_their_blue_change_color() {
+        use blam_tags_definitions::runtime::TagReference;
+
+        use crate::objects::object_change_colors::ColorPick;
+        use crate::objects::object_definitions::ObjectDefinition;
+        let Some(kit) = kit(GameId::Halo2Amp) else { return };
+        let tags = kit.tags();
+        let path = "objects\\multi\\spawning\\initial_spawn_point";
+        let reference = TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: path.to_owned() };
+        let definition = tags.runtime::<ObjectDefinition>(&reference, &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        // `render_object_update_change_colors` (X360 0x82A80E18) packs the
+        // first four of the object's `change colors`, by the block's count.
+        let tag = tags.tag((b"scen", path)).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let block = tag.root().holder_of("change colors").map_or(0, |holder| holder.elements("change colors").len());
+        let count = block.min(4) as u8;
+        assert_eq!(count, 1);
+        assert_eq!(definition.change_colors.shader_count(), count, "the definition counts the block, as the renderer reads it");
+        let colors = definition.change_colors.pick(&ColorPick { game: GameId::Halo2Amp, origin: [0.0; 3], variant: None, placed: None });
+        let parameters = object_parameters(colors, count);
+        assert!(parameters[0][2] > parameters[0][0] * 4.0 && parameters[0][2] > parameters[0][1] && parameters[0][3] == 1.0, "blue, counted: {:?}", parameters[0]);
+        assert_eq!(parameters[1], [1.0, 1.0, 1.0, 0.0], "control: an absent slot stays white, uncounted");
+        assert_eq!(object_parameters(colors, 0)[0], [1.0, 1.0, 1.0, 0.0], "control: uncounted, as the level drew it before");
+    }
+
+    /// Zanzibar's beach water (`ca_zan_water_ocean_calm`): its wave maps
+    /// scroll on the clock as H2A Sapien runs a function no object stands
+    /// behind. The input is the game time over the function's period,
+    /// wrapped to 0..1 off a periodic curve (`0x140C251A0`, `0x140C252CA` to
+    /// `0x140C25351`); the curve's value goes to its kind's lane of the
+    /// parameter's transform register, scale u x, scale v y, offset u z,
+    /// offset v w (`0x140C253B0` at `0x140C255A1`), from the register and
+    /// first lane of the bake (`0x140C26080`). The scales stand still; the
+    /// offsets move between 0 and 5 seconds.
+    #[test]
+    fn h2amp_zanzibar_ocean_waves_scroll_on_the_clock() {
+        let Some(kit) = kit(GameId::Halo2Amp) else { return };
+        let ocean = material(&kit, r"levels\sway\ca_zanzibar\materials\ca_zan_water_ocean_calm");
+        let submit = &ocean.submit;
+        let level = AnimationOwner::Level { number: 0.0, interpolators: FunctionsAt::EMPTY };
+        let rules = &MaterialRules::H2A;
+        for wave in ["normal_map", "normal1_map"] {
+            let functions: Vec<&BakedFunction> = submit.baked.functions.iter().filter(|function| function.parameter == wave).collect();
+            let offsets: Vec<&BakedFunction> = functions
+                .iter()
+                .copied()
+                .filter(|function| matches!(function.function.kind, MaterialFunctionType::OffsetU | MaterialFunctionType::OffsetV))
+                .collect();
+            assert!(!offsets.is_empty(), "{wave} has an offset function");
+            let register = u16::from(offsets[0].register_index);
+            let still = submit.register(register);
+            let at = |time: f64| submit.register_at(register, 0, time, level, rules);
+            for time in [0.0, 5.0, 100.0] {
+                let value = at(time);
+                for function in &functions {
+                    let lane = usize::from(function.register_offset);
+                    match function.function.kind {
+                        MaterialFunctionType::OffsetU | MaterialFunctionType::OffsetV => {
+                            let lane = lane + if function.function.kind == MaterialFunctionType::OffsetU { 2 } else { 3 };
+                            let curve = function.function.function.as_ref().expect("an offset curve");
+                            assert!(function.function.input_name.is_empty(), "{wave}: the clock drives it");
+                            assert_ne!(curve.function_type(), FunctionType::Periodic, "{wave}: the wrapped branch");
+                            let lambda = (time / f64::from(function.function.time_period) % 1.0) as f32;
+                            // An empty range name reads the clock too.
+                            let expected = curve.evaluate(lambda, lambda);
+                            assert!((value[lane] - expected).abs() < 1e-5, "{wave} at {time}s, lane {lane}: {} against {expected}", value[lane]);
+                        }
+                        MaterialFunctionType::ScaleU | MaterialFunctionType::ScaleV | MaterialFunctionType::ScaleUniform => {
+                            assert_eq!(value[..2], still[..2], "{wave} at {time}s: the scales stand still");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert_ne!(at(0.0)[2..], at(5.0)[2..], "{wave}: the offsets move");
+        }
+    }
 }

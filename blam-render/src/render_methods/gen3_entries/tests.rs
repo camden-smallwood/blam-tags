@@ -94,10 +94,11 @@ fn shader_of(list: &[EntrySpec], vertex: VertexKind, entry: EntryName, case: &En
     drawn(list, vertex, case).into_iter().find(|(known, _)| *known == entry).map(|(_, shader)| shader)
 }
 
-fn every_list() -> [&'static [EntrySpec]; 16] {
+fn every_list() -> [&'static [EntrySpec]; 20] {
     [
-        HALO3_STRUCTURE, HALO3_OBJECT, HALO3_DECAL, HALO3_WATER, ODST_STRUCTURE, ODST_OBJECT, REACH_STRUCTURE, REACH_OBJECT, REACH_DECAL, REACH_WATER,
-        H4_STRUCTURE, H4_OBJECT, H4_DECAL, H4_WATER, H4_SHADOW_POLICY, H4_EFFECT,
+        HALO3_STRUCTURE, HALO3_OBJECT, HALO3_OBJECT_PAGE, HALO3_DECAL, HALO3_WATER, ODST_STRUCTURE, ODST_OBJECT, ODST_OBJECT_PAGE, REACH_STRUCTURE,
+        REACH_OBJECT, REACH_OBJECT_PAGE, REACH_DECAL, REACH_WATER,
+        H4_STRUCTURE, H4_OBJECT, H4_DECAL, H4_WATER, H2A_WATER, H4_SHADOW_POLICY, H4_EFFECT,
     ]
 }
 
@@ -167,6 +168,51 @@ fn an_object_is_lit_by_what_its_mesh_has() {
     assert_eq!(of(REACH_OBJECT, TRANSPARENT_ENTRY, LightKind::Probe, PrtKind::None, BLENDED), Some("single_pass_single_probe"));
 }
 
+/// The game draws a part in the lighting pass only by a lit entry of its shader
+/// (ODST Sapien `0x1408A6D29`): `black`, which has none, keeps its albedo.
+#[test]
+fn an_object_is_never_lit_by_its_albedo() {
+    for list in [HALO3_OBJECT, HALO3_OBJECT_PAGE, ODST_OBJECT, ODST_OBJECT_PAGE] {
+        let lit_by_albedo = list.iter().any(|spec| {
+            [LIT, LIT_WITHOUT_TRANSFER].contains(&spec.entry) && matches!(spec.shader, ShaderEntry::Method { entry: "albedo", .. })
+        });
+        assert!(!lit_by_albedo);
+    }
+}
+
+/// An object page's PRT switch off: a part whose mesh has transfer has an entry
+/// lit by the probe alone, as the same part without transfer is; others have
+/// none and draw their own.
+#[test]
+fn a_part_with_transfer_can_be_lit_without_it() {
+    let form = method(*b"rmsh", None, &[]);
+    let of = |list, entry, light, prt, blend| shader_of(list, VertexKind::Skinned, entry, &case(&form, light, prt, blend));
+    assert_eq!(without_transfer(LIT), Some(LIT_WITHOUT_TRANSFER));
+    assert_eq!(without_transfer(TRANSPARENT_ENTRY), Some(TRANSPARENT_WITHOUT_TRANSFER));
+    assert_eq!(without_transfer(crate::render::render_objects_reach::FUR_LIT), Some(FUR_LIT_WITHOUT_TRANSFER));
+    assert_eq!(without_transfer(ALBEDO), None, "the albedo reads no transfer");
+    // A level never draws them, so its lists build none.
+    for list in [HALO3_OBJECT, ODST_OBJECT, REACH_OBJECT] {
+        assert_eq!(of(list, LIT_WITHOUT_TRANSFER, LightKind::Probe, PrtKind::Ambient, OPAQUE), None);
+    }
+    assert_eq!(of(REACH_OBJECT, TRANSPARENT_WITHOUT_TRANSFER, LightKind::Probe, PrtKind::Ambient, BLENDED), None);
+    for list in [HALO3_OBJECT_PAGE, ODST_OBJECT_PAGE, REACH_OBJECT_PAGE] {
+        assert_eq!(of(list, LIT_WITHOUT_TRANSFER, LightKind::Probe, PrtKind::Ambient, OPAQUE), Some("static_sh"));
+        assert_eq!(of(list, LIT_WITHOUT_TRANSFER, LightKind::Probe, PrtKind::None, OPAQUE), None);
+        assert_eq!(of(list, LIT_WITHOUT_TRANSFER, LightKind::PerVertex, PrtKind::Ambient, OPAQUE), None, "painted colors go before transfer");
+    }
+    for list in [HALO3_OBJECT_PAGE, ODST_OBJECT_PAGE] {
+        assert_eq!(of(list, LIT_WITHOUT_TRANSFER, LightKind::Probe, PrtKind::Linear, OPAQUE), Some("static_sh"));
+        assert_eq!(of(list, LIT_WITHOUT_TRANSFER, LightKind::Probe, PrtKind::Quadratic, OPAQUE), Some("static_sh"));
+    }
+    assert_eq!(of(REACH_OBJECT_PAGE, LIT_WITHOUT_TRANSFER, LightKind::Probe, PrtKind::Quadratic, OPAQUE), None, "Reach lights it by the probe already");
+    assert_eq!(of(REACH_OBJECT_PAGE, TRANSPARENT_WITHOUT_TRANSFER, LightKind::Probe, PrtKind::Ambient, BLENDED), Some("single_pass_single_probe"));
+    assert_eq!(of(REACH_OBJECT_PAGE, TRANSPARENT_WITHOUT_TRANSFER, LightKind::Probe, PrtKind::None, BLENDED), None);
+    // The same as the part without transfer draws.
+    assert_eq!(of(REACH_OBJECT, TRANSPARENT_ENTRY, LightKind::Probe, PrtKind::None, BLENDED), Some("single_pass_single_probe"));
+    assert_eq!(of(HALO3_OBJECT, LIT, LightKind::Probe, PrtKind::None, OPAQUE), Some("static_sh"));
+}
+
 #[test]
 fn a_caster_with_holes_has_its_own_shadow_pass() {
     let solid = method(*b"rmsh", None, &[("alpha_test", "none")]);
@@ -234,6 +280,11 @@ fn only_odst_marks_what_a_fading_part_keeps() {
     assert_eq!(of(HALO3_OBJECT, VertexKind::Skinned, &part, OPAQUE), None);
     let state = (Gen3Rules::ODST.states)(StateRule::Stencil(21), OPAQUE);
     assert_eq!((state.write_mask, state.cull), ([0; 4], CullKey::BACK));
+    // ODST Sapien 0x1408E4B20 leaves the cull and depth of the part's own
+    // draw in place.
+    let own = (Gen3Rules::ODST.states)(StateRule::Opaque, OPAQUE);
+    assert_eq!(state.cull, own.cull);
+    assert_eq!((state.depth_write, state.depth_compare), (own.depth_write, own.depth_compare));
 }
 
 fn halo4_object(look: Look) -> Vec<(EntryName, &'static str)> {
@@ -526,4 +577,158 @@ fn a_reach_cube_is_read_at_its_sharpness() {
     assert_eq!(blend(cube(0)), [-6.0, 0.0, 0.0, 1.0]);
     assert_eq!((blend(cube(8))[0], blend(cube(0xFC))[0]), (-4.0, -7.0));
     assert_eq!((Gen3Rules::HALO3.environment_blend)(cube(8)), [1.0, 0.0, 0.0, 0.0]);
+}
+
+// ------------------------------------------------------------ ported rules
+
+/// The depth before the albedo leaves out every shader that cuts holes by its
+/// alpha, whatever option of `alpha_test` does it; `none` and `off` hide, and
+/// so does a method without the category.
+#[test]
+fn reach_z_prepass_leaves_out_every_alpha_tested_shader() {
+    let hides = |vertex, group, options: &[(&str, &str)]| {
+        let form = method(group, None, options);
+        shader_of(REACH_STRUCTURE, vertex, Z_PREPASS, &case(&form, LightKind::PerPixel, PrtKind::None, OPAQUE)).is_some()
+    };
+    for vertex in [VertexKind::World, VertexKind::Rigid] {
+        for group in [*b"rmsh", *b"rmtr"] {
+            assert!(hides(vertex, group, &[]), "{group:?}: no alpha_test category");
+            for (option, hidden) in [("none", true), ("off", true), ("simple", false), ("on", false), ("multiply_map", false), ("from_albedo_alpha", false), ("from_texture", false)] {
+                assert_eq!(hides(vertex, group, &[("alpha_test", option)]), hidden, "{group:?} {vertex:?}, alpha_test {option}");
+            }
+        }
+    }
+}
+
+/// Reach draws a light with `dynamic_light_hq_shadows` where the shader has
+/// that entry, else with `dynamic_light`: the rows are tried in this order.
+#[test]
+fn reach_lights_take_the_hq_shadows_entry_first() {
+    let form = method(*b"rmsh", None, &[]);
+    let in_order = |list: &[EntrySpec], vertex, light| {
+        let case = case(&form, light, PrtKind::None, OPAQUE);
+        list.iter().filter(|spec| spec.vertex == vertex && spec.entry == DYNAMIC_LIGHT && (spec.when)(&case)).map(shader_name).collect::<Vec<_>>()
+    };
+    let both = ["dynamic_light_hq_shadows", "dynamic_light"];
+    for vertex in [VertexKind::World, VertexKind::Rigid] {
+        assert_eq!(in_order(REACH_STRUCTURE, vertex, LightKind::PerPixel), both, "{vertex:?}");
+    }
+    assert_eq!(in_order(REACH_OBJECT, VertexKind::Skinned, LightKind::Probe), both);
+}
+
+/// `generate_holograms`: pass 0 opaque, writing its depth; pass 2 the color
+/// over what is there and the larger alpha (`alpha_blend_max`, both factors
+/// one), its depth not written; pass 3 the material's own blend, which leaves
+/// the alpha alone where it only adds. Back faces are culled unless the part is
+/// two-sided.
+#[test]
+fn the_hologram_states_follow_generate_holograms() {
+    let state = |entry, blend, two_sided| {
+        let form = material(Look { blend, hologram: Some(HologramKind::Blended), ..Look::default() });
+        let spec = H4_OBJECT.iter().find(|spec| spec.entry == entry).expect("a row");
+        let case = EntryCase { two_sided, ..case(&form, LightKind::Probe, PrtKind::None, blend) };
+        EntryForm::of(GameId::Halo4, &Gen3Rules::HALO4, spec, &case).state
+    };
+    let opaque = state(HOLOGRAM_OPAQUE, AlphaBlendMode::Additive, false);
+    assert!(opaque.depth_write && opaque.blend[0].state().is_none());
+    assert_eq!(opaque.cull, CullKey::BACK);
+
+    let max = state(HOLOGRAM_BLEND, BLENDED, false);
+    let blend = max.blend[0].state().expect("alpha_blend_max blends");
+    assert_eq!(blend.alpha, wgpu::BlendComponent { operation: wgpu::BlendOperation::Max, ..blend_factors(wgpu::BlendFactor::One, wgpu::BlendFactor::One) });
+    assert_eq!(blend.color, blend_factors(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::OneMinusSrcAlpha));
+    assert!(!max.depth_write);
+    assert_eq!((max.write_mask[0], max.cull), (RGBA, CullKey::BACK));
+    assert_eq!(state(HOLOGRAM_BLEND, BLENDED, true).cull, CullKey::NONE);
+
+    let additive = state(HOLOGRAM_POST_BLOOM, AlphaBlendMode::Additive, false);
+    let alpha = state(HOLOGRAM_POST_BLOOM, BLENDED, false);
+    assert!(!additive.depth_write && !alpha.depth_write && additive.blend[0].state().is_some());
+    assert_eq!((additive.write_mask[0], alpha.write_mask[0]), (RGB, RGBA));
+    assert_ne!(additive.blend, alpha.blend);
+}
+
+/// `draw_camo`: the color and the alpha both blend by the source's alpha (not
+/// wgpu's `ALPHA_BLENDING`, which keeps one on the alpha), and the depth is not
+/// written; the camouflage's depth draw writes depth and no color. Its pull
+/// toward the eye over a lit base is FINDINGS row 40, tested with its fix.
+#[test]
+fn the_camo_states_follow_draw_camo() {
+    let camo = (Gen3Rules::HALO4.states)(StateRule::Camouflage, BLENDED);
+    let blend = camo.blend[0].state().expect("a blend");
+    assert_eq!(blend.color, blend.alpha);
+    assert_eq!(blend.alpha, blend_factors(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::OneMinusSrcAlpha));
+    assert_ne!(blend, wgpu::BlendState::ALPHA_BLENDING);
+    assert!(!camo.depth_write);
+    let depth = (Gen3Rules::HALO4.states)(StateRule::CamouflageDepth, BLENDED);
+    assert!(depth.depth_write && depth.write_mask == [0; 4]);
+    for list in [H4_OBJECT, H4_SHADOW_POLICY] {
+        let rule = |entry| list.iter().find(|spec| spec.entry == entry).map(|spec| spec.state);
+        assert_eq!((rule(CAMO), rule(CAMO_DEPTH)), (Some(StateRule::Camouflage), Some(StateRule::CamouflageDepth)));
+    }
+}
+
+/// The stencil after a draw of `reference` under `key` over `stored`, the
+/// depth test passing; `None`: the pixel is not drawn.
+fn stencil_after(key: StencilKey, reference: u32, stored: u32) -> Option<u32> {
+    use wgpu::{CompareFunction as C, StencilOperation as O};
+    let state = key.state();
+    let (asked, there) = (reference & state.read_mask, stored & state.read_mask);
+    let passes = match state.front.compare {
+        C::Never => false,
+        C::Less => asked < there,
+        C::Equal => asked == there,
+        C::LessEqual => asked <= there,
+        C::Greater => asked > there,
+        C::NotEqual => asked != there,
+        C::GreaterEqual => asked >= there,
+        C::Always => true,
+    };
+    let written = match state.front.pass_op {
+        O::Replace => reference,
+        O::Zero => 0,
+        _ => stored,
+    };
+    passes.then_some((stored & !state.write_mask) | (written & state.write_mask))
+}
+
+/// Halo 3: a decorator stamps bit 5 (its stage's reference 0x20, Sapien
+/// 0x1407EB7E0). A floor drawn over it in mode 16 with the level's reference
+/// (0, whole: fade step 31) clears the bit again, so a scenario decal (mode
+/// 10, reference 0x20) covers the floor whole, whatever the dither under it.
+/// The control: the floor in a state without stencil keeps the bit, and the
+/// decal leaves a hole in the decorator's shape.
+#[test]
+fn a_floor_over_a_hidden_decorator_keeps_the_decal_whole() {
+    use crate::rasterizer::rasterizer_stencil_modes::fade_reference;
+    use crate::render::render_stages::StippleMode;
+    let floor = (Gen3Rules::HALO3.states)(StateRule::Opaque, OPAQUE).stencil;
+    let decal = (Gen3Rules::HALO3.states)(StateRule::Decal { object: false }, BLENDED).stencil;
+    let level = fade_reference(StippleMode::Halo3, 255, 0).expect("a whole part draws");
+    for dither in 0..32 {
+        let stamped = 0x20 | dither;
+        let covered = stencil_after(floor, level, stamped).expect("the whole floor draws over any dither");
+        assert_eq!(covered & 0x20, 0, "the floor clears the decorator's bit");
+        assert!(stencil_after(decal, DECAL_STENCIL_REFERENCE, covered).is_some(), "the decal covers the floor");
+        let control = stencil_after(StencilKey::NONE, level, stamped).unwrap();
+        assert!(stencil_after(decal, DECAL_STENCIL_REFERENCE, control).is_none(), "control: the decal stays off the kept bit");
+    }
+}
+
+/// Halo 3: an object draws in mode 16 with its stage's reference (bit 5,
+/// 0x20), so a scenario decal over it (mode 10) stays off it, as the game
+/// keeps decals off objects. The control: the level's reference (0) leaves
+/// bit 5 clear and the decal covers it.
+#[test]
+fn decals_skip_objects() {
+    use crate::rasterizer::rasterizer_stencil_modes::fade_reference;
+    use crate::render::render_stages::StippleMode;
+    let object = (Gen3Rules::HALO3.states)(StateRule::Opaque, OPAQUE).stencil;
+    let decal = (Gen3Rules::HALO3.states)(StateRule::Decal { object: false }, BLENDED).stencil;
+    for dither in 0..32 {
+        let as_object = stencil_after(object, fade_reference(StippleMode::Halo3, 255, 0x20).unwrap(), dither).expect("a whole object draws");
+        assert!(stencil_after(decal, DECAL_STENCIL_REFERENCE, as_object).is_none(), "the decal skips the object");
+        let as_level = stencil_after(object, fade_reference(StippleMode::Halo3, 255, 0).unwrap(), dither).unwrap();
+        assert!(stencil_after(decal, DECAL_STENCIL_REFERENCE, as_level).is_some(), "control: with bit 5 clear the decal covers it");
+    }
 }

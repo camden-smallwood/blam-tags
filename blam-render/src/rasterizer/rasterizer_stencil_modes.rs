@@ -107,16 +107,16 @@ pub fn stencil_mode(mode: OdstStencilMode) -> StencilKey {
     both_faces(compare, [pass, O::Keep, O::Keep], read_mask, write_mask)
 }
 
-/// The state of ODST's `stipple` entry (`0x1408E4B20`): mode 21 and no color.
-/// Cull, depth test and depth write are those of the draw it goes before, so
-/// they are laid over these.
+/// The state of ODST's `stipple` entry: mode 21 and no color. Cull, depth test
+/// and depth write are those of the opaque part it goes before:
+/// `0x1408E4B20` sets only the color writes (`0x1408936E0`), the threshold
+/// and stencil mode 21, and mode 21 (`0x1408947D0`) keeps the depth bits of
+/// the state (mask `0x800000000000003F`).
 pub fn stipple_state() -> PassState {
     PassState {
-        depth_write: false,
-        cull: CullKey::NONE,
         stencil: stencil_mode(OdstStencilMode::StipplePrePass),
         write_mask: [0; 4],
-        ..PassState::default()
+        ..PassState::opaque()
     }
 }
 
@@ -340,7 +340,9 @@ mod tests {
     #[test]
     fn the_stipple_entry_writes_the_mark_alone() {
         let state = stipple_state();
-        assert_eq!((state.write_mask, state.depth_write), ([0; 4], false));
+        // ODST Sapien 0x1408E4B20 keeps the part's own depth write and cull.
+        assert_eq!((state.write_mask, state.depth_write, state.cull), ([0; 4], true, PassState::opaque().cull));
+        assert_eq!(state.depth_compare, PassState::opaque().depth_compare);
         assert_eq!(state.stencil, stencil_mode(OdstStencilMode::StipplePrePass));
     }
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use blam_shade::shader_compiler::shader_define_gen3::definition_text;
 use blam_shade::shader_library::{DEFINITION_FIELD, ShaderFile, ShaderSources, SourceError, SourceText};
-use blam_tags::TagLoadError;
+use blam_tags::{TagFieldData, TagLoadError};
 use blam_tags::render_method::RenderMethodDefinition;
 
 use crate::render_methods::render_method_forms::ShaderText;
@@ -42,8 +42,18 @@ impl TagShaderFiles {
             return Ok(SourceText::of(&text));
         }
         let tag = self.tags.tag((&group, name)).map_err(|error| source_error(&error))?;
-        let found = tag.root().field_path(field);
-        found.and_then(|found| found.as_data()).map(SourceText::from_bytes).ok_or(SourceError::Missing)
+        let found = tag.root().field_path(field).ok_or(SourceError::Missing)?;
+        if let Some(data) = found.as_data() {
+            return Ok(SourceText::from_bytes(data));
+        }
+        // A reference is the path it names: `rasterizer_globals`' explicit
+        // shaders name Halo 4's engine shaders.
+        match found.value() {
+            Some(TagFieldData::TagReference(reference)) => {
+                reference.group_tag_and_name.map(|(_, path)| SourceText::of(&path)).ok_or(SourceError::Missing)
+            }
+            _ => Err(SourceError::Missing),
+        }
     }
 }
 
@@ -170,6 +180,22 @@ mod tests {
         assert!(!files.may_persist(&field(b"hlsl", "hlsl\\global", "include file")));
         assert_eq!(text(&files, &field(b"hlsl", "hlsl\\global", "code")), Err(SourceError::Missing));
         assert_eq!(text(&files, &field(b"rmdf", "shaders\\shader", DEFINITION_FIELD)), Err(SourceError::Missing));
+    }
+
+    /// A reference field reads as the path it names: Halo 4's engine shaders
+    /// are found where `rasterizer_globals`' explicit shaders point.
+    #[test]
+    fn a_reference_field_is_the_path_it_names() {
+        let mut globals = TagFile::new(definition("halo4_mcc/rasterizer_globals.json")).unwrap();
+        globals.root_mut().field_mut("explicit shaders").unwrap().as_block_mut().unwrap().add_element();
+        let named = blam_tags::TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"mats"), "shaders\\modded\\light".to_owned())) };
+        globals.root_mut().field_path_mut("explicit shaders[0]/explicit pixel shader").unwrap().set(TagFieldData::TagReference(named)).unwrap();
+        let kit = documents(GameId::Halo4, vec![(b"rasg", "globals\\rasterizer_globals", globals)]);
+        let files = TagShaderFiles::new(&kit.tags());
+        let field = |field| ShaderFile::Tag { group: *b"rasg", name: "globals\\rasterizer_globals".to_owned(), field };
+        assert_eq!(text(&files, &field("explicit shaders[0]/explicit pixel shader")).as_deref(), Ok("shaders\\modded\\light"));
+        assert_eq!(text(&files, &field("explicit shaders[0]/explicit vertex shader")), Err(SourceError::Missing), "names nothing");
+        assert_eq!(text(&files, &field("explicit shaders[1]/explicit pixel shader")), Err(SourceError::Missing));
     }
 
     #[test]

@@ -849,6 +849,33 @@ mod tests {
         }
     }
 
+    /// Halo 4's and Halo 2 Anniversary's level vertex carries its second UV
+    /// set in `TEXCOORD5` and its vertex alpha in the w of `POSITION0`, cut to
+    /// 0..1 as the vertex is packed (H4 Xbox 360 0x83ACD7C0), and both come
+    /// back from where the table says they lie: the sky mist and waterfalls
+    /// fade by the alpha, and the wet rock's second map follows the second UV.
+    /// The controls: an alpha past 1 reads 1, and a second UV set of other
+    /// numbers reads other numbers. (Ported from Baboon
+    /// `next/level/halo4_compose.rs`, whose kit pictures stay with the host.)
+    #[test]
+    fn halo4_vertices_read_back_their_second_uv_and_alpha() {
+        let vertex = vertex();
+        for layout in [LevelVertexLayout::Halo4World, LevelVertexLayout::Halo4Skinned] {
+            let read = |vertex: &VertexIn| {
+                let mut bytes = vec![0xAA; layout.stride() as usize];
+                pack_vertex(layout, &TexcoordRounding::None, vertex, &mut bytes);
+                let get = |semantic: &str| element(layout.table(), &bytes, semantic);
+                (get("TEXCOORD5"), get("POSITION0"))
+            };
+            let (second, position) = read(&vertex);
+            assert_eq!(second[..2], vertex.texcoord1, "{layout:?}");
+            assert_eq!(position[3], vertex.alpha, "{layout:?}");
+            let (other, bright) = read(&VertexIn { alpha: 1.5, texcoord1: [0.125, 0.375], ..vertex });
+            assert_eq!(bright[3], 1.0, "{layout:?}: the alpha is cut");
+            assert_eq!(other[..2], [0.125, 0.375], "{layout:?}: the control");
+        }
+    }
+
     #[test]
     fn every_stream_unpacks_what_was_packed() {
         let vertex = vertex();

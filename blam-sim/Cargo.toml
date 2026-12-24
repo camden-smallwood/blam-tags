@@ -36,6 +36,9 @@ workspace = true
 name = "collision_kits"
 
 [[test]]
+name = "effect_runs_kits"
+
+[[test]]
 name = "game_mode_objects"
 
 [[test]]
@@ -49,6 +52,9 @@ name = "halo2_change_colors"
 
 [[test]]
 name = "halo2_dynamic_lights"
+
+[[test]]
+name = "halo2_effect_decals"
 
 [[test]]
 name = "halo2_fog_cluster_data"
@@ -103,6 +109,9 @@ name = "object_ownership"
 
 [[test]]
 name = "odst_object_placement"
+
+[[test]]
+name = "option_names_kits"
 
 [[test]]
 name = "patchy_fog_halo4_kits"

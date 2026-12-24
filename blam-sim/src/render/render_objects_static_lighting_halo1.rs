@@ -83,6 +83,24 @@ pub const DEFAULT_OBJECT_LIGHTING: RenderLighting = RenderLighting {
 };
 
 impl RenderLighting {
+    /// c21 to c25 as the model upload writes them (MCC Sapien `0x4C2690`,
+    /// the `0xB`-row write from c15 at `0x4C2967`): each distant light's
+    /// direction then color, both 0 for a light past the count, then the
+    /// ambient color. `model.vsh` reads them as light 2 and light 3, then
+    /// ambient. The upload leaves `w` unset; it is 0 here.
+    pub fn vertex_rows(&self) -> [[f32; 4]; 5] {
+        let row = |[x, y, z]: [f32; 3]| [x, y, z, 0.0];
+        let light = |at: usize| {
+            if at < usize::from(self.distant_light_count) {
+                [row(self.distant[at].direction), row(self.distant[at].color)]
+            } else {
+                [[0.0; 4]; 2]
+            }
+        };
+        let [[dir0, color0], [dir1, color1]] = [light(0), light(1)];
+        [dir0, color0, dir1, color1, row(self.ambient)]
+    }
+
     /// A `render_lighting` block as stored in a tag: the sbsp's `default *`
     /// fields with `prefix` `"default "`, a material's with `""`.
     pub fn read(s: &TagStruct<'_>, prefix: &str) -> RenderLighting {
@@ -348,13 +366,29 @@ impl Halo1ObjectLighter {
         let place = self.collision.leaf_at(self.active, RealPoint3d { x, y, z });
         let bsp = place.and_then(|(index, _)| Some((self.sampling.bsp(index)?, self.collision.bsp(index)?)));
         let (ambient, diffuse) = bsp.map_or((GRAY, GRAY), |(bsp, collision)| light_particle(bsp, collision, point));
-        SurroundingLight { diffuse, ambient, probe: [[0.0; 4]; 10] }
+        SurroundingLight { diffuse, ambient, probe: [[0.0; 4]; 10], intensity: None, color: None }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vertex_rows_are_the_distant_lights_then_the_ambient() {
+        let light = DEFAULT_OBJECT_LIGHTING;
+        let row = |[x, y, z]: [f32; 3]| [x, y, z, 0.0];
+        assert_eq!(light.vertex_rows(), [
+            row(light.distant[0].direction),
+            row(light.distant[0].color),
+            row(light.distant[1].direction),
+            row(light.distant[1].color),
+            row(light.ambient),
+        ]);
+        let one = RenderLighting { distant_light_count: 1, ..DEFAULT_OBJECT_LIGHTING };
+        assert_eq!(one.vertex_rows()[2..4], [[0.0; 4]; 2], "a light past the count is all 0, direction too");
+        assert_eq!(one.vertex_rows()[4], row(light.ambient));
+    }
 
     #[test]
     fn brighten_follows_its_three_cases() {

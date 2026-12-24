@@ -104,7 +104,7 @@ fn structure_shaders(level: &Level, tags: &Tags, threads: usize) -> Vec<SurfaceS
 /// surface; those of the grid that follows the camera are read here, of the
 /// few BSPs that have one.
 fn water(level: &Level, bsp: &LoadedBsp, tags: &Tags) -> Option<Halo2WaterDefinition> {
-    bsp.structure.water_definitions.first().filter(|first| first.drawn(0))?;
+    bsp.structure.water_definitions.first()?;
     let reference = level.scenario.bsps.get(usize::from(bsp.index))?.structure.as_ref()?;
     let tag = tags.noted(tags.skim(reference))?;
     Halo2WaterDefinition::read(&tag.root())

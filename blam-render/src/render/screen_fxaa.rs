@@ -147,4 +147,83 @@ mod tests {
         assert_eq!(stages[1].reads, [(SOURCE, Read::Material)]);
         assert_eq!(stages[1].targets.color, [TargetRef::Ldr]);
     }
+
+    /// The kit's own FXAA of Halo 4 and H2A (console FXAA 3.11) on a level
+    /// finds its edges by the brightness the composite left in alpha, not by
+    /// colour: a pixel whose alpha round it is flat keeps its colour, whatever
+    /// colour edges are there, and pixels on a strong alpha edge change.
+    /// Opacity comes out 1. A level whose throttles turn the smoothing off is
+    /// passed over; one of them must smooth.
+    #[test]
+    fn the_kits_fxaa_reads_its_edges_from_the_composites_alpha() {
+        use blam_sim::game::game_rules::GameRules;
+        use blam_tags::game::GameId;
+
+        use crate::harness::world_shot::WorldShot;
+
+        const SIZE: [u32; 2] = [192, 108];
+        let (w, h) = (SIZE[0] as usize, SIZE[1] as usize);
+        let (mut loaded, mut smoothed) = (0, 0);
+        for (game, scenario) in [
+            (GameId::Halo4, r"levels\multi\z11_valhalla\z11_valhalla"),
+            (GameId::Halo2Amp, r"levels\sway\ca_zanzibar\ca_zanzibar"),
+        ] {
+            let Some(mut shot) = WorldShot::level(game, scenario, None) else { continue };
+            loaded += 1;
+            let input = shot.input(shot.opening_camera().view(GameRules::of(Some(game)).camera, SIZE));
+            if !shot.frame(&input).stages.stages.iter().any(|stage| stage.id == StageId::Fxaa) {
+                eprintln!("{scenario}: its throttles leave the picture unsmoothed");
+                continue;
+            }
+            smoothed += 1;
+            // What the smoothing reads: the composite, its rows turned.
+            let source = shot.target(&input, TargetId::Composited);
+            let picture = shot.draw(&input);
+            assert!(picture.stats.errors.is_empty(), "{scenario}: {:?}", picture.stats.errors);
+            assert_eq!(picture.size, SIZE);
+            assert_eq!(source.len(), w * h * 4);
+            let byte = |value: f32| (value * 255.0).round() as i32;
+            let before = |x: usize, y: usize| -> [i32; 4] {
+                let at = ((h - 1 - y) * w + x) * 4;
+                std::array::from_fn(|channel| byte(source[at + channel]))
+            };
+            let after = |x: usize, y: usize| -> [i32; 4] {
+                let at = (y * w + x) * 4;
+                std::array::from_fn(|channel| i32::from(picture.ldr[at + channel]))
+            };
+            let (mut flat, mut colour_edges, mut moved) = (0, 0, 0);
+            for y in 1..h - 1 {
+                for x in 1..w - 1 {
+                    let (mut lo, mut hi) = (255, 0);
+                    let (mut rgb_lo, mut rgb_hi) = ([255; 3], [0; 3]);
+                    for dy in 0..3 {
+                        for dx in 0..3 {
+                            let texel = before(x + dx - 1, y + dy - 1);
+                            lo = texel[3].min(lo);
+                            hi = texel[3].max(hi);
+                            for channel in 0..3 {
+                                rgb_lo[channel] = texel[channel].min(rgb_lo[channel]);
+                                rgb_hi[channel] = texel[channel].max(rgb_hi[channel]);
+                            }
+                        }
+                    }
+                    let (was, now) = (before(x, y), after(x, y));
+                    assert_eq!(now[3], 255, "{scenario}: ({x}, {y}) is not opaque");
+                    let changed = (0..3).any(|channel| (now[channel] - was[channel]).abs() > 1);
+                    // Two steps of 255 stay under any edge threshold FXAA has.
+                    if hi - lo <= 2 {
+                        flat += 1;
+                        colour_edges += usize::from((0..3).any(|channel| rgb_hi[channel] - rgb_lo[channel] >= 32));
+                        assert!(!changed, "{scenario}: ({x}, {y}) has flat alpha {lo}..{hi} and went from {was:?} to {now:?}");
+                    } else if hi - lo >= 64 && changed {
+                        moved += 1;
+                    }
+                }
+            }
+            eprintln!("{scenario}: {flat} flat pixels ({colour_edges} by a colour edge), {moved} moved on alpha edges");
+            assert!(flat > 0, "{scenario}: no pixel has flat alpha");
+            assert!(moved > 0, "{scenario}: no pixel on an alpha edge was smoothed");
+        }
+        assert!(loaded == 0 || smoothed > 0, "no level of the kits smooths its picture");
+    }
 }

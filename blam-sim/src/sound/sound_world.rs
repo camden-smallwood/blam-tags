@@ -42,7 +42,7 @@ use blam_tags_definitions::runtime::TagReference;
 use crate::effects::effect_step_events::{EffectClock, EffectInputs, SOUND_RUNS};
 use crate::effects::effects::definition::{EffectPartKind, PartRun};
 use crate::effects::effects::times::{EffectTimes, effect_seed};
-use crate::game::world_clock::{DeviceMotionEdge, DevicePowerEdge, Discontinuity, Step, StepEvent, StepEventKind, StepEvents, TickTime, device_power_edge};
+use crate::game::world_clock::{DeviceMotionEdge, DevicePowerEdge, Discontinuity, Step, StepEvent, StepEventKind, StepEvents, TickMarkers, TickTime, device_power_edge};
 use crate::objects::object_placement::{ObjectIndex, ObjectOrigin, ObjectType};
 use crate::objects::objects::OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE;
 use crate::physics::collisions::ObjectColliders;
@@ -412,7 +412,23 @@ struct EffectStart {
     /// (`None`: the owner's origin, as a device edge's effect runs). Its
     /// sound parts with no location of their own play there.
     marker: Option<String>,
+    /// Halo 2: the owner's markers as the cue that starts it read them
+    /// ([`SoundWorld::swap_cue_markers`]). The run's onsets at its start
+    /// take them: the game makes the effect inside the cue's callback.
+    cue_frame: Option<MarkerFrame>,
+    /// Halo 2: the point a foot contact makes the effect at
+    /// ([`SoundWorld::contact_runs`]).
+    contact: Option<[f32; 3]>,
 }
+
+/// The locations Halo 2 gives an effect made at a point (Sapien 0x6FAF10,
+/// its constant string ids 0xB8, 0x558, 0x55C, 0xBF, 0xC0 and 0xCA): all at
+/// that point. The effect has no object, so any other location is made
+/// nowhere (0x6FBC00).
+const HALO2_POINT_LOCATIONS: [&str; 6] = ["normal", "forward", "backward", "reflection", "gravity", "up"];
+
+/// An owner's markers by their place in its planned list.
+type MarkerFrame = Vec<Option<[f32; 12]>>;
 
 /// One owner's state this step, from `ObjectStates`. An owner not listed
 /// keeps its last pose.
@@ -1275,6 +1291,13 @@ impl WorldOwner {
 /// plays at its owner's origin.
 const UNLISTED_MARKER: u16 = u16::MAX;
 
+/// A cue that reads its owner's markers where they stood as its tick began
+/// (Halo 2, [`SoundWorld::swap_cue_markers`]): a sound or an effect cue.
+fn is_posed_cue(kind: &StepEventKind) -> bool {
+    use crate::game::world_clock::AnimationCueTable;
+    matches!(kind, StepEventKind::AnimationCue { table: AnimationCueTable::Sound | AnimationCueTable::Effect, .. })
+}
+
 /// The world origin of a 3x4 frame.
 fn origin_of(frame: &[f32; 12]) -> [f32; 3] {
     [frame[9], frame[10], frame[11]]
@@ -1768,6 +1791,14 @@ pub struct SoundWorld {
     /// Which placed effect each run that hangs on no object is
     /// ([`Self::placed_run_owner`]), while it lives.
     placed_runs: HashMap<u32, usize>,
+    /// Halo 2: the effect runs foot contacts made, by instance, and the point
+    /// each stands at for its whole life. The foot contact (Sapien 0xA0D0D0 →
+    /// 0xA0E860) takes the foot marker's point once and makes the effect
+    /// through 0x7D7620 → 0x6FF4D0, whose creation data names no object
+    /// (0x6FC3F0 leaves it NONE): its locations are world points
+    /// ([`HALO2_POINT_LOCATIONS`]) that nothing moves, and its sound parts
+    /// play there with no tracker (0x6FD280 → 0x5BC650).
+    contact_runs: HashMap<u32, [f32; 3]>,
     /// Where each present owner is in `owners`.
     positions: BTreeMap<SourceOwner, usize>,
     /// The owners hidden or deleted now ([`SoundStep::absent`]), sorted.
@@ -1942,6 +1973,7 @@ impl SoundWorld {
             clock: EffectClock::default(),
             starts: HashMap::new(),
             placed_runs: HashMap::new(),
+            contact_runs: HashMap::new(),
             positions: BTreeMap::new(),
             absent: Vec::new(),
             colliders: None,
@@ -5215,7 +5247,14 @@ impl SoundWorld {
         if self.absent != input.absent {
             self.take_absent(input, &mut batch);
         }
+        // Halo 2: a cue reads the markers as its tick began
+        // ([`Self::cue_markers_before`], [`Self::swap_cue_markers`]).
+        let cue_markers = self.cue_markers_before(&input.events.events);
         let same_plan = input.plan == self.plan.id;
+        // Another plan's marker places are not this one's.
+        let tick_markers: &[TickMarkers] = if same_plan { &input.events.tick_markers } else { &[] };
+        // The cue frames of the runs Halo 2 cues started this step.
+        let mut cue_frames: Vec<(u32, TickTime, MarkerFrame)> = Vec::new();
         for pose in input.owners {
             let Some(index) = self.find_owner(pose.owner) else { continue };
             let owner = &mut self.owners[index];
@@ -5244,14 +5283,20 @@ impl SoundWorld {
         let mut queue = VecDeque::from(events);
         // What the user auditioned since the last step.
         self.now = TickTime::at(step.from);
-        self.start_asked_effects(&step, &mut queue);
+        self.start_asked_effects(&step, &mut queue, &mut cue_frames);
         let mut rounds = 0usize;
         while let Some(event) = queue.pop_front() {
             self.now = event.at;
+            let swapped = self.swap_cue_markers(&event, &cue_markers, tick_markers, &cue_frames);
             self.handle_event(&event, &mut batch);
+            if let Some((index, markers)) = swapped
+                && let Some(owner) = self.owners.get_mut(index)
+            {
+                owner.markers = markers;
+            }
             if !self.starting.is_empty() && rounds < MOST_EFFECT_ROUNDS_PER_STEP {
                 rounds += 1;
-                self.start_asked_effects(&step, &mut queue);
+                self.start_asked_effects(&step, &mut queue, &mut cue_frames);
             }
         }
         self.now = TickTime::at(step.to);
@@ -6414,6 +6459,88 @@ impl SoundWorld {
         self.positions.get(&owner).copied()
     }
 
+    /// Halo 2: the markers, as they stood before this step's poses, of the
+    /// owners a sound or an effect cue of the step names. The game plays a
+    /// clip's frame events while the object updates: tag_test's
+    /// `game_update` (0x46B680) runs `objects_update` (0x87BDD0;
+    /// `object_update` 0x878550 calls the type's update, whose animation
+    /// advance 0x68AF30 calls the frame event callback 0x868CF0, which reads
+    /// the marker from the object's stored node matrices) before
+    /// `objects_post_update` (0x87B160 → 0x870AA0 →
+    /// `object_compute_node_matrices` 0x86AE50) writes the new pose. MCC
+    /// Sapien keeps the order: `game_update` 0x5E9AB0 calls 0x9D9890 at
+    /// 0x5E9D02, then 0x9D8C20 (→ 0x9CE560 → 0x9C8910) at 0x5E9D21; its
+    /// callback 0x9C67B0 reads the marker through 0x9C5970. So a cue sounds
+    /// where the marker stood before the tick advanced the clip; what it
+    /// starts is tracked on the new pose afterwards. An owner not yet posed
+    /// has nothing before: it takes this step's pose. These are the markers
+    /// of the step's first tick; a later tick's come with the step
+    /// ([`StepEvents::tick_markers`]).
+    fn cue_markers_before(&self, events: &[StepEvent]) -> Vec<(usize, MarkerFrame)> {
+        if self.plan.game != GameId::Halo2 {
+            return Vec::new();
+        }
+        let mut before: Vec<(usize, MarkerFrame)> = Vec::new();
+        for event in events {
+            if !is_posed_cue(&event.kind) {
+                continue;
+            }
+            let Some(index) = event.owner.and_then(|object| self.find_owner(SourceOwner::Object(object))) else { continue };
+            if self.owners[index].posed && !before.iter().any(|(held, _)| *held == index) {
+                before.push((index, self.owners[index].markers.clone()));
+            }
+        }
+        before
+    }
+
+    /// Halo 2: puts in place of the owner's markers the ones `event` reads,
+    /// and gives back the owner and the markers it had, to put back after
+    /// the event.
+    ///
+    /// - A sound or an effect cue: the markers as the cue's tick began, from
+    ///   `ticks` when the step brought them for that tick, else as the step
+    ///   began (`kept`, [`Self::cue_markers_before`]).
+    /// - The start of a run an effect cue made (`runs`, by the run and the
+    ///   moment of each of its onsets at its start): the cue's markers. Sapien's callback 0x9C67B0 makes
+    ///   the effect at once (type 2: 0x6FF3C0 → `effect_new` 0x6FEDE0), which
+    ///   places its locations on the object's markers (0x6FBC00 →
+    ///   0x9CD0F0 → 0x9C5970) and runs its first update (0x7007B0) there,
+    ///   inside the object's update, before the new pose. Its later events
+    ///   take the pose they find.
+    fn swap_cue_markers(&mut self, event: &StepEvent, kept: &[(usize, MarkerFrame)], ticks: &[TickMarkers], runs: &[(u32, TickTime, MarkerFrame)]) -> Option<(usize, MarkerFrame)> {
+        if self.plan.game != GameId::Halo2 {
+            return None;
+        }
+        let (index, markers) = match &event.kind {
+            kind if is_posed_cue(kind) => {
+                let object = event.owner?;
+                let index = self.find_owner(SourceOwner::Object(object))?;
+                let markers = match ticks.iter().find(|at| at.owner == object && at.tick == event.at.tick) {
+                    Some(at) => {
+                        let mut markers = vec![None; self.owners[index].markers.len()];
+                        for (position, frame) in &at.markers {
+                            if let Some(marker) = markers.get_mut(usize::from(*position)) {
+                                *marker = Some(*frame);
+                            }
+                        }
+                        markers
+                    }
+                    None => kept.iter().find(|(held, _)| *held == index)?.1.clone(),
+                };
+                (index, markers)
+            }
+            StepEventKind::EffectStarted { instance, .. } | StepEventKind::EffectEventEntered { instance, .. } => {
+                let (_, _, markers) = runs.iter().find(|(run, at, _)| run == instance && *at == event.at)?;
+                (self.find_owner(SourceOwner::Object(event.owner?))?, markers.clone())
+            }
+            _ => return None,
+        };
+        if self.owners[index].markers.len() != markers.len() {
+            return None;
+        }
+        Some((index, std::mem::replace(&mut self.owners[index].markers, markers)))
+    }
+
     /// The owner an event happened to: its object, or the placed effect of a
     /// run that hangs on none.
     fn event_owner(&mut self, event: &StepEvent) -> Option<usize> {
@@ -6500,6 +6627,7 @@ impl SoundWorld {
         self.effect_powers.remove(&key);
         self.effect_markers.remove(&key);
         self.placed_runs.remove(&instance);
+        self.contact_runs.remove(&instance);
         let mine = |e: &Option<EffectSlot>| e.is_some_and(|e| e.instance == instance);
         let slots: Vec<usize> = self.owners[index].loops.iter().enumerate().filter(|(_, l)| l.as_ref().is_some_and(|l| mine(&l.effect) && !l.stopping)).map(|(i, _)| i).collect();
         for slot in slots {
@@ -6685,7 +6813,13 @@ impl SoundWorld {
                                         match self.plan.effect_sounds.get(&effect) {
                                             None => self.record(Some(slot_role), None, SilenceReason::MissingTag, format!("footstep effect `{}`: not in the plan", part.tag)),
                                             Some(sounds) if sounds.is_empty() => {}
-                                            Some(_) => self.starting.push(EffectStart { owner: self.owners[index].planned.owner, effect, at, position: None, power: None, marker: c.marker.clone() }),
+                                            Some(_) => {
+                                                // Halo 2 makes it at the
+                                                // contact's point, not on
+                                                // the object.
+                                                let contact = (self.plan.game == GameId::Halo2).then(|| self.halo2_contact_point(index, marker));
+                                                self.starting.push(EffectStart { owner: self.owners[index].planned.owner, effect, at, position: None, power: None, marker: c.marker.clone(), cue_frame: None, contact });
+                                            }
                                         }
                                     } else {
                                         // Not an object impulse: H4's material
@@ -6697,7 +6831,17 @@ impl SoundWorld {
                                         // the contact point plus 0.01 along the
                                         // normal; it never calls `0x14020D230`
                                         // (no raise, no playerness query).
-                                        let _ = self.impulse_from(index, &part.tag, marker, at, slot_role, 0.0, ImpulseSource { occurrence: Some(slot_occurrence), contact: true, ..ImpulseSource::default() }, batch);
+                                        //
+                                        // Halo 2 plays it at the contact's
+                                        // point too, with no object to
+                                        // follow (Sapien 0x7D7620 →
+                                        // 0x5B9B60 → 0x5BC650). The local
+                                        // player's own unit in first person
+                                        // is the exception (0x5BD0D0 →
+                                        // 0x5B9950).
+                                        let point = (self.plan.game == GameId::Halo2 && !self.is_first_person(index)).then(|| self.halo2_contact_point(index, marker));
+                                        let source = ImpulseSource { occurrence: Some(slot_occurrence), contact: true, detached: point.is_some(), point, ..ImpulseSource::default() };
+                                        let _ = self.impulse_from(index, &part.tag, marker, at, slot_role, 0.0, source, batch);
                                     }
                                 }
                             }
@@ -6817,8 +6961,25 @@ impl SoundWorld {
                         );
                         continue;
                     }
+                    // A Halo 2 foot contact's effect: a part at one of the
+                    // point's locations plays at the point; a part at any
+                    // other, or at none, has nowhere to play (0x6FDB10
+                    // passes over it).
+                    let contact = self.contact_runs.get(instance).copied();
+                    if contact.is_some() && !s.location.as_deref().is_some_and(|l| HALO2_POINT_LOCATIONS.iter().any(|name| name.eq_ignore_ascii_case(l))) {
+                        self.record_owner_once(
+                            index,
+                            format!("contact location:{effect}:{}:{}", s.event, s.part),
+                            Some(role),
+                            SilenceReason::MissingMarker,
+                            format!("{}: a footstep's effect has no location `{}` (Sapien 0x6FAF10, 0x6FBC00)", s.sound.path, s.location.as_deref().unwrap_or("")),
+                        );
+                        continue;
+                    }
                     // Where the part's location stands, else the run.
-                    let location = s.location.as_deref().and_then(|l| self.owners[index].marker_position(l)).or(run_marker);
+                    // (A looping part of a contact's effect still follows the
+                    // foot's marker: what the game does with one was not read.)
+                    let location = if contact.is_some() { run_marker } else { s.location.as_deref().and_then(|l| self.owners[index].marker_position(l)).or(run_marker) };
                     if s.looping {
                         if detached_run && removal != OwnerRemoval::Detach {
                             // H3 / ODST / Reach: the update that runs these
@@ -6872,7 +7033,7 @@ impl SoundWorld {
                             a * b
                         });
                         let object_impulse = if detached_run { None } else { self.effect_part_object_impulse(index, s.world_space) };
-                        let source = ImpulseSource { effect: Some(effect_key), occurrence: Some(occurrence), detached: s.world_space || detached_run, scale, object_impulse, contact: false };
+                        let source = ImpulseSource { effect: Some(effect_key), occurrence: Some(occurrence), detached: s.world_space || detached_run || contact.is_some(), scale, object_impulse, contact: false, point: contact };
                         let _ = self.impulse_from(index, &s.sound.path, location, at, role, 0.0, source, batch);
                     }
                 }
@@ -6998,10 +7159,10 @@ impl SoundWorld {
     /// undelayed sound of an effect cue so starts at the cue's own tick (the
     /// game makes the effect from the animation callback in the update that
     /// crosses the cue, animation-sync.md).
-    fn start_asked_effects(&mut self, step: &Step, queue: &mut VecDeque<Cow<'_, StepEvent>>) {
+    fn start_asked_effects(&mut self, step: &Step, queue: &mut VecDeque<Cow<'_, StepEvent>>, cue_frames: &mut Vec<(u32, TickTime, MarkerFrame)>) {
         let plan = Arc::clone(&self.plan);
         for start in std::mem::take(&mut self.starting) {
-            let EffectStart { owner, effect, at, position, power, marker } = start;
+            let EffectStart { owner, effect, at, position, power, marker, cue_frame, contact } = start;
             let Some(definition) = plan.effects.get(&effect) else {
                 self.record(None, None, SilenceReason::MissingTag, format!("effect {effect}: not in the plan"));
                 continue;
@@ -7015,8 +7176,33 @@ impl SoundWorld {
             *starts = starts.wrapping_add(1);
             let at = if at < self.now { self.now } else { at };
             let mut events = StepEvents::default();
-            self.clock.start(owner, definition, &EffectTimes::of(definition, seed), at, EffectInputs { scale: position, power, marker }, step, &mut events);
+            let times = EffectTimes::of(definition, seed);
+            let run = self.clock.start(owner, definition, &times, at, EffectInputs { scale: position, power, marker }, step, &mut events);
             events.sort();
+            // Only a run that reported its start reports its end, which
+            // forgets it.
+            if let Some(point) = contact.filter(|_| !events.events.is_empty()) {
+                self.contact_runs.insert(run, point);
+            }
+            // Halo 2: the run's onsets at its start read the cue's markers:
+            // its creation, and each event that begins with the run, which
+            // the first update (0x7007B0, inside the cue's callback) enters.
+            // An onset is reported half a tick into its begin
+            // (`ONSET_LEAD`), so each is known by its own time, not the
+            // cue's. An event that begins later finds the pose of its tick.
+            if let Some(frame) = cue_frame {
+                for event in &events.events {
+                    let run = match &event.kind {
+                        StepEventKind::EffectStarted { instance, .. } => Some(*instance),
+                        StepEventKind::EffectEventEntered { instance, event: index, .. } if times.begins_at(usize::from(*index)) == Some(0.0) => Some(*instance),
+                        _ => None,
+                    };
+                    if let Some(run) = run {
+                        let onset = if event.at < at { at } else { event.at };
+                        cue_frames.push((run, onset, frame.clone()));
+                    }
+                }
+            }
             for mut event in events.events {
                 if event.at < at {
                     event.at = at;
@@ -7031,8 +7217,9 @@ impl SoundWorld {
     /// events`): matched as a sound cue is (the supplying graph,
     /// [`match_cue`] over `AnimationSounds::effect_cues`), refused by the
     /// same permission checks ([`cue_permission`]), else run once at the
-    /// cue's marker ([`EffectStart`]); the effect's sound parts then play
-    /// through the effect path (`EffectEventEntered`) at that marker. An
+    /// cue's marker ([`EffectStart`]; Halo 2 at none, by the effect's own
+    /// locations); the effect's sound parts then play through the effect
+    /// path (`EffectEventEntered`) at that marker. An
     /// effect the plan read with no sound is passed over; one it could not
     /// read is recorded `MissingTag` once.
     #[allow(clippy::too_many_arguments)]
@@ -7075,8 +7262,32 @@ impl SoundWorld {
         match self.plan.effect_sounds.get(&effect) {
             None => self.record_owner_once(index, format!("animation effect:{effect}"), Some(role), SilenceReason::MissingTag, format!("animation effect `{effect}`: not in the plan")),
             Some(list) if list.is_empty() => {}
-            Some(_) => self.starting.push(EffectStart { owner: self.owners[index].planned.owner, effect, at, position: None, power: None, marker: c.marker.filter(|m| !m.is_empty()) }),
+            Some(_) => {
+                // Halo 2: the markers are those the cue read (swapped in
+                // while it is handled).
+                let halo2 = self.plan.game == GameId::Halo2;
+                let cue_frame = halo2.then(|| self.owners[index].markers.clone());
+                // Halo 2 places the effect by its own locations, not at the
+                // cue's marker: the callback (0x9C67B0 type 2) hands 0x6FF3C0
+                // the effect and the object alone, whose creation data holds
+                // `gravity` and `up` at the object's origin (0x9CD400); every
+                // other location is the object's marker of its name (0x6FBC00
+                // → 0x9CD0F0). A part with no location so has no run marker.
+                let marker = if halo2 { None } else { c.marker.filter(|m| !m.is_empty()) };
+                self.starting.push(EffectStart { owner: self.owners[index].planned.owner, effect, at, position: None, power: None, marker, cue_frame, contact: None });
+            }
         }
+    }
+
+    /// The point of a Halo 2 foot contact on owner `index`: the foot
+    /// marker's, or the object's origin when the model has no such marker
+    /// (Sapien 0xA0E9D4 → 0x9CD0F0, else 0xA0E9F8 → 0x9CD400), for a biped
+    /// connected to physics (0xA0EA09) as one that stands on the ground is.
+    /// The game also lifts it 0.01 along the ground's normal (0x7D76AE); the
+    /// preview has a ground material and no ground, so no normal.
+    fn halo2_contact_point(&self, index: usize, marker: Option<u16>) -> [f32; 3] {
+        let owner = &self.owners[index];
+        Self::owner_point(owner, marker.filter(|&position| !owner.marker_lost(position)))
     }
 
     /// The footstep sound of `material` for owner `index`: the owner's own
@@ -7168,7 +7379,7 @@ impl SoundWorld {
             match self.plan.effect_sounds.get(&effect) {
                 None => self.record_owner_once(index, format!("device effect:{effect}"), Some(role), SilenceReason::MissingTag, format!("device `{edge}` effect `{effect}`: not in the plan (device-edges.md)")),
                 Some(sounds) if sounds.is_empty() => {}
-                Some(_) => self.starting.push(EffectStart { owner: id, effect, at: self.now, position, power, marker: None }),
+                Some(_) => self.starting.push(EffectStart { owner: id, effect, at: self.now, position, power, marker: None, cue_frame: None, contact: None }),
             }
         }
     }
@@ -7246,7 +7457,7 @@ impl SoundWorld {
     /// `instant sound propagation` (audit group 0 classic #25).
     #[allow(clippy::too_many_arguments)]
     fn impulse_from(&mut self, index: usize, path: &str, marker: Option<u16>, at: TickTime, role: RoleId, gain_db: f32, source: ImpulseSource, batch: &mut SoundBatch) -> Option<RequestId> {
-        let ImpulseSource { effect, occurrence, detached, scale, object_impulse, contact } = source;
+        let ImpulseSource { effect, occurrence, detached, scale, object_impulse, contact, point } = source;
         let Some(sound) = self.sound_for(path) else {
             // Once per owner, role and dependency (audit group 0
             // effect-producers #13: a looping effect would re-record it every
@@ -7340,7 +7551,8 @@ impl SoundWorld {
                 return None;
             }
         };
-        if let Some(position) = marker
+        if point.is_none()
+            && let Some(position) = marker
             && self.owners[index].marker_lost(position)
         {
             // An impulse at a marker the model lacks plays at the frame the
@@ -7351,8 +7563,14 @@ impl SoundWorld {
             let place = if owner.marker_frame(position).is_some() { "played at node zero" } else { "played at the object's point" };
             self.record_owner_once(index, format!("marker:{position}"), Some(role), SilenceReason::MissingMarker, format!("{path}: marker `{name}` does not resolve; {place} (producers.md, family-lifetimes.md)"));
         }
-        let kind = RequestKind::Impulse { owner: Some(index), marker };
-        let position = self.request_position(&kind, marker, None);
+        let (kind, position) = match point {
+            Some(point) => (RequestKind::Impulse { owner: None, marker: None }, point),
+            None => {
+                let kind = RequestKind::Impulse { owner: Some(index), marker };
+                let position = self.request_position(&kind, marker, None);
+                (kind, position)
+            }
+        };
         let hint = VoiceHint { pitch_range: Some(usize::from(piece.choice.pitch_range)), ..VoiceHint::default() };
         let (spatial, audible, _) = self.place_traced(&sound, position, &kind, marker, None, hint);
         if !audible {
@@ -8113,6 +8331,11 @@ impl SoundWorld {
         if let Some(owner) = self.owners.get_mut(index) {
             let gone = owner.planned.owner;
             self.clock.remove_owner(gone, removal);
+            if removal == OwnerRemoval::Cancel {
+                for run in &owner.effect_runs {
+                    self.contact_runs.remove(run);
+                }
+            }
             self.starting.retain(|start| start.owner != gone);
             self.positions.remove(&gone);
             owner.unstarted.clear();
@@ -9753,7 +9976,9 @@ impl SoundWorld {
                     if let RequestKind::Impulse { owner: Some(at), marker } = &mut live.kind
                         && *at == index
                     {
-                        *marker = reindex_marker(*marker, &previous, planned);
+                        // Its own place, when the plan still has it.
+                        let held = marker.and_then(|m| previous.markers.get(usize::from(m))).and_then(|own| planned.markers.iter().position(|next| next == own));
+                        *marker = held.and_then(|position| u16::try_from(position).ok()).or_else(|| reindex_marker(*marker, &previous, planned));
                     }
                 }
             }
@@ -10568,6 +10793,9 @@ struct ImpulseSource {
     /// tracker (Ares `material_effect_create_sounds`), so its object's root
     /// does not decide whether it starts.
     contact: bool,
+    /// The world point it plays at, with no object (a Halo 2 foot contact's:
+    /// [`SoundWorld::halo2_contact_point`]); `None`: at its marker.
+    point: Option<[f32; 3]>,
 }
 
 /// How an animation cue event matched its owner's cue table.

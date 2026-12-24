@@ -41,7 +41,7 @@ impl ParticleViewConstants {
     }
 }
 
-pub(crate) type ParticleRows = [[f32; 4]; 55];
+pub(crate) type ParticleRows = [[f32; 4]; 58];
 
 /// Baked once when the material is made; the reflected uniforms need no
 /// lookup by name.
@@ -51,7 +51,7 @@ pub(crate) fn particle_look_rows(
     game: GameId,
     reads: ParticleReads,
 ) -> ParticleRows {
-    let mut rows = [[0.0; 4]; 55];
+    let mut rows = [[0.0; 4]; 58];
     let flag = |set: bool| u8::from(set) as f32;
     let constants = shader.constants;
     let contrast = shader.smooth_contrast();
@@ -85,6 +85,7 @@ pub(crate) fn particle_look_rows(
     if shader.lighting == ParticleLighting::PerVertexAmbient {
         rows[25] = with(probe.ambient, 0.0);
     }
+    h2_plasma_rows(&mut rows, shader, 0.0);
     if let Some(look) = look {
         let cheap = matches!(game, GameId::HaloReach | GameId::Halo3Odst) && look.cheap;
         let style = if cheap { blam_sim::effects::particles::vertices::cheap_billboard(look.billboard) } else { look.billboard };
@@ -107,11 +108,28 @@ pub(crate) fn particle_look_rows(
         };
         rows[36] = [range, cutoff, flag(cheap), ambient];
         rows[37] = [shader.uv_scale[0], shader.uv_scale[1], flag(shader.frame_blend), 0.0];
-        for (row, frame) in rows[39..].iter_mut().zip(&look.frames) {
+        for (row, frame) in rows[42..].iter_mut().zip(&look.frames) {
             *row = *frame;
         }
     }
     rows
+}
+
+/// Halo 2's `particle_plasma` at `time` (seconds, as the material clock
+/// reads them): the noise maps' rows (its vertex stage's c18 and c19) in the
+/// two transforms, its three colors (pixel c2 to c4), and whether it is a
+/// model's. Its animations read no object, as an effect's draw has none.
+pub(crate) fn h2_plasma_rows(rows: &mut ParticleRows, shader: &SpriteShader, time: f64) {
+    use blam_sim::objects::object_functions::names::FunctionsAt;
+    use blam_sim::render::parameter_animation::AnimationOwner;
+    let Some(plasma) = &shader.h2_plasma else { return };
+    let (colors, [noise_a, noise_b]) = plasma.at(time, AnimationOwner::Level { number: 0.0, interpolators: FunctionsAt::EMPTY });
+    rows[5] = noise_a;
+    rows[6] = noise_b;
+    for (row, [red, green, blue]) in rows[39..42].iter_mut().zip(colors) {
+        *row = [red, green, blue, 0.0];
+    }
+    rows[39][3] = u8::from(plasma.model) as f32;
 }
 
 /// Overlay the view's values on the look's rows. The transform, eye and
@@ -153,17 +171,35 @@ pub(crate) fn particle_rows(
             rows[38][2] = f32::from_bits(word);
             rows[38][3] = f32::from_bits(corner);
         }
-        if let Some(lighting) = &particle.lighting {
-            let light = probe_of_lighting(lighting);
-            let row = |[x, y, z]: [f32; 3]| [x, y, z, 0.0];
-            rows[9..12].copy_from_slice(&[row(light.direction), row(light.bright), row(light.dark)]);
-            rows[25..35].copy_from_slice(lighting);
-            if shader.lighting == ParticleLighting::PerVertexAmbient {
-                rows[25] = row(light.ambient);
-            }
+    }
+    // A sample of its own first; on an object page, else, the studio light.
+    let lighting = particle.and_then(|particle| particle.lighting.as_ref()).or(terms.studio_lighting.as_ref());
+    if let Some(lighting) = lighting {
+        let light = probe_of_lighting(lighting);
+        let row = |[x, y, z]: [f32; 3]| [x, y, z, 0.0];
+        rows[9..12].copy_from_slice(&[row(light.direction), row(light.bright), row(light.dark)]);
+        rows[25..35].copy_from_slice(lighting);
+        if shader.lighting == ParticleLighting::PerVertexAmbient {
+            rows[25] = row(light.ambient);
         }
     }
     rows
+}
+
+/// What a lit particle on an object page takes from the studio light, as the
+/// object does (`engine_rows` `lit_by`): the default probe turned about the
+/// vertical to come from `toward`, and nothing with the light off. `None`
+/// (the Default light) keeps the default probe.
+pub(crate) fn studio_particle_lighting(toward: Option<[f32; 3]>) -> Option<[[f32; 4]; 10]> {
+    use blam_sim::geometry::geometry_sampling::Sh9Light;
+    use blam_sim::geometry::lightprobe_definitions::Sh9Rgb;
+    use blam_sim::render::render_objects_static_lighting::{probe_heading, ravi_constants, turned_probe};
+    let [x, y, z] = toward?;
+    if [x, y, z] == [0.0; 3] {
+        return Some([[0.0; 4]; 10]);
+    }
+    let probe = Sh9Light { sh: Sh9Rgb(turned_probe(y.atan2(x) - probe_heading())), ..Sh9Light::default() };
+    Some(ravi_constants(&probe, 1.0))
 }
 
 /// Pass source is shared by all looks; selecting an entry specializes what
@@ -462,6 +498,9 @@ struct Draw {
     uv_scale: vec4<f32>,
     scroll: vec2<f32>,
     corner_details: vec2<u32>,
+    // Halo 2's `particle_plasma`: color_medium (w: a model's), color_wide,
+    // color_sharp.
+    h2_plasma: array<vec4<f32>, 3>,
     frames: array<vec4<f32>, 16>,
 };
 @group(3) @binding(1) var<uniform> draw: Draw;
@@ -538,6 +577,7 @@ const ALBEDO_H2_TINT: i32 = $H2_TINT;
 const ALBEDO_H2_MULTIPLY_ADD: i32 = $H2_MULTIPLY_ADD;
 const ALBEDO_H2_DISTORTION: i32 = $H2_DISTORTION;
 const ALBEDO_PALETTE_2D_PLASMA: i32 = $PALETTE_2D_PLASMA;
+const ALBEDO_H2_PLASMA: i32 = $H2_PLASMA;
 
 @group(2) @binding(0) var<storage, read> corners: array<f32>;
 
@@ -630,9 +670,52 @@ struct FsOut {
     @location(1) dark_color: vec4<f32>,
 };
 
+// `0 mux EXPAND(R0a)*EXPAND(R0a)`: the plasma sharpened, chosen by `a`'s
+// rounding as the kit's HLSL `lerp(0, e * e, round(a))` does.
+fn h2_plasma_sharpen(a: f32) -> f32 {
+    let expanded = 2.0 * clamp(a, 0.0, 1.0) - 1.0;
+    return mix(0.0, expanded * expanded, round(a));
+}
+
+// `shaders_shader_passes_transparent_particle_plasma_0.psh` (a sprite) and
+// `_1.psh` (a model), line by line: `noise_a` and `noise_b` are T0 and T1,
+// `particle` is D1 (a sprite's) or D0 (a model's).
+fn h2_plasma(noise_a: vec4<f32>, noise_b: vec4<f32>, particle: vec4<f32>) -> vec4<f32> {
+    let model = draw.h2_plasma[0].w > 0.5;
+    // R0= T0 - HALF_BIAS(T1); R0a= T1b - HALF_BIAS(T0b).
+    let r0 = clamp(noise_a.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) - clamp(noise_b.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) + vec3<f32>(0.501961);
+    var a = clamp(noise_b.b, 0.0, 1.0) - clamp(noise_a.b, 0.0, 1.0) + 0.501961;
+    // R0a= OUT_SCALE_BY_4(SIGNED(R0a)*SIGNED(R0a) mux SIGNED(R0b)*SIGNED(R0b)): the plain plasma.
+    a = 4.0 * mix(a * a, r0.b * r0.b, round(a));
+    // T1= R0a.
+    let plain = clamp(a, 0.0, 1.0);
+    a = h2_plasma_sharpen(a);
+    // R1= R0a*C0 + INVERT(R0a)*C1, with color_medium and color_wide.
+    let tint = clamp(a, 0.0, 1.0) * draw.h2_plasma[0].rgb + (1.0 - clamp(a, 0.0, 1.0)) * draw.h2_plasma[1].rgb;
+    a = h2_plasma_sharpen(h2_plasma_sharpen(a));
+    // R0= R1*T1 + R0a*C0, with color_sharp.
+    let colored = clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0)) * plain + clamp(a, 0.0, 1.0) * draw.h2_plasma[2].rgb;
+    // T1a= T1b (a model's: T1b*D0a); SRCCOLOR= T1a*EF, E the particle's color, F R0.
+    var mask = plain;
+    if (model) {
+        mask = clamp(plain * clamp(particle.a, 0.0, 1.0), 0.0, 1.0);
+    }
+    let color = mask * clamp(particle.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * clamp(colored, vec3<f32>(0.0), vec3<f32>(1.0));
+    // SRCALPHA= D1a (a model's: 0).
+    return vec4<f32>(color, select(clamp(particle.a, 0.0, 1.0), 0.0, model));
+}
+
 fn shade_particle(i: VsOut) -> FsOut {
     let albedo = i32(draw.mode0.x + 0.5);
     let distorts = draw.distortion[3].x > 0.5;
+    if (albedo == ALBEDO_H2_PLASMA) {
+        // Both noise maps are read at the quad's corner (a model's texture
+        // coordinate) through their own rows.
+        let noise_a = textureSample(base_map, base_sampler, i.billboard * draw.base_xform.xy + draw.base_xform.zw);
+        let noise_b = textureSample(second_map, second_sampler, i.billboard * draw.second_xform.xy + draw.second_xform.zw);
+        let color = h2_plasma(noise_a, noise_b, i.color);
+        return FsOut(color, vec4<f32>(color.rgb * draw.mode1.z, color.a));
+    }
     if (albedo == ALBEDO_H2_DISTORTION) {
         // `effect_shader_alphablend_distortion_0.psh` (U is the decode's
         // green, V its red): MCC makes `v8u8` an `R8G8_SNORM` texture,
@@ -777,6 +860,7 @@ fn particle_source() -> String {
         ("$H2_TINT", ParticleAlbedo::BrightTint),
         ("$H2_MULTIPLY_ADD", ParticleAlbedo::MultiplyAdd),
         ("$H2_DISTORTION", ParticleAlbedo::FrameDistortion),
+        ("$H2_PLASMA", ParticleAlbedo::H2Plasma),
     ];
     numbers.iter().fold(PARTICLE_WGSL.to_owned(), |text, (name, albedo)| text.replace(name, &(*albedo as i32).to_string()))
 }
@@ -784,6 +868,37 @@ fn particle_source() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Halo 2's `particle_plasma` gives the program its noise maps' rows in
+    /// the two transforms and its three colors after the lighting, with the
+    /// model's flag; the frames move past them. A look without it leaves
+    /// those rows empty.
+    #[test]
+    fn a_halo_2_plasma_writes_its_rows() {
+        use blam_sim::effects::particles_halo2::H2PlasmaLook;
+        let mut rows = [[1.0, 1.0, 0.0, 0.0]; blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS];
+        rows[0] = [2.0, 3.0, 0.25, 0.5];
+        rows[1] = [4.0, 5.0, 0.0, 0.75];
+        let plasma = H2PlasmaLook {
+            colors: [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6], [0.7, 0.8, 0.9]],
+            color_animations: Default::default(),
+            rows,
+            animated_rows: Vec::new(),
+            model: true,
+        };
+        let mut shader = SpriteShader::plain(AlphaBlendMode::Additive);
+        shader.albedo = ParticleAlbedo::H2Plasma;
+        shader.h2_plasma = Some(Arc::new(plasma));
+        let rows = particle_look_rows(&shader, None, GameId::Halo2, ParticleReads::default());
+        assert_eq!(rows[0][0], ParticleAlbedo::H2Plasma as i32 as f32);
+        assert_eq!(rows[5], [2.0, 3.0, 0.25, 0.5]);
+        assert_eq!(rows[6], [4.0, 5.0, 0.0, 0.75]);
+        assert_eq!(rows[39], [0.1, 0.2, 0.3, 1.0]);
+        assert_eq!(rows[40], [0.4, 0.5, 0.6, 0.0]);
+        assert_eq!(rows[41], [0.7, 0.8, 0.9, 0.0]);
+        let plain = particle_look_rows(&SpriteShader::plain(AlphaBlendMode::Additive), None, GameId::Halo2, ParticleReads::default());
+        assert_eq!(plain[39..42], [[0.0; 4]; 3]);
+    }
 
     #[test]
     fn reach_full_resolution_does_not_light_smoke() {
@@ -793,5 +908,33 @@ mod tests {
         assert_eq!(rows(&shader)[0][3], 0.0, "SmokeLighting decodes to None");
         shader.lighting = ParticleLighting::Directional;
         assert_eq!(rows(&shader)[0][3], 1.0, "ordinary per-pixel lighting survives");
+    }
+
+    #[test]
+    fn lit_particles_on_an_object_page_turn_with_the_studio_light() {
+        use blam_sim::render::render_objects_static_lighting::probe_heading;
+        assert_eq!(studio_particle_lighting(None), None, "the Default light keeps the default probe");
+        assert_eq!(studio_particle_lighting(Some([0.0; 3])), Some([[0.0; 4]; 10]), "no light, as the object");
+        let from = |angle: f32| studio_particle_lighting(Some([angle.cos(), angle.sin(), 0.5])).expect("a light");
+        let default = crate::effects::particle_system::default_probe_lighting();
+        let heading = probe_heading();
+        for (row, want) in from(heading).iter().zip(&default) {
+            for (got, want) in row.iter().zip(want) {
+                assert!((got - want).abs() < 1e-4, "toward the probe's own heading it is the default probe");
+            }
+        }
+        let side = from(heading + std::f32::consts::FRAC_PI_2);
+        assert_ne!(side, default);
+
+        // A particle with no sample of its own reads it.
+        let shader = SpriteShader::plain(AlphaBlendMode::AlphaBlend);
+        let terms = EffectViewTerms { studio_lighting: Some(side), ..EffectViewTerms::default() };
+        let view = ParticleViewConstants { depth: [0.0; 4], axes: [[0.0; 4]; 3], height: 1 };
+        let reads = ParticleReads::default();
+        let baked = particle_look_rows(&shader, None, GameId::Halo3, reads);
+        let rows = particle_rows(baked, &shader, reads, &terms, &view, false, None);
+        assert_eq!(rows[25..35], side[..]);
+        let rows = particle_rows(baked, &shader, reads, &EffectViewTerms::default(), &view, false, None);
+        assert_eq!(rows[25..35], default[..]);
     }
 }

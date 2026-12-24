@@ -521,19 +521,22 @@ type PackedGradingTable = (Weak<GradingTable>, Arc<[[f32; 4]]>);
 #[derive(Debug)]
 struct Halo4Source {
     read: ScreenPass,
-    /// Without a color table, with two of the usual size, with larger ones.
+    /// Without a color table, with two of the usual size, with one larger, and
+    /// with more than a uniform block holds (two 32-cubed tables of one fade),
+    /// whose rows are a storage buffer.
     plain: ScreenPass,
     tables: ScreenPass,
     large: ScreenPass,
+    storage: ScreenPass,
     /// The alphas of the tables in use, as rows. A table is packed once.
     packed: Mutex<Vec<PackedGradingTable>>,
 }
 
 impl Halo4Source {
     fn new() -> Self {
-        let curve = |label, rows, graded| {
+        let text = |graded| {
             let intensity = if graded { TABLE_TEXT } else { "\nfn graded(c: vec3<f32>) -> f32 {\n    return 0.0;\n}\n" };
-            let body = format!(
+            format!(
                 r"{intensity}
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
@@ -544,33 +547,38 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
     return vec4<f32>(c * k, intensity);
 }}
 "
-            );
-            ScreenPass::new(label, 1, rows, &body)
+            )
         };
+        let curve = |label, rows, graded| ScreenPass::new(label, 1, rows, &text(graded));
         Self {
             read: ScreenPass::new("bloom read", 1, 1, READ_TEXT),
             plain: curve("bloom curve halo4", 2, false),
             tables: curve("bloom curve halo4 graded", TABLE_HEADER + TABLE_ROWS, true),
             large: curve("bloom curve halo4 graded large", UNIFORM_ROWS, true),
+            storage: ScreenPass::storage("bloom curve halo4 graded storage", 1, &text(true)),
             packed: Mutex::default(),
         }
     }
 
-    /// The pass and its rows. A table that cannot be read as `size` texels, or
-    /// tables too large for a uniform block, count as none.
+    /// The pass and its rows. A table that cannot be read as `size` texels
+    /// counts as none. Tables past a uniform block are read from a storage
+    /// buffer: Halo 4 Sapien binds the one or two of a fade whatever their size
+    /// (0x140C49960) and the curve (159, 0x140C4C825) weighs them by the count.
     fn curve(&self, size: [u32; 2], settings: &BloomSettings, tables: &[(&Arc<GradingTable>, f32)]) -> (&ScreenPass, Vec<[f32; 4]>) {
         let head = [finite(settings.point), finite(settings.self_illum), finite(settings.inherent), tables.len() as f32];
         let packed: Option<Vec<_>> = tables.iter().map(|(table, _)| self.packed(table)).collect();
         let packed = packed.unwrap_or_default();
         let needed = TABLE_HEADER + packed.iter().map(|rows| rows.len()).sum::<usize>();
-        let pass = if packed.is_empty() || needed > UNIFORM_ROWS {
+        let pass = if packed.is_empty() {
             return (&self.plain, vec![size_row(size), head]);
         } else if needed <= TABLE_HEADER + TABLE_ROWS {
             &self.tables
-        } else {
+        } else if needed <= UNIFORM_ROWS {
             &self.large
+        } else {
+            &self.storage
         };
-        let mut rows = Vec::with_capacity(UNIFORM_ROWS.min(needed.max(TABLE_HEADER + TABLE_ROWS)));
+        let mut rows = Vec::with_capacity(pass.rows().max(needed));
         rows.extend([size_row(size), head]);
         let mut start = TABLE_HEADER;
         for ((table, weight), texels) in tables.iter().zip(&packed) {
@@ -584,7 +592,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
         for texels in &packed {
             rows.extend_from_slice(texels);
         }
-        rows.resize(pass.rows(), [0.0; 4]);
+        if !pass.is_storage() {
+            rows.resize(pass.rows(), [0.0; 4]);
+        }
         (pass, rows)
     }
 
@@ -841,7 +851,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
         let source: Vec<&ScreenPass> = match &self.source {
             Source::Halo3(source) => vec![&source.halve, &source.dark, &source.main],
             Source::Reach(source) => vec![&source.read, &source.curve],
-            Source::Halo4(source) => vec![&source.read, &source.plain, &source.tables, &source.large],
+            Source::Halo4(source) => vec![&source.read, &source.plain, &source.tables, &source.large, &source.storage],
         };
         let shared = [&self.gaussian, &self.across, &self.down, &self.add_alpha1, &self.add, &self.exposure];
         source.into_iter().chain(shared).chain(&self.add_shafts).map(ScreenPass::stage).collect()
@@ -1213,7 +1223,8 @@ mod tests {
         });
         let views: Vec<_> = inputs.iter().map(|input| input.create_view(&wgpu::TextureViewDescriptor::default())).collect();
         let block: Vec<u8> = rows.iter().flatten().flat_map(|value| value.to_le_bytes()).collect();
-        let buffer = gpu.buffer_with_contents("bloom test", &block, wgpu::BufferUsages::UNIFORM);
+        let usage = if pass.is_storage() { wgpu::BufferUsages::STORAGE } else { wgpu::BufferUsages::UNIFORM };
+        let buffer = gpu.buffer_with_contents("bloom test", &block, usage);
         let resources = views.iter().map(wgpu::BindingResource::TextureView).chain([buffer.as_entire_binding()]);
         let entries: Vec<_> = resources.enumerate().map(|(at, resource)| wgpu::BindGroupEntry { binding: at as u32, resource }).collect();
         let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1309,6 +1320,321 @@ mod tests {
             let rgba = blam_tags::bitmap::decode::decode_to_rgba8(image.format().expect("a format"), 18, 10, pixels, bitmap.p8_palette()).expect("decodes");
             let green: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|texel| texel[1]).collect();
             assert_eq!(green, weights.to_vec(), "{game:?}");
+        }
+    }
+
+    /// With `BLAM_TEST_H4EK`: an object alone blooms as
+    /// `m80_cam_fx_global` says.
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "compare against the kit's camera effects")]
+    fn the_object_preview_bloom_is_m80s() {
+        let Some(tags) = blam_tags::test_kits::game_kit_tags(GameId::Halo4) else { return };
+        let file = tags.join("environments/solo/m80_delta/m80_cam_fx_global.camera_fx_settings");
+        if !file.exists() {
+            blam_tags::test_kits::skip_missing(blam_tags::test_kits::kit_var(GameId::Halo4).unwrap_or_default(), &file);
+            return;
+        }
+        let tag = blam_tags::TagFile::read(&file).expect("m80's camera effects read");
+        let root = tag.root();
+        let real = |holder: &str, field: &str| {
+            root.descend(holder).and_then(|holder| holder.read_real(field)).unwrap_or_else(|| panic!("{holder}: {field}"))
+        };
+        let color = |holder: &str, field: &str| match root.descend(holder).and_then(|holder| holder.field(field)).and_then(|field| field.value()) {
+            Some(blam_tags::TagFieldData::RealRgbColor(color)) => [color.red, color.green, color.blue],
+            _ => panic!("{holder}: {field} is no color"),
+        };
+        let tagged = BloomSettings {
+            point: real("bloom_highlight", "highlight bloom"),
+            inherent: real("bloom_inherent", "inherent bloom"),
+            intensity: real("bloom_intensity", "bloom intensity"),
+            self_illum: real("bloom_self_illum", "self-illum bloom bloom"),
+            colors: [
+                color("bloom_large_color", "large color"),
+                color("bloom_medium_color", "medium color"),
+                color("bloom_small_color", "small color"),
+            ],
+        };
+        assert_eq!(tagged, BloomSettings::OBJECT_PREVIEW);
+    }
+
+    /// A table whose alpha is `alpha(x, y, z)`. Its colors are never read here.
+    fn table(size: [u32; 3], scale: [f32; 3], offset: [f32; 3], alpha: impl Fn(u32, u32, u32) -> u8) -> Arc<GradingTable> {
+        use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+        use crate::render_methods::render_method_submit::MaterialTexture;
+        let [width, height, depth] = size;
+        let at = (0..depth).flat_map(|z| (0..height).flat_map(move |y| (0..width).map(move |x| (x, y, z))));
+        let alpha: Vec<u8> = at.map(|(x, y, z)| alpha(x, y, z)).collect();
+        let texture = MaterialTexture::frame(TargetRef::Hdr, SamplerState::point_clamp());
+        Arc::new(GradingTable { size, texture, scale, offset, alpha: alpha.into() })
+    }
+
+    const CURVE_SETTINGS: BloomSettings = BloomSettings { point: 0.25, inherent: 1.0 / 64.0, self_illum: 4.0, ..BloomSettings::OBJECT_PREVIEW };
+
+    /// Halo 4's curve reads a table only when the camera has one: the plain
+    /// curve without, the pass for the games' 16³ tables with one or two, the
+    /// whole uniform block for a larger one, a storage buffer for two large
+    /// ones, and the plain curve again when a table cannot be read. Each table
+    /// is packed once, however many frames ask for it.
+    #[test]
+    fn the_halo4_curve_takes_a_table_pass_only_with_tables() {
+        let source = Halo4Source::new();
+        let settings = CURVE_SETTINGS;
+        let (scale, offset) = ([15.0 / 16.0; 3], [0.5 / 16.0; 3]);
+        let small = table([16; 3], scale, offset, |x, _, _| if x >= 8 { 255 } else { 0 });
+        let other = table([16; 3], scale, offset, |_, _, z| (z * 16) as u8);
+        let large = table([32; 3], scale, offset, |x, y, z| ((x + y + z) % 251) as u8);
+        let larger = table([32; 3], scale, offset, |_, _, _| 7);
+        let size = [120, 68];
+        let is = |pass: &ScreenPass, wanted: &ScreenPass| Arc::ptr_eq(pass.stage(), wanted.stage());
+        let per_table = (16usize * 16 * 16).div_ceil(12);
+
+        let (pass, rows) = source.curve(size, &settings, &[]);
+        assert!(is(pass, &source.plain));
+        assert_eq!(rows, [size_row(size), [0.25, 4.0, 1.0 / 64.0, 0.0]]);
+
+        let (pass, rows) = source.curve(size, &settings, &[(&small, 1.0)]);
+        assert!(is(pass, &source.tables));
+        assert_eq!(rows.len(), source.tables.rows());
+        assert_eq!(rows[1], [0.25, 4.0, 1.0 / 64.0, 1.0]);
+        assert_eq!(rows[2], [16.0, 16.0, 16.0, TABLE_HEADER as f32]);
+        assert_eq!(rows[3], [15.0 / 16.0, 15.0 / 16.0, 15.0 / 16.0, 1.0]);
+        assert_eq!(rows[4], [0.5 / 16.0, 0.5 / 16.0, 0.5 / 16.0, 0.0]);
+        let packed = packed_alpha([16; 3], &small.alpha).expect("the table packs");
+        assert_eq!(rows[TABLE_HEADER..TABLE_HEADER + per_table], packed[..]);
+
+        let (pass, rows) = source.curve(size, &settings, &[(&small, 0.25), (&other, 0.75)]);
+        assert!(is(pass, &source.tables));
+        assert_eq!(rows[1][3], 2.0);
+        assert_eq!(rows[5], [16.0, 16.0, 16.0, (TABLE_HEADER + per_table) as f32]);
+        assert_eq!(rows[6][3], 0.75);
+
+        let (pass, rows) = source.curve(size, &settings, &[(&large, 1.0)]);
+        assert!(is(pass, &source.large));
+        assert_eq!(rows.len(), UNIFORM_ROWS);
+        assert_eq!(rows[2], [32.0, 32.0, 32.0, TABLE_HEADER as f32]);
+
+        let per_large = (32usize * 32 * 32).div_ceil(12);
+        let (pass, rows) = source.curve(size, &settings, &[(&large, 0.5), (&larger, 0.25)]);
+        assert!(is(pass, &source.storage), "two 32³ tables are past a uniform block");
+        assert!(pass.is_storage() && TABLE_HEADER + 2 * per_large > UNIFORM_ROWS);
+        assert_eq!(rows.len(), TABLE_HEADER + 2 * per_large, "as many rows as the tables take");
+        assert_eq!(rows[1][3], 2.0);
+        assert_eq!(rows[2], [32.0, 32.0, 32.0, TABLE_HEADER as f32]);
+        assert_eq!(rows[3][3], 0.5);
+        assert_eq!(rows[5], [32.0, 32.0, 32.0, (TABLE_HEADER + per_large) as f32]);
+        assert_eq!(rows[6][3], 0.25);
+        let [first, second] = [&large, &larger].map(|table| packed_alpha([32; 3], &table.alpha).expect("the table packs"));
+        assert_eq!(rows[TABLE_HEADER..TABLE_HEADER + per_large], first[..]);
+        assert_eq!(rows[TABLE_HEADER + per_large..], second[..]);
+        let drawn = pass.draw(StageId::BloomThreshold, &[HALF], SMALL_SCRATCH, &rows);
+        let StageKind::FullScreen(drawn) = &drawn.kind else { panic!("a pass") };
+        assert!(matches!(drawn.shader, crate::render::render_stages::FullScreenShader::ByHdr {
+            rgba,
+            packed,
+            binding: crate::render::render_stages::FullScreenBinding::Storage,
+        } if rgba == pass.stage().id() && packed == rgba));
+
+        let broken = Arc::new(GradingTable {
+            size: [16; 3],
+            texture: small.texture.clone(),
+            scale,
+            offset,
+            alpha: small.alpha[..100].into(),
+        });
+        let (pass, rows) = source.curve(size, &settings, &[(&broken, 1.0)]);
+        assert!(is(pass, &source.plain), "fewer texels than its size says");
+        assert_eq!(rows[1][3], 1.0, "the count stays the camera's");
+
+        let fresh = Halo4Source::new();
+        for _ in 0..3 {
+            let _ = fresh.curve(size, &settings, &[(&small, 1.0)]);
+            let _ = fresh.curve(size, &settings, &[(&small, 0.5), (&other, 0.5)]);
+        }
+        assert_eq!(fresh.packed.lock().unwrap_or_else(PoisonError::into_inner).len(), 2, "a table is packed once");
+        let [first, again] = [fresh.packed(&small), fresh.packed(&small)].map(|rows| rows.expect("packed"));
+        assert!(Arc::ptr_eq(&first, &again));
+    }
+
+    /// The picture's load asks for every shader of the chain
+    /// (`PictureEnd::load`), so a camera that takes a table on, or a larger
+    /// one, finds its curve made: every stage of every table set names a
+    /// shader of that list.
+    #[test]
+    fn every_curve_a_frame_can_take_is_in_the_chains_list() {
+        use crate::render::render_frame_slots::Halo4Slot;
+        use crate::render::render_stages::FullScreenShader;
+        let chain = BloomChain::new(rules(GameId::Halo4));
+        let listed = chain.shaders();
+        let (scale, offset) = ([15.0 / 16.0; 3], [0.5 / 16.0; 3]);
+        let small = table([16; 3], scale, offset, |_, _, _| 9);
+        let other = table([16; 3], scale, offset, |_, _, _| 200);
+        let large = table([32; 3], scale, offset, |_, _, _| 30);
+        let grading = |table: &Arc<GradingTable>| Grading::Table { table: Arc::clone(table), weight: 0.5 };
+        let mut curves: Vec<Arc<ShaderStage>> = Vec::new();
+        let larger = table([32; 3], scale, offset, |_, _, _| 60);
+        let tables = [(None, None), (Some(&small), None), (Some(&small), Some(&other)), (Some(&large), None), (Some(&large), Some(&larger))];
+        for (first, second) in tables {
+            let [first, second] = [first, second].map(|table| table.map(grading));
+            let mut stages = StageList::<Halo4Game>::new();
+            let view = BloomView { size: [800, 600], shafts: true, blend: second.as_ref() };
+            chain.stages(view, &BloomSettings::OBJECT_PREVIEW, first.as_ref(), Halo4Slot::Bloom, &mut stages);
+            for stage in stages.finish() {
+                let StageKind::FullScreen(draw) = &stage.kind else { panic!("{:?}: a pass", stage.id) };
+                let shader = match &draw.shader {
+                    FullScreenShader::Pass(shader) => Arc::clone(shader),
+                    FullScreenShader::ByHdr { rgba, packed, .. } if rgba == packed => {
+                        let named = listed.iter().find(|listed| listed.id() == *rgba);
+                        Arc::clone(*named.unwrap_or_else(|| panic!("{:?} names a shader the load does not ask for", stage.id)))
+                    }
+                    FullScreenShader::ByHdr { .. } | FullScreenShader::One(_) => panic!("{:?}: a pass of the chain", stage.id),
+                };
+                assert!(listed.iter().any(|listed| Arc::ptr_eq(*listed, &shader)), "{:?} names a shader the load does not ask for", stage.id);
+                if stage.id == StageId::BloomThreshold {
+                    curves.push(shader);
+                }
+            }
+        }
+        curves.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        assert_eq!(curves.len(), 4, "the plain curve, the one for the games' tables, the large one and the storage one");
+    }
+
+    /// A texture with `value(x, y)` as its four channels.
+    fn filled_rgba(gpu: &Gpu, size: [u32; 2], value: impl Fn(u32, u32) -> [f32; 4]) -> wgpu::Texture {
+        let [width, height] = size;
+        let texture = texture(gpu, size);
+        let texels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        let bytes: Vec<u8> = texels.flat_map(|(x, y)| value(x, y)).flat_map(f32::to_le_bytes).collect();
+        gpu.queue.write_texture(
+            texture.as_image_copy(),
+            &bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 16), rows_per_image: None },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        texture
+    }
+
+    /// The packed light has no alpha, so the self illumination is a ramp on the
+    /// color (`downsample_block_bloom_2x2`, 159/8): nothing below a luma of 1.8
+    /// after the light is clamped to 1 and taken eight times, all from 1.9 on.
+    /// The light's own alpha changes nothing, and without a table the curve
+    /// writes an intensity of 0.
+    #[test]
+    fn the_halo4_curve_ramps_on_the_light_and_drops_its_alpha() {
+        let Some(gpu) = crate::harness::device::gpu_for("the_halo4_curve_ramps_on_the_light_and_drops_its_alpha") else { return };
+        let source = Halo4Source::new();
+        let settings = CURVE_SETTINGS;
+        // Gray lights at the foot of the ramp, inside it, at its top and past
+        // it, by their luma and the ramp they reach.
+        let gray: [(f32, f32); 6] = [(1.75, 0.0), (1.8, 0.0), (1.85, 0.5), (1.9, 1.0), (2.0, 1.0), (12.0, 1.0)];
+        let colored = [67.0 / 256.0, 47.0 / 256.0, 101.0 / 256.0];
+        let lights: Vec<[f32; 3]> = gray.iter().map(|&(luma, _)| [luma / 8.0; 3]).chain([colored]).collect();
+        let size = [lights.len() as u32, 2];
+        let input = filled_rgba(gpu, size, |x, y| {
+            let [r, g, b] = lights[x as usize];
+            [r, g, b, if y == 0 { 0.0 } else { 1.0 }]
+        });
+        let (pass, rows) = source.curve(size, &settings, &[]);
+        let out = run(gpu, pass, &[&input], &rows, size);
+        let mut expected: Vec<[f32; 4]> = gray
+            .iter()
+            .map(|&(luma, ramp)| {
+                let c = luma.min(8.0);
+                let v = c * (settings.inherent + settings.self_illum * ramp / 32.0);
+                [v, v, v, 0.0]
+            })
+            .collect();
+        let c = colored.map(|channel| channel * 8.0);
+        let luma = c[0] * 0.3086 + c[1] * 0.6094 + c[2] * 0.0820;
+        let k = settings.inherent + settings.self_illum * ((luma - 1.8) * 10.0).clamp(0.0, 1.0) / 32.0;
+        expected.push([c[0] * k, c[1] * k, c[2] * k, 0.0]);
+        for (at, got) in out.iter().enumerate() {
+            let want = expected[at % lights.len()];
+            assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-4), "light {}, alpha row {}: {got:?} against {want:?}", at % lights.len(), at / lights.len());
+        }
+    }
+
+    /// The graded curve's intensity is the alpha of the color grading tables at
+    /// the light (`apply_color_grading(..).a`): one table counts whole, two are
+    /// weighed and the sum is taken times the weights' sum (a `lerp` from the
+    /// light's alpha, which the packed light does not have). A second table of
+    /// no weight is left out.
+    #[test]
+    fn the_halo4_curve_takes_the_alpha_of_its_tables() {
+        let Some(gpu) = crate::harness::device::gpu_for("the_halo4_curve_takes_the_alpha_of_its_tables") else { return };
+        let source = Halo4Source::new();
+        let settings = CURVE_SETTINGS;
+        // A ramp along red read at 3/8 and 1/2 for the two lights, and one
+        // along blue read at 3/4.
+        let first = table([16; 3], [1.0 / 32.0, 0.0, 0.0], [7.0 / 16.0, 0.0, 0.0], |x, _, _| if x >= 8 { 255 } else { 0 });
+        let second = table([16; 3], [0.0; 3], [0.0, 0.0, 33.0 / 64.0], |_, _, z| if z >= 8 { 255 } else { 0 });
+        let none = table([16; 3], [15.0 / 16.0; 3], [0.5 / 16.0; 3], |_, _, _| 0);
+        let full = table([16; 3], [15.0 / 16.0; 3], [0.5 / 16.0; 3], |_, _, _| 255);
+        let lights = [1.75f32, 2.0];
+        let size = [2, 1];
+        let input = filled_rgba(gpu, size, |x, _| [lights[x as usize] / 8.0, lights[x as usize] / 8.0, lights[x as usize] / 8.0, 1.0]);
+        let along_red = [3.0 / 8.0, 1.0 / 2.0];
+        let along_blue = 3.0 / 4.0;
+        type Weighted<'a> = &'a [(&'a Arc<GradingTable>, f32)];
+        let cases: [(Weighted<'_>, [f32; 2]); 8] = [
+            (&[(&none, 1.0)], [0.0; 2]),
+            (&[(&full, 1.0)], [1.0; 2]),
+            (&[(&first, 0.3)], along_red),
+            (&[(&second, 0.125)], [along_blue; 2]),
+            (&[(&first, 0.25), (&second, 0.5)], along_red.map(|red| (0.25 * red + 0.5 * along_blue) * 0.75)),
+            (&[(&first, 0.75), (&second, 0.25)], along_red.map(|red| 0.75 * red + 0.25 * along_blue)),
+            (&[(&first, 0.5), (&second, 0.0)], along_red.map(|red| 0.5 * red * 0.5)),
+            (&[(&first, 0.0), (&second, 0.0)], [0.0; 2]),
+        ];
+        for (tables, intensity) in cases {
+            let (pass, rows) = source.curve(size, &settings, tables);
+            assert!(Arc::ptr_eq(pass.stage(), source.tables.stage()));
+            let out = run(gpu, pass, &[&input], &rows, size);
+            for (at, got) in out.iter().enumerate() {
+                let ramp = if lights[at] >= 1.9 { 1.0 / 32.0 } else { 0.0 };
+                let k = settings.point * intensity[at] + settings.self_illum * ramp + settings.inherent;
+                let c = lights[at];
+                let want = [c * k, c * k, c * k, intensity[at]];
+                let weights: Vec<f32> = tables.iter().map(|(_, weight)| *weight).collect();
+                assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-5), "weights {weights:?}, light {c}: {got:?} against {want:?}");
+            }
+        }
+    }
+
+    /// Two 32³ tables in one fade take more rows than a uniform block holds;
+    /// the curve reads them from a storage buffer and weighs them as two of the
+    /// usual size (`apply_color_grading`: the sum of the weighed alphas, times
+    /// the weights' sum). Each light stands on the center of a texel of both;
+    /// the second table's z runs the other way.
+    #[test]
+    fn the_halo4_curve_reads_two_32_cubed_tables_from_storage() {
+        const POINTS: [[u32; 3]; 8] = [[31, 31, 31], [31, 31, 0], [2, 5, 20], [1, 4, 11], [0, 0, 0], [5, 2, 20], [0, 0, 31], [9, 3, 6]];
+        const FIRST: [u8; 8] = [255, 0, 255, 255, 255, 0, 0, 0];
+        const SECOND: [u8; 8] = [0, 255, 0, 255, 255, 255, 0, 0];
+        let Some(gpu) = crate::harness::device::gpu_for("the_halo4_curve_reads_two_32_cubed_tables_from_storage") else { return };
+        let source = Halo4Source::new();
+        let settings = CURVE_SETTINGS;
+        // A light of `i / 32` is `i / 4` after the curve takes it eight times,
+        // and `i / 32 + 1 / 64` in the table: the center of texel `i`.
+        let volume = |samples: [u8; 8], reversed: bool| {
+            let (z_scale, z_offset) = if reversed { (-1.0 / 8.0, 63.0 / 64.0) } else { (1.0 / 8.0, 1.0 / 64.0) };
+            table([32; 3], [1.0 / 8.0, 1.0 / 8.0, z_scale], [1.0 / 64.0, 1.0 / 64.0, z_offset], |x, y, z| {
+                let z = if reversed { 31 - z } else { z };
+                POINTS.iter().position(|point| *point == [x, y, z]).map_or(0, |at| samples[at])
+            })
+        };
+        let (first, second) = (volume(FIRST, false), volume(SECOND, true));
+        let size = [POINTS.len() as u32, 1];
+        let input = filled_rgba(gpu, size, |x, _| {
+            let [r, g, b] = POINTS[x as usize].map(|i| i as f32 / 32.0);
+            [r, g, b, 1.0]
+        });
+        let (pass, rows) = source.curve(size, &settings, &[(&first, 0.25), (&second, 0.5)]);
+        assert!(Arc::ptr_eq(pass.stage(), source.storage.stage()));
+        let out = run(gpu, pass, &[&input], &rows, size);
+        for (at, got) in out.iter().enumerate() {
+            let [a, b] = [FIRST[at], SECOND[at]].map(|alpha| f32::from(alpha) / 255.0);
+            let want = (0.25 * a + 0.5 * b) * 0.75;
+            assert!((got[3] - want).abs() < 1e-5, "point {:?}: {} against {want}", POINTS[at], got[3]);
         }
     }
 }

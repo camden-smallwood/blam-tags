@@ -16,7 +16,7 @@ use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_view_features::FeatureGame;
-use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::material_build::{MaterialBuild, guarded_result};
 use crate::render_methods::render_method_submit::MaterialTexture;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,12 +103,18 @@ impl TrailLayer {
             } else {
                 shader
             };
-            match ParticleMaterial::of(&shader, None, game, reads) {
+            let make = || ParticleMaterial::of(&shader, None, game, reads).map(|material| match build {
+                Some((_, build)) => material.with_textures(build),
+                None => material,
+            });
+            // A panic while it is made costs this look alone. Without a world
+            // there is no report to note it in.
+            let made = match build {
+                Some((_, build)) => guarded_result(build.tags, None, make),
+                None => make(),
+            };
+            match made {
                 Ok(material) => {
-                    let material = match build {
-                        Some((_, build)) => material.with_textures(build),
-                        None => material,
-                    };
                     elements[source] = Some(elements.iter().flatten().count() as u16);
                     materials.push((id, EffectMaterial::Particles(Arc::new(material))));
                 }

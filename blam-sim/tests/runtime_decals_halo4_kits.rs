@@ -86,3 +86,26 @@ fn blood_crash_has_no_decals() {
     let decals = decals_place(&level, &tags, 4).unwrap_or_else(|error| panic!("{error}"));
     assert!(level.scenario.decals.is_empty() && decals.meshes.is_empty());
 }
+
+/// Halo 3 lists a decal in every cluster its collision sphere reaches, not
+/// only in the cluster of its hit. `s3d_avalanche`'s scenario decal 251
+/// (`avalanche_granite_large_decal`) lies over cluster 6's rock while its hit
+/// is in cluster 9: listed in cluster 9 alone it is culled from a camera in
+/// cluster 6 that does not reach 9, and the stained rock under it shows. The
+/// control: its pieces' own cluster is 9. (Ported from Baboon
+/// `next/games/halo3/decals.rs`.)
+#[test]
+fn a_decal_draws_through_any_cluster_its_system_reaches() {
+    let Some(kit) = kit(GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let level = level(&tags, "levels\\multi\\s3d_avalanche\\s3d_avalanche", None);
+    let decals = decals_place(&level, &tags, 4).unwrap_or_else(|error| panic!("s3d_avalanche: {error}"));
+    let pieces: BTreeSet<u32> = (0u32..).zip(&decals.meshes).filter(|(_, mesh)| mesh.scenario_decal == 251).map(|(i, _)| i).collect();
+    assert!(!pieces.is_empty(), "decal 251 is placed");
+    let own: BTreeSet<(u8, u16)> = pieces.iter().map(|&i| decals.meshes[i as usize].cluster).map(|c| (c.bsp, c.cluster)).collect();
+    let listed: BTreeSet<(u8, u16)> =
+        decals.clusters.iter().filter(|(_, list)| list.iter().any(|i| pieces.contains(i))).map(|(c, _)| (c.bsp, c.cluster)).collect();
+    eprintln!("decal 251: hit in {own:?}, listed in {listed:?}");
+    assert!(own.contains(&(0, 9)), "the control: its hit is in cluster 9: {own:?}");
+    assert!(listed.contains(&(0, 6)) && listed.contains(&(0, 9)), "its sphere reaches clusters 6 and 9: {listed:?}");
+}

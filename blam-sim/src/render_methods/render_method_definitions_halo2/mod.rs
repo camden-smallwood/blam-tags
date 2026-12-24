@@ -114,12 +114,19 @@ impl ComponentMask {
     }
 }
 
-/// A vertex constant's `register bank`, by option name.
+/// A vertex constant's `register bank`, by option name. The game writes a
+/// pass's `Cn` constants from vertex register c18 on (MCC Sapien `0xA7ED5A`)
+/// and its `Vn` constants from c192 on (`0xA7ECAB`), so `Cn n` is c(18 + n)
+/// and `Vn n` is c(192 + n).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterBank {
-    /// `Vn [0,15]`: the tint registers.
+    /// `Vn [0,15]`: c192 to c207. The kit's vertex shaders read `Vn10` to
+    /// `Vn15` (c202 to c207): the tints facing the eye and at a glancing
+    /// angle, and the lightmap colors and specular tints of a change-color
+    /// lightmap pass.
     Vn,
-    /// `Cn [0,12]`: the texture rows and lights; and a number with no name.
+    /// `Cn [0,12]`: c18 to c30, the texture rows and lights; and a number with
+    /// no name.
     Cn,
 }
 

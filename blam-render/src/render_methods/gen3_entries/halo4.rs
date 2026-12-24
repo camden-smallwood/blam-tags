@@ -435,12 +435,21 @@ pub static H4_DECAL: &[EntrySpec] = &[
     part::<false>(DECAL_LIT_ENTRY, "_default", always, StateRule::DecalLit { object: false }),
 ];
 
-/// Water: the third technique of its shader, which has no name. The corners
-/// come from the water's own buffer.
-pub static H4_WATER: &[EntrySpec] = &[
-    from_a_buffer(WATER, technique("2"), StateRule::Water),
-    from_a_buffer(WATER_DEPTH, technique("2"), StateRule::WaterDepth),
-];
+/// Halo 4's water: entry point 2 of its shaders, whose techniques have no
+/// names: the tessellation's vertex and compute stages at 0 and 1, then the
+/// water refractive, blended, and both again with ripples. Sapien 0x140C41FF0
+/// asks for `2 + 2 * interactive`, interactive only for 10 seconds after a
+/// ripple (0x140C421B0); no ripples are simulated here. The corners come from
+/// the water's own buffer.
+pub static H4_WATER: &[EntrySpec] = &water("2");
+
+/// Halo 2 Anniversary's: always entry point 2 (Sapien 0x140C414E0), which its
+/// water's shaders name.
+pub static H2A_WATER: &[EntrySpec] = &water("static_per_pixel");
+
+const fn water(name: &'static str) -> [EntrySpec; 2] {
+    [from_a_buffer(WATER, technique(name), StateRule::Water), from_a_buffer(WATER_DEPTH, technique(name), StateRule::WaterDepth)]
+}
 
 /// A particle's billboard. Its corners come from the system's buffer, in the
 /// vertex pass that the technique has for them.

@@ -406,61 +406,53 @@ pub fn structure_bsp_from_ass_resolving(
     // A cluster also carries its placement in its vertices. A cluster is
     // placed by one INSTANCE and the tag has nowhere to put that
     // transform, so it has to be baked in: an artist places the whole
-    // structure wherever the scene sits, and a definition placed only
-    // once is written as a cluster too. Ignoring it left 209 of armory's
+    // structure wherever the scene sits. Ignoring it left 209 of armory's
     // placements at the origin instead of where they belong.
     let placements = instance_placements(ass);
     let instance_world = instance_world_orientations(ass);
     let authored: Vec<usize> = meshes.iter().map(|(object, _, _)| *object).collect();
-    let instanced_pre = if opts.instanced_geometry {
-        instanced_objects(&instance_world, &authored, &placements)
-    } else {
-        Default::default()
-    };
     if !opts.instanced_geometry
         && let Some(line) = dropped_placements_note(&authored, &placements) {
             report.not_written.push(line);
         }
-    let bake: Vec<Option<Placement>> = meshes
+    let (pieces, instanced_placements) = structure_pieces(ass, &authored, &placements, opts.instanced_geometry);
+    let geometry: std::collections::BTreeMap<usize, (&Vec<crate::ass::AssVertex>, &Vec<crate::ass::AssTriangle>)> =
+        meshes.iter().map(|(object, v, t)| (*object, (*v, *t))).collect();
+    // A structure piece's geometry, moved to where its placement puts it.
+    // Instanced geometry stays as authored: the placement block carries
+    // its transforms.
+    let baked: Vec<Option<(Vec<crate::ass::AssVertex>, Vec<crate::ass::AssTriangle>)>> = pieces
         .iter()
-        .map(|(object, _, _)| {
-            let list = placements.get(object)?;
-            if opts.instanced_geometry && instanced_pre.contains(object) {
-                return None; // the placement block carries it instead
+        .map(|piece| {
+            if piece.instanced {
+                return None;
             }
-            list.first().and_then(|&i| instance_world.get(i)).and_then(Placement::of)
+            let place = piece.placement.and_then(|i| instance_world.get(i)).and_then(Placement::of)?;
+            let &(v, t) = geometry.get(&piece.object)?;
+            Some((v.iter().map(|vert| place.apply(vert)).collect(), place.place_triangles(t)))
         })
         .collect();
-    // A baked object's geometry, moved to where its one placement puts it.
-    let baked: Vec<Option<(Vec<crate::ass::AssVertex>, Vec<crate::ass::AssTriangle>)>> = meshes
-        .iter()
-        .zip(&bake)
-        .map(|((_, v, t), place)| {
-            place.as_ref().map(|x| (v.iter().map(|vert| x.apply(vert)).collect(), x.place_triangles(t)))
-        })
-        .collect();
-    let meshes: Vec<MeshRef<'_>> = meshes
-        .iter()
-        .zip(&baked)
-        .enumerate()
-        .map(|(position, ((object, v, t), moved))| {
-            let (verts, tris) = moved.as_ref().map_or((*v, *t), |(mv, mt)| (mv, mt));
-            MeshRef { object: *object, mesh: position, verts, tris }
-        })
-        .collect();
+    let mut meshes: Vec<MeshRef<'_>> = Vec::with_capacity(pieces.len());
+    let mut is_definition: Vec<bool> = Vec::with_capacity(pieces.len());
+    for (piece, moved) in pieces.iter().zip(&baked) {
+        let Some(&(v, t)) = geometry.get(&piece.object) else { continue };
+        let (verts, tris) = moved.as_ref().map_or((v, t), |(mv, mt)| (mv, mt));
+        let mesh = meshes.len();
+        meshes.push(MeshRef { object: piece.object, mesh, verts, tris });
+        is_definition.push(piece.instanced);
+    }
 
-    // Split the render meshes into clusters and instanced geometry.
-    //
-    // The exporter's own convention decides it: a cluster is placed by a
-    // single identity INSTANCE, while instanced geometry carries a
-    // per-placement transform, and anything placed more than once must
-    // be instanced by definition. An object placed exactly once is a
-    // cluster — an instanced definition placed once is indistinguishable
-    // from one, which is an ambiguity in the format rather than a choice
-    // made here.
-    let instanced = instanced_pre;
-    let (clusters, definitions): (Vec<_>, Vec<_>) =
-        meshes.iter().cloned().partition(|m| !instanced.contains(&m.object));
+    // Split the render meshes into clusters and instanced geometry, by
+    // the instance names, as tool splits them ([`structure_pieces`]).
+    let mut clusters: Vec<MeshRef<'_>> = Vec::new();
+    let mut definitions: Vec<MeshRef<'_>> = Vec::new();
+    for (m, definition) in meshes.iter().zip(&is_definition) {
+        if *definition {
+            definitions.push(*m);
+        } else {
+            clusters.push(*m);
+        }
+    }
     if clusters.is_empty() {
         // `meshes` is not empty (checked above), so the scene has geometry:
         // every piece of it went to instanced geometry.
@@ -480,10 +472,10 @@ pub fn structure_bsp_from_ass_resolving(
         fold_identical_definitions(meshes, clusters, definitions);
     let (meshes, clusters, definitions) = definitions_first(&meshes, clusters, definitions);
     // Fold the duplicates' placements onto the survivor.
-    let mut placements = placements;
+    let mut instanced_placements = instanced_placements;
     for (dup, first) in &alias {
-        if let Some(extra) = placements.remove(dup) {
-            placements.entry(*first).or_default().extend(extra);
+        if let Some(extra) = instanced_placements.remove(dup) {
+            instanced_placements.entry(*first).or_default().extend(extra);
         }
     }
 
@@ -549,12 +541,13 @@ pub fn structure_bsp_from_ass_resolving(
         portal_rings.clear();
     }
     let world = world_box(&clusters, &collision, &portal_rings);
+    let collides: Vec<bool> = ass.materials.iter().map(material_collides).collect();
     let sealed =
-        write_structure_collision(&mut tag, collision_source, &materials.remap, &portal_rings, world, &mut report)?;
+        write_structure_collision(&mut tag, collision_source, &materials.remap, &collides, &portal_rings, world, &mut report)?;
     if !portal_rings.is_empty() {
         write_portal_block(&mut tag, &portal_rings, &mut report)?;
     }
-    write_instanced_geometry(&mut tag, &instance_world, &definitions, &placements, &mut report)?;
+    write_instanced_geometry(&mut tag, &instance_world, &definitions, &instanced_placements, &mut report)?;
 
     // The partition needs both: the tree supplies the leaves, and the
     // portals are what divides the clusters they are filed under.
@@ -657,6 +650,7 @@ fn write_structure_collision(
     tag: &mut TagFile,
     meshes: &[(&[crate::ass::AssVertex], &Vec<crate::ass::AssTriangle>)],
     material_remap: &[i32],
+    collides: &[bool],
     portals: &[Vec<RealPoint3d>],
     world: [[f32; 2]; 3],
     report: &mut SbspReport,
@@ -680,6 +674,12 @@ fn write_structure_collision(
             });
         }
         for t in triangles.iter() {
+            // A material that does not collide (`!` render only, `+portal`
+            // and the rest, [`material_collides`]) adds nothing to the
+            // sealed world. No material, or one past the list, is kept.
+            if usize::try_from(t.material).ok().and_then(|m| collides.get(m)) == Some(&false) {
+                continue;
+            }
             tris.push((
                 [t.v[0] + base, t.v[1] + base, t.v[2] + base],
                 // No material (-1) stays none rather than taking material 0's
@@ -1081,10 +1081,6 @@ fn instance_world_orientations(ass: &AssFile) -> Vec<RealOrientation> {
 }
 
 
-/// Does any of these placements move its object?
-fn moves_it(world: &[RealOrientation], list: &[usize]) -> bool {
-    list.iter().any(|&i| world.get(i).is_some_and(|o| o.moves(1e-5)))
-}
 
 /// Each of `objects` where its instances put it: one copy per placement,
 /// with the placement baked into the vertices. An object no instance
@@ -1120,48 +1116,78 @@ fn placed_copies<'a>(
     out
 }
 
-/// Which objects are instanced geometry rather than clusters.
-///
-/// Placed more than once always counts: that is what instancing means.
-/// A single placement counts too when it moves the object, because a
-/// scene exported from a tag writes its clusters at identity and its
-/// instances with a real transform — and that reading matters. Without
-/// it armory keeps 247 clusters where tool has 38, far more than the
-/// structure needs and close to the most a leaf's cluster byte can name.
-///
-/// But that is a habit of the exporter, not a rule of the format. An
-/// artist scene places its structure wherever it sits, so the same test
-/// calls every object instanced and leaves no clusters at all — it
-/// refused all fourteen source levels in the kit. So it is used only
-/// when it leaves some clusters behind, and otherwise the plain rule
-/// stands.
-/// Which of `objects` must become instanced geometry rather than a cluster.
-///
-/// It takes the authored object indices, one per render mesh.
-fn instanced_objects(
-    world: &[RealOrientation],
-    objects: &[usize],
-    placements: &std::collections::BTreeMap<usize, Vec<usize>>,
-) -> std::collections::BTreeSet<usize> {
-    let pick = |use_transform: bool| -> std::collections::BTreeSet<usize> {
-        objects
-            .iter()
-            .filter_map(|object| {
-                let list = placements.get(object)?;
-                let yes = list.len() > 1 || (use_transform && moves_it(world, list));
-                yes.then_some(*object)
-            })
-            .collect()
-    };
-    let distinct: std::collections::BTreeSet<usize> = objects.iter().copied().collect();
-    let with_transform = pick(true);
-    if with_transform.len() < distinct.len() {
-        with_transform
-    } else {
-        pick(false)
-    }
+/// One render mesh's share of the scene: its object, the instance whose
+/// placement is baked into it (`None` for an object no instance places,
+/// and for instanced geometry), and whether it is instanced geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Piece {
+    object: usize,
+    placement: Option<usize>,
+    instanced: bool,
 }
 
+/// Does an instance's name make it instanced geometry?
+///
+/// H3 MCC tool.exe's structure importer sorts each mesh instance by the
+/// first character of its name (`sub_140189700`): `%` makes it instanced
+/// geometry (`sub_140187E30`, then `sub_1401882C0`), and a mesh instance
+/// with no prefix is structure (`sub_1400F4F00`). How many times an object
+/// is placed, or whether its placement moves it, plays no part. The tag
+/// keeps the name without the `%`: docks' source `%?BELT_Shell_02` is
+/// `?belt_shell_02` in its instanced geometry instances.
+fn names_instanced_geometry(instance: &crate::ass::AssInstance) -> bool {
+    instance.name.starts_with('%')
+}
+
+/// The render meshes the scene makes, and each instanced object's
+/// placements.
+///
+/// With instancing on, tool's rule ([`names_instanced_geometry`]): an
+/// object placed by a `%` instance is one instanced geometry definition,
+/// placed by those instances, and every other instance of it is structure
+/// with its placement baked in, one piece per instance, as tool adds each
+/// structure instance's geometry. An object no instance places is taken
+/// as authored, as structure. With instancing off every object is one
+/// structure piece at its first placement.
+///
+/// Docks' source places 396 objects by 515 `%` instances and has 213
+/// render mesh instances without one; the old placement-count rule made
+/// 454 clusters of it, over the 256 a structure holds.
+fn structure_pieces(
+    ass: &AssFile,
+    objects: &[usize],
+    placements: &std::collections::BTreeMap<usize, Vec<usize>>,
+    instanced_geometry: bool,
+) -> (Vec<Piece>, std::collections::BTreeMap<usize, Vec<usize>>) {
+    let mut pieces = Vec::new();
+    let mut instanced: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    for &object in objects {
+        let list: &[usize] = placements.get(&object).map(Vec::as_slice).unwrap_or(&[]);
+        if !instanced_geometry {
+            pieces.push(Piece { object, placement: list.first().copied(), instanced: false });
+            continue;
+        }
+        if list.is_empty() {
+            pieces.push(Piece { object, placement: None, instanced: false });
+            continue;
+        }
+        let named: Vec<usize> = list
+            .iter()
+            .copied()
+            .filter(|&i| ass.instances.get(i).is_some_and(names_instanced_geometry))
+            .collect();
+        if !named.is_empty() {
+            pieces.push(Piece { object, placement: None, instanced: true });
+        }
+        for &i in list.iter().filter(|i| !named.contains(i)) {
+            pieces.push(Piece { object, placement: Some(i), instanced: false });
+        }
+        if !named.is_empty() {
+            instanced.insert(object, named);
+        }
+    }
+    (pieces, instanced)
+}
 
 /// Write instanced geometry definitions and their placements.
 ///
@@ -2146,6 +2172,58 @@ fn material_type(name: &str) -> (usize, String, Option<String>) {
     (0, blank(word + 1), Some(format!("+{}", &rest[..word])))
 }
 
+/// A material's flag symbols as H3 tool reads them from an ASS: the
+/// symbol runs at either end of its name ([`crate::jms_split::material_symbol_flags`])
+/// and its `BM_FLAGS` string.
+///
+/// `BM_FLAGS` is a row of `0` and `1` characters, one per symbol: tool
+/// reads it with `"%s %s"` and keeps each character's `== '1'`
+/// (`sub_1400F1BF0`), then ORs character *i* into the symbol bits
+/// (`sub_140114520`, the switch at `0x140114815`): characters 0-17 set
+/// bits 0-17 (`%` to `~`), 18-20 set bits 19-21 (`{`, `}`, `[`), and
+/// character 21 sets bit 23. So docks' `"RO precise"` materials, whose
+/// flags are `0001000000000100000000`, carry `!` (render only) and `)`.
+fn material_symbols(material: &crate::ass::AssMaterial) -> u32 {
+    let mut symbols = crate::jms_split::material_symbol_flags(&material.name);
+    for line in &material.bm_strings {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("BM_FLAGS") {
+            continue;
+        }
+        let Some(bits) = words.next() else { continue };
+        for (i, c) in bits.bytes().take(22).enumerate() {
+            if c != b'1' {
+                continue;
+            }
+            let bit = match i {
+                0..=17 => i,
+                18..=20 => i + 1,
+                _ => 23,
+            };
+            symbols |= 1 << bit;
+        }
+    }
+    symbols
+}
+
+/// Does a material's geometry go into the structure collision?
+///
+/// H3 MCC tool.exe `sub_14010E0F0` (`connected_geometry_build.cpp`), the
+/// collision bit `0x8000` of a structure material: a material of no type
+/// collides unless its symbols carry `!` (render only), `;` or `'` (mask
+/// `0x401008`); `+sky`, `+seamsealer` and `+seam:` always collide;
+/// `+portal`, `+weatherpoly`, `+soft_ceiling:`, `+soft_kill:` and
+/// `+slip_surface:` never do. `+media` collides only when it is drawn,
+/// which tool decides from its shader; it is taken as drawn here.
+fn material_collides(material: &crate::ass::AssMaterial) -> bool {
+    let (kind, _, _) = material_type(&material.name);
+    match MATERIAL_TYPES.get(kind).copied() {
+        Some("UNUSED") => material_symbols(material) & 0x40_1008 == 0,
+        Some("sky" | "seamsealer" | "seam:" | "media") => true,
+        _ => false,
+    }
+}
+
 /// The shader name a material resolves by: its name without its `+type`
 /// token or the flag characters at either end.
 fn material_shader_name(blanked: &str) -> String {
@@ -3011,7 +3089,7 @@ mod split_tests {
         triangles.truncate(2);
         ass.instances.push(crate::ass::AssInstance {
             object_index: 0,
-            name: "%big_wall".into(),
+            name: "big_wall".into(),
             unique_id: 0,
             parent_id: -1,
             inheritance_flag: 0,
@@ -3031,13 +3109,15 @@ mod split_tests {
         };
         assert!(
             matches!(&error, super::SbspError::TooManyVertices { object: 0, section, vertices: 32_768, max: 32_767 }
-                if section == "%big_wall"),
+                if section == "big_wall"),
             "{error}"
         );
         assert!(
-            error.to_string().contains("section '%big_wall' has too many vertices (count=32768, max=32767)"),
+            error.to_string().contains("section 'big_wall' has too many vertices (count=32768, max=32767)"),
             "{error}"
         );
+        // Named without `%`, so it is structure: a `%` instance is instanced
+        // geometry, and a scene of nothing else has no cluster to import.
         structure_bsp_from_ass(&ass, Path::new("../definitions/haloreach_mcc/scenario_structure_bsp.json"))
             .expect("Reach's cap is over 32,768");
     }
@@ -3361,5 +3441,45 @@ mod grid_tests {
         ];
         let n = ring_normal(&square).expect("a plane");
         assert!((n[1] + 1.0).abs() < 1e-6, "{n:?}");
+    }
+}
+
+#[cfg(test)]
+mod collision_material_tests {
+    use super::{material_collides, material_symbols};
+    use crate::ass::AssMaterial;
+
+    fn material(name: &str, flags: &str) -> AssMaterial {
+        AssMaterial { name: name.into(), material_name: String::new(), bm_strings: vec![format!("BM_FLAGS {flags}")] }
+    }
+
+    /// `BM_FLAGS` sets the symbol bits tool's switch maps it to: docks'
+    /// "RO precise" row is `!` and `)`, and characters 18-21 skip bit 18
+    /// and put the last one on bit 23.
+    #[test]
+    fn bm_flags_set_the_symbols_tool_reads() {
+        assert_eq!(
+            material_symbols(&material("docks metal_grooved_guide_rail", "0001000000000100000000")),
+            (1 << 3) | (1 << 13)
+        );
+        let tail = format!("{}1001", "0".repeat(18));
+        assert_eq!(material_symbols(&material("m", &tail)), (1 << 19) | (1 << 23));
+        // The name's own symbol runs count too.
+        assert_eq!(material_symbols(&material("rail!", "")), 1 << 3);
+    }
+
+    /// Render-only (`!`, from the name or `BM_FLAGS`) and the marker types
+    /// add nothing to the structure collision; sky and collision-only
+    /// geometry do.
+    #[test]
+    fn render_only_and_marker_materials_do_not_collide() {
+        assert!(!material_collides(&material("docks metal_grooved_guide_rail", "0001000000000100000000")));
+        assert!(material_collides(&material("docks coorigated_generic", "0000000000000000000000")));
+        assert!(!material_collides(&material("rail!", "")));
+        assert!(!material_collides(&material("lightmap only", "0000000000001000000000")));
+        assert!(!material_collides(&material("+portal", "")));
+        assert!(!material_collides(&material("+weatherpoly", "")));
+        assert!(material_collides(&material("+sky", "0001000000000000000000")));
+        assert!(material_collides(&material("@collision_only", "")));
     }
 }

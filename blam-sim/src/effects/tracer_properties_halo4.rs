@@ -24,11 +24,15 @@ pub const RANDOM_U_OFFSET: u32 = 1 << 3;
 
 pub const RANDOM_V_OFFSET: u32 = 1 << 4;
 
+/// `tint from lightmap`: a profile is laid down with its effect lightprobe's
+/// rgbe tint ([`crate::effects::tracers_halo4::RunningTracer::tint`]).
+pub const TINT_FROM_LIGHTMAP: u32 = 1 << 0;
+
 /// `tracerAppearanceFlags`' options by name, each with the bit the tracer
 /// shader and the trail read it at: the game packs the tag's word as it
 /// stands, so a flag's bit is its option's place.
 pub const APPEARANCE_FLAGS: [(&str, u32); 6] = [
-    ("tint from lightmap", 1 << 0),
+    ("tint from lightmap", TINT_FROM_LIGHTMAP),
     ("double-sided", 1 << 1),
     ("profile opacity from scale a", OPACITY_FROM_SCALE_A),
     ("random u offset", RANDOM_U_OFFSET),

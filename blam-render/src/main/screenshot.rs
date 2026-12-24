@@ -22,9 +22,12 @@ use crate::render::render::{DrawCx, FrameState, FrameStore, ViewOutput};
 use crate::render::render_frame_graph::{GraphCaps, texture_bytes};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_game_frame::FrameContext;
+use crate::render::render_holograms_halo4::place_in_tile;
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_record::make_target;
-use crate::render::render_stages::{Content, FrameDesc, FrameHook, HdrFormat, HookContext, Read, StageDesc, StageView, TargetRef};
+use crate::render::render_stages::{
+    Content, DrawOverrides, FrameDesc, FrameHook, HdrFormat, HookContext, OverrideValue, Read, StageDesc, StageKind, StageView, TargetRef,
+};
 use crate::render::render_studio::Backdrop;
 use crate::render::render_target_pool::TargetPool;
 use crate::render::render_view_features::ScreenEffectView;
@@ -242,7 +245,9 @@ pub struct SnapshotCaps {
 
 pub enum SnapshotProgress {
     Drawing { done: u32, total: u32 },
-    Done { size: [u32; 2], rgba: Vec<u8> },
+    /// `notes`: what went wrong drawing it, each said once. The picture is
+    /// copied all the same, and the notes say what it lacks.
+    Done { size: [u32; 2], rgba: Vec<u8>, notes: Vec<String> },
     Failed(String),
 }
 
@@ -257,9 +262,11 @@ struct Capture {
     tiles: Vec<SnapshotTile>,
     frames: BTreeMap<[u32; 2], Vec<Recipe>>,
     whole: Option<Vec<Recipe>>,
-    bloom: Vec<Option<GpuTexture>>,
+    /// The blooms the whole picture built, which every tile holds.
+    bloom: Vec<(BloomChain, GpuTexture)>,
     matte: Option<Matte>,
     rgba: Vec<u8>,
+    notes: Vec<String>,
     readback: Option<TileReadback>,
     idle_readback: Option<ReadbackBuffer>,
     reuse_readback_bytes: Option<u64>,
@@ -280,7 +287,35 @@ struct Recipe {
     packet: FramePacket,
     projection: [[f32; 4]; 4],
     stage_cameras: Vec<StageCamera>,
-    held_bloom: Option<(usize, Arc<Mutex<Option<GpuTexture>>>)>,
+    /// Its bloom chains, in stage order.
+    held: Vec<HeldSite>,
+}
+
+impl Recipe {
+    /// What its last capturing draw took of its bloom chains.
+    fn captured(&self) -> Vec<(BloomChain, GpuTexture)> {
+        self.held.iter().filter_map(|site| {
+            let texture = site.cell.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+            Some((site.chain, texture))
+        }).collect()
+    }
+}
+
+/// The bloom chains a still holds: the picture's, and the one Halo 4's and
+/// Halo 2 Anniversary's holograms build of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BloomChain {
+    Picture,
+    Holograms,
+}
+
+/// One bloom chain of a recipe: the stage that finishes it, what that stage
+/// writes, and where a capture of it goes.
+struct HeldSite {
+    chain: BloomChain,
+    at: usize,
+    target: TargetRef,
+    cell: Arc<Mutex<Option<GpuTexture>>>,
 }
 
 /// Stages in a recipe can share the same view and visible slots. Keep that
@@ -305,8 +340,8 @@ impl Snapshot {
             let progress = capture.advance(&mut lent)?;
             if matches!(progress, SnapshotProgress::Drawing { .. }) && capture.accounted != Some(lent.app_frame) {
                 capture.accounted = Some(lent.app_frame);
-                *lent.snapshot_targets += capture.bloom.iter().flatten()
-                    .map(|bloom| texture_bytes(bloom.format, [bloom.size[0], bloom.size[1]])).sum::<u64>();
+                *lent.snapshot_targets += capture.bloom.iter()
+                    .map(|(_, bloom)| texture_bytes(bloom.format, [bloom.size[0], bloom.size[1]])).sum::<u64>();
                 *lent.snapshot_buffers += capture.readback.as_ref().map(|copy| &copy.buffer)
                     .or(capture.idle_readback.as_ref()).map_or(0, |buffer| buffer.0.size());
             }
@@ -343,7 +378,7 @@ impl Capture {
             rgba.resize(bytes, 0);
         }
         Ok(Self {
-            size, tiles, frames, whole, bloom: Vec::new(), matte: None, rgba,
+            size, tiles, frames, whole, bloom: Vec::new(), matte: None, rgba, notes: Vec::new(),
             readback: None, idle_readback: None, reuse_readback_bytes,
             done: 0, app_frame: None, accounted: None, device: caps.device,
         })
@@ -364,7 +399,9 @@ impl Capture {
             }
         }
         let Some(tile) = self.tiles.get(self.done).copied() else {
-            return Ok(SnapshotProgress::Done { size: self.size.map(|side| side as u32), rgba: std::mem::take(&mut self.rgba) });
+            return Ok(SnapshotProgress::Done {
+                size: self.size.map(|side| side as u32), rgba: std::mem::take(&mut self.rgba), notes: std::mem::take(&mut self.notes),
+            });
         };
         if self.app_frame == Some(lent.app_frame) {
             return Ok(self.progress());
@@ -376,16 +413,14 @@ impl Capture {
             let [width, height] = whole[0].packet.frame.view.size.map(|side| side as i32);
             let rect = [0, 0, width, height];
             let small = SnapshotTile { drawn: rect, kept: rect };
-            if render_layers(lent, whole, [width, height], &small, &[], true)?.is_some() {
-                self.bloom = whole.iter().map(|recipe| {
-                    recipe.held_bloom.as_ref().and_then(|(_, cell)| cell.lock().unwrap_or_else(PoisonError::into_inner).take())
-                }).collect();
+            if render_layers(lent, whole, [width, height], &small, &[], true, &mut self.notes)?.is_some() {
+                self.bloom = whole[0].captured();
                 self.whole = None;
             }
             return Ok(self.progress());
         }
         let frames = self.frames.get_mut(&drawn_size(&tile)).ok_or("no frame for the snapshot tile")?;
-        if let Some(layers) = render_layers(lent, frames, self.size, &tile, &self.bloom, false)? {
+        if let Some(layers) = render_layers(lent, frames, self.size, &tile, &self.bloom, false, &mut self.notes)? {
             self.readback = Some(TileReadback::record(
                 lent.gpu, &layers, &tile, &mut self.matte, self.idle_readback.take(), self.reuse_readback_bytes,
             )?);
@@ -424,12 +459,17 @@ fn plan_at_limit(
     let extent = request.size.map(|side| side as i32);
     let tiles = snapshot_tiles(extent, limit as i32, tile_margin(limit) as i32)?;
     let tiled = tiles.len() > 1;
+    // A still of another size than the view holds the bloom built at the
+    // view's; it zooms its camera as the held one did, or the lens would zoom
+    // that bloom a second time.
+    let at_view_size = request.size == input.view.size;
+    let zoomed = tiled || !at_view_size;
     let mut frames = BTreeMap::new();
     let mut peak = 0;
     for tile in &tiles {
         let size = drawn_size(tile);
         if let std::collections::btree_map::Entry::Vacant(entry) = frames.entry(size) {
-            let programs = recipes(world, state, input, request, size, tiled, &caps.graph)?;
+            let programs = recipes(world, state, input, request, size, zoomed, &caps.graph)?;
             peak = peak.max(tile_bytes(&programs, &caps.graph, request.background, 0));
             if peak > caps.tile_bytes {
                 return Ok(None);
@@ -437,21 +477,30 @@ fn plan_at_limit(
             entry.insert(programs);
         }
     }
-    let (whole, retained_bloom) = if tiled && frames.values().flatten().any(|recipe| recipe.held_bloom.is_some()) {
-        let longest = u64::from(request.size[0].max(request.size[1]));
-        let reduced_side = u64::from(limit.min(1024));
-        let small = request.size.map(|side| ((u64::from(side) * reduced_side / longest) as u32).max(1));
-        let programs = recipes(world, state, input, request, small, true, &caps.graph)?;
-        let retained_bloom = programs.iter().filter_map(|recipe| {
-            recipe.packet.frame.stages.targets.iter().find(|target| target.id == TargetId::BloomSmall)
-        }).map(|target| texture_bytes(target.format, target.size.at(small))).sum::<u64>();
-        let whole_peak = tile_bytes(&programs, &caps.graph, request.background, 0);
-        if peak.max(whole_peak).saturating_add(retained_bloom) > caps.tile_bytes {
-            return Ok(None);
+    // A bloom built by each draw would be wrong twice: on white the background
+    // itself would bloom, and a tile's own bloom stops at its edges. So it is
+    // built once, on black (or the scene), and every draw adds that one.
+    let holds = frames.values().flatten().any(|recipe| !recipe.held.is_empty());
+    let (whole, retained_bloom) = match bloom_source(tiled, at_view_size, request.background, holds) {
+        BloomSource::Whole => {
+            let small = bloom_size(request.size, input.view.size, limit);
+            let mut programs = recipes(world, state, input, request, small, true, &caps.graph)?;
+            programs.truncate(1);
+            let retained_bloom = programs.iter().map(held_bytes).sum::<u64>();
+            let whole_peak = tile_bytes(&programs, &caps.graph, request.background, 0);
+            if peak.max(whole_peak).saturating_add(retained_bloom) > caps.tile_bytes {
+                return Ok(None);
+            }
+            (Some(programs), retained_bloom)
         }
-        (Some(programs), retained_bloom)
-    } else {
-        (None, 0)
+        BloomSource::Black => {
+            let retained_bloom = frames.values().flatten().map(held_bytes).max().unwrap_or(0);
+            if peak.saturating_add(retained_bloom) > caps.tile_bytes {
+                return Ok(None);
+            }
+            (None, retained_bloom)
+        }
+        BloomSource::Own => (None, 0),
     };
     // Keeping one buffer for the largest kept rectangle avoids growth and
     // lets edge tiles reuse it. If it cannot coexist with tile drawing, keep
@@ -462,6 +511,50 @@ fn plan_at_limit(
         })
     });
     Ok(Some(TilePlan { tiles, frames, whole, reuse_readback_bytes }))
+}
+
+/// Where the bloom a still's draws add comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BloomSource {
+    /// Each draw's own: one tile of the scene, as the viewport draws it.
+    Own,
+    /// One tile on black and on white: the black one's, held while the white
+    /// one draws.
+    Black,
+    /// Tiles, or a still of another size than the view: the whole picture's,
+    /// drawn at the view's size ([`bloom_size`]) on black (or the scene) first.
+    Whole,
+}
+
+/// `at_view_size`: the still is as large as the view.
+fn bloom_source(tiled: bool, at_view_size: bool, background: SnapshotBackground, holds: bool) -> BloomSource {
+    match (holds, tiled || !at_view_size, background) {
+        (false, ..) => BloomSource::Own,
+        (true, true, _) => BloomSource::Whole,
+        (true, false, SnapshotBackground::Transparent) => BloomSource::Black,
+        (true, false, SnapshotBackground::Scene) => BloomSource::Own,
+    }
+}
+
+/// The size a held bloom is built at: the view's own, so that a still of any
+/// size, whole or in tiles, glows as the view does. Every game's bloom levels
+/// are fractions of the picture blurred by whole texels (`screen_bloom.rs`),
+/// so a bloom built at a larger picture would glow narrower. The still's
+/// aspect at the view's height (its projection keeps the view's height),
+/// made no larger than `limit`.
+fn bloom_size(request: [u32; 2], view: [u32; 2], limit: u32) -> [u32; 2] {
+    let height = u64::from(view[1].max(1));
+    let width = (u64::from(request[0]) * height / u64::from(request[1].max(1))).max(1);
+    let longest = width.max(height);
+    let limit = u64::from(limit.max(1));
+    [width, height].map(|side| if longest <= limit { side as u32 } else { ((side * limit / longest) as u32).max(1) })
+}
+
+/// The bytes of the bloom chains' results a recipe keeps.
+fn held_bytes(recipe: &Recipe) -> u64 {
+    let frame = &recipe.packet.frame;
+    recipe.held.iter().filter_map(|site| frame.stages.targets.iter().find(|target| TargetRef::Frame(target.id) == site.target))
+        .map(|target| texture_bytes(target.format, target.size.at(frame.view.size))).sum()
 }
 
 fn tile_margin(limit: u32) -> u32 {
@@ -545,7 +638,7 @@ fn recipes(
         };
         let mut input = ViewInput {
             view, studio, labels: None, layers: input.layers, color: input.color, all_clusters: input.all_clusters,
-            app_frame: input.app_frame, overlay: input.overlay.clone(), hidden: input.hidden.clone(), only: input.only.clone(),
+            app_frame: input.app_frame, overlay: Arc::new(input.overlay.for_still()), hidden: input.hidden.clone(), only: input.only.clone(),
         };
         let window_lens = zoom_in_camera && input.layers.shown(Layer::Post);
         let mut frame = world.view_frame(&mut still, &input, &caps);
@@ -561,8 +654,10 @@ fn recipes(
         }
         still.last = None;
         let mut frame = Arc::try_unwrap(frame).map_err(|_| "the snapshot frame is shared")?;
-        if let GameView::Halo3(game) = &mut frame.game {
-            game.shadows.for_snapshot();
+        match &mut frame.game {
+            GameView::Halo3(game) => game.shadows.for_snapshot(),
+            GameView::Reach(game) => game.shadows.for_snapshot(),
+            GameView::Halo1(_) | GameView::Halo2(_) | GameView::Halo4(_) => {}
         }
         if window_lens {
             let screen = match &mut frame.game {
@@ -582,9 +677,7 @@ fn recipes(
             sim: &world.sim, input: &input, visible: &frame.visible, game: &frame.game,
             exposure: frame.exposure, time: frame.time, caps: &caps,
         });
-        frame.stages.occlusion = None;
-        frame.stages.targets.retain(|target| target.id != TargetId::Exposure);
-        frame.stages.stages.retain(|stage| !matches!(stage.id, StageId::MotionBlur | StageId::OcclusionTests | StageId::OcclusionPoll | StageId::Exposure));
+        for_still(&mut frame.stages);
         if let Some(value) = background.filter(|_| input.studio.is_none()) {
             for stage in &mut frame.stages.stages {
                 if stage.id == StageId::Clear
@@ -597,13 +690,42 @@ fn recipes(
         }
         // Only the finished bloom is replaced. Inputs used for other
         // features of the tile still come from that tile's recipe.
-        let held_bloom = frame.stages.stages.iter().rposition(|stage| stage.targets.color.contains(&BLOOM))
-            .map(|at| (at, Arc::default()));
+        let held = bloom_sites(&frame.stages.stages);
         let projection = frame.view.projection;
         let stage_cameras = stage_cameras(&frame.view, &frame.stages.stages);
         let packet = world.packet(Arc::new(frame), None, &still);
-        Ok(Recipe { packet, projection, stage_cameras, held_bloom })
+        Ok(Recipe { packet, projection, stage_cameras, held })
     }).collect()
+}
+
+/// What a still leaves out of the frame: the light meter (its exposure is
+/// held) and the occlusion queries, which look at the frames before. The
+/// motion blur stays: a still has no frame before it, so only the screen
+/// effects' suck blurs it, as it blurs the picture on screen.
+fn for_still(frame: &mut FrameDesc) {
+    frame.occlusion = None;
+    frame.targets.retain(|target| target.id != TargetId::Exposure);
+    frame.stages.retain(|stage| !matches!(stage.id, StageId::OcclusionTests | StageId::OcclusionPoll | StageId::Exposure));
+}
+
+/// The bloom chains of a frame's stages, in stage order: the picture's, which
+/// the last stage writing [`BLOOM`] finishes, and the holograms', which the
+/// last stage writing [`HOLOGRAM_BLOOM`] before their combine finishes (the
+/// picture's own chain writes that target again later).
+fn bloom_sites(stages: &[StageDesc]) -> Vec<HeldSite> {
+    let writes = |stage: &StageDesc, target: TargetRef| stage.targets.color.contains(&target);
+    let mut sites = Vec::new();
+    let combine = stages.iter().position(|stage| stage.id == StageId::Hologram && writes(stage, HOLOGRAM_COMBINED));
+    if let Some(combine) = combine
+        && let Some(at) = stages[..combine].iter().rposition(|stage| writes(stage, HOLOGRAM_BLOOM))
+    {
+        sites.push(HeldSite { chain: BloomChain::Holograms, at, target: HOLOGRAM_BLOOM, cell: Arc::default() });
+    }
+    if let Some(at) = stages.iter().rposition(|stage| writes(stage, BLOOM)) {
+        sites.push(HeldSite { chain: BloomChain::Picture, at, target: BLOOM, cell: Arc::default() });
+    }
+    sites.sort_by_key(|site| site.at);
+    sites
 }
 
 fn screen_effect(game: &GameView) -> Option<&ScreenEffectView> {
@@ -646,18 +768,50 @@ fn tile_window(whole: [i32; 2], tile: &SnapshotTile) -> [f32; 4] {
     [left / w, bottom / h, width / w, height / h]
 }
 
+/// How a draw of a still treats its bloom chains.
+#[derive(Clone, Copy)]
+enum Bloom<'a> {
+    /// As the frame builds them.
+    Own,
+    /// Built, and taken for the draws after.
+    Capture,
+    /// Replaced by these, through the tile's window of the whole picture.
+    Hold(&'a [(BloomChain, GpuTexture)]),
+}
+
+/// The tile on each background. `bloom`: what the whole picture built, for
+/// every layer; with none, one tile on black and on white adds the black one's
+/// to both, or the white background would bloom too. `capture`: the draw of
+/// the whole picture that builds it. What went wrong drawing goes into
+/// `notes`, once each.
 fn render_layers(
     lent: &mut Lent<'_>, frames: &mut [Recipe], whole: [i32; 2], tile: &SnapshotTile,
-    bloom: &[Option<GpuTexture>], capture: bool,
+    bloom: &[(BloomChain, GpuTexture)], capture: bool, notes: &mut Vec<String>,
 ) -> Result<Option<[Option<GpuTexture>; 2]>, String> {
     let owner = frames[0].packet.owner;
     lent.caches.set_owner(Some(owner));
+    let layers = frames.len();
     let drawn = catch_unwind(AssertUnwindSafe(|| {
         let mut outputs = [None, None];
+        let mut black: Vec<(BloomChain, GpuTexture)> = Vec::new();
         for (layer, recipe) in frames.iter_mut().enumerate() {
-            let Some(output) = render_tile(lent, recipe, whole, tile, bloom.get(layer).and_then(Option::as_ref), capture)? else {
+            let from_black = bloom.is_empty() && layers > 1;
+            let mode = if capture || (from_black && layer == 0) {
+                Bloom::Capture
+            } else if !bloom.is_empty() {
+                Bloom::Hold(bloom)
+            } else if from_black {
+                Bloom::Hold(&black)
+            } else {
+                Bloom::Own
+            };
+            let from_this = from_black && layer == 0;
+            let Some(output) = render_tile(lent, recipe, whole, tile, mode, notes)? else {
                 return Ok(None);
             };
+            if from_this {
+                black = recipe.captured();
+            }
             outputs[layer] = Some(output);
         }
         Ok(Some(outputs))
@@ -667,13 +821,14 @@ fn render_layers(
 }
 
 fn render_tile(
-    lent: &mut Lent<'_>, recipe: &mut Recipe, whole: [i32; 2], tile: &SnapshotTile, bloom: Option<&GpuTexture>, capture: bool,
+    lent: &mut Lent<'_>, recipe: &mut Recipe, whole: [i32; 2], tile: &SnapshotTile, bloom: Bloom<'_>, notes: &mut Vec<String>,
 ) -> Result<Option<GpuTexture>, String> {
     let size = drawn_size(tile);
     let packet = &mut recipe.packet;
     let frame = Arc::get_mut(&mut packet.frame).ok_or("the tile's frame is shared")?;
     frame.view.projection = recipe.projection;
-    let [x, y, w, h] = tile_window(whole, tile);
+    let window = tile_window(whole, tile);
+    let [x, y, w, h] = window;
     let scale = [w.recip(), h.recip()];
     let offset = [(1.0 - 2.0 * x - w) / w, (1.0 - 2.0 * y - h) / h];
     scale_projection(&mut frame.view, scale, offset);
@@ -691,38 +846,115 @@ fn render_tile(
         }
         frame.stages.stages[first].view = Some(view);
     }
-    let replaced = if let Some((at, held)) = &recipe.held_bloom {
-        if capture {
-            let mut hook = StageDesc::hook(StageId::BloomAdd, Arc::new(BloomCapture(Arc::clone(held))));
-            hook.reads.push((BLOOM, Read::Sample));
-            frame.stages.stages.push(hook);
-            Some(None)
-        } else if let Some(bloom) = bloom {
-            let mut hook = StageDesc::hook(StageId::BloomAdd, Arc::new(BloomWindow { source: bloom.clone(), window: [x, y, w, h] }));
-            hook.targets.color.push(BLOOM);
-            hook.content = Content::Overwrite;
-            Some(Some((*at, std::mem::replace(&mut frame.stages.stages[*at], hook))))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // The stages as the recipe has them, put back after the draw.
+    let kept = frame.stages.stages.clone();
+    hold_bloom(&mut frame.stages.stages, &recipe.held, bloom, window);
+    place_in_picture(&mut frame.stages.stages, window);
+    place_in_tile(&mut frame.stages.stages, whole.map(|side| side.max(0) as u32), tile.drawn);
     let gpu = lent.gpu;
     let drawn = create(gpu, || catch_unwind(AssertUnwindSafe(|| record_tile(lent, packet, size))));
     let frame = Arc::get_mut(&mut packet.frame).ok_or("the recorded tile's frame is shared")?;
-    match replaced {
-        Some(Some((at, stage))) => frame.stages.stages[at] = stage,
-        Some(None) => { frame.stages.stages.pop(); }
-        None => {}
-    }
+    frame.stages.stages = kept;
     let recorded = drawn.map_err(|err| err.to_string())?
         .unwrap_or_else(|panic| Err(format!("recording a tile crashed: {}", panic_detail(&*panic))))?;
-    let Some((mut store, encoders, ldr)) = recorded else { return Ok(None) };
+    let Some((mut store, encoders, ldr, errors)) = recorded else { return Ok(None) };
+    note(notes, errors);
     store.submit(lent.gpu, lent.pool, encoders).map(|sent| sent.then_some(ldr)).map_err(|err| err.to_string())
 }
 
-fn record_tile(lent: &mut Lent<'_>, packet: &FramePacket, size: [u32; 2]) -> Result<Option<(FrameStore, Vec<wgpu::CommandEncoder>, GpuTexture)>, String> {
+/// `stages` with their bloom chains captured after their last stage, or that
+/// stage replaced by the held bloom through `window`, as `bloom` says.
+fn hold_bloom(stages: &mut Vec<StageDesc>, sites: &[HeldSite], bloom: Bloom<'_>, window: [f32; 4]) {
+    match bloom {
+        Bloom::Own => {}
+        Bloom::Capture => {
+            // From the last, so the places of the earlier stay.
+            for site in sites.iter().rev() {
+                let capture = BloomCapture { cell: Arc::clone(&site.cell), target: site.target };
+                let mut hook = StageDesc::hook(stages[site.at].id, Arc::new(capture));
+                hook.reads.push((site.target, Read::Sample));
+                stages.insert(site.at + 1, hook);
+            }
+        }
+        Bloom::Hold(held) => {
+            for site in sites {
+                let Some((_, source)) = held.iter().find(|(chain, _)| *chain == site.chain) else { continue };
+                let stage = &mut stages[site.at];
+                let mut hook = StageDesc::hook(stage.id, Arc::new(BloomWindow { source: source.clone(), target: site.target, window }));
+                hook.targets.color.push(site.target);
+                hook.content = Content::Overwrite;
+                *stage = hook;
+            }
+        }
+    }
+}
+
+/// The name of the value that tells a stage drawn over the picture which part
+/// of the whole picture it draws (`[x, y, width, height]`, fractions from the
+/// bottom left): a still's tile is a window of it. ODST's VISR places its mask
+/// by it, and the motion blur of Halo 3 and ODST its clear middle. A
+/// full-screen pass of these stages (Halo 4's and H2A's suck) takes it as its
+/// last row of constants instead.
+pub(crate) const PICTURE_WINDOW: &str = "picture window";
+
+/// The whole picture, as a window of itself.
+pub(crate) const WHOLE_PICTURE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// The stages that read [`PICTURE_WINDOW`].
+const WINDOWED: [StageId; 2] = [StageId::Visr, StageId::MotionBlur];
+
+/// The window a draw's stage gives ([`PICTURE_WINDOW`]); the whole picture
+/// when it gives none.
+pub(crate) fn picture_window(overrides: Option<&DrawOverrides>) -> [f32; 4] {
+    let given = overrides.into_iter().flat_map(|overrides| &overrides.values).find_map(|(_, name, value)| match value {
+        OverrideValue::Vec4(window) if *name == PICTURE_WINDOW => Some(*window),
+        _ => None,
+    });
+    given.unwrap_or(WHOLE_PICTURE)
+}
+
+/// Tells the stages that read it the tile's `window` of the whole picture.
+fn place_in_picture(stages: &mut [StageDesc], window: [f32; 4]) {
+    if window == WHOLE_PICTURE {
+        return;
+    }
+    for stage in stages.iter_mut().filter(|stage| WINDOWED.contains(&stage.id)) {
+        match &mut stage.kind {
+            StageKind::Draw(draw) => {
+                let mut overrides = draw.overrides.as_deref().cloned().unwrap_or_default();
+                overrides.values.retain(|(_, name, _)| *name != PICTURE_WINDOW);
+                overrides.values.push((None, PICTURE_WINDOW, OverrideValue::Vec4(window)));
+                draw.overrides = Some(Arc::new(overrides));
+            }
+            StageKind::FullScreen(pass) => {
+                if let Some(constants) = &mut pass.constants {
+                    let mut rows = constants.to_vec();
+                    if let Some(last) = rows.last_mut() {
+                        *last = window;
+                    }
+                    *constants = Arc::from(rows);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `errors` into `notes`, each once.
+fn note(notes: &mut Vec<String>, errors: Vec<String>) {
+    for error in errors {
+        if !notes.contains(&error) {
+            notes.push(error);
+        }
+    }
+}
+
+type DrawnTile = (FrameStore, Vec<wgpu::CommandEncoder>, GpuTexture, Vec<String>);
+/// The tile drawn, and what went wrong drawing it: a stage that failed leaves
+/// its part out of the picture, which is copied all the same.
+fn record_tile(
+    lent: &mut Lent<'_>, packet: &FramePacket, size: [u32; 2],
+) -> Result<Option<DrawnTile>, String> {
     let mut targets = TargetPool::new();
     targets.begin_app_frame(lent.app_frame);
     let mut store = FrameStore::new();
@@ -737,15 +969,20 @@ fn record_tile(lent: &mut Lent<'_>, packet: &FramePacket, size: [u32; 2]) -> Res
         FrameState::OutOfMemory(what) => return Err(format!("the GPU has no memory for {what}")),
         FrameState::Whole => {}
     }
-    if !stats.errors.is_empty() {
-        return Err(stats.errors.join("; "));
-    }
-    Ok(Some((store, encoders, ldr)))
+    Ok(Some((store, encoders, ldr, stats.errors)))
 }
 
 const BLOOM: TargetRef = TargetRef::Frame(TargetId::BloomSmall);
+/// The holograms' bloom (`render_holograms_halo4`), which their combine reads.
+const HOLOGRAM_BLOOM: TargetRef = TargetRef::Frame(TargetId::BloomSmallScratch);
+const HOLOGRAM_COMBINED: TargetRef = TargetRef::Frame(TargetId::HologramCombined);
 
-struct BloomCapture(Arc<Mutex<Option<GpuTexture>>>);
+/// Copies a bloom chain's result for the draws after: the frame may write its
+/// target again later (the holograms' is the picture's scratch).
+struct BloomCapture {
+    cell: Arc<Mutex<Option<GpuTexture>>>,
+    target: TargetRef,
+}
 
 impl std::fmt::Debug for BloomCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -755,13 +992,22 @@ impl std::fmt::Debug for BloomCapture {
 
 impl FrameHook for BloomCapture {
     fn record(&self, cx: &mut HookContext<'_>) -> Result<(), String> {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(cx.texture(BLOOM).clone());
+        let source = cx.texture(self.target).clone();
+        let [width, height, _] = source.size;
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let copy = make_target(cx.gpu, "snapshot held bloom", source.format, [width, height], usage).map_err(|err| err.to_string())?;
+        cx.encoder.copy_texture_to_texture(
+            source.texture.as_image_copy(), copy.texture.as_image_copy(),
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        *self.cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(copy);
         Ok(())
     }
 }
 
 struct BloomWindow {
     source: GpuTexture,
+    target: TargetRef,
     window: [f32; 4],
 }
 
@@ -773,7 +1019,7 @@ impl std::fmt::Debug for BloomWindow {
 
 impl FrameHook for BloomWindow {
     fn record(&self, cx: &mut HookContext<'_>) -> Result<(), String> {
-        let out = cx.texture(BLOOM).clone();
+        let out = cx.texture(self.target).clone();
         let gpu = cx.gpu;
         let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("snapshot bloom"),
@@ -1054,7 +1300,7 @@ mod tests {
         let packed = GraphCaps {
             backend: wgpu::Backend::Vulkan, size, hdr: wgpu::TextureFormat::Rg11b10Ufloat,
             depth: wgpu::TextureFormat::Depth32Float, unorm16: true, packed_hdr: true,
-            transient: false, view_formats: false, uniform_limit: 65536,
+            transient: false, view_formats: false, uniform_limit: 65536, max_volume: 2048,
         };
         let wide = GraphCaps { hdr: wgpu::TextureFormat::Rgba16Float, packed_hdr: false, ..packed };
         let recipe = FrameDesc { hdr: HdrFormat::Packed, ..FrameDesc::default() };
@@ -1091,5 +1337,339 @@ mod tests {
         assert_eq!(view.projection[0][0], 4.0);
         // The full picture's center (clip x=0) lies at x/w=1 on the left tile.
         assert_eq!(view.projection[2][0], view.projection[2][3]);
+    }
+
+    /// A stage that does nothing, writing `target`.
+    fn writing(id: StageId, target: TargetRef) -> StageDesc {
+        let mut stage = StageDesc::hook(id, Arc::new(BloomCapture { cell: Arc::default(), target }));
+        stage.targets.color.push(target);
+        stage
+    }
+
+    /// The bloom of a still is built once and held by every draw after: over
+    /// tiles, and in one tile on black and on white, where the white one's own
+    /// would bloom the background. One tile of the scene blooms as the
+    /// viewport does.
+    #[test]
+    fn a_transparent_still_holds_the_black_bloom_in_one_tile_too() {
+        use super::SnapshotBackground::{Scene, Transparent};
+        assert_eq!(bloom_source(false, true, Transparent, true), BloomSource::Black);
+        assert_eq!(bloom_source(true, true, Transparent, true), BloomSource::Whole);
+        assert_eq!(bloom_source(true, true, Scene, true), BloomSource::Whole);
+        assert_eq!(bloom_source(false, true, Scene, true), BloomSource::Own);
+        assert_eq!(bloom_source(true, true, Transparent, false), BloomSource::Own, "no bloom to hold");
+    }
+
+    /// A still of another size than the view holds the bloom built at the
+    /// view's size, whole or in tiles: the view's bloom levels and blur are of
+    /// its own pixels, so the still glows as wide as the view does.
+    #[test]
+    fn a_still_of_another_size_holds_the_bloom_of_the_views_size() {
+        use super::SnapshotBackground::{Scene, Transparent};
+        assert_eq!(bloom_source(false, false, Transparent, true), BloomSource::Whole);
+        assert_eq!(bloom_source(false, false, Scene, true), BloomSource::Whole);
+        assert_eq!(bloom_source(false, false, Scene, false), BloomSource::Own, "no bloom to hold");
+        assert_eq!(bloom_size([1280, 720], [640, 360], 4096), [640, 360]);
+        assert_eq!(bloom_size([2000, 1000], [640, 360], 4096), [720, 360], "the still's aspect at the view's height");
+        assert_eq!(bloom_size([1280, 720], [640, 360], 320), [320, 180], "no larger than the tile limit");
+    }
+
+    /// Halo 4's and Halo 2 Anniversary's holograms build a bloom of their own
+    /// into the picture's scratch target before their combine: it is held
+    /// apart from the picture's, captured right after its chain (the picture's
+    /// bloom writes the scratch again later), and each held one replaces only
+    /// its own chain's last stage.
+    #[test]
+    fn the_holograms_bloom_is_held_apart_from_the_pictures() {
+        let stages = vec![
+            writing(StageId::BloomDown, HOLOGRAM_BLOOM),
+            writing(StageId::BloomDown, HOLOGRAM_BLOOM),
+            writing(StageId::Hologram, HOLOGRAM_COMBINED),
+            writing(StageId::BloomDown, BLOOM),
+            writing(StageId::BloomDown, HOLOGRAM_BLOOM),
+            writing(StageId::BloomDown, BLOOM),
+            writing(StageId::Composite, TargetRef::Ldr),
+        ];
+        let sites = bloom_sites(&stages);
+        let found: Vec<_> = sites.iter().map(|site| (site.chain, site.at, site.target)).collect();
+        assert_eq!(found, [(BloomChain::Holograms, 1, HOLOGRAM_BLOOM), (BloomChain::Picture, 5, BLOOM)]);
+
+        let mut captured = stages.clone();
+        hold_bloom(&mut captured, &sites, Bloom::Capture, WHOLE_PICTURE);
+        assert_eq!(captured.len(), stages.len() + 2);
+        for (at, target) in [(2, HOLOGRAM_BLOOM), (7, BLOOM)] {
+            assert_eq!(captured[at].reads, [(target, Read::Sample)], "the capture right after the chain's last stage");
+        }
+
+        let Some(gpu) = crate::harness::device::gpu_for("the_holograms_bloom_is_held_apart_from_the_pictures") else { return };
+        let picture = make_target(gpu, "held", LDR_FORMAT, [4, 4], PICTURE_USAGE).unwrap();
+        let mut held = stages.clone();
+        hold_bloom(&mut held, &sites, Bloom::Hold(&[(BloomChain::Picture, picture)]), [0.0, 0.0, 0.5, 1.0]);
+        assert_eq!(held.len(), stages.len());
+        assert!(matches!(held[5].content, Content::Overwrite) && matches!(held[5].kind, StageKind::Hook(_)), "the picture's chain is held");
+        assert!(!matches!(held[1].content, Content::Overwrite), "nothing was captured of the holograms': their own bloom stays");
+    }
+
+    /// A tile holds each chain's bloom of the whole picture through its own
+    /// window: the holograms' last stage and the picture's are each replaced
+    /// by a draw of its own held bloom into its own target, read through the
+    /// tile's part of the picture, and nothing else changes.
+    #[test]
+    fn a_tile_holds_each_bloom_through_its_window() {
+        let stages = vec![
+            writing(StageId::BloomDown, HOLOGRAM_BLOOM),
+            writing(StageId::Hologram, HOLOGRAM_COMBINED),
+            writing(StageId::BloomDown, BLOOM),
+            writing(StageId::BloomDown, HOLOGRAM_BLOOM),
+            writing(StageId::Composite, TargetRef::Ldr),
+        ];
+        let sites = bloom_sites(&stages);
+        let Some(gpu) = crate::harness::device::gpu_for("a_tile_holds_each_bloom_through_its_window") else { return };
+        let bloom = |label| make_target(gpu, label, LDR_FORMAT, [4, 4], PICTURE_USAGE).unwrap();
+        let window = [0.5, 0.25, 0.5, 0.25];
+        let mut held = stages.clone();
+        hold_bloom(&mut held, &sites, Bloom::Hold(&[(BloomChain::Picture, bloom("picture")), (BloomChain::Holograms, bloom("holograms"))]), window);
+        assert_eq!(held.len(), stages.len());
+        for (at, target) in [(0, HOLOGRAM_BLOOM), (2, BLOOM)] {
+            let StageKind::Hook(hook) = &held[at].kind else { panic!("stage {at} is held") };
+            assert_eq!(format!("{hook:?}"), format!("snapshot bloom window({window:?})"), "stage {at} reads the tile's window");
+            assert_eq!(held[at].targets.color, [target], "stage {at} writes its own chain's target");
+            assert!(matches!(held[at].content, Content::Overwrite));
+        }
+        for at in [1, 3, 4] {
+            assert!(!matches!(held[at].content, Content::Overwrite), "stage {at} is drawn as it was");
+        }
+    }
+
+    /// A still leaves the light meter and the occlusion queries out, and keeps
+    /// the motion blur, through which a screen effect's suck draws.
+    #[test]
+    fn a_still_keeps_the_motion_suck() {
+        let mut frame = FrameDesc {
+            stages: [StageId::OcclusionTests, StageId::MotionBlur, StageId::OcclusionPoll, StageId::Exposure, StageId::Composite]
+                .map(|id| writing(id, TargetRef::Hdr)).into(),
+            ..FrameDesc::default()
+        };
+        for_still(&mut frame);
+        let ids: Vec<_> = frame.stages.iter().map(|stage| stage.id).collect();
+        assert_eq!(ids, [StageId::MotionBlur, StageId::Composite]);
+    }
+
+    /// A tile tells ODST's VISR and the motion blur which part of the whole
+    /// picture it is, after the numbers they had; other stages, and a still
+    /// in one tile, are left as they are.
+    #[test]
+    fn a_tile_tells_the_picture_effects_its_window() {
+        use crate::render::render_stages::DrawStage;
+        let rows = || Arc::new(DrawOverrides { values: vec![(None, "rows", OverrideValue::Rows(Arc::from([[1.0; 4]])))], ..DrawOverrides::default() });
+        let draw = |id| StageDesc::draw(id, DrawStage { overrides: Some(rows()), ..DrawStage::default() });
+        let overrides = |stage: &StageDesc| match &stage.kind {
+            StageKind::Draw(draw) => draw.overrides.clone(),
+            _ => None,
+        };
+        let window = [0.5, 0.25, 0.5, 0.25];
+        let mut stages = vec![draw(StageId::Visr), draw(StageId::MotionBlur), draw(StageId::Composite)];
+        place_in_picture(&mut stages, WHOLE_PICTURE);
+        assert!(stages.iter().all(|stage| picture_window(overrides(stage).as_deref()) == WHOLE_PICTURE), "one tile: the whole picture");
+        place_in_picture(&mut stages, window);
+        place_in_picture(&mut stages, window);
+        for stage in &stages[..2] {
+            let overrides = overrides(stage).expect("its numbers");
+            assert_eq!(picture_window(Some(&*overrides)), window);
+            assert_eq!(overrides.values.len(), 2, "said once");
+            assert_eq!(overrides.values[0].1, "rows", "the numbers stay first");
+        }
+        assert_eq!(picture_window(overrides(&stages[2]).as_deref()), WHOLE_PICTURE);
+    }
+
+    /// A tile tells Halo 4's and H2A's suck, a full-screen pass, which part of
+    /// the whole picture it is in its last row; its numbers before stay, and a
+    /// full-screen stage of another kind is left as it is.
+    #[test]
+    fn a_tile_tells_the_suck_its_window() {
+        use crate::render::render_stages::{FullScreenShader, FullScreenStage};
+        use crate::render::screen_postprocess::ScreenPass;
+        let pass = ScreenPass::new("suck", 1, 2, "@fragment fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> { return rows[0]; }");
+        let numbers = [0.25, 0.75, 1.0, 2.0];
+        let suck = pass.draw(StageId::MotionBlur, &[], TargetRef::Hdr, &[numbers, WHOLE_PICTURE]);
+        let other = StageDesc::full_screen(StageId::Composite, FullScreenStage { shader: FullScreenShader::Pass(Arc::clone(pass.stage())), constants: Some(Arc::from([numbers, WHOLE_PICTURE])) });
+        let rows = |stage: &StageDesc| match &stage.kind {
+            StageKind::FullScreen(pass) => pass.constants.as_deref().map(<[_]>::to_vec),
+            _ => None,
+        };
+        let window = [0.5, 0.25, 0.5, 0.25];
+        let mut stages = vec![suck, other];
+        place_in_picture(&mut stages, window);
+        assert_eq!(rows(&stages[0]), Some(vec![numbers, window]));
+        assert_eq!(rows(&stages[1]), Some(vec![numbers, WHOLE_PICTURE]), "control: another stage keeps its rows");
+    }
+
+    /// What went wrong drawing a still is said once each, and the picture is
+    /// still copied.
+    #[test]
+    fn drawing_errors_are_noted_once() {
+        let mut notes = Vec::new();
+        note(&mut notes, vec!["no shader".to_owned(), "no texture".to_owned()]);
+        note(&mut notes, vec!["no shader".to_owned()]);
+        assert_eq!(notes, ["no shader", "no texture"]);
+    }
+
+    /// A tile's bloom reads its window of the held bloom (`BLOOM_WGSL`, as
+    /// `BloomWindow` draws it): a held 4×4 bloom red on its left half and
+    /// blue on its right, read through the window's left half, is red
+    /// outweighing blue everywhere; through the whole window (the control)
+    /// the blue half shows.
+    #[test]
+    fn the_hold_pass_reads_its_window_of_the_held_bloom() {
+        let Some(gpu) = crate::harness::device::gpu_for("the_hold_pass_reads_its_window_of_the_held_bloom") else { return };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let texture = |label| {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let mut texels = Vec::new();
+        for _ in 0..4 {
+            for x in 0..4 {
+                texels.extend_from_slice(if x < 2 { &[255, 0, 0, 255] } else { &[0, 0, 255, 255] });
+            }
+        }
+        let held = texture("held bloom");
+        gpu.queue.write_texture(
+            held.as_image_copy(),
+            &texels,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) },
+            wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        );
+        let held_view = held.create_view(&wgpu::TextureViewDescriptor::default());
+        let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("snapshot bloom"),
+            source: wgpu::ShaderSource::Wgsl(format!("{}{}", crate::rasterizer::rasterizer_wgsl::SCREEN_TRIANGLE_WGSL, BLOOM_WGSL).into()),
+        });
+        let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("snapshot bloom"), layout: None,
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_screen"), compilation_options: Default::default(), buffers: &[] },
+            primitive: Default::default(), depth_stencil: None, multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module, entry_point: Some("fs_bloom"), compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None, cache: None,
+        });
+        let draw = |window: [f32; 4]| {
+            let target = texture("tile bloom");
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let uniform = gpu.buffer_with_contents("snapshot bloom window", bytemuck::bytes_of(&window), wgpu::BufferUsages::UNIFORM);
+            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("snapshot bloom"), layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&held_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: uniform.as_entire_binding() },
+                ],
+            });
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("snapshot bloom") });
+            {
+                let mut pass = picture_pass(&mut encoder, &view, "snapshot bloom", Some(0.0));
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            gpu.queue.submit([encoder.finish()]);
+            crate::rasterizer::rasterizer_readback::read_back(gpu, &target, wgpu::TextureAspect::All, 0, 0).expect("the tile's bloom reads back")
+        };
+        let left = draw([0.0, 0.0, 0.5, 1.0]);
+        // The window's right edge meets the blue half, which the bilinear
+        // read lets in a little: red still outweighs it everywhere.
+        assert!(left.chunks(4).all(|texel| texel[0] > texel[2]), "the left half: {left:?}");
+        let whole = draw([0.0, 0.0, 1.0, 1.0]);
+        assert!(whole.chunks(4).any(|texel| texel[2] > 200), "the whole window reads the blue half too: the control");
+    }
+
+    /// The matte of each pixel of a frame on black and on white, `C + T ·
+    /// background`, as `fs_matte` works it out: straight colour and alpha.
+    fn matte_pixel(black: [f32; 3], white: [f32; 3]) -> [f32; 4] {
+        let c = black.map(|v| v.max(0.0));
+        let t: [f32; 3] = std::array::from_fn(|i| (white[i] - c[i]).clamp(0.0, 1.0));
+        let cover = 1.0 - (t[0] + t[1] + t[2]) / 3.0;
+        let alpha = cover.max(c[0]).max(c[1]).max(c[2]).clamp(0.0, 1.0);
+        if alpha < 0.5 / 255.0 {
+            return [0.0; 4];
+        }
+        [(c[0] / alpha).clamp(0.0, 1.0), (c[1] / alpha).clamp(0.0, 1.0), (c[2] / alpha).clamp(0.0, 1.0), alpha]
+    }
+
+    /// The GPU matte is the matte of every pixel of a 16 × 16 pair of
+    /// pictures (black ≤ white: clear, opaque and half covered pixels, glass
+    /// and soft edges among them), within a byte, rows flipped to top first.
+    /// Control: read unflipped, the same expectation fails.
+    #[test]
+    fn the_gpu_matte_is_matte_pixel() {
+        let Some(gpu) = crate::harness::device::gpu_for("the_gpu_matte_is_matte_pixel") else { return };
+        let mut black = Vec::new();
+        let mut white = Vec::new();
+        for p in 0..256u32 {
+            let c = [(p * 37) % 256, (p * 11) % 200, (p * 5) % 97];
+            let t = [(p * 91) % 256, (p * 53) % 256, (p * 29) % 256];
+            for channel in 0..3 {
+                black.push(c[channel] as u8);
+                white.push((c[channel] + t[channel]).min(255) as u8);
+            }
+            black.push(255);
+            white.push(255);
+        }
+        // The background alone, and an opaque surface.
+        black[..4].copy_from_slice(&[0, 0, 0, 255]);
+        white[..4].copy_from_slice(&[255, 255, 255, 255]);
+        black[4..8].copy_from_slice(&[10, 20, 30, 255]);
+        white[4..8].copy_from_slice(&[10, 20, 30, 255]);
+        let texture = |pixels: &[u8]| {
+            let picture = make_target(gpu, "test matte", LDR_FORMAT, [16, 16], PICTURE_USAGE).unwrap();
+            gpu.queue.write_texture(
+                picture.texture.as_image_copy(),
+                pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * 4), rows_per_image: None },
+                wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            );
+            picture
+        };
+        let (on_black, on_white) = (texture(&black), texture(&white));
+        let out = make_target(gpu, "test matte out", LDR_FORMAT, [16, 16], PICTURE_USAGE).unwrap();
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("test matte") });
+        Matte::new(gpu).record(gpu, &mut encoder, &on_black, &on_white, &out);
+        gpu.queue.submit([encoder.finish()]);
+        let image = crate::rasterizer::rasterizer_readback::read_back(gpu, &out.texture, wgpu::TextureAspect::All, 0, 0).expect("the matte reads back");
+
+        let expected = |x: usize, y: usize| {
+            let at = (y * 16 + x) * 4;
+            let unit = |bytes: &[u8]| -> [f32; 3] { std::array::from_fn(|c| f32::from(bytes[at + c]) / 255.0) };
+            matte_pixel(unit(&black), unit(&white)).map(|v| (v * 255.0).round() as u8)
+        };
+        let within = |a: &[u8], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
+        let (mut flipped_misses, mut unflipped_misses) = (0, 0);
+        for y in 0..16 {
+            for x in 0..16 {
+                let got = &image[(y * 16 + x) * 4..(y * 16 + x) * 4 + 4];
+                if !within(got, expected(x, 15 - y)) {
+                    flipped_misses += 1;
+                    eprintln!("matte miss at {x},{y}: {got:?} against {:?}", expected(x, 15 - y));
+                }
+                if !within(got, expected(x, y)) {
+                    unflipped_misses += 1;
+                }
+            }
+        }
+        assert_eq!(flipped_misses, 0);
+        assert!(unflipped_misses > 0, "the control must fail");
+        // A half covered pixel keeps its straight colour and partial alpha.
+        let half = matte_pixel([0.25, 0.25, 0.25], [0.75, 0.75, 0.75]);
+        assert_eq!(half, [0.5, 0.5, 0.5, 0.5]);
+        assert_eq!(&image[(15 * 16) * 4..(15 * 16) * 4 + 4], [0, 0, 0, 0], "the background alone is clear (input row 0 lands at the bottom)");
     }
 }

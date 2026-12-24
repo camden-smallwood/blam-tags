@@ -290,12 +290,29 @@ fn an_edit_does_not_refresh_a_neighbor_outside_the_bsps() {
     let expected: Vec<_> = before.iter().map(|object| CreatedObject { gone: object.gone || object.placement == pulse.0, ..*object }).collect();
     assert_eq!(riverworld.objects(), expected, "every other object keeps its row");
 
-    // Edited itself it is asked, and an undo does not make it again: the place
-    // it goes back to is still in no BSP. One made at startup stays where it is.
-    for position in [RealPoint3d { x: p.position.x + 10.0, ..OUTSIDE }, p.position] {
-        riverworld.move_row(105, position);
-        assert_eq!(created(&riverworld.level.level, outside).is_some(), p.flags.startup, "{context}; moved to {position:?}");
-    }
+    // The location test (ODST 0x1409FE5B0) at the row's own place: its
+    // position and its bounding center are in no BSP (seen), so the third
+    // step decides, the definition's sphere against each BSP's collision
+    // (0x1409FB400).
+    let touching = {
+        use blam_sim::objects::object_placement::ObjectOrigin;
+        let objects = &riverworld.level.objects;
+        let level = &riverworld.level.level;
+        let (object, row) = objects.iter()
+            .find(|(_, row)| matches!(row.origin, ObjectOrigin::Placed { placement, .. } if placement == outside.0))
+            .unwrap_or_else(|| panic!("{context}: the zone load made it"));
+        let sphere = objects.definition_of(object).expect("a definition").cull_bounds.world(&row.transform);
+        let center = RealPoint3d { x: sphere.center[0], y: sphere.center[1], z: sphere.center[2] };
+        assert_eq!(level.collision.bsp_containing(level.active, center), None, "{context}");
+        !level.collision.bsps_touching_sphere(level.active, center, sphere.radius).is_empty()
+    };
+    // Edited itself it is asked: far away it is in no BSP and is gone unless
+    // made at startup; back at its own place it is there again exactly when
+    // its sphere touches a BSP, as the game's refresh (0x1409FC4B0) decides.
+    riverworld.move_row(105, RealPoint3d { x: p.position.x + 10.0, ..OUTSIDE });
+    assert_eq!(created(&riverworld.level.level, outside).is_some(), p.flags.startup, "{context}; moved away");
+    riverworld.move_row(105, p.position);
+    assert_eq!(created(&riverworld.level.level, outside).is_some(), p.flags.startup || touching, "{context}; moved back, sphere touching {touching}");
 }
 
 #[test]
@@ -362,4 +379,30 @@ fn an_added_row_is_asked_where_it_stands() {
     assert!(standing.contains(&inside) && !standing.contains(&outside));
     assert_eq!(level.objects[..before.len()], before, "no object that stood moves its row");
     assert_eq!(level.objects.len(), before.len() + 1);
+}
+
+/// Sapien never loads the level again for an edit: what its refreshes left
+/// stands after the editor's reload too. The startup waterfall moved out of
+/// every BSP stays where it stood, the smoke moved out stays gone.
+#[test]
+fn a_reload_keeps_what_the_edits_left() {
+    let Some(mut sc130) = Edited::open(SC130, ObjectType::EffectScenery) else { return };
+    let (waterfall, top) = sc130.placement(ObjectType::EffectScenery, 0);
+    let (smoke, _) = sc130.placement(ObjectType::EffectScenery, 2);
+    let standing = created(&sc130.level.level, waterfall).copied();
+    assert!(top.flags.startup && standing.is_some());
+    sc130.move_row(0, OUTSIDE);
+    sc130.move_row(2, OUTSIDE);
+    assert!(created(&sc130.level.level, smoke).is_none());
+
+    let tags = sc130.documents.kit.tags();
+    let inputs = LevelInputs {
+        scenario: SC130, selection: Some(BspSelection::ZoneSet(0)), creation: CreationOptions::default(), previous: Some(&sc130.level), threads: 4,
+    };
+    let reloaded = LoadedLevel::load(&tags, &inputs).unwrap_or_else(|error| panic!("{error}"));
+    let level = &reloaded.level;
+    assert_eq!(created(level, waterfall).copied(), standing, "the waterfall stands as it stood");
+    assert_eq!(level.scenario.placements[waterfall].position, top.position, "where it stood");
+    assert!(created(level, smoke).is_none(), "the smoke stays gone");
+    assert_eq!(level.objects.as_slice(), sc130.level.level.objects.as_slice());
 }

@@ -81,6 +81,15 @@ impl FrameFeature<Halo3Game> for Halo3Ssao {
             self.push(&view.ssao, out);
         }
     }
+
+    /// Another cluster's camera fx entry can switch the occlusion on that the
+    /// opening camera's leaves off.
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
+        self.stages(cx, out);
+        if !out.has_stage(StageId::SsaoMask) {
+            self.push(&SsaoConstants { texcoord_scale: [0.0; 2], params: [0.0; 4], frustum: [0.0; 4], mv1: [0.0; 3] }, out);
+        }
+    }
 }
 
 impl LayerOutput for Halo3Ssao {

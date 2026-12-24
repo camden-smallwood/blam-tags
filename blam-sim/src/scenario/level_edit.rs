@@ -11,6 +11,12 @@
 //!
 //! - it moves, or it is made again at the same index of [`Level::objects`]
 //!   when anything else of it changed;
+//! - so does another variant: Sapien looks the name up (`0x14094E5C0`,
+//!   `0x14046FD20`) and, where its index is not the object's (`0x14095FBAA`),
+//!   deletes the object and makes it again (`0x14095FCFE`, `0x14095FD16`). A
+//!   name the model lacks is index -1 (`0x14046FE11`): the object stands
+//!   without a variant, and the variant's child objects are not made
+//!   (`0x14094A1A9`);
 //! - a deleted row leaves its object's place empty, and a new row's object goes
 //!   to the end;
 //! - the objects a change of names, parents or device groups reaches are made
@@ -48,7 +54,7 @@ use crate::scenario::scenario_constants::{BspIndex, BspMask, PlacementSlot};
 use crate::scenario::scenario_layers::ScenarioLayers;
 use crate::scenario::scenario_rules::ScaleEdit;
 use crate::scenario::scenario_zone_sets::{BspSelection, ZoneSetMode, active_bsps, scenario_postprocess_zone_sets};
-use crate::scenario::scenario_zone_state::{Level, LevelError, LoadedLevel, ScenarioRead, cluster_skies, doors_of, go_on, read_placement_bounds, read_portals};
+use crate::scenario::scenario_zone_state::{KeptPlace, Level, LevelError, LoadedLevel, ScenarioRead, cluster_skies, doors_of, go_on, read_placement_bounds, read_portals};
 use crate::tag_files::Tags;
 
 /// What one or more document changes do to a loaded level. Made on a worker by
@@ -155,18 +161,8 @@ impl LoadedLevel {
         }) {
             return Ok(reload("a placement's light airprobe changed".to_owned()));
         }
-        if matches!(scenario.game, GameId::Halo3 | GameId::Halo3Odst)
-            && changes.iter().any(|change| {
-                before.scenario.layers.first().is_some_and(|layer| layer.key == change.tag)
-                    && matches!(&change.parts, ChangedParts::Fields(paths) if paths.iter().any(|path| {
-                        path.segments.first().is_some_and(|block| block.name == "chocalate mountains")
-                            || path.segments.first().is_some_and(|block| block.name == "zone sets")
-                                && path.segments.get(1).is_some_and(|field| field.name == "chocalate mountain override")
-                    }))
-            })
-        {
-            return Ok(reload("the zone set's chocolate mountain changed".to_owned()));
-        }
+        // Halo 3's and ODST's chocolate mountain of a zone set is a row of the
+        // scenario's `LevelDigest`: `ScenarioModel::updated` asks for the load.
         let read = self.read_after(tags, &scenario);
 
         // The zone sets, and what is seen through their PVS.
@@ -195,6 +191,10 @@ impl LoadedLevel {
             let objects = match scenario.game {
                 GameId::Halo3Odst => {
                     let (objects, kept) = odst_objects(before, &scenario, &told);
+                    let places = kept_after(before, &told, &kept);
+                    if places != *before.odst_kept {
+                        level.odst_kept = Arc::new(places);
+                    }
                     // Sapien left these where they were.
                     told.extend(kept.into_iter().map(|slot| (slot, PlacedKind::Data)));
                     objects
@@ -539,6 +539,61 @@ fn created_after(before: &[CreatedObject], now: &[CreatedObject]) -> Vec<Created
         }
     }
     after
+}
+
+/// Where the startup objects stand that Sapien left in place, after an ODST
+/// refresh of the rows `told`, which left `kept` in place: a kept object stays
+/// where it stood before, any other refreshed row's object stands at its row.
+fn kept_after(before: &Level, told: &BTreeMap<PlacementSlot, PlacedKind>, kept: &[PlacementSlot]) -> BTreeMap<PlacementSlot, KeptPlace> {
+    let mut places = (*before.odst_kept).clone();
+    places.retain(|slot, _| !told.contains_key(slot) || kept.contains(slot));
+    for slot in kept {
+        if let Some(row) = before.scenario.placements.get(slot.at()) {
+            places.entry(*slot).or_insert_with(|| KeptPlace::of(row));
+        }
+    }
+    places
+}
+
+/// ODST: the objects of a level loaded again in place of `previous`, and where
+/// the startup objects stand that Sapien left in place. Sapien never loads the
+/// level again for an edit: the objects stand as the edits since the opening
+/// left them, and only the rows that differ now are refreshed (`0x1409FC4B0`),
+/// as an edit of them would. `None`: not ODST, or another scenario, zone set,
+/// BSP or creation option, or rows were added or deleted since; then every
+/// object is made from its row.
+pub(super) fn odst_carried(
+    previous: &Level,
+    scenario: &ScenarioModel,
+    selection: BspSelection,
+    active: BspMask,
+    bsps: &[Arc<crate::scenario::scenario_zone_state::LoadedBsp>],
+    creation: &crate::objects::object_placement::CreationOptions,
+) -> Option<(Vec<CreatedObject>, BTreeMap<PlacementSlot, KeptPlace>)> {
+    let old = &previous.scenario;
+    let same_level = scenario.game == GameId::Halo3Odst
+        && old.game == GameId::Halo3Odst
+        && old.path == scenario.path
+        && previous.selection == selection
+        && previous.active == active
+        && previous.creation == *creation
+        && previous.bsps.len() == bsps.len()
+        && previous.bsps.iter().zip(bsps).all(|(a, b)| Arc::ptr_eq(a, b));
+    if !same_level || old.placements.slots() != scenario.placements.slots() {
+        return None;
+    }
+    let mut told = BTreeMap::new();
+    for slot in (0..scenario.placements.slots() as u32).map(PlacementSlot) {
+        let (was, now) = (&old.placements[slot], &scenario.placements[slot]);
+        if was.gone || now.gone || was.kind != now.kind || was.source != now.source || was.block_index != now.block_index {
+            return None;
+        }
+        if !was.same_content(now) {
+            told.insert(slot, PlacedKind::Rebuilt("the level was loaded again"));
+        }
+    }
+    let (objects, kept) = odst_objects(previous, scenario, &told);
+    Some((objects, kept_after(previous, &told, &kept)))
 }
 
 /// The objects of an ODST level after one edit, and the slots of startup

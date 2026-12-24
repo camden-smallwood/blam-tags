@@ -18,9 +18,10 @@ use crate::geometry::derived_geometry::{collision_model_geometry, physics_model_
 use crate::geometry::derived_geometry::collision_models::pose_collision_reports;
 use crate::geometry::derived_geometry::model_overlays::owning_skeleton;
 use crate::models::model_definitions_halo2::region_sort_distance;
-use crate::models::render_model_markers::RenderModelPreviewRegion;
+use crate::models::render_model_markers::{RenderModelPreviewNode, RenderModelPreviewRegion};
 use crate::models::render_models::{Overflow, VertexBase};
 use crate::objects::object_attachments::CarriedThings;
+use crate::objects::object_definitions::FarModelKind;
 use crate::objects::object_placement::{LevelObjects, ObjectIndex};
 use crate::render::render_error_report::{append_model_errors, has_model_errors};
 use crate::tag_files::Tags;
@@ -514,6 +515,16 @@ fn read_error_reports(loaded: &LoadedObject, tags: &Tags) -> Arc<[ModelErrorPrim
     if let Some(render) = &render {
         append_model_errors(render, &mut reports, RenderModelLayer::Render);
     }
+    // Halo 3's and ODST's stand-in far away (`lod_render_model`) has import
+    // reports of its own.
+    let lod = definition.and_then(|definition| definition.far_model.as_ref()).filter(|far| matches!(far.kind, FarModelKind::LodRenderModel));
+    if let (Some(lod), Some(model)) = (lod, model)
+        && let Some(tag) = tags.noted(tags.tag(&lod.model.render_model))
+    {
+        let mut own = LoadedRenderModel::default();
+        append_model_errors(&tag, &mut own, RenderModelLayer::LodModel);
+        reports.errors.extend(stand_in_errors(own.errors, &lod.model.nodes, &model.nodes));
+    }
     if let Some(definition) = definition {
         if let Some(reference) = &definition.collision
             && let Some(collision) = tags.noted(tags.tag(reference))
@@ -541,6 +552,35 @@ fn read_error_reports(loaded: &LoadedObject, tags: &Tags) -> Arc<[ModelErrorPrim
         }
     }
     reports.errors.into()
+}
+
+/// A stand-in's import reports, shown with it and skinned by the model's nodes
+/// of the same names as its own (`stand_in` its nodes, `model` the model's). A
+/// node the model lacks is its first; -1 stays none.
+fn stand_in_errors(
+    mut errors: Vec<ModelErrorPrimitive>,
+    stand_in: &[RenderModelPreviewNode],
+    model: &[RenderModelPreviewNode],
+) -> Vec<ModelErrorPrimitive> {
+    let node_of: Vec<i16> = stand_in
+        .iter()
+        .map(|node| model.iter().position(|own| own.name.eq_ignore_ascii_case(&node.name)).and_then(|at| i16::try_from(at).ok()).unwrap_or(0))
+        .collect();
+    let remap = |point: &mut ModelErrorPoint| {
+        for index in &mut point.node_indices {
+            if let Ok(own) = usize::try_from(*index) {
+                *index = node_of.get(own).copied().unwrap_or(0);
+            }
+        }
+    };
+    for error in &mut errors {
+        error.layer = RenderModelLayer::LodModel;
+        match &mut error.shape {
+            ModelErrorShape::Point(point) | ModelErrorShape::Vector { point, .. } => remap(point),
+            ModelErrorShape::Polyline(points) | ModelErrorShape::Face(points) => points.iter_mut().for_each(remap),
+        }
+    }
+    errors
 }
 
 fn append_collision_reports(collision: &TagFile, reports: &mut LoadedRenderModel, skeleton: Option<&[JmsNode]>) {
@@ -582,8 +622,9 @@ fn joined(regions: Vec<RenderModelPreviewRegion>, layers: Vec<LoadedRenderModel>
         whole.joint_limits.extend(layer.joint_limits);
         let base = VertexBase::of(vertices.len(), layer.vertices.len(), Overflow::RefusesAppend);
         let materials = whole.materials.len();
+        // 65536 materials fit: their indices run 0..=u16::MAX.
         let (Some(base), Ok(first_index), true) =
-            (base, u32::try_from(indices.len()), materials + layer.materials.len() <= usize::from(u16::MAX))
+            (base, u32::try_from(indices.len()), materials + layer.materials.len() <= usize::from(u16::MAX) + 1)
         else {
             continue;
         };
@@ -917,6 +958,27 @@ pub fn read_variant_instances(
 mod tests {
     use super::*;
 
+    /// A stand-in's error points are skinned by the model's nodes of the
+    /// same names, and show with the stand-in.
+    #[test]
+    fn a_stand_ins_error_points_bind_to_the_models_nodes_by_name() {
+        let node = |name: &str| RenderModelPreviewNode { name: name.to_owned(), ..Default::default() };
+        let model = [node("root"), node("hand")];
+        let stand_in = [node("HAND")];
+        let point = |nodes| ModelErrorPoint { position: [0.0; 3], node_indices: nodes, node_weights: [1.0, 0.0, 0.0, 0.0] };
+        let error = ModelErrorPrimitive {
+            label: "open edge".into(),
+            non_critical: false,
+            color: [255; 4],
+            layer: RenderModelLayer::Render,
+            shape: ModelErrorShape::Point(point([0, -1, -1, -1])),
+        };
+        let errors = stand_in_errors(vec![error], &stand_in, &model);
+        let ModelErrorShape::Point(point) = &errors[0].shape else { panic!("a point") };
+        assert_eq!(point.node_indices, [1, -1, -1, -1]);
+        assert_eq!(errors[0].layer, RenderModelLayer::LodModel);
+    }
+
     fn choice(permutation: Option<&str>, probability: f32) -> VariantChoice {
         VariantChoice { permutation: permutation.map(str::to_owned), probability, states: Vec::new() }
     }
@@ -1223,5 +1285,68 @@ mod tests {
             seen[member] = true;
         }
         assert_eq!(seen, [true; 3]);
+    }
+
+    /// A layer of one triangle whose batch draws with the second of its two
+    /// materials.
+    fn two_material_triangle() -> LoadedRenderModel {
+        LoadedRenderModel {
+            vertices: vec![RenderModelVertex::default(); 3].into(),
+            indices: vec![0, 1, 2].into(),
+            batches: vec![RenderModelBatch { index_count: 3, material_index: 1, ..Default::default() }],
+            materials: vec![RenderModelMaterial::default(); 2],
+            ..Default::default()
+        }
+    }
+
+    fn with_materials(count: usize) -> LoadedRenderModel {
+        LoadedRenderModel { materials: vec![RenderModelMaterial::default(); count], ..Default::default() }
+    }
+
+    /// A layer whose materials would take an index past 16 bits is left out,
+    /// and no batch points at a clamped material.
+    #[test]
+    fn a_merge_whose_materials_overflow_sixteen_bits_is_refused() {
+        let whole = joined(Vec::new(), vec![with_materials(usize::from(u16::MAX)), two_material_triangle()]);
+        assert_eq!(whole.materials.len(), usize::from(u16::MAX), "nothing joins");
+        assert!(whole.batches.is_empty() && whole.vertices.is_empty());
+    }
+
+    /// One that takes the last index a 16-bit material index holds joins,
+    /// and its batch keeps its material.
+    #[test]
+    fn a_merge_that_just_fits_sixteen_bits_keeps_its_material() {
+        let whole = joined(Vec::new(), vec![with_materials(usize::from(u16::MAX) - 1), two_material_triangle()]);
+        assert_eq!(whole.batches.len(), 1);
+        assert_eq!(whole.batches[0].material_index, u16::MAX);
+    }
+
+    /// A collision model the object names but that will not load is noted by
+    /// name when the helpers are made, where it used to come back as no
+    /// overlay at all. The kit's Warthog `.model`, alone. A job's notes are a
+    /// set, and the object's load already notes every tag it misses, so the
+    /// helpers are made in a job of their own.
+    #[test]
+    fn an_overlay_that_will_not_load_says_why() {
+        use crate::tag_files::object_load::{ObjectLoadSettings, load_object};
+        use crate::tag_files::test_kits::{documents, kit};
+        let Some(source) = kit(GameId::Halo3) else { return };
+        let path = r"objects\vehicles\warthog\warthog";
+        let Ok(model) = source.tags().raw((b"hlmt", path)) else {
+            eprintln!("skipping: no {path}.model");
+            return;
+        };
+        let model = (*model).clone();
+        let kit = documents(GameId::Halo3, vec![(b"hlmt", path, model)]);
+        let tags = kit.tags();
+        let reference = TagReference { group: Some(u32::from_be_bytes(*b"hlmt")), path: path.to_owned() };
+        let loaded = load_object(&reference, &ObjectLoadSettings::default(), &tags).unwrap_or_else(|error| panic!("{error}"));
+        let helpers = kit.tags();
+        load_helpers(&loaded, &helpers);
+        let notes = helpers.report().notes();
+        assert!(
+            notes.iter().any(|note| note.contains(r"objects\vehicles\warthog\warthog.collision_model")),
+            "the missing collision model is noted: {notes:?}"
+        );
     }
 }

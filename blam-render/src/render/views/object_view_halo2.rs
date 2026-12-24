@@ -23,7 +23,7 @@
 //!    (`draw_h2_gel_lights`); then the hologram layer.
 //! 5. **transparent**: far to near by the GL preview's sort points
 //!    (`draw_order`).
-//! 6. **shields** (`sub_6C18F0`'s shield shaders, the GL preview's
+//! 6. **shields** (MCC Sapien `0x81D150`'s shield shaders, the GL preview's
 //!    `H2Game::shields`): the model's `shield damaged shader` while
 //!    `current_shield_damage` is above nothing, then its `overshield shader`
 //!    while `object_overshield_amount` is, each over every material of the
@@ -250,7 +250,8 @@ pub const HOLOGRAM_BLOOM: EntryName = EntryName("h2 hologram bloom");
 
 /// The shield layers, in the order `H2Game::shields` draws them: each
 /// layer, its entry, and the function whose value above nothing turns it
-/// on (`sub_6C18F0`; `object_overshield_amount` is the vitality past 1).
+/// on (MCC Sapien `0x81D54E`, `0x81D5B3`; `object_overshield_amount` is the
+/// vitality past 1).
 pub const SHIELD_LAYERS: [(Dx9Layer, EntryName, &str); 2] = [
     (Dx9Layer::ShieldDamaged, EntryName("h2 shield damaged"), "current_shield_damage"),
     (Dx9Layer::Overshield, EntryName("h2 overshield"), blam_sim::objects::damage_reach::OVERSHIELD),
@@ -1210,7 +1211,8 @@ impl H2ObjectScene {
             .collect()
     }
 
-    /// Whether the hologram's control is up (`sub_6C18F0`, `draw_h2_bloom`).
+    /// Whether the hologram's control is up (MCC Sapien `0x81D5F8`: the object
+    /// function `0x9CCDB0` above 0; `draw_h2_bloom`).
     pub fn hologram_on(frame: &ModelGpuFrame) -> bool {
         frame.preview.h2.hologram_control.as_deref().is_some_and(|name| {
             frame.function_values.as_ref().and_then(|values| values.get(name)).is_some_and(|value| *value > 0.0)

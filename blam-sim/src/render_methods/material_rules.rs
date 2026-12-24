@@ -14,16 +14,21 @@ use crate::tag_files::Tags;
 /// of `rasterizer_globals`' default textures (Halo 3 Sapien `0x14081DAE0`).
 const DEFAULT_CUBE: &str = r"shaders\default_bitmaps\bitmaps\default_dynamic_cube_map";
 
-/// The shader the loader puts in the place of one that isn't there: Halo 2
-/// `0x750EA0`, Halo 3 `0x1408070C0`, ODST `0x140890570`.
+/// The shader the loader puts in the place of one that isn't there or can't be
+/// read: Halo 2 `0x750EA0`, Halo 3 `0x1408070C0`, ODST `0x140890570`, Reach
+/// `0x140B32D20`, Halo 4 `0x140C03F90`. Halo CE's loader (`0x498280`) has none.
 const INVALID_SHADER: &str = r"shaders\invalid";
 
 #[derive(Clone, Copy, Debug)]
 pub struct MaterialRules {
-    /// What a slot draws whose shader is named but not there. `None`: nothing
-    /// but a note. The picture for a missing bitmap is
+    /// What a slot draws whose shader is named but can't be loaded. `None`:
+    /// nothing but a note. The picture for a missing bitmap is
     /// [`BitmapRules::missing`](crate::bitmaps::bitmap_rules::BitmapRules::missing).
     pub missing_shader: Option<&'static str>,
+    /// What a slot of a model or a structure draws that names no `material`, or
+    /// one that is not there. Halo 4 (`0x140BFA110`) and Halo 2 Anniversary
+    /// (`0x140BF8A50`) see to it when such a tag loads, an empty slot included.
+    pub missing_material: Option<&'static str>,
     /// ODST's step on every geometry material (`0x140744030`): a slot that
     /// names the first tag, or none, draws the second, a `shader_black`.
     pub black_shader: Option<(&'static str, &'static str)>,
@@ -45,6 +50,7 @@ pub struct MaterialRules {
 impl MaterialRules {
     pub const HALO1: Self = Self {
         missing_shader: None,
+        missing_material: None,
         black_shader: None,
         empty: EmptyMap { flat: DefaultImage::White, array: DefaultImage::White, cube: None },
         no_object: NoObjectInput::Zero,
@@ -61,6 +67,7 @@ impl MaterialRules {
     };
     pub const HALO3: Self = Self {
         missing_shader: Some(INVALID_SHADER),
+        missing_material: None,
         black_shader: None,
         empty: EmptyMap { flat: DefaultImage::White, array: DefaultImage::Black, cube: Some(DEFAULT_CUBE) },
         no_object: NoObjectInput::Clock,
@@ -75,13 +82,12 @@ impl MaterialRules {
         ..Self::HALO3
     };
     pub const REACH: Self = Self {
-        missing_shader: None,
         clock: Gen3Clock::PeriodicIndexShift,
         time: MaterialTime::Signed7200,
         reach_finish: true,
         ..Self::HALO3
     };
-    pub const HALO4: Self = Self { reach_finish: false, ..Self::REACH };
+    pub const HALO4: Self = Self { missing_material: Some(r"shaders\missing"), reach_finish: false, ..Self::REACH };
     pub const H2A: Self = Self::HALO4;
     /// A game whose materials were not read: Halo 3's, without stand-ins.
     pub const PLAIN: Self = Self { missing_shader: None, ..Self::HALO3 };

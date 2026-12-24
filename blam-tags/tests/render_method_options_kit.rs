@@ -64,3 +64,41 @@ fn every_shipped_h3_shader_option_decodes() {
         "the tags this suite exists for are missing from the kit: found {covered:?}"
     );
 }
+
+/// ODST's `source extern` list is not Halo 3's: past index 19 the same number
+/// names another extern. Every extern of every ODST `render_method_option`
+/// reads as the name its own tag stores; the control, some stored index is
+/// not Halo 3's index of that name, so reading by number would be wrong.
+#[test]
+fn odst_externs_resolve_by_name() {
+    use blam_tags::render_method::RenderMethodExtern;
+    use blam_tags::typed_enums::SchemaEnum;
+    let Some(kit) = common::kit("BLAM_TEST_ODSTEK") else { return };
+    let (mut options, mut externs, mut shifted, mut wrong) = (0usize, 0usize, 0usize, Vec::new());
+    for path in common::walk(&kit.tags().join("shaders"), "render_method_option") {
+        let tag = blam_tags::TagFile::read_from_bytes(&std::fs::read(&path).expect("the option reads")).expect("the option parses");
+        let option = RenderMethodOption::from_tag(&tag).expect("the option decodes");
+        options += 1;
+        let root = tag.root();
+        let Some(parameters) = root.field("parameters").and_then(|field| field.as_block()) else { continue };
+        for (parameter, read) in parameters.iter().zip(&option.parameters) {
+            let (Some(raw), Some(stored)) = (parameter.read_int_any("source extern"), parameter.read_enum_name("source extern")) else { continue };
+            let Some(resolved) = read.source_extern.map(|value| value.get()) else { continue };
+            if resolved == RenderMethodExtern::None {
+                continue;
+            }
+            externs += 1;
+            if RenderMethodExtern::from_schema_name(&stored) != Some(resolved) {
+                wrong.push(format!("{}: stored {stored:?}, read {:?}", path.display(), resolved.schema_name()));
+            }
+            // The enum's indices are Halo 3's.
+            if i128::from(resolved.to_index()) != raw {
+                shifted += 1;
+            }
+        }
+    }
+    eprintln!("ODST externs: {options} options, {externs} extern parameters, {shifted} whose index means another extern in Halo 3");
+    assert!(externs > 0, "no ODST extern parameter read");
+    assert!(wrong.is_empty(), "{} externs read under another name: {:?}", wrong.len(), &wrong[..wrong.len().min(20)]);
+    assert!(shifted > 0, "the control: some ODST extern sits where Halo 3's numbering means another");
+}

@@ -55,7 +55,7 @@ use blam_shade::stage::ShaderStage;
 use blam_shade::uniform_writer::UniformValue;
 use blam_sim::bitmaps::bitmap_images::{ImageTexels, MadeImage};
 use blam_sim::render::render_view::View;
-use blam_sim::scenario::scenario_fog_halo2::bloom_parameters;
+use blam_sim::scenario::scenario_fog_halo2::{RENDER_GAMMA_AT_RESET, bloom_parameters, gamma};
 use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
@@ -64,6 +64,7 @@ use blam_tags::math::real_math::Aabb;
 use crate::cache::texture_table::TextureTable;
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
+use crate::rasterizer::rasterizer_render_targets::LDR_FORMAT;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, PassState, VertexLayoutId};
 use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
@@ -83,7 +84,7 @@ use crate::render::render_view_features::H2Bloom;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_world::WorldRef;
 use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
-use crate::render::views::render_player_view_halo2::entries::{HOLOGRAM_BLOOM, SELFIBLOOMINATION};
+use crate::render::views::render_player_view_halo2::entries::SELFIBLOOMINATION;
 use crate::render_methods::render_method_submit::{
     DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, ObjectRows, Pass, PassRef, PassRows, Sharing, StorageData, VertexKind,
     ViewVariant, next_revision,
@@ -771,10 +772,8 @@ const BLOOM_COPIES: [EntryName; 2] = [EntryName("h2 bloom copy 1"), EntryName("h
 const BLOOM_BLURS: [EntryName; 4] =
     [EntryName("h2 bloom blur 1"), EntryName("h2 bloom blur 2"), EntryName("h2 bloom blur 3"), EntryName("h2 bloom blur 4")];
 const BLOOM_COMPOSITE: EntryName = EntryName("h2 bloom composite");
-const BLOOM_SOURCES: [(EntryName, DrawableTags); 2] = [
-    (SELFIBLOOMINATION, DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE).union(DrawableTags::OBJECT).union(DrawableTags::DECORATOR)),
-    (HOLOGRAM_BLOOM, DrawableTags::OBJECT),
-];
+const BLOOM_SOURCES: DrawableTags = DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE)
+    .union(DrawableTags::OBJECT).union(DrawableTags::SHIELD).union(DrawableTags::DECORATOR);
 
 /// Lines of the surfaces: the threshold's, the first copy's, and the two the
 /// blurs go between.
@@ -923,13 +922,52 @@ fn composite_state() -> PassState {
     PassState { write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4], ..screen_state(blend, wgpu::CompareFunction::Always) }
 }
 
-/// Halo 2's bloom of a level or a lone object, with the layer that feeds it.
+const GAMMA: EntryName = EntryName("h2 gamma");
+
+/// The picture as the gamma pass reads it.
+const GAMMA_SOURCE: TargetRef = TargetRef::Frame(TargetId::GammaSource);
+
+/// The gamma `rasterizer_gamma_brightness_pass` draws with (H2 Sapien
+/// `0xAA2D90`): below 0.1 it is 1 (`0xAA2F25`).
+fn pass_gamma(gamma: f32) -> f32 {
+    if gamma < 0.1 { 1.0 } else { gamma }
+}
+
+/// The gamma pass's `gamma_bright`: the display's gamma plus the view's less 1,
+/// and the display's brightness (H2 Sapien `0xAA2F2D`, `0xAA2F37`). A
+/// preview's display has gamma 1 and brightness 0.
+fn gamma_constants(gamma: f32) -> [f32; 2] {
+    [1.0 + (pass_gamma(gamma) - 1.0), 0.0]
+}
+
+/// The gamma pass: the picture read whole, point sampled, and written back.
+fn gamma_material(library: &Library) -> Result<Arc<dyn MaterialPasses>, String> {
+    let recipe = BlobRecipe {
+        entry: GAMMA,
+        vertex: BlobVertex::Screen,
+        state: screen_state(BlendKey::NONE, wgpu::CompareFunction::Always),
+        blend_constant: None,
+        texture: &|_| MaterialTexture::frame(GAMMA_SOURCE, SamplerState::point_clamp()),
+        constants: &["gamma_bright"],
+        values: Arc::new(|draw: &DrawContext<'_>, out: &mut BlobRows<'_>| {
+            out.constant(0, &gamma_constants(bloom_of(draw).gamma));
+            out.screen(&ScreenVertex::default());
+        }),
+    };
+    let pass: Arc<dyn MaterialPasses> = H2BlobMaterial::new(library, Role::ScreenGamma, recipe)?;
+    Ok(pass)
+}
+
+/// Halo 2's bloom of a level or a lone object, with the layer that feeds it,
+/// and the gamma pass at the end of the frame.
 ///
 /// [`H2Bloom`] of the view: `threshold`, `intensity` = the composite's
 /// brightness and 1 while something of layer 17 is in view, `tint` =
-/// white, `passes` = the blurs.
+/// white, `passes` = the blurs, `gamma` = the fog's override of it.
 pub struct Halo2Bloom {
     quad: BlobQuad,
+    /// `None`: the kit has no gamma pass.
+    gamma: Option<BlobQuad>,
     assembly: Option<Arc<LevelAssembly>>,
 }
 
@@ -938,10 +976,20 @@ impl Halo2Bloom {
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         let Some(library) = H2BlobMaterial::library(cx) else { return Ok(None) };
         match Self::materials(&library) {
-            Ok(passes) => Ok(Some(Self {
-                quad: BlobQuad::new(sink, Layer::Post, passes),
-                assembly: cx.level.map(|level| Arc::clone(&level.assembly)),
-            })),
+            Ok(passes) => {
+                let gamma = match gamma_material(&library) {
+                    Ok(pass) => Some(BlobQuad::new(sink, Layer::Post, vec![pass])),
+                    Err(why) => {
+                        cx.note(format!("Halo 2's gamma pass is left out: {why}"));
+                        None
+                    }
+                };
+                Ok(Some(Self {
+                    quad: BlobQuad::new(sink, Layer::Post, passes),
+                    gamma,
+                    assembly: cx.level.map(|level| Arc::clone(&level.assembly)),
+                }))
+            }
             Err(why) => {
                 cx.note(format!("Halo 2's bloom is left out: {why}"));
                 Ok(None)
@@ -971,15 +1019,13 @@ impl Halo2Bloom {
     fn layer_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
         let clear = self.quad.stage(StageId::BloomSource, ALPHA_CLEAR, &cx.input.view, into_color(TargetRef::Ldr), &[]);
         out.push(Halo2Slot::PatchyFog, clear);
-        for (entry, tags) in BLOOM_SOURCES {
-            let layer = DrawStage {
-                select: Select { tags, pass: PassFilter::All },
-                entry,
-                order: DrawOrder::BackToFront,
-                ..DrawStage::default()
-            };
-            out.push(Halo2Slot::PatchyFog, StageDesc { targets: into_picture(), ..StageDesc::draw(StageId::BloomSource, layer) });
-        }
+        let layer = DrawStage {
+            select: Select { tags: BLOOM_SOURCES, pass: PassFilter::All },
+            entry: SELFIBLOOMINATION,
+            order: DrawOrder::BackToFront,
+            ..DrawStage::default()
+        };
+        out.push(Halo2Slot::PatchyFog, StageDesc { targets: into_picture(), ..StageDesc::draw(StageId::BloomSource, layer) });
     }
 
     fn chain_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
@@ -987,6 +1033,19 @@ impl Halo2Bloom {
             let content = if to == TargetRef::Ldr { Content::Keep } else { Content::Overwrite };
             out.push(Halo2Slot::Bloom, StageDesc { content, ..self.quad.stage(id, entry, &cx.input.view, into_color(to), &[from]) });
         }
+    }
+
+    /// The gamma pass after the bloom, the sun and the screen effects (H2
+    /// Sapien `0xA6B08F` in the frame's end, `gamma_brightness`). At gamma 1
+    /// it gives back the picture it read, so it is left out then.
+    fn gamma_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>, warm: bool) {
+        let Some(quad) = &self.gamma else { return };
+        if !warm && cx.game.halo2().is_none_or(|view| pass_gamma(view.bloom.gamma) == 1.0) {
+            return;
+        }
+        out.push(Halo2Slot::Gamma, StageDesc::copy(StageId::Gamma, TargetRef::Ldr, GAMMA_SOURCE));
+        let pass = quad.stage(StageId::Gamma, GAMMA, &cx.input.view, into_color(TargetRef::Ldr), &[GAMMA_SOURCE]);
+        out.push(Halo2Slot::Gamma, StageDesc { content: Content::Keep, ..pass });
     }
 }
 
@@ -1000,11 +1059,18 @@ impl FrameFeature<Halo2Game> for Halo2Bloom {
         // The fog's own record, or the same worked out again while fog is hidden.
         let own = if out.fog.render.is_none() { self.assembly.as_deref().and_then(|assembly| view_fog(cx, assembly)) } else { None };
         let fog = out.fog.render.as_deref().or(own.as_ref());
-        let (threshold, brightness) = bloom_parameters(&fog.map(|fog| fog.bloom).unwrap_or_default());
+        let overridden = fog.map(|fog| fog.bloom).unwrap_or_default();
+        let (threshold, brightness) = bloom_parameters(&overridden);
         let mask = cx.visible.is_some_and(|visible| {
-            BLOOM_SOURCES.into_iter().any(|(entry, tags)| in_view(cx.world, &visible.set, entry, tags))
+            in_view(cx.world, &visible.set, SELFIBLOOMINATION, BLOOM_SOURCES)
         });
-        out.bloom = H2Bloom { threshold, intensity: [brightness, f32::from(u8::from(mask))], tint: [1.0; 3], passes: BLOOM_BLURS.len() as u8 };
+        out.bloom = H2Bloom {
+            threshold,
+            intensity: [brightness, f32::from(u8::from(mask))],
+            tint: [1.0; 3],
+            passes: BLOOM_BLURS.len() as u8,
+            gamma: gamma(&overridden, RENDER_GAMMA_AT_RESET),
+        };
     }
 
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
@@ -1015,27 +1081,34 @@ impl FrameFeature<Halo2Game> for Halo2Bloom {
             sized(TargetId::BloomSmall, LINES[2]),
             sized(TargetId::BloomSmallScratch, LINES[2]),
         ]);
+        if self.gamma.is_some() {
+            out.push(TargetDesc::full(TargetId::GammaSource, LDR_FORMAT));
+        }
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
-        if !wanted(cx.input.studio.as_deref()) {
-            return;
+        if wanted(cx.input.studio.as_deref()) {
+            if cx.game.halo2().is_some_and(|view| view.bloom.intensity[1] > 0.0) {
+                self.layer_stages(cx, out);
+            }
+            self.chain_stages(cx, out);
         }
-        if cx.game.halo2().is_some_and(|view| view.bloom.intensity[1] > 0.0) {
-            self.layer_stages(cx, out);
-        }
-        self.chain_stages(cx, out);
+        self.gamma_stages(cx, out, false);
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
         self.layer_stages(cx, out);
         self.chain_stages(cx, out);
+        self.gamma_stages(cx, out, true);
     }
 }
 
 impl LayerOutput for Halo2Bloom {
     fn rebase(&mut self, at: SceneBase) {
         self.quad.rebase(at);
+        if let Some(gamma) = &mut self.gamma {
+            gamma.rebase(at);
+        }
     }
 }
 
@@ -1148,7 +1221,7 @@ mod tests {
     #[test]
     fn the_bloom_constants_are_the_games() {
         let (threshold, brightness) = bloom_parameters(&Default::default());
-        let bloom = H2Bloom { threshold, intensity: [brightness, 1.0], tint: [1.0; 3], passes: 4 };
+        let bloom = H2Bloom { threshold, intensity: [brightness, 1.0], tint: [1.0; 3], passes: 4, gamma: 1.0 };
         let (constants, taps) = threshold_constants(&bloom, [1280, 720]);
         assert_eq!(constants, [1.0, 0.0, 0.125, 0.9]);
         // Six texels of the picture to one of 213 by 120.
@@ -1156,6 +1229,22 @@ mod tests {
         assert_eq!(composite_constants(&bloom), ([0.375, 0.375, 0.375, 1.0], [1.0]));
         assert_eq!(blur_kernel([200, 100], 0)[0], [-0.0025, -0.005, 0.25, 0.7]);
         assert!((blur_kernel([200, 100], 2)[3][0] - 0.0025 * 1.5625).abs() < 1e-7);
+    }
+
+    /// The gamma pass's constants (H2 Sapien `rasterizer_gamma_brightness_pass`
+    /// 0xAA2D90) at a preview's display: the fog's gamma as it is, 1 for one
+    /// under 0.1; at 1 the pass is left out. The override's own lerp is
+    /// `scenario_fog_halo2::gamma`.
+    #[test]
+    fn the_gamma_pass_takes_the_fogs_gamma() {
+        assert_eq!(gamma_constants(1.0), [1.0, 0.0]);
+        assert_eq!(gamma_constants(1.5), [1.5, 0.0]);
+        assert_eq!(gamma_constants(0.05), [1.0, 0.0]);
+        assert_eq!(gamma_constants(H2Bloom::default().gamma), [1.0, 0.0], "a view the bloom has not seen");
+        let overridden = blam_sim::scenario::scenario_fog_halo2::BloomOverride { amount: 0.5, gamma_power: 2.0, ..Default::default() };
+        assert_eq!(gamma(&overridden, RENDER_GAMMA_AT_RESET), 1.5);
+        assert_ne!(pass_gamma(gamma(&overridden, RENDER_GAMMA_AT_RESET)), 1.0, "drawn");
+        assert_eq!(pass_gamma(gamma(&Default::default(), RENDER_GAMMA_AT_RESET)), 1.0, "control: no override, left out");
     }
 
     /// Every shader the passes over the picture use is found in the user's kit,
@@ -1180,7 +1269,9 @@ mod tests {
             Role::ScreenCopy,
             Role::BloomBlur4,
             Role::BloomComposite,
+            Role::ScreenGamma,
         ];
+        assert!(gamma_material(&library).is_ok(), "the gamma pass builds");
         for role in roles {
             let shader = BlobShader::of(&library, role).unwrap_or_else(|why| panic!("{why}"));
             validate(&shader.fragment);
@@ -1197,5 +1288,123 @@ mod tests {
             values: BloomStep::Copy.values(),
         };
         assert!(H2BlobMaterial::new(&library, Role::BloomThreshold, recipe).is_err());
+    }
+
+    /// The bloom layer comes after the sorted transparents, the shields among
+    /// them, and before the chain (`0x801E60`): alpha cleared on the screen
+    /// quad, then the layer, then threshold, copies, blurs and the add onto the
+    /// picture, in a row. The monitor's shaders have a bloom layer; the Chief's
+    /// have none, so his page has the chain without the layer (the control).
+    #[test]
+    fn the_bloom_follows_the_shields() {
+        use blam_sim::game::game_rules::GameRules;
+
+        use crate::harness::world_shot::WorldShot;
+
+        let tools = blam_tags::test_kits::game_kit_tags(GameId::Halo2).and_then(|tags| Some(tags.parent()?.join("halo2_tag_test.exe")));
+        let chain = bloom_passes().map(|pass| pass.id);
+        for (path, layer) in [(r"objects\characters\monitor\monitor", true), (r"objects\characters\masterchief\masterchief", false)] {
+            let Some(mut shot) = WorldShot::object(GameId::Halo2, (b"bipd", path)) else { return };
+            if !tools.as_ref().is_some_and(|exe| exe.is_file()) {
+                eprintln!("the_bloom_follows_the_shields: skipped (no Halo 2 kit executables: no bloom chain)");
+                return;
+            }
+            let input = shot.input(shot.opening_camera().view(GameRules::of(Some(GameId::Halo2)).camera, [320, 240]));
+            let frame = shot.frame(&input);
+            let ids: Vec<StageId> = frame.stages.stages.iter().map(|stage| stage.id).collect();
+            let start = ids.iter().position(|&id| id == StageId::BloomThreshold).unwrap_or_else(|| panic!("{path}: no bloom chain in {ids:?}"));
+            assert_eq!(ids[start..(start + chain.len()).min(ids.len())], chain[..], "{path}");
+            let transparents = ids.iter().rposition(|&id| id == StageId::Transparents).unwrap_or_else(|| panic!("{path}: no transparents in {ids:?}"));
+            let source: Vec<usize> = ids.iter().enumerate().filter(|(_, id)| **id == StageId::BloomSource).map(|(at, _)| at).collect();
+            if layer {
+                assert_eq!(source.len(), 2, "{path}: the alpha clear and the layer, {ids:?}");
+                assert!(transparents < source[0] && source[0] + 1 == source[1] && source[1] < start, "{path}: {ids:?}");
+            } else {
+                assert!(source.is_empty(), "{path}: no bloom layer, {ids:?}");
+            }
+        }
+    }
+
+    /// The chain drawn by the kit's own programs on the monitor's page: its add
+    /// (`target + source (1 - target)`) brightens pixels and darkens none. The
+    /// control: the same frame without the chain.
+    #[test]
+    fn the_bloom_brightens_the_page_and_darkens_nothing() {
+        use blam_sim::game::game_rules::GameRules;
+
+        use crate::harness::world_shot::WorldShot;
+
+        let path = r"objects\characters\monitor\monitor";
+        let Some(mut shot) = WorldShot::object(GameId::Halo2, (b"bipd", path)) else { return };
+        let tools = blam_tags::test_kits::game_kit_tags(GameId::Halo2).and_then(|tags| Some(tags.parent()?.join("halo2_tag_test.exe")));
+        if !tools.is_some_and(|exe| exe.is_file()) {
+            eprintln!("the_bloom_brightens_the_page_and_darkens_nothing: skipped (no Halo 2 kit executables: no bloom chain)");
+            return;
+        }
+        let input = shot.input(shot.opening_camera().view(GameRules::of(Some(GameId::Halo2)).camera, [320, 240]));
+        let chain = bloom_passes().map(|pass| pass.id);
+        let bloomed = shot.draw(&input);
+        assert!(bloomed.stats.errors.is_empty(), "{:?}", bloomed.stats.errors);
+        assert!(bloomed.frame.stages.stages.iter().any(|stage| stage.id == StageId::BloomAdd), "the page draws its bloom");
+        let plain = shot.draw_changed(&input, |frame| frame.stages.stages.retain(|stage| !chain.contains(&stage.id)));
+        let (mut brighter, mut darker) = (0, 0);
+        for (with, without) in bloomed.ldr.as_chunks::<4>().0.iter().zip(plain.ldr.as_chunks::<4>().0) {
+            for channel in 0..3 {
+                let step = i32::from(with[channel]) - i32::from(without[channel]);
+                brighter += usize::from(step >= 4);
+                darker += usize::from(step < -1);
+            }
+        }
+        assert!(brighter > 100, "the bloom brightens {brighter} channels");
+        assert_eq!(darker, 0, "the bloom darkens {darker} channels");
+    }
+
+    /// The kit's own gamma blob on the monitor's page: at the preview's gamma
+    /// of 1 it gives back the picture it read (within a step: `exp2(log2)`),
+    /// which is why the frame leaves it out then; the control, a gamma of 2,
+    /// darkens the page, so the pass draws and its constant reaches it. The
+    /// warm frame lays the pass whatever the gamma, and gives its stages.
+    #[test]
+    fn the_kit_gamma_pass_keeps_the_picture_at_rest() {
+        use blam_sim::game::game_rules::GameRules;
+
+        use crate::harness::world_shot::{Picture, WorldShot, graph_caps, new_view};
+        use crate::render::views::render_view_frame::{GameView, ViewFrame};
+
+        let path = r"objects\characters\monitor\monitor";
+        let Some(mut shot) = WorldShot::object(GameId::Halo2, (b"bipd", path)) else { return };
+        let tools = blam_tags::test_kits::game_kit_tags(GameId::Halo2).and_then(|tags| Some(tags.parent()?.join("halo2_tag_test.exe")));
+        if !tools.is_some_and(|exe| exe.is_file()) {
+            eprintln!("the_kit_gamma_pass_keeps_the_picture_at_rest: skipped (no Halo 2 kit executables: no gamma pass)");
+            return;
+        }
+        let input = shot.input(shot.opening_camera().view(GameRules::of(Some(GameId::Halo2)).camera, [320, 240]));
+        let gamma: Vec<StageDesc> = {
+            let world = &shot.preview.world;
+            let warm = world.warm_frame(&mut new_view(world), &input, &graph_caps(world, input.view.size)).expect("a warm frame");
+            warm.frame.stages.stages.iter().filter(|stage| stage.id == StageId::Gamma).cloned().collect()
+        };
+        assert_eq!(gamma.len(), 2, "the copy and the pass");
+        let plain = shot.draw(&input);
+        assert!(plain.stats.errors.is_empty(), "{:?}", plain.stats.errors);
+        assert!(plain.frame.stages.stages.iter().all(|stage| stage.id != StageId::Gamma), "at gamma 1 the pass is left out");
+        let with_gamma = |value: f32| {
+            let stages = gamma.clone();
+            move |frame: &mut ViewFrame| {
+                frame.stages.stages.extend(stages);
+                if let GameView::Halo2(view) = &mut frame.game {
+                    view.bloom.gamma = value;
+                }
+            }
+        };
+        let rest = shot.draw_changed(&input, with_gamma(1.0));
+        assert!(rest.stats.errors.is_empty(), "{:?}", rest.stats.errors);
+        let channels = |picture: &Picture| picture.ldr.as_chunks::<4>().0.iter().flat_map(|pixel| pixel[..3].to_vec()).collect::<Vec<u8>>();
+        let (before, kept) = (channels(&plain), channels(&rest));
+        let moved = before.iter().zip(&kept).filter(|(a, b)| a.abs_diff(**b) > 1).count();
+        assert_eq!(moved, 0, "at gamma 1 the pass keeps the picture");
+        let control = channels(&shot.draw_changed(&input, with_gamma(2.0)));
+        let darker = before.iter().zip(&control).filter(|(a, b)| (64..=230).contains(*a) && b.saturating_add(8) <= **a).count();
+        assert!(darker > 100, "control: a gamma of 2 darkens {darker} mid-tone channels");
     }
 }

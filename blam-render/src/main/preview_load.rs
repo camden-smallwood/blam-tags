@@ -32,7 +32,7 @@ use blam_sim::decorators::decorator_set_patch::{
 use blam_sim::effects::effect_world::EffectWorld;
 use blam_sim::effects::effects::started::PlacedEffect;
 use blam_sim::effects::screen_effect::ScreenEffectDefinition;
-use blam_sim::effects::surroundings::{GridSurroundings, LevelSurroundings, StructureGround, Surroundings};
+use blam_sim::effects::surroundings::{GridSurroundings, LevelSurroundings, StructureGround, Surroundings, WindSurroundings};
 use blam_sim::models::models::{LoadedObject, LoadedRenderModel};
 use blam_sim::objects::object_attachments::{CarriedThings, carried};
 use blam_sim::objects::object_definitions::ObjectModel;
@@ -57,12 +57,14 @@ use crate::effects::decals::{DecalLayer, Halo3DecalRules, ReachDecalRules};
 use crate::effects::decals_halo4::H4DecalRules;
 pub use crate::main::load_pool::{Cancel, RequestSink};
 use crate::main::load_pool::{LoadPool, Watching, guarded, lock};
+use crate::objects::cloth::SheetSwitches;
 pub use crate::main::preview_refresh::{Refresh, RefreshBase};
 use crate::render::render_game_frame::GameFrame;
 use crate::render::render_instance::{Instance, InstanceTable};
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_picking_placements::PlacementIndex;
 use crate::render::render_scene::Scene;
+use crate::cubemaps::cubemap::LevelCubes;
 use crate::render::render_structure::{InstanceOrigin, MeshOrigin, SceneOrigins, StructureLayer, structure_piece_lights};
 use crate::render::render_visibility::LevelVisibility;
 use crate::render::render_world::{ClusterLists, LevelAssets, MaterialStores, RenderWorld, WorldKind, WorldRef};
@@ -536,7 +538,17 @@ impl Job {
                     states
                 };
                 if !effects {
-                    return Ok(Things { states: lit(), carried: Arc::default(), effects: EffectWorld::default() });
+                    // The sheets alone, which are drawn either way, in the
+                    // wind of the level they blow in: the one thing of it they
+                    // read, so no collider is built for them.
+                    let carried = CarriedThings::cloths_of(objects);
+                    if carried.cloths.is_empty() {
+                        return Ok(Things { states: lit(), carried: Arc::default(), effects: EffectWorld::default() });
+                    }
+                    let states = lit();
+                    self.cancel.check()?;
+                    let effects = EffectWorld::cloth_only(carried.clone(), Arc::new(WindSurroundings::new(&level.level)));
+                    return Ok(Things { states, carried: Arc::new(carried), effects });
                 }
                 let around = || {
                     let states = lit();
@@ -555,13 +567,20 @@ impl Job {
             Subject::Object(object) => {
                 let objects = &object.objects;
                 let states = ObjectStates::new(Arc::clone(objects), &object.clips);
-                if !effects {
-                    return Ok(Things { states, carried: Arc::default(), effects: EffectWorld::default() });
-                }
                 // What an object draws besides its models: a mesh no tag
                 // holds, or a tag that is one.
                 let mesh = object.mesh.as_ref().map_or(f32::INFINITY, |mesh| mesh.bounds_min[2]);
-                let around = Arc::new(GridSurroundings { floor: lowest_point(objects).min(mesh).min(0.0) });
+                let around = || Arc::new(GridSurroundings { floor: lowest_point(objects).min(mesh).min(0.0) });
+                if !effects {
+                    // The sheets alone, which are drawn either way.
+                    let carried = CarriedThings::cloths_of(objects);
+                    if carried.cloths.is_empty() {
+                        return Ok(Things { states, carried: Arc::default(), effects: EffectWorld::default() });
+                    }
+                    let effects = EffectWorld::cloth_only(carried.clone(), around());
+                    return Ok(Things { states, carried: Arc::new(carried), effects });
+                }
+                let around = around();
                 let effects = EffectWorld::new(objects, CarriedThings::clone(&object.carried), &[], around, tags);
                 Ok(Things { states, carried: Arc::clone(&object.carried), effects })
             }
@@ -569,7 +588,7 @@ impl Job {
     }
 
     /// Steps 2 to 5 of the module's list. Without `game_shaders` the plain
-    /// look, for which nothing runs.
+    /// look, for which only the sheets objects wear run.
     fn world(
         &mut self,
         subject: Subject<'_>,
@@ -612,7 +631,7 @@ impl Job {
         self.steps.extend(layers.iter().map(|made| (made.name, made.took)));
 
         self.progress.starts("the game's frame");
-        let Merged { mut scene, outputs, mut origins, clusters } = merge(layers);
+        let Merged { mut scene, outputs, mut origins, clusters, sheets } = merge(layers);
         scene.bounds = world_bounds(&scene, &origins, subject.kind());
         self.steps.end("merge");
         let merged = scene.meshes.len();
@@ -623,6 +642,10 @@ impl Job {
         name_origins(&mut origins, &scene, "frame");
 
         let piece_lights = Arc::new(structure_piece_lights(&cx, &scene, &origins));
+        let cubes = match (&materials, subject.level()) {
+            (Some(materials), Some(level)) => Arc::new(LevelCubes::build(materials, level)),
+            _ => Arc::default(),
+        };
         let assets = LevelAssets {
             game,
             kind: subject.kind(),
@@ -632,8 +655,10 @@ impl Job {
             clusters: Arc::new(clusters),
             visibility: subject.level().map(|level| Arc::new(LevelVisibility::new(&level.level, level.doors.as_deref().cloned()))),
             piece_lights,
+            cubes,
             interpolators: subject.level().map_or_else(Arc::default, |level| level.scenario.settings.interpolators.as_slice().into()),
             origins: Arc::new(origins),
+            sheets,
             stores,
         };
         let world = RenderWorld::new(assets, InstanceTable::from_rows(scene.instances), states, effects, frame);
@@ -744,6 +769,12 @@ pub struct ScenePart {
 /// Whatever a layer keeps that names meshes, materials or instances.
 pub trait LayerOutput: Any + Send + Sync {
     fn rebase(&mut self, at: SceneBase);
+
+    /// Which of the layer's instances are the sheets objects wear, rebased;
+    /// the merge gathers them into [`LevelAssets::sheets`].
+    fn sheets(&self) -> Option<SheetSwitches> {
+        None
+    }
 
     /// Skip whole-mesh speculation for layers whose warm pass uploads
     /// only a subset of the scene's CPU buffers.
@@ -986,6 +1017,7 @@ struct Merged {
     outputs: LayerOutputs,
     origins: SceneOrigins,
     clusters: ClusterLists,
+    sheets: SheetSwitches,
 }
 
 /// Puts the layers one after another in the order given and moves every number
@@ -995,6 +1027,7 @@ fn merge(layers: Vec<MadeLayer>) -> Merged {
     let mut outputs = Vec::new();
     let mut origins = SceneOrigins::default();
     let mut by_cluster = BTreeMap::new();
+    let mut sheets = SheetSwitches::default();
     for MadeLayer { name, part, .. } in layers {
         let base = SceneBase {
             mesh: scene.meshes.len() as u32,
@@ -1013,6 +1046,9 @@ fn merge(layers: Vec<MadeLayer>) -> Merged {
         scene.instances.append(&mut own.instances);
         if let Some(output) = &mut output {
             output.rebase(base);
+            if let Some(own) = output.sheets() {
+                sheets.extend(&own);
+            }
         }
         if let Some(output) = output.as_deref().map(as_any) {
             if let Some(structure) = output.downcast_ref::<StructureLayer>() {
@@ -1037,7 +1073,7 @@ fn merge(layers: Vec<MadeLayer>) -> Merged {
             outputs.push((name, output));
         }
     }
-    Merged { scene, outputs: LayerOutputs(outputs), origins, clusters: cluster_lists(by_cluster) }
+    Merged { scene, outputs: LayerOutputs(outputs), origins, clusters: cluster_lists(by_cluster), sheets }
 }
 
 /// Everything of `scene` that `origins` does not know yet is the layer `name`'s.

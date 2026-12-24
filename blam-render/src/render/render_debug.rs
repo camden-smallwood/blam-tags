@@ -185,6 +185,10 @@ pub struct OverlayInput {
     /// order. Neighbors with the same `depth_test` share one depth: list those
     /// without a test side by side.
     pub meshes: Vec<OverlayMesh>,
+    /// The Material Editor's highlight of the parts of one material, after
+    /// [`Self::meshes`]. It points at something for the editor alone: a still
+    /// leaves it out, as it leaves out the grid ([`Self::for_still`]).
+    pub highlight: Option<OverlayMesh>,
     /// For `DebugColor::{Palette, Pvs}`: from
     /// [`cluster_colors`](crate::render::render_debug_structure::cluster_colors).
     /// One storage buffer, written when the `Arc` changes; no scene is copied,
@@ -192,6 +196,20 @@ pub struct OverlayInput {
     pub cluster_colors: Option<Arc<[[u8; 4]]>>,
     /// Goes up when anything above changed.
     pub revision: u64,
+}
+
+impl OverlayInput {
+    /// What a still of the view shows of it: the object and its helpers, not
+    /// the ground grid or the Material Editor's highlight, which are the
+    /// editor's own.
+    pub fn for_still(&self) -> Self {
+        Self { under: None, highlight: None, ..self.clone() }
+    }
+
+    /// The meshes in the order they draw: [`Self::meshes`], then the highlight.
+    fn all_meshes(&self) -> impl Iterator<Item = &OverlayMesh> {
+        self.meshes.iter().chain(&self.highlight)
+    }
 }
 
 /// `see_through`: hidden parts again at [`SEE_THROUGH_ALPHA`].
@@ -622,7 +640,7 @@ impl OverlayFrame {
     fn take_meshes(&mut self, cx: &FrameContext<'_>) -> Vec<Step> {
         let input = Arc::clone(&self.input);
         let mut steps: Vec<Step> = Vec::new();
-        for mesh in &input.meshes {
+        for mesh in input.all_meshes() {
             let first = self.meshes.len();
             self.take_mesh(cx, mesh);
             let last = self.meshes.len();
@@ -1142,7 +1160,7 @@ pub struct OverlayStages {
 /// The target that [`overlay_stages`] needs beside the frame's own, when it
 /// needs one.
 pub fn overlay_target(cx: &FrameContext<'_>) -> Option<TargetDesc> {
-    (!cx.input.overlay.meshes.is_empty()).then(|| TargetDesc::full(TargetId::HelpersDepth, cx.caps.depth))
+    cx.input.overlay.all_meshes().next().is_some().then(|| TargetDesc::full(TargetId::HelpersDepth, cx.caps.depth))
 }
 
 /// What draws the view's [`OverlayInput`]. `light`: where the picture stands
@@ -1153,9 +1171,8 @@ pub fn overlay_stages(cx: &FrameContext<'_>, light: TargetRef) -> OverlayStages 
     let filled = |lines: &Arc<OverlayLines>| !lines.is_empty();
     let under = match light {
         TargetRef::Ldr => Under::Picture,
-        // An object alone: its light has its coverage in alpha, where the
-        // format has one.
-        TargetRef::Hdr | TargetRef::Depth | TargetRef::Frame(_) if cx.input.studio.is_some() && cx.caps.hdr.components() == 4 => Under::LightBehind,
+        // An object alone: its light has its coverage in alpha.
+        TargetRef::Hdr | TargetRef::Depth | TargetRef::Frame(_) if cx.input.studio.is_some() => Under::LightBehind,
         TargetRef::Hdr | TargetRef::Depth | TargetRef::Frame(_) => Under::Light,
     };
     let mut frame = OverlayFrame::of_lines(Arc::clone(input), under);
@@ -1520,5 +1537,138 @@ mod tests {
         };
         assert!(shoot(true).abs_diff(128) <= 2, "once: a half");
         assert!(shoot(false).abs_diff(191) <= 2, "twice: three quarters");
+    }
+
+    /// A still shows the object and its helpers: the ground grid and the
+    /// Material Editor's highlight are the editor's own and stay out of it.
+    /// The highlight draws after the other meshes.
+    #[test]
+    fn a_still_leaves_out_the_grid_and_the_highlight() {
+        let mut lines = OverlayLines::default();
+        lines.line([0.0; 3], [1.0, 0.0, 0.0], [255; 4]);
+        let mesh = |fill| OverlayMesh { what: OverlaySource::Instances(vec![(0, PartChoice::All)]), fill, edge: None, depth_test: true };
+        let input = OverlayInput {
+            under: Some(Arc::new(lines.clone())),
+            on_top: Some(Arc::new(lines)),
+            meshes: vec![mesh([1; 4])],
+            highlight: Some(mesh([2; 4])),
+            revision: 3,
+            ..OverlayInput::default()
+        };
+        let fills = |input: &OverlayInput| input.all_meshes().map(|mesh| mesh.fill).collect::<Vec<_>>();
+        assert_eq!(fills(&input), [[1; 4], [2; 4]]);
+        let still = input.for_still();
+        assert!(still.under.is_none(), "the grid is left out");
+        assert!(still.highlight.is_none(), "the highlight is left out");
+        assert!(still.on_top.is_some(), "the helpers stay");
+        assert_eq!(fills(&still), [[1; 4]], "the other meshes stay");
+    }
+
+    /// Halo 4's Cortana is a hologram, which lays no depth, and the grid is
+    /// drawn after her: it must go behind what her light covers (a user saw it
+    /// over her once). Where she shows, no pixel takes the grid's own color;
+    /// the control: where the backdrop shows, the grid does. Bloom is off, so
+    /// that nothing of hers spills onto the lines. The picture is 640 × 480:
+    /// at the opening camera she covers about 450 pixels of a 320 × 240 one,
+    /// too few for the control.
+    ///
+    /// She is see-through: the composite (`hologram_composite`, one and one
+    /// minus her alpha) lays her light over the frame by her alpha, so where
+    /// she shows is told by how much of the backdrop she hides, not by her
+    /// light: a dim figure of alpha `a` and light `C` differs from a backdrop
+    /// `B` by `C - a · B`, which on the page's dark backdrop can be under any
+    /// tolerance. Over black and white (`C + T · background`) she shows where
+    /// at most nine tenths of it shows through; there a grid line is dimmed by
+    /// a tenth or more and cannot keep its own color.
+    #[test]
+    fn halo4_hologram_draws_over_the_grid() {
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_studio::Backdrop;
+        use crate::render::views::render_view_frame::ViewInput;
+        use blam_sim::game::game_rules::GameRules;
+        use blam_tags::game::GameId;
+        let Some(mut shot) = WorldShot::object(GameId::Halo4, (b"bipd", r"objects\characters\storm_cortana\storm_cortana")) else { return };
+        shot.advance_to(2.0);
+        let rules = GameRules::of(shot.preview.world.assets.game).camera;
+        let view = shot.opening_camera().view(rules, [640, 480]);
+        let bounds = shot.preview.world.assets.bounds;
+        let [x, y, _] = bounds.center();
+        let (z, reach) = (bounds.min[2], 4.0 * bounds.radius().max(1.0));
+        let mut grid = OverlayLines::default();
+        for step in -40..=40 {
+            let along = step as f32 / 40.0 * reach;
+            grid.line([x + along, y - reach, z], [x + along, y + reach, z], [150, 150, 150, 255]);
+            grid.line([x - reach, y + along, z], [x + reach, y + along, z], [150, 150, 150, 255]);
+        }
+        let mut input = shot.input(view);
+        Arc::make_mut(input.studio.as_mut().expect("an object's page")).switches.bloom = false;
+        let bare = shot.draw(&input);
+        assert!(bare.stats.errors.is_empty(), "{:?}", bare.stats.errors);
+        let page = input.studio.as_ref().expect("an object's page").backdrop;
+        let on = |shot: &mut WorldShot, input: &mut ViewInput, grey: f32| {
+            Arc::make_mut(input.studio.as_mut().expect("an object's page")).backdrop = Backdrop::Theme([grey; 3]);
+            shot.draw(input).ldr
+        };
+        let (black, white) = (on(&mut shot, &mut input, 0.0), on(&mut shot, &mut input, 1.0));
+        Arc::make_mut(input.studio.as_mut().expect("an object's page")).backdrop = page;
+        let shows: Vec<bool> = black.as_chunks::<4>().0.iter().zip(white.as_chunks::<4>().0).map(|(b, w)| {
+            (0..3).map(|c| f32::from(w[c].saturating_sub(b[c]))).sum::<f32>() / (3.0 * 255.0) <= 0.9
+        }).collect();
+        input.overlay = Arc::new(OverlayInput { under: Some(Arc::new(grid)), ..OverlayInput::default() });
+        let gridded = shot.draw(&input);
+        let pixels = |ldr: &[u8]| ldr.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect::<Vec<_>>();
+        let (bare, gridded) = (pixels(&bare.ldr), pixels(&gridded.ldr));
+        let near = |a: [u8; 3], b: [u8; 3], tolerance: u8| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= tolerance);
+        let backdrop = bare[0];
+        // The grid's color: the commonest it lays on the backdrop.
+        let mut counts = std::collections::HashMap::new();
+        for (off, on) in bare.iter().zip(&gridded) {
+            if near(*off, backdrop, 2) && !near(*on, *off, 8) {
+                *counts.entry(*on).or_insert(0usize) += 1;
+            }
+        }
+        let on_backdrop = counts.values().sum::<usize>();
+        let (line, _) = counts.into_iter().max_by_key(|&(_, count)| count).expect("the grid draws");
+        let her = shows.iter().filter(|&&shows| shows).count();
+        let over_her = shows.iter().zip(bare.iter().zip(&gridded)).filter(|&(&shows, (off, on))| shows && !near(*on, *off, 2) && near(*on, line, 3)).count();
+        eprintln!("grid color {line:?}: {on_backdrop} pixels on the backdrop, {over_her} of her {her} pixels");
+        assert!(on_backdrop > 1000, "control: the grid draws on the backdrop: {on_backdrop}");
+        assert!(her > 1000, "control: she is in the picture: {her}");
+        assert!(over_her < 20, "the grid draws over the hologram: {over_her} pixels");
+    }
+
+    /// The ground grid goes under the game's composite: its slot comes before
+    /// the composite in every game that has one, and on a Halo 4 object's
+    /// page its stage tests the object's depth without writing the depth the
+    /// composite reads. Controls: lines that write depth make a stage that
+    /// writes it, and no grid adds no stage.
+    #[test]
+    fn the_grid_goes_under_the_games_composite() {
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_frame_slots::{Halo3Slot, Halo4Slot, ReachSlot};
+        use blam_sim::game::game_rules::GameRules;
+        use blam_tags::game::GameId;
+        assert!(Halo3Slot::HelpersUnder < Halo3Slot::Composite);
+        assert!(ReachSlot::HelpersUnder < ReachSlot::Composite);
+        assert!(Halo4Slot::HelpersUnder < Halo4Slot::Composite);
+
+        let Some(mut shot) = WorldShot::object(GameId::Halo4, (b"bipd", r"objects\characters\storm_cortana\storm_cortana")) else { return };
+        let view = shot.opening_camera().view(GameRules::of(Some(GameId::Halo4)).camera, SIZE);
+        let mut input = shot.input(view);
+        let grid = |write_depth: bool| {
+            let mut lines = OverlayLines { write_depth, ..OverlayLines::default() };
+            lines.line([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [150, 150, 150, 255]);
+            Arc::new(OverlayInput { under: Some(Arc::new(lines)), ..OverlayInput::default() })
+        };
+        let mut under = |shot: &mut WorldShot, overlay: Arc<OverlayInput>| {
+            input.overlay = overlay;
+            let frame = shot.frame(&input);
+            let stages = &frame.stages.stages;
+            let composite = stages.iter().position(|stage| stage.id == StageId::Composite).expect("Halo 4's composite");
+            stages.iter().position(|stage| stage.id == StageId::HelpersUnder).map(|at| (at < composite, stages[at].depth_read_only, stages[at].targets.depth))
+        };
+        assert_eq!(under(&mut shot, grid(false)), Some((true, true, Some(TargetRef::Depth))), "the grid before the composite, the depth only tested");
+        assert_eq!(under(&mut shot, grid(true)).map(|(_, read_only, _)| read_only), Some(false), "control: lines that write depth");
+        assert_eq!(under(&mut shot, Arc::new(OverlayInput::default())), None, "control: no grid, no stage");
     }
 }

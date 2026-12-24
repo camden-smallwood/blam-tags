@@ -20,6 +20,7 @@ use crate::shader_compiler::material_shader_halo4::{EmbeddedFiles, H4_DEFINES, e
 use crate::shader_compiler::shader_compile_gen3::{Method, engine_recipe, method_recipe};
 use crate::shader_compiler::shader_define_gen3::CompiledDefinition;
 use crate::shader_compiler::shader_include_gen3::include_tag;
+use crate::shader_library::engine_shaders::RASTERIZER_GLOBALS;
 use crate::shader_compiler::{Entry, PassRecipe, StageEntry, StageRecipe, StageText, global_shaders_halo4};
 use crate::stage::ShaderStage;
 use crate::translate::Dx9Pixel;
@@ -474,7 +475,23 @@ impl Job {
                 }
                 let recipe = match shader.row().dialect {
                     Gen3Dialect::Halo3 | Gen3Dialect::Reach => engine_recipe(*shader, *case),
-                    Gen3Dialect::Halo4 => global_shaders_halo4::engine_recipe(*shader, *case),
+                    Gen3Dialect::Halo4 => {
+                        // The game's own place for it (Ares `rasterizer_global_shaders.cpp`
+                        // loads the explicit shaders from `rasterizer_globals`).
+                        let path = match shader.row().explicit {
+                            Some(field) => {
+                                let named = ShaderFile::Tag { group: *b"rasg", name: RASTERIZER_GLOBALS.to_owned(), field };
+                                let text = self.open(&named, seen)?;
+                                let path = text.text.trim();
+                                if path.is_empty() {
+                                    return Err(ShaderFaultKind::MissingFile(named));
+                                }
+                                path.to_owned()
+                            }
+                            None => include_tag(Gen3Dialect::Halo4, shader.row().file),
+                        };
+                        global_shaders_halo4::engine_recipe(*shader, *case, &path)
+                    }
                 };
                 (recipe, None)
             }

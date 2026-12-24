@@ -269,4 +269,32 @@ mod tests {
         let passes = water_passes(&Halo1WaterShader { atmospheric_fog: true, ..water() }, 0, Dx9Place::Structure);
         assert_eq!(passes.iter().map(|pass| pass.water_fog).collect::<Vec<_>>(), [Some(2), Some(2), Some(1)]);
     }
+
+    /// With the Halo CE kit: b30's water (`base map alpha modulates
+    /// reflection` only) draws the opacity pass, then the reflection. The
+    /// base map (`water mask`, a dark blot in a white field) is clamped as
+    /// `rasterizer_water_draw` binds it (0x623200), so the blot covers one
+    /// stretch of the sea; the ripples are wrapped and animate.
+    #[test]
+    fn b30_water_clamps_its_mask_and_reads_its_ripples() {
+        use blam_sim::render_methods::render_state_dx9::Dx9Address;
+        use blam_sim::tag_files::test_kits::kit;
+        use blam_tags::game::GameId;
+
+        let Some(kit) = kit(GameId::HaloCe) else { return };
+        let tags = kit.tags();
+        let shader = tags.runtime::<Halo1Shader>((b"swat", r"levels\b30\shaders\water"), &()).expect("b30's water");
+        let Halo1Shader::Water(water) = &*shader else { panic!("a water shader") };
+        assert!(water.alpha_modulates_reflection && !water.color_modulates_background, "the kit's flags");
+        assert!(named(&water.base_map) && named(&water.ripple_maps), "the mask and the ripples are the kit's");
+        let passes = water_passes(water, 0, Dx9Place::Structure);
+        let [opacity, reflection] = passes.as_slice() else { panic!("opacity, reflection: {} passes", passes.len()) };
+        assert_eq!(opacity.depth, reflection.depth, "the mask and the reflection share one depth state");
+        assert!(opacity.depth.write, "regular water writes depth from the mask on");
+        assert!(opacity.blend.is_none(), "the mask replaces the frame's alpha");
+        let slot = |pass: &Dx9DrawPass, slot: u32| pass.textures.iter().find(|texture| texture.slot == slot).cloned().expect("bound");
+        assert_eq!(slot(opacity, 0).address, Some([Dx9Address::Clamp; 3]), "the mask is clamped");
+        assert_eq!(slot(reflection, 0).address, Some([Dx9Address::Wrap; 3]), "the ripples are wrapped");
+        assert!(opacity.own_animation.is_none() && reflection.own_animation.is_some());
+    }
 }

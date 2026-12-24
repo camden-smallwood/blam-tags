@@ -1,10 +1,11 @@
 //! A particle system's sprites.
 
 use crate::bitmaps::bitmap_group_halo1::{CeSpriteSheet, SpritePlaced};
-use crate::effects::classic_effects::{CeSprite, Screen, sort_together};
+use crate::effects::classic_effects::{CeSprite, Screen, SpriteShader};
 use crate::effects::effect_world::PartKey;
 use crate::effects::particle_systems_halo1::read::CeParticleState;
 use crate::effects::particle_systems_halo1::sim::{RunningSystem, share_left};
+use crate::objects::object_placement::ObjectIndex;
 use crate::render::render_blend_halo1::FramebufferBlend;
 use crate::render::render_view::ViewFrame;
 use crate::structures::structure_bsp_constants::ClusterReference;
@@ -64,9 +65,10 @@ pub(crate) fn system_sprites(system: &RunningSystem, screen: &Screen, out: &mut 
                 }
                 let Some((sheet, 1..)) = state.sheet else { continue };
                 let Some(sheet) = definition.sheets.get(usize::from(sheet)) else { continue };
-                let first = out.len();
                 Shown {
                     state,
+                    // The current state's for both draws (0x5C7F63, 0x5C8109).
+                    radius: current.radius,
                     sheet,
                     // The second sits a thousandth nearer, in view space.
                     center: std::array::from_fn(|axis| particle.position[axis] - view.forward[axis] * nudge),
@@ -77,10 +79,10 @@ pub(crate) fn system_sprites(system: &RunningSystem, screen: &Screen, out: &mut 
                     fade,
                     key: PartKey { run: system.run, slot: draw_slot(system.slot, particle.number, which) },
                     cluster: particle.cluster,
+                    object: system.object(),
                     view,
                 }
                 .build(sprite, kind.rotational.then_some(kind.flags.rotational_sideways), out);
-                sort_together(&mut out[first..]);
             }
         }
     }
@@ -96,6 +98,8 @@ fn draw_slot(system: u32, particle: u32, which: u32) -> u32 {
 /// One draw of one particle.
 struct Shown<'a> {
     state: &'a CeParticleState,
+    /// How far a `zsprite` map may move it.
+    radius: f32,
     sheet: &'a CeSpriteSheet,
     center: [f32; 3],
     axis: [f32; 3],
@@ -106,6 +110,7 @@ struct Shown<'a> {
     fade: f32,
     key: PartKey,
     cluster: Option<ClusterReference>,
+    object: Option<ObjectIndex>,
     view: &'a ViewFrame,
 }
 
@@ -152,7 +157,9 @@ impl Shown<'_> {
             look: Arc::clone(look),
             key: self.key,
             cluster: self.cluster,
+            object: self.object,
             first_person: false,
+            shader: Some(SpriteShader::of_state(self.state, self.radius)),
         });
     }
 

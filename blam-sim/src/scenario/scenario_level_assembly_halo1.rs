@@ -703,7 +703,10 @@ impl Reader<'_> {
         let root = tag.root();
         Some(Halo1Sky {
             tag: r.clone(),
-            model: reference(root, "model"),
+            // Some of the kit's skies keep the group of the older `model`;
+            // every model of Halo CE is a `gbxmodel` (as the sky object reads
+            // it, `object_placement::sky_model`).
+            model: reference(root, "model").map(|model| TagReference { group: Some(u32::from_be_bytes(*b"mod2")), ..model }),
             animation_graph: reference(root, "animation_graph"),
             outdoor_fog: sky_fog(AtmosphericFog::read(&root, "outdoor fog ")),
             indoor_fog: sky_fog(AtmosphericFog::read(&root, "indoor fog ")),

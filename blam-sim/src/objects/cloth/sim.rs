@@ -16,7 +16,7 @@ use crate::effects::surroundings::WindUse;
 use crate::game::world_clock::Discontinuity;
 use crate::objects::antennas::{ClassicSleep, PosedWidget, in_view};
 use crate::objects::flags_halo1::{self, RunningFlag};
-use crate::objects::object_attachments::Carried;
+use crate::objects::object_attachments::{Carried, CarriedSource};
 use crate::objects::object_markers::{MarkerAt, MarkerFallback, MarkerRule};
 use crate::objects::object_placement::ObjectIndex;
 use crate::objects::object_states::ObjectStates;
@@ -36,6 +36,12 @@ pub struct ClothWorld {
 #[derive(Default)]
 struct PinMarkers {
     permutations: Option<Arc<[Option<u16>]>>,
+    /// Which vertex each pin holds and the number of the marker that holds
+    /// it, laid once, under the permutations drawn when the sheet was made
+    /// (Halo 3 Sapien `cloth_new` 0x1409E3210 lays its attachments by
+    /// 0x1409E3880); `secondary`: the number the secondary marker took.
+    layout: Option<(Vec<(usize, usize)>, usize)>,
+    /// The pins whose markers the drawn permutations have.
     pins: Vec<(usize, MarkerAt)>,
     spheres: Vec<(MarkerAt, f32)>,
     flag: Vec<MarkerAt>,
@@ -96,7 +102,12 @@ impl ClothWorld {
         let mut frustums = None;
         for (&key, run) in &mut self.sheets {
             run.posed.follow(cx);
+            // The editor's switch for this sheet alone.
+            if let CarriedSource::Widget { index } = run.posed.carried.source {
+                run.posed.shown &= cx.states.sheet_shown(run.posed.carried.at.object, index);
+            }
             if reset {
+                run.markers = PinMarkers::default();
                 run.cloth = None;
                 run.flag = None;
                 run.sleep = ClassicSleep::default();
@@ -146,9 +157,13 @@ impl ClothWorld {
                 }
                 run.spheres.clear();
                 run.spheres.extend(run.markers.spheres.iter().map(|(marker, radius)| (position_of(cx.states.marker(marker)), *radius)));
-                if run.pins.is_empty() {
+                // A sheet is made only on markers the drawn permutations have
+                // (0x1409E3880 gives false for none, and `cloth_new` drops
+                // the sheet). Once made it runs on whatever is picked: a pin
+                // whose marker the permutations lack lets go of nothing
+                // ([`RunningCloth::take_held`]).
+                if run.pins.is_empty() && run.cloth.is_none() {
                     run.moved.clear();
-                    run.cloth = None;
                     run.last_tick = None;
                     continue;
                 }
@@ -254,20 +269,40 @@ impl PinMarkers {
             }));
             return;
         }
+        // `cloth_enforce_attachments` (Halo 3 Sapien 0x1409E2C90) finds the
+        // markers again each time, under the permutations drawn now
+        // (0x14094C540 at 0x1409E2E84, 0x1409E2EDD); a pin whose marker is
+        // missing is passed over (0x1409E2EE5). The secondary falls back on
+        // the attachment marker of its number. Halo 2 (0xA53BA0: 0x9CD0F0 per
+        // pin at 0xA53F50, none found skips it at 0xA53F5B), Reach (0x14115C3B0
+        // from the update 0x14115B780: 0x1410812C0 at 0x14115C629, none found
+        // skips every pin at 0x14115C64C) and Halo 4 (0x1412F4D90: 0x14120F710
+        // at 0x1412F50F5, 0x1412F5118) do the same, and each only sets a
+        // vertex's held bit (0xA54010, 0x14115C716, 0x1412F51E4). With fewer
+        // markers found than at the sheet's making, all three read the found
+        // list at the pin's place unchecked (0xA53F84, 0x14115C69B,
+        // 0x1412F5162), past what was found: no defined answer, and a pin
+        // without its marker is passed over here as in Halo 3.
         let markers = find(&cloth.attach_marker, cloth.rules.most_attachments as u8, MarkerFallback::None);
         let secondary = find(&cloth.secondary_marker, 1, MarkerFallback::None).into_iter().next();
-        let inverse = affine_inverse(&states.row(object).transform);
-        let local = |(index, marker): (usize, &MarkerAt)| {
-            (index, transform_point(&inverse, position_of(states.marker(marker))))
-        };
-        let ordered = cloth_pins(
-            markers.iter().enumerate().map(local).collect(),
-            secondary.as_ref().map(|marker| local((markers.len(), marker))),
-            cloth.grid.map(usize::from), cloth.places.len(), cloth.top, cloth.rules,
-        );
-        self.pins.extend(ordered.into_iter().filter_map(|ClothPin { vertex, node, .. }| {
-            markers.get(node).copied().or(secondary).map(|marker| (vertex, marker))
-        }));
+        if self.layout.is_none() && !markers.is_empty() {
+            let inverse = affine_inverse(&states.row(object).transform);
+            let local = |(index, marker): (usize, &MarkerAt)| {
+                (index, transform_point(&inverse, position_of(states.marker(marker))))
+            };
+            let ordered = cloth_pins(
+                markers.iter().enumerate().map(local).collect(),
+                secondary.as_ref().map(|marker| local((markers.len(), marker))),
+                cloth.grid.map(usize::from), cloth.places.len(), cloth.top, cloth.rules,
+            );
+            self.layout = Some((ordered.into_iter().map(|ClothPin { vertex, node, .. }| (vertex, node)).collect(), markers.len()));
+        }
+        if let Some((layout, secondary_at)) = &self.layout {
+            self.pins.extend(layout.iter().filter_map(|&(vertex, node)| {
+                let marker = if node == *secondary_at { secondary.or_else(|| markers.get(node).copied()) } else { markers.get(node).copied() };
+                marker.map(|marker| (vertex, marker))
+            }));
+        }
         self.spheres.extend(cloth.spheres.iter().filter_map(|(name, radius)| {
             find(name, 1, MarkerFallback::None).into_iter().next().map(|marker| (marker, *radius))
         }));
@@ -343,12 +378,15 @@ impl RunningCloth {
         }
     }
 
-    /// Which of the sheet's vertices `cloth`'s pins hold, one flag a vertex,
-    /// in the reused buffer, taken out for the caller to give back: a pin
-    /// lookup is then one index, not a walk over the pins.
+    /// Which of the sheet's vertices are held, one flag a vertex, taken out
+    /// for the caller to give back: a pin lookup is then one index, not a
+    /// walk over the pins. A vertex a pin has once held stays held when its
+    /// marker goes: Halo 3 Sapien only ever sets its flag (0x1409E2F5C; the
+    /// mask is cleared by `cloth_new` alone, 0x1409E32D4), and the verlet
+    /// and the relaxation leave a flagged vertex where it is (0x1409E40B3,
+    /// 0x1409E2333).
     fn take_held(&mut self, pins: &[(usize, [f32; 3])]) -> Vec<bool> {
         let mut held = std::mem::take(&mut self.held);
-        held.clear();
         held.resize(self.places.len(), false);
         for &(vertex, _) in pins {
             if let Some(flag) = held.get_mut(vertex) {
@@ -571,5 +609,366 @@ mod tests {
         assert!(!cloth_tick(10, 8, 3, Some(6)));
         assert!(cloth_tick(10, 8, 3, Some(2)));
         assert!(cloth_tick(10, 4, 4, Some(8)));
+    }
+
+    use super::super::links::{flag_grid, generate_links};
+    use super::super::rules::{ClothRules, gravity_per_tick};
+    use crate::game::game_rules::MCC_TICK_RATE;
+    use blam_tags::math::real_math::distance;
+    use blam_tags_definitions::runtime::TagReference;
+
+    /// A 4 by 4 sheet 0.1 apart, as the kit's Halo 3 flag sets its
+    /// properties, pinned by its first column's ends.
+    fn hung(rules: &'static ClothRules) -> (ClothDefinition, RunningCloth, Vec<(usize, [f32; 3])>) {
+        let (places, uvs, indices) = flag_grid([4, 4], [0.1, 0.1], rules);
+        let links = generate_links(&places, &indices, 2.0);
+        let pins: Vec<_> = cloth_pins(vec![(0, [0.0, 0.0, 1.0]), (0, [0.0, 0.0, 0.7])], None, [4, 4], 16, false, rules)
+            .into_iter().map(|pin| (pin.vertex, pin.position)).collect();
+        let cloth = ClothDefinition {
+            tag: TagReference::default(), rules, places, uvs,
+            indices: indices.into_iter().map(|index| index as u32).collect(),
+            grid: [4, 4], links, attach_marker: String::new(), secondary_marker: String::new(), spheres: Vec::new(),
+            iterations: 5, gravity: 0.5 * gravity_per_tick(rules.tick_rate), drag: 0.01, wind_scale: 0.15,
+            flappiness: 0.25, shader: None, flag: None, top: false,
+        };
+        let running = RunningCloth::at_rest(&cloth, &pins, [0.0; 3]);
+        (cloth, running, pins)
+    }
+
+    /// `cloth_update` runs a sheet at most once a game tick (each of the
+    /// step's ticks, [`ClothWorld::step`]); how many ticks a frame runs is the
+    /// clock's (`world_clock`'s `the_same_time_gives_the_same_ticks_at_any_redraw_rate`).
+    /// Every game's cloth ticks at MCC's 60.
+    #[test]
+    fn cloth_steps_by_its_games_ticks_whatever_the_frame_rate() {
+        for rules in [ClothRules::HALO2, ClothRules::HALO3, ClothRules::ODST, ClothRules::REACH, ClothRules::HALO4] {
+            assert_eq!(rules.tick_rate, MCC_TICK_RATE);
+        }
+    }
+
+    /// Halo 3 Sapien 0x1409E20E0: at most 15 iterations (0x1409E2141), and the
+    /// sixteenth pass ends a sheet that keeps coming apart (0x1409E25E6) past
+    /// an error of 2.
+    #[test]
+    fn a_sheet_that_comes_apart_has_its_pass_over_up_to_the_sixteenth() {
+        let (mut cloth, mut running, pins) = hung(&ClothRules::HALO3);
+        assert_eq!(running.relax(&cloth, &pins), 5, "a sound sheet takes what the tag asks");
+        cloth.iterations = 40;
+        assert_eq!(running.relax(&cloth, &pins), 15, "and no more than the limit");
+        cloth.iterations = 5;
+        let held = pins[0].0;
+        cloth.links.iter_mut().find(|link| link.ends.contains(&held)).unwrap().length += 100.0;
+        assert_eq!(running.relax(&cloth, &pins), 16, "one that never settles stops all the same");
+    }
+
+    /// Reach (`tag_test` 0x140D96750): at most 9 iterations, and the tenth
+    /// pass ends the loop (0x140D96CCB).
+    #[test]
+    fn a_reach_sheet_that_comes_apart_has_its_pass_over_up_to_the_tenth() {
+        let (mut cloth, mut running, pins) = hung(&ClothRules::REACH);
+        assert_eq!(running.relax(&cloth, &pins), 5, "a sound sheet takes what the tag asks");
+        cloth.iterations = 40;
+        assert_eq!(running.relax(&cloth, &pins), 9);
+        cloth.iterations = 5;
+        let held = pins[0].0;
+        cloth.links.iter_mut().find(|link| link.ends.contains(&held)).unwrap().length += 100.0;
+        assert_eq!(running.relax(&cloth, &pins), 10);
+    }
+
+    /// A pin whose marker the drawn permutations lose leaves its vertex out
+    /// of the verlet: Halo 3 Sapien only ever sets a vertex's held flag
+    /// (0x1409E2F5C), and its verlet passes a held vertex over (0x1409E40B3).
+    /// What no pin held still falls.
+    #[test]
+    fn a_pin_whose_marker_goes_keeps_its_vertex_out_of_the_verlet() {
+        let (cloth, mut running, pins) = hung(&ClothRules::HALO3);
+        running.integrate(&cloth, [0.0; 3], &pins);
+        let kept: Vec<[f32; 3]> = pins.iter().map(|&(vertex, _)| running.places[vertex]).collect();
+        let free = running.places[15];
+        running.integrate(&cloth, [0.0, 0.05, 0.0], &[]);
+        for (&(vertex, _), kept) in pins.iter().zip(&kept) {
+            assert_eq!(running.places[vertex], *kept, "vertex {vertex} let go");
+        }
+        assert!(running.places[15] != free, "the free corner stood still");
+    }
+
+    #[test]
+    fn spheres_push_points_to_their_skin_and_leave_the_rest() {
+        let center = [1.0, 2.0, 3.0];
+        let mut running = RunningCloth {
+            places: vec![[1.0, 2.0, 3.5], [1.0, 2.0, 5.5], [1.0, 2.0, 3.005]],
+            ..RunningCloth::default()
+        };
+        running.collide(&[(center, 1.0)]);
+        assert_eq!(running.places[0], [1.0, 2.0, 4.0], "inside goes out along its own line");
+        assert_eq!(running.places[1], [1.0, 2.0, 5.5], "outside stays");
+        assert_eq!(running.places[2], [1.0, 3.0, 3.0], "at the centre it goes to the left");
+    }
+
+    #[test]
+    fn a_sheet_stays_on_its_pins_and_near_its_size() {
+        let (cloth, mut running, pins) = hung(&ClothRules::HALO3);
+        let mut wind = HeldWind::default();
+        for tick in 0..300 {
+            running.tick(&cloth, &pins, &[], wind.step(tick as f32));
+        }
+        for &(vertex, place) in &pins {
+            assert_eq!(running.places[vertex], place);
+        }
+        for link in &cloth.links {
+            let length = distance(running.places[link.ends[0]], running.places[link.ends[1]]);
+            assert!(length.is_finite() && length < link.length * 1.5, "{length} against {}", link.length);
+        }
+    }
+
+    #[test]
+    fn gravity_pulls_what_is_not_pinned_and_wind_stirs_it() {
+        let settled = |gravity: f32, blow: bool| {
+            let (mut cloth, mut running, pins) = hung(&ClothRules::HALO3);
+            cloth.gravity = gravity;
+            let mut wind = HeldWind::default();
+            for tick in 0..120 {
+                let push = if blow { wind.step(tick as f32) } else { [0.0; 3] };
+                running.tick(&cloth, &pins, &[], push);
+            }
+            running.places[15]
+        };
+        let weight = gravity_per_tick(ClothRules::HALO3.tick_rate);
+        let (weightless, weighted) = (settled(0.0, false), settled(weight, false));
+        assert!(weighted[2] < weightless[2] - 1e-4, "{weighted:?} against {weightless:?}");
+        assert!(weighted[1].abs() < 1e-3, "nothing pushes it out of its plane");
+        let blown = settled(weight, true);
+        assert!(distance(blown, weighted) > 1e-4, "{blown:?} against {weighted:?}");
+    }
+
+    /// Halo 2's `cloth_constrain_positions` (Sapien 0xA53150): each link pulls
+    /// by `(rest² / (length² + rest²) - 0.5) · length` (0xA532C6..0xA532E8).
+    #[test]
+    fn halo_2_links_pull_a_stretched_sheet_back_with_the_pin_held() {
+        let (cloth, _, pins) = hung(&ClothRules::HALO2);
+        let pins = &pins[..1];
+        let mut running = RunningCloth::at_rest(&cloth, pins, [0.0; 3]);
+        running.places[15][1] += 0.3;
+        for _ in 0..200 {
+            running.relax_pulling(&cloth, pins);
+        }
+        assert_eq!(running.places[pins[0].0], pins[0].1);
+        for link in &cloth.links {
+            let length = distance(running.places[link.ends[0]], running.places[link.ends[1]]);
+            assert!((length - link.length).abs() < 0.05, "{length} against {}", link.length);
+        }
+    }
+
+    #[test]
+    fn a_halo_2_link_at_length_does_not_pull() {
+        let (cloth, mut running, _) = hung(&ClothRules::HALO2);
+        let before = running.places.clone();
+        running.relax_pulling(&cloth, &[]);
+        for (place, was) in running.places.iter().zip(&before) {
+            assert!(distance(*place, *was) < 0.02, "the rough root leaves only a little");
+        }
+    }
+
+    #[test]
+    fn halo_2_normals_keep_some_of_the_last_tick() {
+        let (cloth, mut running, _) = hung(&ClothRules::HALO3);
+        running.normals = vec![[1.0, 0.0, 0.0]; running.places.len()];
+        running.calculate_normals(&cloth);
+        let halo3 = running.normals[5];
+        let halo2 = ClothDefinition { rules: &ClothRules::HALO2, ..cloth };
+        running.normals = vec![[1.0, 0.0, 0.0]; running.places.len()];
+        running.calculate_normals(&halo2);
+        assert_ne!(running.normals[5], halo3);
+    }
+
+    /// Reach's reset (the 360's 0x82C90BF8) leaves the sheet at the world's
+    /// origin, and `cloth_enforce_attachments` (0x82C8F9B0) carries it to the
+    /// object's bounding sphere once that is more than 0.4 away; Halo 3 moves
+    /// it up to its first pin.
+    #[test]
+    fn a_reach_sheet_starts_at_its_objects_bounding_sphere() {
+        let (cloth, _, pins) = hung(&ClothRules::HALO3);
+        let reach = ClothDefinition { rules: &ClothRules::REACH, ..cloth.clone() };
+        let start = |cloth: &ClothDefinition, center: [f32; 3]| {
+            let mut running = RunningCloth::at_rest(cloth, &pins, center);
+            running.pin(cloth, &pins);
+            running
+        };
+        let far = start(&reach, [0.0, 0.0, 2.0]);
+        assert_eq!(far.places[15], [cloth.places[15][0], 0.0, cloth.places[15][2] + 2.0]);
+        assert_eq!(far.last[15], far.places[15], "its last places go with it");
+        assert_eq!(start(&reach, [0.0, 0.0, 0.3]).places[15], cloth.places[15], "a sphere within 0.4 leaves it");
+        let halo3 = start(&cloth, [0.0, 0.0, 2.0]);
+        assert_eq!(halo3.places[15], [cloth.places[15][0], 0.0, cloth.places[15][2] + pins[0].1[2]], "at the first pin");
+        // Once there, it is carried only by a jump.
+        let mut moved = far.clone();
+        moved.center = [0.0, 0.0, 2.3];
+        moved.pin(&reach, &pins);
+        assert_eq!(moved.places[15], far.places[15]);
+    }
+
+    use crate::tag_files::test_kits;
+    use blam_tags::game::GameId;
+
+    const KIT_FLAG: &str = r"objects\weapons\multiplayer\flag\flag";
+
+    fn weapon(path: &str) -> TagReference {
+        TagReference { group: Some(u32::from_be_bytes(*b"weap")), path: path.to_owned() }
+    }
+
+    /// An object preview's floor with a wind that turns and swells with the
+    /// time: Halo 3 and ODST cloth takes the level's wind
+    /// (`ClothWind::Level`), which an object opened alone has none of.
+    #[derive(Debug)]
+    struct Gusts(crate::effects::surroundings::GridSurroundings);
+
+    use crate::effects::surroundings::Surroundings;
+
+    impl Surroundings for Gusts {
+        fn first_hit(&self, from: [f32; 3], step: [f32; 3], test: &crate::effects::surroundings::SurfaceTest) -> Option<crate::effects::surroundings::SurfaceHit> {
+            self.0.first_hit(from, step, test)
+        }
+        fn medium(&self, at: [f32; 3]) -> crate::physics::point_physics::Medium {
+            self.0.medium(at)
+        }
+        fn current(&self, at: [f32; 3]) -> [f32; 3] {
+            self.0.current(at)
+        }
+        fn wind(&self, _: [f32; 3], time: f64, _: WindUse) -> [f32; 3] {
+            let time = time as f32;
+            [1.5 + (time * 1.7).sin(), 0.8 * (time * 1.3).cos(), 0.2 * (time * 2.9).sin()]
+        }
+        fn cluster(&self, at: [f32; 3]) -> Option<crate::structures::structure_bsp_constants::ClusterReference> {
+            self.0.cluster(at)
+        }
+        fn light(&self, at: [f32; 3]) -> crate::effects::surroundings::SurroundingLight {
+            self.0.light(at)
+        }
+        fn sheltered(&self, at: [f32; 3]) -> bool {
+            self.0.sheltered(at)
+        }
+        fn light_listing(&self, search: &crate::objects::light_locations::LightSearch) -> Option<crate::objects::light_locations::LightListing> {
+            self.0.light_listing(search)
+        }
+    }
+
+    /// The kit flag's one sheet and its pins, laid on its model's markers as
+    /// `PinMarkers::find` lays them: the attachment markers in the game's
+    /// search order up to the game's most, then the secondary.
+    fn kit_flag_pins(game: GameId) -> Option<(Arc<ClothDefinition>, Vec<ClothPin>)> {
+        let kit = test_kits::kit(game)?;
+        let tags = kit.tags();
+        let object = tags.runtime::<crate::objects::object_definitions::ObjectDefinition>(&weapon(KIT_FLAG), &())
+            .unwrap_or_else(|error| panic!("{game:?}: {error}"));
+        let [cloth] = object.cloths.as_slice() else { panic!("{game:?}: {} sheets", object.cloths.len()) };
+        let model = object.model.as_ref().unwrap_or_else(|| panic!("{game:?}: the flag's model"));
+        let named = |name: &str| -> Vec<[f32; 3]> {
+            model.markers.iter()
+                .filter(|marker| !name.is_empty() && marker.group.eq_ignore_ascii_case(name))
+                .map(|marker| position_of(marker.frame))
+                .collect()
+        };
+        let markers: Vec<_> = named(&cloth.attach_marker).into_iter().take(cloth.rules.most_attachments).enumerate().collect();
+        let secondary = named(&cloth.secondary_marker).first().map(|&place| (markers.len(), place));
+        let pins = cloth_pins(markers, secondary, cloth.grid.map(usize::from), cloth.places.len(), cloth.top, cloth.rules);
+        Some((Arc::clone(cloth), pins))
+    }
+
+    /// The kit's Reach flag has ten `flag_attach` markers up its pole, and
+    /// hangs from all ten, down its first column.
+    #[test]
+    fn kit_reach_flag_hangs_from_all_ten_markers() {
+        let Some((cloth, pins)) = kit_flag_pins(GameId::HaloReach) else { return };
+        assert_eq!(*cloth.rules, ClothRules::REACH);
+        assert_eq!(pins.iter().map(|pin| pin.vertex).collect::<Vec<_>>(), [0, 10, 20, 30, 40, 50, 60, 70, 80, 90]);
+    }
+
+    /// The kit's Halo 3 flag (three `flag_attach` markers and the secondary
+    /// `flag_attach01`) keeps Halo 3's rules: six pins at most, and the
+    /// secondary pins the sheet's last vertex.
+    #[test]
+    fn kit_halo_3_cloth_stays_halo_3s() {
+        let Some((cloth, pins)) = kit_flag_pins(GameId::Halo3) else { return };
+        assert_eq!(*cloth.rules, ClothRules::HALO3);
+        assert!(pins.len() <= 6, "{} pins", pins.len());
+        assert_eq!(pins.last().map(|pin| pin.vertex), Some(cloth.places.len() - 1), "the secondary");
+    }
+
+    /// Each game's kit flag, opened alone in a wind ([`Gusts`]) and run by its
+    /// world, moves its sheet as the clock runs and leaves it where it is when
+    /// the clock stands (a step of no ticks). Halo CE's stepped flag is no longer the
+    /// sheet it loaded with.
+    #[test]
+    fn each_games_flag_cloth_moves_and_stands_still_when_the_clock_does() {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::effects::effect_world::EffectWorld;
+        use crate::effects::particles::collision_heap::ParticleHeap;
+        use crate::effects::surroundings::GridSurroundings;
+        use crate::game::world_clock::WorldClock;
+        use crate::objects::carried::carried;
+        use crate::objects::object_placement::{ObjectPicks, opened_object};
+        use crate::objects::object_states::{ObjectMoment, ObjectStates};
+        use crate::render::render_view::{look_along, reversed_projection};
+
+        let position = [-3.0, 0.0, 0.5];
+        let eyes = [View {
+            position,
+            forward: [1.0, 0.0, 0.0],
+            view: look_along(position, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            projection: reversed_projection(std::f32::consts::FRAC_PI_2, 1.0, 0.01, None),
+            size: [256; 2],
+            ..View::default()
+        }];
+        let mut failures = Vec::new();
+        for (game, path) in [
+            (GameId::HaloCe, r"weapons\flag\flag"),
+            (GameId::Halo2, KIT_FLAG),
+            (GameId::Halo3, KIT_FLAG),
+            (GameId::Halo3Odst, KIT_FLAG),
+            (GameId::HaloReach, KIT_FLAG),
+            (GameId::Halo4, KIT_FLAG),
+        ] {
+            let Some(kit) = test_kits::kit(game) else { continue };
+            let tags = kit.tags();
+            let objects = Arc::new(opened_object(&weapon(path), &ObjectPicks::default(), &tags)
+                .unwrap_or_else(|error| panic!("{game:?}: {error}")));
+            let things = carried(&objects, &tags);
+            if things.cloths.is_empty() {
+                failures.push(format!("{game:?}: the flag has no cloth"));
+                continue;
+            }
+            let mut states = ObjectStates::new(Arc::clone(&objects), &ObjectClips::new(&tags));
+            let mut world = EffectWorld::new(&objects, things, &[], Arc::new(Gusts(GridSurroundings { floor: -1.0e6 })), &tags);
+            let (mut clock, mut heap) = (WorldClock::for_game(game), ParticleHeap::default());
+            // Each sheet's revision, vertices, and the sheet it loaded with.
+            let mut sheets = |ticks: u64| -> Vec<(u64, Vec<ClothVertex>, Vec<ClothVertex>)> {
+                let step = clock.advance_ticks(ticks);
+                let moment = ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &eyes };
+                states.step(&moment);
+                world.step(&states, &mut heap, &moment);
+                let parts: Vec<_> = world.cloths.parts().map(|part| (part.key, ClothWorld::sheet(part.definition).vertices)).collect();
+                parts.into_iter().filter_map(|(key, rest)| {
+                    world.cloths.moved(key, u64::MAX).map(|(revision, vertices)| (revision, vertices.to_vec(), rest))
+                }).collect()
+            };
+            sheets(1);
+            let early = sheets(60);
+            let late = sheets(90);
+            let still = sheets(0);
+            if early.is_empty() {
+                failures.push(format!("{game:?}: no sheet runs"));
+                continue;
+            }
+            if early.iter().zip(&late).any(|(early, late)| early.1 == late.1) {
+                failures.push(format!("{game:?}: the sheet did not move with the clock"));
+            }
+            if late != still {
+                failures.push(format!("{game:?}: the sheet moved with the clock standing"));
+            }
+            if game == GameId::HaloCe && late.iter().any(|(_, vertices, rest)| vertices == rest) {
+                failures.push(format!("{game:?}: the stepped flag is the sheet it loaded with"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

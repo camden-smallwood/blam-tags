@@ -1226,4 +1226,26 @@ mod tests {
             assert_eq!(part(&up, face)[middle + axis], value, "face {face}");
         }
     }
+
+    /// With the Halo 3 kit: a bitmap goes up with the levels it stores. The
+    /// elite's head diffuse, built without mips, is one level (its eyes,
+    /// which a made chain blurs far off); the helmet's goes up with all of
+    /// its stored chain.
+    #[test]
+    fn a_decode_registers_its_bitmaps_levels() {
+        use blam_sim::tag_files::test_kits::kit;
+        let Some(kit) = kit(GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let table = TextureTable::new(kit);
+        let levels = |path: &str| {
+            let key = tags.key((b"bitm", path)).unwrap_or_else(|why| panic!("{path}: {why}"));
+            let stored = tags.runtime::<BitmapHeader>(&key, &()).unwrap_or_else(|why| panic!("{path}: {why}")).levels(0).len() as u32;
+            let texture = table.get(&tags, &BitmapUse::Tag(key), 0, TextureKind::D2, SamplerState::wrap()).expect("a bitmap's texture");
+            (texture.source.load().unwrap_or_else(|why| panic!("{path}: {why:?}")).mips, stored)
+        };
+        assert_eq!(levels(r"objects\characters\elite\bitmaps\newelitehead_diffuse"), (1, 1));
+        let (helmet, stored) = levels(r"objects\characters\elite\bitmaps\elite_helmet_diffuse");
+        assert!(stored > 1, "the helmet stores its chain ({stored})");
+        assert_eq!(helmet, stored);
+    }
 }

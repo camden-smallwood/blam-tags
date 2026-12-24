@@ -243,6 +243,13 @@ pub(crate) trait GameLighting: Send + Sync {
     /// The light of a point in the open.
     fn point(&self, level: &Level, at: [f32; 3]) -> SurroundingLight;
 
+    /// The light of a point in the open from the placed air probes alone: an
+    /// effect that is `lightprobe only sample airprobes` (Halo 4 and Halo 2
+    /// Anniversary). A game without the flag samples as [`Self::point`].
+    fn air_point(&self, level: &Level, at: [f32; 3]) -> SurroundingLight {
+        self.point(level, at)
+    }
+
     /// Before the objects of a level just loaded are lit.
     fn before_all(&self, scene: &LightingScene<'_>) {
         let _ = scene;
@@ -391,6 +398,13 @@ impl PointLightSampler for PointLight {
     fn at(&self, point: [f32; 3]) -> SurroundingLight {
         match &self.0.lighting {
             Some(lighting) => lighting.point(&self.0.level, point),
+            None => surrounding_light(&Sh9Light::default_sample(), DEFAULT_SAMPLE_DIFFUSE),
+        }
+    }
+
+    fn air_at(&self, point: [f32; 3]) -> SurroundingLight {
+        match &self.0.lighting {
+            Some(lighting) => lighting.air_point(&self.0.level, point),
             None => surrounding_light(&Sh9Light::default_sample(), DEFAULT_SAMPLE_DIFFUSE),
         }
     }
@@ -1374,7 +1388,7 @@ fn surrounding_light(light: &Sh9Light, diffuse: [f32; 3]) -> SurroundingLight {
 }
 
 fn particle_light(probe: [[f32; 4]; 10], diffuse: [f32; 3]) -> SurroundingLight {
-    SurroundingLight { diffuse, ambient: std::array::from_fn(|channel| probe[0][channel] * 0.282_094_8), probe }
+    SurroundingLight { diffuse, ambient: std::array::from_fn(|channel| probe[0][channel] * 0.282_094_8), probe, intensity: None, color: None }
 }
 
 /// The BSP an object is in, for its `Lbsp`: the one holding its position,
@@ -1868,5 +1882,64 @@ mod tests {
         assert_eq!(c[1], [6.0, 2.0, -4.0, 0.0]);
         assert_eq!(c[4], [-8.0, 10.0, 14.0, 0.0]);
         assert_eq!(c[7][0], -16.0);
+    }
+
+    /// `scenario` of `game`'s kit loaded, its objects lit; `None` skips.
+    fn lit_level(game: GameId, scenario: &str) -> Option<(Tags, crate::scenario::scenario_zone_state::LoadedLevel, ObjectStates)> {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::scenario::scenario_zone_state::{LevelInputs, LoadedLevel};
+        let tags = crate::tag_files::test_kits::kit(game)?.tags();
+        if !tags.exists(("scenario", scenario)) {
+            eprintln!("skipping: {}'s kit has no {scenario}", game.as_str());
+            return None;
+        }
+        let inputs = LevelInputs { scenario, selection: None, creation: Default::default(), previous: None, threads: 4 };
+        let loaded = LoadedLevel::load(&tags, &inputs).unwrap_or_else(|error| panic!("{scenario}: {error}"));
+        let mut states = ObjectStates::new(Arc::clone(&loaded.objects), &ObjectClips::new(&tags));
+        loaded.lighter.light_all(&mut states);
+        Some((tags, loaded, states))
+    }
+
+    /// Halo 3 (guardian) and ODST (riverworld): the level's chocolate mountain
+    /// is read, and every lit object carries its own type's `min luminance`
+    /// (ODST by its own type enum, H3 Sapien `0x1407FFC90`, ODST
+    /// `0x140889830`); a dim light under a positive minimum is raised at draw.
+    /// Control: bunkerworld names no chocolate mountain, so no object is.
+    #[test]
+    #[allow(clippy::needless_range_loop, reason = "the index reads parallel arrays")]
+    fn halo3_and_odst_objects_take_their_types_minimum() {
+        for (game, scenario) in [(GameId::Halo3, r"levels\multi\guardian\guardian"), (GameId::Halo3Odst, r"levels\multi\riverworld\riverworld")] {
+            let Some((tags, loaded, states)) = lit_level(game, scenario) else { continue };
+            let mountain = level_mountain(&loaded.level, true, &tags).unwrap_or_else(|| panic!("{scenario}: no chocolate mountain"));
+            assert!(!mountain.per_type.is_empty(), "{scenario}");
+            let (mut lit, mut positive) = (0, 0);
+            for (index, entry) in loaded.objects.iter() {
+                let ObjectLight::Halo3(light) = &states.row(index).light else { continue };
+                lit += 1;
+                let want = mountain.for_type(game, entry.kind).map_or(0.0, |data| data.min_luminance);
+                assert_eq!(light.mountain_min_luminance, want, "{scenario}: {:?}", entry.kind);
+                if want > 0.0 {
+                    positive += 1;
+                    let mut sample = light.sample;
+                    sample.sh.0 = [[0.0; 9]; 3];
+                    for c in 0..3 {
+                        sample.sh.0[c][0] = 0.001;
+                    }
+                    let dim = Halo3ObjectLight { mountain_min_luminance: want, ..Halo3ObjectLight::new(sample) };
+                    assert!(dim.constants_at(1.0)[0][0] > dim.constants[0][0], "{scenario}: a dim {:?} is raised", entry.kind);
+                } else {
+                    assert_eq!(light.constants_at(1.0), light.constants, "{scenario}: {:?} with no minimum is unchanged", entry.kind);
+                }
+            }
+            assert!(lit > 0, "{scenario}: no object was lit");
+            eprintln!("{scenario}: {positive} of {lit} lit objects under a positive minimum");
+        }
+        let Some((tags, loaded, states)) = lit_level(GameId::Halo3, r"levels\dlc\bunkerworld\bunkerworld") else { return };
+        assert!(level_mountain(&loaded.level, true, &tags).is_none(), "control: bunkerworld names none");
+        for (index, _) in loaded.objects.iter() {
+            if let ObjectLight::Halo3(light) = &states.row(index).light {
+                assert!(light.mountain_min_luminance == 0.0 && light.constants_at(1.0) == light.constants);
+            }
+        }
     }
 }

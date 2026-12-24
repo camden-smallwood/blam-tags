@@ -386,3 +386,87 @@ fn a_zone_switch_takes_over_the_bsps_both_sets_hold() {
     assert_eq!(skies(&back), skies(&fresh));
     assert_ne!(created(&whole), created(&fresh), "control: the whole level creates others");
 }
+
+/// Guardian's flocks read and place their boids, each a creature from the
+/// creature palette, and the level creates its effect scenery as effect
+/// scenery objects. The counts print. (Ported from Baboon
+/// `next/games/halo3/effects.rs`, whose attachment half is not kept: the
+/// level does not list effect scenery attachments of its own.)
+#[test]
+fn guardian_effect_scenery_and_flocks_read() {
+    use blam_sim::ai::ai_flocks::place_flocks;
+    let Some(kit) = kit(GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\multi\\guardian\\guardian", None);
+    let level = &loaded.level;
+    let flocks = &level.scenario.flocks;
+    let boids = place_flocks(level, &loaded.objects, 1);
+    let effect_scenery = level.objects.iter().filter(|object| level.scenario.placements[PlacementSlot(object.placement)].kind == ObjectType::EffectScenery).count();
+    eprintln!("guardian: {} flocks, {} boids, {effect_scenery} effect scenery objects", flocks.len(), boids.len());
+    assert!(!flocks.is_empty() && !boids.is_empty(), "guardian has flocks");
+    assert!(boids.iter().all(|boid| boid.definition.group == Some(u32::from_be_bytes(*b"crea"))), "boid creatures come from the creature palette");
+    assert!(effect_scenery > 0, "guardian creates effect scenery");
+}
+
+/// The shield parts of the effects a level's objects run at rest, on their
+/// objects, after the world's first tick: each part's tag. A world starts
+/// nothing until it steps (`StartedEffects::step` begins the hung effects).
+fn shields_at_rest(loaded: &LoadedLevel, tags: &Tags) -> Vec<String> {
+    use blam_sim::animations::clip_poses::ObjectClips;
+    use blam_sim::effects::effect_world::EffectWorld;
+    use blam_sim::effects::effects::definition::EffectPartKind;
+    use blam_sim::effects::effects::started::EffectHost;
+    use blam_sim::effects::particles::collision_heap::ParticleHeap;
+    use blam_sim::effects::surroundings::GridSurroundings;
+    use blam_sim::game::world_clock::WorldClock;
+    use blam_sim::objects::carried::carried;
+    use blam_sim::objects::object_states::{ObjectMoment, ObjectStates};
+    let objects = Arc::clone(&loaded.objects);
+    let mut states = ObjectStates::new(Arc::clone(&objects), &ObjectClips::new(tags));
+    let mut world = EffectWorld::new(&objects, carried(&objects, tags), &[], Arc::new(GridSurroundings::default()), tags);
+    let (mut clock, mut heap) = (WorldClock::for_game(objects.game), ParticleHeap::default());
+    let step = clock.advance_ticks(1);
+    let moment = ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &[] };
+    states.step(&moment);
+    world.step(&states, &mut heap, &moment);
+    world
+        .started
+        .iter()
+        .filter(|run| run.ended.is_none() && matches!(run.host, EffectHost::Object(_)))
+        .flat_map(|run| &run.definition.events)
+        .flat_map(|event| &event.parts)
+        .filter_map(|part| match &part.kind {
+            EffectPartKind::Shield(impact) => Some(impact.tag.path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Reach's m52 (with Sapien's `not automatically` option): the club hologram
+/// runs its effect at rest, and the effect's shield part is drawn over it
+/// (`effects_submit_cheap_attachments`; its vitality is the draw's rule). The
+/// control: Halo 4's ca_warhouse starts no shield part at rest. (Ported from
+/// Baboon `next/games/halo4/level_shield.rs`.) The hologram (scenery 5, `not
+/// automatically`) stands in BSP 3, `m52_020`, which the first zone set
+/// (`m52_intro_cinematic`: `m52_000` and `m52_001`) does not load; zone set
+/// 10, `020_night_club`, loads it.
+#[test]
+fn effect_shields_carry_their_effects_scale() {
+    if let Some(kit) = kit(GameId::HaloReach) {
+        let tags = kit.tags();
+        let creation = CreationOptions { not_automatically: true, ..CreationOptions::default() };
+        let inputs = LevelInputs { creation, ..inputs("levels\\solo\\m52\\m52", Some(BspSelection::ZoneSet(10))) };
+        let loaded = LoadedLevel::load(&tags, &inputs).unwrap_or_else(|error| panic!("m52: {error}"));
+        assert_eq!(loaded.selection.name(&loaded.scenario), Some("020_night_club"));
+        let found = shields_at_rest(&loaded, &tags);
+        eprintln!("m52 shields at rest: {found:?}");
+        assert!(!found.is_empty(), "the club hologram starts its shield");
+        assert!(found.iter().all(|path| path.ends_with("m52_club_holo_shield1")), "{found:?}");
+    }
+    if let Some(kit) = kit(GameId::Halo4) {
+        let tags = kit.tags();
+        let warhouse = loaded_level(&tags, "levels\\multi\\ca_warhouse\\ca_warhouse", None);
+        let found = shields_at_rest(&warhouse, &tags);
+        assert!(found.is_empty(), "control: ca_warhouse starts no shield part at rest: {found:?}");
+    }
+}

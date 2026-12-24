@@ -13,13 +13,16 @@ use crate::render_method::{AlphaBlendMode, GlobalSortLayer, DEFAULT_BITMAP};
 /// What the bake needs to know of the kit's bitmaps.
 pub trait BitmapLookup {
     /// `Some(is_cube)` when a `bitmap` tag exists at `path` (no extension);
-    /// a cube is a bitmap of type 2 (`sub_140881150`).
-    fn find(&self, path: &str) -> Option<bool>;
+    /// a cube is a bitmap of type 2 (`sub_140881150`). `parameter` is the
+    /// shader's texture that asks: the answer decides that texture's bitmap
+    /// and sampler and nothing else of the bake, so a caller that wants only
+    /// some of the textures need not look for the bitmaps of the others.
+    fn find(&self, parameter: &str, path: &str) -> Option<bool>;
 }
 
-impl<F: Fn(&str) -> Option<bool>> BitmapLookup for F {
-    fn find(&self, path: &str) -> Option<bool> {
-        self(path)
+impl<F: Fn(&str, &str) -> Option<bool>> BitmapLookup for F {
+    fn find(&self, parameter: &str, path: &str) -> Option<bool> {
+        self(parameter, path)
     }
 }
 
@@ -156,7 +159,7 @@ fn near_zero(value: f32) -> bool {
 /// `sub_14090A890`: a bitmap named by a parameter's `bitmap path`. The path
 /// as written, then with its extensions cut, then the file name under
 /// `shaders\default_bitmaps\bitmaps`.
-fn bitmap_from_path(path: &str, bitmaps: &impl BitmapLookup) -> Option<(String, bool)> {
+fn bitmap_from_path(path: &str, find: &impl Fn(&str) -> Option<bool>) -> Option<(String, bool)> {
     if path.is_empty() {
         return None;
     }
@@ -164,19 +167,20 @@ fn bitmap_from_path(path: &str, bitmaps: &impl BitmapLookup) -> Option<(String, 
     let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
     [path.to_owned(), cut(path), format!("shaders\\default_bitmaps\\bitmaps\\{}", cut(file))]
         .into_iter()
-        .find_map(|candidate| bitmaps.find(&candidate).map(|cube| (candidate, cube)))
+        .find_map(|candidate| find(&candidate).map(|cube| (candidate, cube)))
 }
 
 /// The bitmap a texture binds: the source parameter's reference, its path,
 /// then the shader parameter's path, then `color_white`.
 fn resolve_bitmap(source: &MaterialParameter, shader: &MaterialParameter, bitmaps: &impl BitmapLookup) -> (String, bool) {
+    let find = |path: &str| bitmaps.find(&shader.name, path);
     source
         .bitmap
         .as_deref()
-        .and_then(|path| bitmaps.find(path).map(|cube| (path.to_owned(), cube)))
-        .or_else(|| bitmap_from_path(&source.bitmap_path, bitmaps))
-        .or_else(|| bitmap_from_path(&shader.bitmap_path, bitmaps))
-        .unwrap_or_else(|| (DEFAULT_BITMAP.to_owned(), bitmaps.find(DEFAULT_BITMAP).unwrap_or(false)))
+        .and_then(|path| find(path).map(|cube| (path.to_owned(), cube)))
+        .or_else(|| bitmap_from_path(&source.bitmap_path, &find))
+        .or_else(|| bitmap_from_path(&shader.bitmap_path, &find))
+        .unwrap_or_else(|| (DEFAULT_BITMAP.to_owned(), find(DEFAULT_BITMAP).unwrap_or(false)))
 }
 
 /// Where a real or colour parameter's lanes live (`GetRealConstantStorage`

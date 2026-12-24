@@ -1344,6 +1344,43 @@ mod tests {
         let turned = skin_vector(&turned, [0; 4], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0], WeightRule::Normalized);
         assert!(near(turned, [0.0, 1.0, 0.0]), "{turned:?}");
     }
+
+    /// A node the clip does not have stays at its bind pose under its parent,
+    /// not at the origin.
+    #[test]
+    fn a_node_missing_from_the_pose_stays_at_bind() {
+        let (model, _) = line();
+        let out = posed(&model, &play(clip(vec![moved(0.5, 0.0, 0.0)], None), Vec::new()));
+        assert!(near(at(&out, 0), [0.5, 0.0, 0.0]), "{:?}", at(&out, 0));
+        assert!(near(at(&out, 2), [2.5, 0.0, 0.0]), "{:?}", at(&out, 2));
+        let row = out.rows[6];
+        assert!((row[0] - 1.0).abs() < 1e-4 && (row[3] - 0.5).abs() < 1e-4, "the child's skin is its parent's move: {row:?}");
+    }
+
+    /// Scale compounds down the parent chain: under scales of 2 and 2 a
+    /// grandchild's link reaches 4 times out; a sibling takes only its
+    /// parent's.
+    #[test]
+    fn pose_reach_compounds_scale_down_the_chain() {
+        let model = SkeletonCache::of(&skeleton(&[-1, 0, 1, 0]));
+        let scaled = |x, y, scale| RealOrientation { scale, ..moved(x, y, 0.0) };
+        let frames = vec![scaled(0.0, 0.0, 2.0), scaled(1.0, 0.0, 2.0), scaled(1.0, 0.0, 1.0), scaled(0.0, 2.0, 1.0)];
+        let out = posed(&model, &play(clip(frames, None), Vec::new()));
+        assert!(near(at(&out, 1), [2.0, 0.0, 0.0]), "{:?}", at(&out, 1));
+        assert!(near(at(&out, 2), [6.0, 0.0, 0.0]), "{:?}", at(&out, 2));
+        assert!(near(at(&out, 3), [0.0, 4.0, 0.0]), "{:?}", at(&out, 3));
+    }
+
+    /// A clip hides a node by scaling it to 0, and all below it with it.
+    #[test]
+    fn a_node_a_clip_scales_to_zero_stays_hidden() {
+        let (model, mut frames) = line();
+        frames[1].scale = 0.0;
+        let out = posed(&model, &play(clip(frames, None), Vec::new()));
+        assert!(near(at(&out, 2), at(&out, 1)), "the child folds onto its parent: {:?}", at(&out, 2));
+        let world = out.worlds[2];
+        assert!(world[..9].iter().all(|value| value.abs() < 1e-6), "{world:?}");
+    }
 }
 
 #[cfg(test)]
@@ -1463,4 +1500,5 @@ mod root_movement_tests {
         );
         assert!(RootMovement::from_movement(&MovementData::default()).is_empty());
     }
+
 }

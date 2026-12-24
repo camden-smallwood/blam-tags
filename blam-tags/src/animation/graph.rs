@@ -223,6 +223,9 @@ pub struct GraphClip {
     pub blend_screen: Option<u16>,
     /// `disable weapon ik`.
     pub weapon_ik_off: bool,
+    /// `force weapon ik on`, Halo 3 and later: weapon IK runs whatever else
+    /// says.
+    pub weapon_ik_forced: bool,
     /// `disable ik sets`, Reach and later.
     pub ik_sets_off: bool,
     /// `disable ik chains`, Reach and later.
@@ -254,6 +257,7 @@ impl Default for GraphClip {
             data: ClipData::default(),
             blend_screen: None,
             weapon_ik_off: false,
+            weapon_ik_forced: false,
             ik_sets_off: false,
             ik_chains_off: false,
             ik_events: Vec::new(),
@@ -1027,6 +1031,7 @@ fn read_clip(read: &ReadGroup<'_>, sections: &mut Arc<[String]>) -> GraphClip {
         data: ClipData::of(*data),
         blend_screen: optional_index(element, "blend screen"),
         weapon_ik_off: playback("disable weapon ik"),
+        weapon_ik_forced: playback("force weapon ik on"),
         ik_sets_off: playback("disable ik sets"),
         ik_chains_off: playback("disable ik chains"),
         ik_events: block_of(metadata, "ik chain events", ik_event),

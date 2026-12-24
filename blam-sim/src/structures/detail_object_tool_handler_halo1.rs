@@ -82,3 +82,70 @@ pub fn scatter_halo_ce(
     }
     instances
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::models::RenderModelMaterial;
+    use crate::structures::detail_object_definitions_halo1::DetailType;
+    use crate::structures::structure_detail_objects_halo1::bake_halo_ce;
+    use crate::tag_files::test_kits::{kit, kit_root, tags_under};
+    use blam_tags::game::GameId;
+
+    /// A patch as wide as the size field allows has more lattice points than
+    /// an i64 can count; laying it out still stands what was asked for.
+    #[test]
+    fn a_patch_past_what_an_i64_counts_still_lays_out() {
+        let collection = HaloCeCollection { types: vec![DetailType::default()], ..Default::default() };
+        let layout = Layout { size: f32::MAX, count: 3, ..Default::default() };
+        assert_eq!(scatter_halo_ce(&collection, layout).len(), 3);
+    }
+
+    /// With `BLAM_TEST_HCEEK`: the grass field reads its types and plate,
+    /// stands every instance on Sapien's lattice at the collection's z
+    /// offset, its frame one of its sequence's, and builds batches.
+    #[test]
+    fn a_halo_ce_collection_stands_its_sprites_on_the_lattice() {
+        let Some(kit) = kit(GameId::HaloCe) else { return };
+        let tags = kit.tags();
+        let path = r"effects\detail_objects\grass_field\grass_field";
+        let collection = tags.runtime::<HaloCeCollection>((b"dobc", path), &()).expect("the grass field reads");
+        let instances = scatter_halo_ce(&collection, Layout::default());
+        assert!(!collection.types.is_empty() && !instances.is_empty());
+        for instance in &instances {
+            for coordinate in &instance.position[..2] {
+                let steps = coordinate / LATTICE;
+                assert!((steps - steps.round()).abs() < 1e-3, "{steps}");
+            }
+            assert_eq!(instance.position[2], collection.z_offset);
+            let sprites = collection.plate.sequences[collection.types[instance.type_index].sequence].len();
+            assert!(instance.frame < sprites.max(1));
+        }
+        let stood = HaloCeCollection { instances, ..(*collection).clone() };
+        assert!(!bake_halo_ce(&stood, RenderModelMaterial::default()).batches.is_empty());
+    }
+
+    /// With `BLAM_TEST_HCEEK`: every kit collection reads and builds without
+    /// a panic, and one that stands instances builds a batch.
+    #[test]
+    fn every_halo_ce_collection_reads() {
+        let (Some(root), Some(kit)) = (kit_root(GameId::HaloCe), kit(GameId::HaloCe)) else { return };
+        let tags = kit.tags();
+        let mut failed = Vec::new();
+        for path in tags_under(&root, &root, "detail_object_collection") {
+            let collection = match tags.runtime::<HaloCeCollection>((b"dobc", path.as_str()), &()) {
+                Ok(collection) => collection,
+                Err(error) => {
+                    eprintln!("{path}: {error}");
+                    continue;
+                }
+            };
+            let instances = scatter_halo_ce(&collection, Layout::default());
+            let stood = HaloCeCollection { instances, ..(*collection).clone() };
+            if !stood.instances.is_empty() && bake_halo_ce(&stood, RenderModelMaterial::default()).batches.is_empty() {
+                failed.push(path);
+            }
+        }
+        assert!(failed.is_empty(), "stood instances but built no batch: {failed:?}");
+    }
+}

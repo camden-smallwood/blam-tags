@@ -140,7 +140,10 @@ impl<'a> TagStruct<'a> {
         let Some(field) = self.field(name) else {
             return false;
         };
-        let Some(flag) = field.flag(option) else {
+        let flag = field.flag(option);
+        #[cfg(any(test, feature = "test-kits"))]
+        flag_reads::note(&field.clean_name(), option, flag.is_some());
+        let Some(flag) = flag else {
             note_missing_option(field, option);
             return false;
         };
@@ -188,6 +191,42 @@ fn unpacked_color(packed: u32) -> [f32; 4] {
     packed.to_be_bytes().map(|channel| f32::from(channel) / 255.0)
 }
 
+/// For tests: a record of every option [`TagStruct::has_flag`] was asked for
+/// on a field that exists, and whether the field's list held it. A misspelt
+/// or stale name reads unset forever without an error, so a test loads real
+/// tags and asserts every name it asked for resolved in one of them.
+#[cfg(any(test, feature = "test-kits"))]
+pub mod flag_reads {
+    use std::cell::RefCell;
+
+    /// One read: the field's clean name, the option as asked, and whether
+    /// the field has it.
+    pub type FlagRead = (String, String, bool);
+
+    thread_local! {
+        static READS: RefCell<Option<Vec<FlagRead>>> = const { RefCell::new(None) };
+    }
+
+    /// Notes one read, when a recording is under way on this thread.
+    pub(super) fn note(field: &str, option: &str, resolved: bool) {
+        READS.with(|reads| {
+            if let Some(reads) = reads.borrow_mut().as_mut() {
+                reads.push((field.to_owned(), option.to_owned(), resolved));
+            }
+        });
+    }
+
+    /// Runs `body` and returns, beside its result, what it asked
+    /// [`TagStruct::has_flag`](super::TagStruct::has_flag) for on this
+    /// thread. Reads on other threads are not seen.
+    pub fn recording<R>(body: impl FnOnce() -> R) -> (R, Vec<FlagRead>) {
+        let outer = READS.with(|reads| reads.replace(Some(Vec::new())));
+        let result = body();
+        let read = READS.with(|reads| reads.replace(outer)).unwrap_or_default();
+        (result, read)
+    }
+}
+
 /// Says, once per struct, field and option, that a reader asked for an option
 /// the field does not have.
 #[cfg(debug_assertions)]
@@ -219,6 +258,33 @@ mod tests {
 
     fn halo3(group: &str) -> TagFile {
         TagFile::new(crate::test_kits::definition(&format!("halo3_mcc/{group}.json"))).expect("a Halo 3 definition")
+    }
+
+    /// The recorder notes each option asked of a field that exists, and
+    /// whether the field has it: a misspelt name is noted as unresolved, and
+    /// a field the struct lacks is no read at all. Outside a recording
+    /// nothing is kept.
+    #[test]
+    fn a_misspelt_flag_name_is_recorded_as_resolving_to_no_option() {
+        use super::flag_reads::recording;
+        let particle = halo3("particle");
+        let root = particle.root();
+        let holder = root.holder_of("appearance flags").expect("a particle has appearance flags");
+        holder.has_flag("appearance flags", "random u mirorr");
+        let ((), read) = recording(|| {
+            holder.has_flag("appearance flags", "random u mirror");
+            holder.has_flag("appearance flags", "random u mirorr");
+            holder.has_flag("no field has this name", "random u mirror");
+        });
+        assert_eq!(
+            read,
+            [
+                ("appearance flags".to_owned(), "random u mirror".to_owned(), true),
+                ("appearance flags".to_owned(), "random u mirorr".to_owned(), false),
+            ]
+        );
+        let ((), after) = recording(|| ());
+        assert!(after.is_empty(), "the read before the recording is not kept: {after:?}");
     }
 
     /// A stored 0 is a value: only a field that is not there takes the

@@ -569,14 +569,21 @@ fn program(stage: &FullScreenStage, hdr: wgpu::TextureFormat, uniform_limit: u64
     }
 }
 
+/// The note of a pass whose constants are a storage buffer on a device that
+/// has none in the fragment stage.
+const NO_FRAGMENT_STORAGE: &str = "its constants are a storage buffer read by the fragment stage, and this device has no storage buffers there";
+
 /// Bytes that `rows` rows of constants take, at least one row's, or why this
 /// device cannot bind them.
 fn constant_bytes(rows: usize, ty: wgpu::BufferBindingType, limits: &wgpu::Limits) -> Result<u64, CreateError> {
     let bytes = (rows.max(1) as u64).saturating_mul(16);
     let (what, most) = match ty {
         wgpu::BufferBindingType::Uniform => ("uniform", limits.max_uniform_buffer_binding_size),
+        // Every full-screen pass binds its constants to the fragment stage only.
+        // Without storage buffers there it is refused, the reason noted: no
+        // other pass stands in (Halo 4's curve with two 32-cubed tables).
         wgpu::BufferBindingType::Storage { .. } if limits.max_storage_buffers_per_shader_stage == 0 => {
-            return Err(invalid("its constants need a storage buffer and the device allows none"));
+            return Err(invalid(NO_FRAGMENT_STORAGE));
         }
         wgpu::BufferBindingType::Storage { .. } => ("storage", limits.max_storage_buffer_binding_size),
     };
@@ -770,7 +777,8 @@ mod tests {
         assert_eq!(constant_bytes(32, STORAGE, &limits), Ok(512));
         assert!(matches!(constant_bytes(33, STORAGE, &limits), Err(CreateError::Invalid(_))), "no buffer is that large");
         let without = wgpu::Limits { max_storage_buffers_per_shader_stage: 0, ..limits };
-        assert!(matches!(constant_bytes(1, STORAGE, &without), Err(CreateError::Invalid(_))));
+        assert_eq!(constant_bytes(1, STORAGE, &without), Err(CreateError::Invalid(NO_FRAGMENT_STORAGE.to_owned())), "said plainly");
+        assert_eq!(constant_bytes(1, UNIFORM, &without), Ok(16), "control: a uniform block is bound there");
     }
 
     /// Two names for one set of formats would build a pipeline twice, one name
@@ -787,6 +795,7 @@ mod tests {
             transient: false,
             view_formats: false,
             uniform_limit: 65536,
+            max_volume: 2048,
         };
         let plain = wgpu::TextureFormat::Depth32Float;
         let into = |depth| StageDesc { targets: TargetSet { color: Vec::new(), depth: Some(depth), inputs: Vec::new() }, ..StageDesc::clear(StageId::Clear) };

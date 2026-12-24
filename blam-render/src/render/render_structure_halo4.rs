@@ -68,16 +68,15 @@ impl StructureRules for H4StructureRules {
         let surface = H4Surface::of(&shader)?;
         let place = StructurePlace::from_number(key.place);
         let entries = place.entry.map_or(H4_STRUCTURE, structure_entries);
-        let made: Result<Arc<dyn MaterialPasses>, String> = match way(surface, place.instanced) {
-            Way::Nothing => return None,
-            Way::List(PartKind::TransparentAsDecal | PartKind::ShadowedTransparent) => {
-                queued(cx, &shader, entries, place.light, PrtKind::None, inputs)
+        // The list is the one the part was put on; a stand-in is made for it.
+        let Way::List(kind) = way(surface, place.instanced) else { return None };
+        material_entry(cx, key, &shader, |shader| match kind {
+            PartKind::TransparentAsDecal | PartKind::ShadowedTransparent => {
+                queued(cx, shader, entries, place.light, PrtKind::None, inputs.clone())
             }
-            Way::List(PartKind::Opaque | PartKind::Transparent) => {
-                Gen3Material::new(cx, &shader, entries, place.light, PrtKind::None, inputs).map(|material| material as Arc<dyn MaterialPasses>)
-            }
-        };
-        material_entry(cx, key, made)
+            PartKind::Opaque | PartKind::Transparent => Gen3Material::new(cx, shader, entries, place.light, PrtKind::None, inputs.clone())
+                .map(|material| material as Arc<dyn MaterialPasses>),
+        })
     }
 
     /// The lightmap's coordinates, an instance's own ones over the vertices it

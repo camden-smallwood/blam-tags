@@ -55,6 +55,7 @@ use crate::models::models::{LoadedObject, LoadedRenderModel, RenderModelBatch};
 use crate::models::render_model_markers::RenderModelPreviewRegion;
 use crate::models::render_models::PlainMesh;
 use crate::objects::object_placement::{GameEngine, ObjectType};
+use crate::scenario::level_digest::{DigestRow, LevelDigest, Part, same_flocks};
 use crate::scenario::level_edit::{PlacedChange, PlacedKind};
 use crate::scenario::scenario_ai_shapes::AiShapes;
 use crate::scenario::scenario_constants::{BspIndex, BspMask, FIRST_COPIED_ROW, PlacementSlot};
@@ -196,6 +197,9 @@ pub struct ScenarioModel {
     /// metadata` added beside placements, names and cutscene flags (attached
     /// effects, lens flares, light cones, airprobes).
     pub structure_meta: Option<Arc<StructureMetaMerge>>,
+    /// What the level reads of the parts it takes in once, as they were
+    /// read: an edit loads the level again only where a row changed.
+    pub level_digest: LevelDigest,
 }
 
 /// Where a player starts.
@@ -967,6 +971,10 @@ impl ScenarioParts {
     pub const META: Self = Self(1 << 21);
     /// Card rows read on demand from the current layer documents.
     pub const EDITOR_LISTS: Self = Self(1 << 22);
+    /// A part the level reads once changed only where the level does not
+    /// read it ([`LevelDigest`]): a name, a value whose flag is off, the
+    /// letter case of a reference. The picture is the same.
+    pub const UNSEEN: Self = Self(1 << 23);
 
     pub const fn or(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -2276,7 +2284,11 @@ fn read_cutscene_flags(layers: &ScenarioLayers) -> Vec<CutsceneFlag> {
 /// The merged decorator sets. An element is a set of its own in Reach and
 /// Halo 4. In Halo 3 and ODST the scenario's are too, but a resource's equal
 /// ones are one, and only the primary may introduce sets: what a layer of one
-/// BSP plants goes to them (H3 Sapien 0x140418E40, Atlas 0x1404EC650).
+/// BSP plants goes to them (H3 Sapien 0x140418E40, Atlas 0x1404EC650). The
+/// primary resource's sets go one by one into the scenario's: each is looked
+/// for among those already there (0x140418F82), its plants appended to the
+/// first equal one (0x140418FCD), and only one not found is added
+/// (0x140418F95), so a primary's later duplicate joins its first.
 fn read_decorators(layers: &ScenarioLayers) -> Vec<DecoratorSetEntry> {
     let game = layers.game();
     let mut sets: Vec<DecoratorSetEntry> = Vec::new();
@@ -2285,7 +2297,11 @@ fn read_decorators(layers: &ScenarioLayers) -> Vec<DecoratorSetEntry> {
         // Halo 2's plants stand in cache blocks under a palette.
         let path = if game == GameId::Halo2 { "decorator palette" } else { "decorators[0]/sets" };
         let Some(block) = root.field_path(path).and_then(|field| field.as_block()) else { continue };
-        let joins = matches!(layer.kind, LayerKind::BspLayer(_));
+        let joins = match layer.kind {
+            LayerKind::BspLayer(_) => true,
+            LayerKind::Resource => matches!(game, GameId::Halo3 | GameId::Halo3Odst),
+            LayerKind::Scenario | LayerKind::Child => false,
+        };
         let fits = most_of(layer, block).saturating_sub(sets.len());
         for (index, element) in block.iter().enumerate().take(fits) {
             let set = reference(element, "decorator set");
@@ -2541,9 +2557,12 @@ impl ScenarioModel {
             flocks: Arc::new(FlockInstance::read(&layers, tags)),
             acoustics: Arc::new(ScenarioAcoustics::read(&layers, tags)),
             structure_meta: None,
+            level_digest: LevelDigest::default(),
             layers: Arc::new(layer_records(&layers, lists.maps, prints)),
             bsps: Arc::new(bsps),
         };
+        // Before the passes below and the level's attach change any part.
+        model.level_digest = LevelDigest::read(&model, &layers);
         still_wanted(tags)?;
 
         // What the games copy into the scenario from the BSPs' own tags.
@@ -2657,30 +2676,24 @@ const DETAIL_OBJECT_BLOCK: &str = "detail object collection palette";
 // ---------------------------------------------------------------------------
 // An edit
 
-/// Blocks a level reads once for all its places: a change of one loads the
-/// level again.
-const LOADED_ONCE: &[(&[&str], ScenarioParts, &str)] = &[
-    (&["skies"], ScenarioParts::SKIES, "the skies changed"),
-    (&["light volumes", "light volumes palette", "lights", "light palette"], ScenarioParts::LIGHTS, "the light volumes changed"),
-    (&["decals", "decal palette", "palette"], ScenarioParts::DECALS, "the decals changed"),
-    (&[CUBEMAP_BLOCK], ScenarioParts::CUBEMAPS, "the cube maps changed"),
-    (
-        &[
-            "atmosphere",
-            "atmosphere palette",
-            "camera fx palette",
-            "weather palette",
-            "atmospheric fog palette",
-            "planar fog palette",
-            "atmosphere dumplings",
-            "weather dumplings",
-        ],
-        ScenarioParts::CLUSTER_PALETTES,
-        "a palette of the clusters changed",
-    ),
-    (&[DETAIL_OBJECT_BLOCK], ScenarioParts::PALETTES, "the detail object palette changed"),
-    (&["structure references"], ScenarioParts::BSPS, "a resource's list of BSPs changed"),
-];
+/// The blocks each part a level reads once for all its places is read from:
+/// a change of one reads the part again, and the level is loaded again where
+/// its [`LevelDigest`] row changed. The settings are read again at every edit.
+fn digest_blocks(row: DigestRow) -> &'static [&'static str] {
+    match row {
+        DigestRow::Skies => &["skies"],
+        DigestRow::Lights => &["light volumes", "light volumes palette", "lights", "light palette"],
+        DigestRow::Decals => &["decals", "decal palette", "palette"],
+        DigestRow::Cubemaps => &[CUBEMAP_BLOCK],
+        DigestRow::ClusterPalettes => &["atmosphere", "atmosphere palette", "camera fx palette", "weather palette", "atmospheric fog palette", "planar fog palette"],
+        // Halo 4's volumes count past the `atmosphere` rows of the layers
+        // before.
+        DigestRow::Dumplings => &["atmosphere dumplings", "weather dumplings", "atmosphere"],
+        DigestRow::DetailObjects => &[DETAIL_OBJECT_BLOCK],
+        DigestRow::ChocolateMountain => &["chocalate mountains", ZONE_SET_BLOCK],
+        DigestRow::Settings => &[],
+    }
+}
 
 const NAME_BLOCKS: &[&str] = &["object names", "names"];
 
@@ -2815,6 +2828,17 @@ fn same_text<T: std::fmt::Debug + ?Sized>(one: &T, other: &T) -> bool {
     format!("{one:?}") == format!("{other:?}")
 }
 
+/// `new`, where it was read again, in place of `held` if it differs from it.
+fn renew<T: std::fmt::Debug>(held: &mut Arc<T>, new: Option<T>) -> bool {
+    match new {
+        Some(new) if !same_text(&**held, &new) => {
+            *held = Arc::new(new);
+            true
+        }
+        Some(_) | None => false,
+    }
+}
+
 impl ScenarioModel {
     /// The model after `changes`. Parts that did not change are the same
     /// `Arc`, and every placement keeps its slot. `changes` may be of any
@@ -2841,13 +2865,6 @@ impl ScenarioModel {
         if self.game == GameId::Halo2 && edits.any(DECORATOR_BLOCKS) {
             return Ok(self.reloaded(ScenarioParts::DECORATORS, "the decorator cache changed"));
         }
-        if let Some((_, part, why)) = LOADED_ONCE.iter().find(|(blocks, ..)| edits.any(blocks)) {
-            return Ok(self.reloaded(*part, why));
-        }
-        // The `scenario_interpolator` tag and `structure designs` are in them.
-        if !same_text(&*self.settings, &ScenarioSettings::read(&layers, tags)) {
-            return Ok(self.reloaded(ScenarioParts::SETTINGS, "the scenario's own fields changed"));
-        }
 
         let mut after = self.clone();
         let mut parts = ScenarioParts::NONE;
@@ -2858,6 +2875,11 @@ impl ScenarioModel {
                 new.references().into_iter().zip(old.references()).any(|(new, old)| !same_reference(new.as_ref(), old.as_ref()))
             }) {
                 return Ok(self.reloaded(ScenarioParts::BSPS, "a tag of a BSP changed"));
+            }
+            // The decorator bake reads which BSPs hold copies of another's
+            // plants (`decorator_bake`), and only a load bakes every set.
+            if tags.rules().decorators.placed && bsps.iter().zip(self.bsps.iter()).any(|(new, old)| new.cloned != old.cloned) {
+                return Ok(self.reloaded(ScenarioParts::DECORATORS, "the BSPs that share decorators changed"));
             }
             if !same_text(&bsps, &*self.bsps) {
                 after.bsps = Arc::new(bsps);
@@ -2876,6 +2898,75 @@ impl ScenarioModel {
         }
 
         let lists = SharedLists::read(&layers, &after.bsps);
+        // A resource's `structure references` say which BSPs its numbers mean:
+        // the placements of such a layer are read again below, its decals and
+        // cube maps here. Nothing else is read through them.
+        let other_bsps = self.layers.iter().zip(&lists.maps).any(|(layer, maps)| layer.bsps != maps.bsps);
+
+        // What the level reads once for all its places, read again where an
+        // edit reached its blocks; the settings at every edit (the
+        // `scenario_interpolator` tag and `structure designs` are in them).
+        // The level is loaded again only where it reads something else now
+        // (Halo 3 and ODST light objects by the mountain their zone set picks,
+        // which only the load reads: a row of its own). A file changed on disk
+        // names no field: every block that differs is read again.
+        let by_bsp = |row: DigestRow| matches!(row, DigestRow::Decals | DigestRow::Cubemaps);
+        let again = |row: DigestRow| row == DigestRow::Settings || edits.any(digest_blocks(row)) || other_bsps && by_bsp(row);
+        let mut digest = self.level_digest;
+        let settings = ScenarioSettings::read(&layers, tags);
+        let mut skies = again(DigestRow::Skies).then(|| read_sky_list(&layers, &lists.maps));
+        let lights = again(DigestRow::Lights).then(|| read_light_volumes(&layers, &lists.maps, &after.bsps));
+        let decals = again(DigestRow::Decals).then(|| read_decals(&layers, &lists.maps, &after.bsps));
+        let cubemaps = again(DigestRow::Cubemaps).then(|| read_cubemaps(&layers, &lists.maps, &after.bsps));
+        let palettes = again(DigestRow::ClusterPalettes).then(|| read_cluster_data(&layers, &after.bsps, tags, None).1);
+        let detail_objects = again(DigestRow::DetailObjects).then(|| read_palette(layers.scenario(), DETAIL_OBJECT_BLOCK, "name"));
+        digest.note(self.game, &Part::Settings(&settings));
+        if let Some(skies) = &skies {
+            digest.note(self.game, &Part::Skies(skies));
+        }
+        if let Some(lights) = &lights {
+            digest.note(self.game, &Part::Lights(lights));
+        }
+        if let Some((decals, _)) = &decals {
+            digest.note(self.game, &Part::Decals(decals));
+        }
+        if let Some(cubemaps) = &cubemaps {
+            digest.note(self.game, &Part::Cubemaps(cubemaps));
+        }
+        if let Some(palettes) = &palettes {
+            digest.note(self.game, &Part::Palettes(palettes));
+        }
+        if let Some(detail_objects) = &detail_objects {
+            digest.note(self.game, &Part::DetailObjects(detail_objects));
+        }
+        digest.read_tags(&layers, again);
+        if let Some(row) = self.level_digest.change(&digest) {
+            return Ok(self.reloaded(row.part(), row.why()));
+        }
+        // Only what the level does not read changed (a name, a value whose
+        // flag is off, the letter case of a reference): the model holds it as
+        // it is now. The detail objects are references alone, so only their
+        // letter case can differ.
+        after.level_digest = digest;
+        if let Some(skies) = &mut skies {
+            for (sky, held) in skies.iter_mut().zip(self.skies.iter()) {
+                // Worked out from the clusters since it was read.
+                sky.active_on_bsps = held.active_on_bsps;
+            }
+        }
+        let mut unseen = renew(&mut after.settings, Some(settings));
+        unseen |= renew(&mut after.skies, skies);
+        unseen |= renew(&mut after.light_volumes, lights);
+        if let Some((decals, palette)) = decals {
+            unseen |= renew(&mut after.decals, Some(decals));
+            unseen |= renew(&mut after.decal_palette, Some(palette));
+        }
+        unseen |= renew(&mut after.cubemaps, cubemaps);
+        unseen |= renew(&mut after.cluster_palettes, palettes);
+        if unseen {
+            parts = parts.or(ScenarioParts::UNSEEN);
+        }
+
         let Some(names) = self.names_after(lists.names) else {
             return Ok(self.reloaded(ScenarioParts::NAMES, "a name the structure metadata brings was given or taken"));
         };
@@ -2899,8 +2990,11 @@ impl ScenarioModel {
             if !self.light_volumes.iter().zip(&lights).all(|(old, new)| self.is_same_device(old.device.as_ref(), &after, new.device.as_ref())) {
                 return Ok(self.reloaded(ScenarioParts::LIGHTS, "the device group of a light volume changed"));
             }
+            // The rows as they number now, for the next edit to tell by.
+            after.level_digest.note(self.game, &Part::Lights(&lights));
             after.light_volumes = Arc::new(lights);
             let mut skies = read_sky_list(&layers, &lists.maps);
+            after.level_digest.note(self.game, &Part::Skies(&skies));
             for (sky, held) in skies.iter_mut().zip(self.skies.iter()) {
                 // Worked out from the clusters since it was read.
                 sky.active_on_bsps = held.active_on_bsps;
@@ -2936,6 +3030,11 @@ impl ScenarioModel {
         let rules = tags.rules().scenario;
         let found = after.update_placements(self, &layers, &lists.maps, &edits, &other_maps, &names, rules);
         parts = parts.or(found.parts);
+        if other_bsps {
+            // The rows hold the stored flags again, also where nothing else of
+            // them differs: the attach pass has to run over them.
+            parts = parts.or(ScenarioParts::PLACEMENTS);
+        }
         let made_again = found.structure_rows || (!same_names && self.placements.living().any(|(_, row)| row.id_source == Some(ObjectIdSource::Structure)));
         if self.game == GameId::Halo2 && made_again {
             after.sync_environment_objects(tags, Halo2EnvironmentObjects::new());
@@ -2956,8 +3055,13 @@ impl ScenarioModel {
             after.ai = Arc::new(read_ai(&layers, tags));
             parts = parts.or(ScenarioParts::AI);
         }
-        if edits.any(FLOCK_BLOCKS) && replace(&mut after.flocks, FlockInstance::read(&layers, tags)) {
-            parts = parts.or(ScenarioParts::FLOCKS);
+        if edits.any(FLOCK_BLOCKS) {
+            let flocks = FlockInstance::read(&layers, tags);
+            // A flock's name places no boid.
+            let seen = !same_flocks(&after.flocks, &flocks);
+            if replace(&mut after.flocks, flocks) {
+                parts = parts.or(if seen { ScenarioParts::FLOCKS } else { ScenarioParts::UNSEEN });
+            }
         }
         let heard = edits.fields || edits.any(ACOUSTIC_BLOCKS) || edits.any(CLUSTER_SOUND_BLOCKS) || edits.any(&CLUSTER_DATA_BLOCKS);
         if heard && replace(&mut after.acoustics, ScenarioAcoustics::read(&layers, tags)) {
@@ -3388,6 +3492,52 @@ mod tests {
         }
     }
 
+    /// The game's walk of `node orientations`: node by node, a set rotation
+    /// bit takes four numbers and a set translation bit three, rotations over
+    /// 32767, translations times 15 over it. The control: a clear bit takes
+    /// nothing (node 0's rotation, node 1's translation), and numbers that run
+    /// short read nothing. (Ported from Baboon `next/games/halo3/objects.rs`.)
+    #[test]
+    fn stored_orientations_decode_as_the_game_walks_them() {
+        use blam_tags::TagFile;
+        use blam_tags::test_kits::definition;
+
+        let read = |numbers: &[i16]| -> Option<StoredPose> {
+            let mut tag = TagFile::new(definition(&format!("{}/scenario.json", GameId::Halo3.as_str()))).expect("scenario layout");
+            let add = |tag: &mut TagFile, path: &str| {
+                tag.root_mut().field_path_mut(path).expect("field").as_block_mut().expect("block").add_element();
+            };
+            let set = |tag: &mut TagFile, path: &str, value: TagFieldData| {
+                tag.root_mut().field_path_mut(path).expect("field").set(value).expect("value");
+            };
+            add(&mut tag, "scenery");
+            add(&mut tag, "scenery[0]/object data/node orientations");
+            let pose = "scenery[0]/object data/node orientations[0]";
+            set(&mut tag, &format!("{pose}/node count"), TagFieldData::ShortInteger(2));
+            add(&mut tag, &format!("{pose}/bit vector"));
+            // Node 1's rotation (bit 1) and node 0's translation (bit 2, past the two rotation bits).
+            set(&mut tag, &format!("{pose}/bit vector[0]/data"), TagFieldData::CharInteger(0b0110));
+            for (at, number) in numbers.iter().enumerate() {
+                add(&mut tag, &format!("{pose}/orientations"));
+                set(&mut tag, &format!("{pose}/orientations[{at}]/number"), TagFieldData::ShortInteger(*number));
+            }
+            let root = tag.root();
+            StoredPose::read(root.field_path("scenery[0]/object data/node orientations").expect("node orientations"))
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+        let numbers = [32767, 0, -32767, 0, 0, 23170, 23170];
+        let pose = read(&numbers).expect("reads");
+        assert_eq!(pose.node_count, 2);
+        assert_eq!(pose.nodes.len(), 1, "node 0 keeps its default rotation: {pose:?}");
+        assert_eq!(pose.translations.len(), 1, "node 1 keeps its default translation: {pose:?}");
+        let (node, t) = pose.translations[0];
+        assert!(node == 0 && near([t.i, t.j, t.k], [15.0, 0.0, -15.0]), "{t:?}");
+        let (node, q) = pose.nodes[0];
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(node == 1 && near([q.i, q.j, q.k], [0.0, 0.0, half]) && (q.w - half).abs() < 1e-3, "{q:?}");
+        assert_eq!(read(&numbers[..6]), None, "the numbers run short");
+    }
+
     fn row(kind: ObjectType, block_index: u32) -> Placement {
         Placement {
             kind,
@@ -3537,5 +3687,345 @@ mod tests {
         assert_eq!(objects, [(Some(0), 10), (Some(2), 20)]);
         assert!(tags.report().notes().iter().any(|note| note.contains("missing_bsp")));
         assert_eq!(tags.load_stats().unwrap().skim_requests, 4, "one shared skim, two failed requests, and one environment-only skim");
+    }
+
+    /// Which field of a placement makes the object anew, which only moves it,
+    /// which changes what the picture does not show, and what the load
+    /// computes (attach flags, bounds, row number), which is no change at all.
+    #[test]
+    fn each_placement_change_is_classified_by_what_it_changes() {
+        let loaded = row(ObjectType::Scenery, 0);
+        let changed = |edit: fn(&mut Placement)| {
+            let mut now = loaded.clone();
+            edit(&mut now);
+            now
+        };
+        let rebuilt = |now: &Placement| loaded.why_rebuilt(now, loaded.parent == now.parent, loaded.device == now.device);
+        assert_eq!(rebuilt(&loaded), None);
+        assert!(loaded.same_content(&loaded));
+
+        type Edit = fn(&mut Placement);
+        let rebuilds: [(Edit, &str); 8] = [
+            (|p| p.kind = ObjectType::Crate, "type"),
+            (|p| p.definition = Some(TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "other".to_owned() }), "definition"),
+            (|p| p.palette = Some(1), "definition"),
+            (|p| p.unique_id = 8, "unique id"),
+            (|p| p.flags.dead = true, "flags"),
+            (|p| p.variant = Some("blue".to_owned()), "variant"),
+            (|p| p.change_colors = Some([RealRgbColor { red: 1.0, green: 0.0, blue: 0.0 }; 4]), "change colors"),
+            (|p| p.parent = Some(ParentRef { name: 1, ..Default::default() }), "parent"),
+        ];
+        for (edit, why) in rebuilds {
+            assert_eq!(rebuilt(&changed(edit)), Some(why));
+        }
+        // A rebuild wins over a move made with it.
+        let both = changed(|p| {
+            p.position.x = 9.0;
+            p.variant = Some("blue".to_owned());
+        });
+        assert_eq!(rebuilt(&both), Some("variant"));
+
+        // Moved or turned: the same object, standing elsewhere.
+        for edit in [(|p: &mut Placement| p.position.x += 2.0) as fn(&mut Placement), |p| p.rotation.yaw = 1.0] {
+            let now = changed(edit);
+            assert_eq!(rebuilt(&now), None);
+            assert!(!loaded.stands_as(&now) && !loaded.same_content(&now));
+        }
+        // Scaled: neither rebuilt nor moved; what it is, is the game's scale rule.
+        let scaled = changed(|p| p.scale = 2.0);
+        assert!(rebuilt(&scaled).is_none() && loaded.stands_as(&scaled) && !loaded.same_content(&scaled));
+
+        // Name and folder: the object stands as it was.
+        for edit in [(|p: &mut Placement| p.name = Some(4)) as fn(&mut Placement), |p| p.editor_folder = Some(1)] {
+            let now = changed(edit);
+            assert!(rebuilt(&now).is_none() && loaded.stands_as(&now));
+            assert!(!loaded.same_content(&now), "control: the data differs");
+        }
+
+        // What the load computes is no change.
+        for edit in [
+            (|p: &mut Placement| p.stored_can_attach = BspMask(3)) as fn(&mut Placement),
+            |p| p.bounds = Some((RealPoint3d::default(), 2.0)),
+            |p| p.block_index = 5,
+        ] {
+            assert!(loaded.same_content(&changed(edit)));
+        }
+    }
+
+    type DocumentEdit = fn(&mut blam_tags::TagFile);
+
+    /// An empty tag of `group` as `game` lays it out.
+    fn empty_tag(game: GameId, group: &str) -> blam_tags::TagFile {
+        let path = blam_tags::test_kits::definition(&format!("{}/{group}.json", game.as_str()));
+        blam_tags::TagFile::new(&path).unwrap_or_else(|error| panic!("{group}: {error:?}"))
+    }
+
+    fn add_row(tag: &mut blam_tags::TagFile, path: &str) {
+        tag.root_mut().field_path_mut(path).expect(path).as_block_mut().expect(path).add_element();
+    }
+
+    fn set_value(tag: &mut blam_tags::TagFile, path: &str, value: TagFieldData) {
+        tag.root_mut().field_path_mut(path).expect(path).set(value).expect(path);
+    }
+
+    fn get_value(tag: &blam_tags::TagFile, path: &str) -> TagFieldData {
+        tag.root().field_path(path).and_then(|field| field.value()).expect(path)
+    }
+
+    fn set_flag(tag: &mut blam_tags::TagFile, path: &str, option: &str, on: bool) {
+        let mut root = tag.root_mut();
+        let mut field = root.field_path_mut(path).expect(path);
+        field.flag_mut(option).unwrap_or_else(|| panic!("{path} has no {option}")).set(on).expect(path);
+    }
+
+    /// The string id at `path`, another name.
+    fn rename(tag: &mut blam_tags::TagFile, path: &str) {
+        let renamed = match get_value(tag, path) {
+            TagFieldData::StringId(mut name) => {
+                name.string.push_str("edited");
+                TagFieldData::StringId(name)
+            }
+            TagFieldData::OldStringId(mut name) => {
+                name.string.push_str("edited");
+                TagFieldData::OldStringId(name)
+            }
+            other => panic!("{path} is no string id: {other:?}"),
+        };
+        set_value(tag, path, renamed);
+    }
+
+    /// The scenario of `documents` (the first) read from them alone, then
+    /// `edit` made to document `which`: why the level is loaded again, if it is.
+    fn reload_after(game: GameId, documents: Vec<([u8; 4], &'static str, blam_tags::TagFile)>, which: usize, edit: DocumentEdit) -> Option<String> {
+        reload_after_change(game, documents, which, edit, false)
+    }
+
+    /// [`reload_after`], `on_disk`: the file changed on disk, which names no
+    /// field.
+    fn reload_after_change(
+        game: GameId, documents: Vec<([u8; 4], &'static str, blam_tags::TagFile)>, which: usize, edit: DocumentEdit, on_disk: bool,
+    ) -> Option<String> {
+        change_after(game, documents, which, edit, on_disk).reload
+    }
+
+    /// What [`ScenarioModel::updated`] makes of the edit of [`reload_after_change`].
+    fn change_after(
+        game: GameId, mut documents: Vec<([u8; 4], &'static str, blam_tags::TagFile)>, which: usize, edit: DocumentEdit, on_disk: bool,
+    ) -> ModelChange {
+        use crate::tag_files::test_kits::{documents_in, open_document};
+        let open = blam_tags::OpenTags::default();
+        let kit = documents_in(game, &open);
+        for (group, name, tag) in &documents {
+            open_document(&kit, &open, *group, name, tag.clone());
+        }
+        let scenario = documents[0].1;
+        let model = ScenarioModel::load(&kit.tags(), scenario).unwrap_or_else(|error| panic!("{}: {error:?}", game.as_str()));
+        let (group, name, tag) = &mut documents[which];
+        let key = kit.tags().key((&*group, *name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let before = kit.tags().raw(&key).unwrap_or_else(|error| panic!("{name}: {error}"));
+        edit(tag);
+        let parts = if on_disk { ChangedParts::Whole } else { ChangedParts::between(&before.tag, tag, 256) };
+        open_document(&kit, &open, *group, name, tag.clone());
+        let to = kit.tags().raw(&key).unwrap_or_else(|error| panic!("{name}: {error}")).version;
+        let change = TagChange { tag: key, from: before.version, to, parts, cause: blam_tags::ChangeCause::Edit, settled: true };
+        let (_, found) = model.updated(&kit.tags(), &[change]).unwrap_or_else(|error| panic!("{}: {error:?}", game.as_str()));
+        found
+    }
+
+    /// A block the level reads once for all its places (sky, lights, decals,
+    /// a palette of the clusters, cube maps, detail objects) or a BSP's tag:
+    /// an edit of it loads the level again, in every game that has it. A
+    /// start location does not (the control).
+    #[test]
+    fn an_edit_the_level_shows_reloads_it_in_every_game() {
+        const ALL: &[GameId] = &[GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
+        const HALO2_ON: &[GameId] = &[GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
+        const GEN3: &[GameId] = &[GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
+        const LIGHT_VOLUMES: &[GameId] = &[GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach];
+        let nothing: DocumentEdit = |_| {};
+        let cases: &[(&[GameId], DocumentEdit, DocumentEdit, Option<&str>)] = &[
+            (ALL, nothing, |t| add_row(t, "skies"), Some("the skies changed")),
+            (ALL, nothing, |t| add_row(t, "decals"), Some("the decals changed")),
+            (&[GameId::HaloCe], nothing, |t| add_row(t, DETAIL_OBJECT_BLOCK), Some("the detail object palette changed")),
+            (LIGHT_VOLUMES, nothing, |t| add_row(t, "light volumes"), Some("the light volumes changed")),
+            (HALO2_ON, nothing, |t| add_row(t, "weather palette"), Some("a palette of the clusters changed")),
+            (GEN3, nothing, |t| add_row(t, "camera fx palette"), Some("a palette of the clusters changed")),
+            (GEN3, nothing, |t| add_row(t, CUBEMAP_BLOCK), Some("the cube maps changed")),
+            (&[GameId::Halo2], nothing, |t| add_row(t, "decorators"), Some("the decorator cache changed")),
+            (ALL, |t| add_row(t, BSP_BLOCK), |t| {
+                let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"sbsp"), "edited".to_owned())) };
+                set_value(t, "structure bsps[0]/structure bsp", TagFieldData::TagReference(reference));
+            }, Some("a tag of a BSP changed")),
+            (ALL, nothing, |t| add_row(t, "player starting locations"), None),
+            // A value its flag lets the level read.
+            (GEN3, |t| {
+                add_row(t, "camera fx palette");
+                set_flag(t, "camera fx palette[0]/flags", "force exposure", true);
+            }, |t| set_value(t, "camera fx palette[0]/forced exposure", TagFieldData::Real(3.0)), Some("a palette of the clusters changed")),
+            // Read of the tags beside the model (`structure_runtime_decals_halo4`).
+            (&[GameId::Halo4, GameId::Halo2Amp], |t| add_row(t, "decals"), |t| {
+                let angle = match get_value(t, "decals[0]/cull angle") {
+                    TagFieldData::Angle(_) => TagFieldData::Angle(0.5),
+                    _ => TagFieldData::Real(0.5),
+                };
+                set_value(t, "decals[0]/cull angle", angle);
+            }, Some("the decals changed")),
+            (&[GameId::Halo3], |t| add_row(t, BSP_BLOCK), |t| {
+                let flags = get_value(t, "structure bsps[0]/cloned bsp flags").with_int(1).expect("flags");
+                set_value(t, "structure bsps[0]/cloned bsp flags", flags);
+            }, Some("the BSPs that share decorators changed")),
+        ];
+        for &(games, start, edit, why) in cases {
+            for &game in games {
+                let mut scenario = empty_tag(game, "scenario");
+                start(&mut scenario);
+                assert_eq!(reload_after(game, vec![(*b"scnr", "map", scenario.clone())], 0, nothing), None, "{}: read again", game.as_str());
+                assert_eq!(reload_after(game, vec![(*b"scnr", "map", scenario)], 0, edit).as_deref(), why, "{}", game.as_str());
+            }
+        }
+    }
+
+    /// Halo 3 and ODST light objects by their zone set's chocolate mountain: a
+    /// change of the mountain a zone set picks loads the level again, also
+    /// when the file changed on disk and names no field.
+    #[test]
+    fn a_chocolate_mountain_changed_on_disk_reloads_the_level() {
+        let edit: DocumentEdit = |t| {
+            let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"chmt"), "edited".to_owned())) };
+            set_value(t, "chocalate mountains[0]/chocalate mountain", TagFieldData::TagReference(reference));
+        };
+        for game in [GameId::Halo3, GameId::Halo3Odst] {
+            let mut scenario = empty_tag(game, "scenario");
+            add_row(&mut scenario, "chocalate mountains");
+            add_row(&mut scenario, "zone sets");
+            let first = get_value(&scenario, "zone sets[0]/chocalate mountain override").with_int(0).expect("a block index");
+            set_value(&mut scenario, "zone sets[0]/chocalate mountain override", first);
+            for on_disk in [false, true] {
+                let why = reload_after_change(game, vec![(*b"scnr", "map", scenario.clone())], 0, edit, on_disk);
+                assert_eq!(why.as_deref(), Some("the zone set's chocolate mountain changed"), "{} on disk: {on_disk}", game.as_str());
+            }
+            let nothing: DocumentEdit = |_| {};
+            assert_eq!(reload_after_change(game, vec![(*b"scnr", "map", scenario)], 0, nothing, true), None, "{}: the same content", game.as_str());
+        }
+    }
+
+    /// An edit of what the level does not read (a name, a value whose flag is
+    /// off, a reference's letter case, a palette row nothing uses) loads
+    /// nothing again and takes no part the level edit loads again for
+    /// (`level_edit::LOADED_ONCE`).
+    #[test]
+    fn an_edit_the_level_does_not_show_reloads_nothing() {
+        const ALL: &[GameId] = &[GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
+        const GEN3: &[GameId] = &[GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
+        const HALO3: &[GameId] = &[GameId::Halo3, GameId::Halo3Odst];
+        const HALO4: &[GameId] = &[GameId::Halo4, GameId::Halo2Amp];
+        const GEN3_BEFORE_4: &[GameId] = &[GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach];
+        const LOADS: ScenarioParts = ScenarioParts::SETTINGS
+            .or(ScenarioParts::SKIES)
+            .or(ScenarioParts::LIGHTS)
+            .or(ScenarioParts::DECALS)
+            .or(ScenarioParts::CUBEMAPS)
+            .or(ScenarioParts::CLUSTER_PALETTES)
+            .or(ScenarioParts::META)
+            .or(ScenarioParts::FLOCKS);
+        let cases: &[(&str, &[GameId], DocumentEdit, DocumentEdit)] = &[
+            ("a start location", ALL, |t| add_row(t, "player starting locations"), |t| {
+                set_value(t, "player starting locations[0]/position", TagFieldData::RealPoint3d(RealPoint3d { x: 1.0, y: 2.0, z: 3.0 }));
+            }),
+            ("a reference's letter case", GEN3, |t| {
+                let named = |group: &[u8; 4]| TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*group), r"levels\sky".to_owned())) });
+                set_value(t, "camera effects", named(b"cfxs"));
+                set_value(t, "global screen effect", named(b"efsc"));
+            }, |t| {
+                let named = |group: &[u8; 4]| TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*group), r"Levels\Sky".to_owned())) });
+                set_value(t, "camera effects", named(b"cfxs"));
+                set_value(t, "global screen effect", named(b"efsc"));
+            }),
+            ("a fog palette's name", &[GameId::Halo2], |t| add_row(t, "atmospheric fog palette"), |t| rename(t, "atmospheric fog palette[0]/name")),
+            ("a camera fx palette's name", GEN3, |t| add_row(t, "camera fx palette"), |t| rename(t, "camera fx palette[0]/name")),
+            ("an exposure with its flag clear", GEN3, |t| add_row(t, "camera fx palette"), |t| {
+                set_value(t, "camera fx palette[0]/forced exposure", TagFieldData::Real(3.0));
+            }),
+            ("a bloom override ODST never reads", &[GameId::Halo3Odst], |t| add_row(t, "camera fx palette"), |t| {
+                set_flag(t, "camera fx palette[0]/flags", "override inherent bloom", true);
+            }),
+            ("a mountain no zone set picks", HALO3, |t| {
+                add_row(t, "zone sets");
+                add_row(t, "chocalate mountains");
+            }, |t| {
+                let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"chmt"), "edited".to_owned())) };
+                set_value(t, "chocalate mountains[0]/chocalate mountain", TagFieldData::TagReference(reference));
+            }),
+            ("a flock's name", GEN3_BEFORE_4, |t| add_row(t, "flocks"), |t| rename(t, "flocks[0]/flock name")),
+            ("the bucket of a decal nothing places", HALO4, |t| add_row(t, "decal palette"), |t| {
+                let size = get_value(t, "decal palette[0]/max static bucket size").with_int(64).expect("a number");
+                set_value(t, "decal palette[0]/max static bucket size", size);
+            }),
+        ];
+        for &(name, games, start, edit) in cases {
+            for &game in games {
+                let mut scenario = empty_tag(game, "scenario");
+                start(&mut scenario);
+                let found = change_after(game, vec![(*b"scnr", "map", scenario)], 0, edit, false);
+                assert_eq!(found.reload, None, "{}: {name}", game.as_str());
+                assert!(!found.parts.has(LOADS), "{}: {name}: {:?}", game.as_str(), found.parts);
+            }
+        }
+    }
+
+    /// A resource's `structure references` give its rows other BSPs. The rows
+    /// follow and the level stays; a row added behind the others moves nothing.
+    #[test]
+    fn a_resource_that_lists_other_bsps_moves_only_its_rows() {
+        const SPLIT: &str = "scenario resources[0]/new split resources";
+        let game = GameId::HaloReach;
+        let bsp = |name: &str| TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"sbsp"), name.to_owned())) });
+        let mut scenario = empty_tag(game, "scenario");
+        for (index, name) in ["b0", "b1"].into_iter().enumerate() {
+            add_row(&mut scenario, BSP_BLOCK);
+            set_value(&mut scenario, &format!("{BSP_BLOCK}[{index}]/structure bsp"), bsp(name));
+        }
+        add_row(&mut scenario, "scenario resources");
+        add_row(&mut scenario, SPLIT);
+        let named = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"*cen"), "sceneries".to_owned())) };
+        set_value(&mut scenario, &format!("{SPLIT}[0]/scenery resource"), TagFieldData::TagReference(named));
+        let mut resource = empty_tag(game, "scenario_scenery_resource");
+        add_row(&mut resource, "structure references");
+        set_value(&mut resource, "structure references[0]/structure bsp", bsp("b0"));
+        add_row(&mut resource, "scenerys");
+        let origin = "scenerys[0]/object data/object id/origin bsp index";
+        let first = get_value(&resource, origin).with_int(0).expect("a block index");
+        set_value(&mut resource, origin, first);
+
+        let documents = || vec![(*b"scnr", "map", scenario.clone()), (*b"*cen", "sceneries", resource.clone())];
+        let moved = change_after(game, documents(), 1, |t| {
+            let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"sbsp"), "b1".to_owned())) };
+            set_value(t, "structure references[0]/structure bsp", TagFieldData::TagReference(reference));
+        }, false);
+        assert_eq!(moved.reload, None);
+        assert_eq!(moved.placements, [PlacedChange { slot: PlacementSlot(0), kind: PlacedKind::Rebuilt("bsp placement") }]);
+        let appended = change_after(game, documents(), 1, |t| add_row(t, "structure references"), false);
+        assert_eq!((appended.reload, appended.placements), (None, Vec::new()));
+        assert!(appended.parts.has(ScenarioParts::PLACEMENTS), "the attach pass runs over the rows read again");
+    }
+
+    /// Reach's dumplings come from the resource the scenario names: an edit
+    /// there loads the level again, one of the scenario's stale copy does not.
+    #[test]
+    fn reach_dumplings_follow_the_resource_that_replaces_them() {
+        const SPLIT: &str = "scenario resources[0]/new split resources";
+        let game = GameId::HaloReach;
+        let mut scenario = empty_tag(game, "scenario");
+        add_row(&mut scenario, "scenario resources");
+        add_row(&mut scenario, SPLIT);
+        add_row(&mut scenario, "atmosphere dumplings");
+        let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"dmp*"), "dumplings".to_owned())) };
+        set_value(&mut scenario, &format!("{SPLIT}[0]/dumpling reference resource"), TagFieldData::TagReference(reference));
+        let mut resource = empty_tag(game, "scenario_dumplings_resource");
+        add_row(&mut resource, "atmosphere dumplings");
+        let documents = || vec![(*b"scnr", "map", scenario.clone()), (*b"dmp*", "dumplings", resource.clone())];
+        let higher: DocumentEdit = |t| set_value(t, "atmosphere dumplings[0]/dumpling/height", TagFieldData::Real(2.0));
+        assert_eq!(reload_after(game, documents(), 0, higher), None, "the scenario's own copy");
+        assert_eq!(reload_after(game, documents(), 1, higher).as_deref(), Some("a palette of the clusters changed"), "the resource's");
     }
 }

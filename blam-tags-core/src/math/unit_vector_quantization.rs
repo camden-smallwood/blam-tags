@@ -52,3 +52,27 @@ pub fn unpack_uhend3n(d: u32) -> [f32; 3] {
     [(d & 0x7FF) as f32 / 2047.0, ((d >> 11) & 0x7FF) as f32 / 2047.0, ((d >> 22) & 0x3FF) as f32 / 1023.0]
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// UHenD3N's bit layout and clamp, as the tool's decorator build packs it
+    /// (M `0x140410840`): x in the low 11 bits, y the next 11, z the high 10.
+    /// A round trip alone could not see a layout changed on both sides.
+    #[test]
+    fn positions_pack_as_eleven_eleven_ten() {
+        assert_eq!(pack_uhend3n([1.0, 0.0, 0.0]), 0x7FF);
+        assert_eq!(pack_uhend3n([0.0, 1.0, 0.0]), 0x7FF << 11);
+        assert_eq!(pack_uhend3n([0.0, 0.0, 1.0]), 0x3FF << 22);
+        assert_eq!(pack_uhend3n([1.0, 0.0, 1.0]), 0x7FF | (0x3FF << 22));
+        // Truncated, not rounded: 0.5 · 2047 = 1023.5 gives 1023.
+        assert_eq!(pack_uhend3n([0.5, 0.0, 0.0]), 1023);
+        // Out of range clamps to 0..1.
+        assert_eq!(pack_uhend3n([-1.0, 2.0, 0.0]), 0x7FF << 11);
+        let back = unpack_uhend3n(pack_uhend3n([0.25, 0.5, 0.75]));
+        assert!((back[0] - 0.25).abs() < 1.0 / 2047.0, "{back:?}");
+        assert!((back[1] - 0.5).abs() < 1.0 / 2047.0, "{back:?}");
+        assert!((back[2] - 0.75).abs() < 1.0 / 1023.0, "{back:?}");
+    }
+}

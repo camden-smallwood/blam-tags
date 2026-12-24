@@ -413,6 +413,55 @@ mod first_picture {
     fn the_first_shown_frame_is_the_built_frame_h2amp() {
         the_first_shown_frame_is_the_built_frame(GameId::Halo2Amp, r"levels\sway\ca_zanzibar\ca_zanzibar");
     }
+
+    /// A reloaded level (another load of the same scenario, a new world in
+    /// the same pane) keeps the last picture the pane showed until its own
+    /// gate opens: never the loading card, never a half-built frame.
+    /// Control: the first world of a fresh pane has nothing to hold.
+    #[test]
+    fn a_reloaded_level_keeps_the_last_picture_till_it_is_whole() {
+        const SCENARIO: &str = r"levels\multi\riverworld\riverworld";
+        let Some(mut shot) = WorldShot::level(GameId::Halo3, SCENARIO, None) else { return };
+        let gpu = gpu_for("a_reloaded_level_keeps_the_last_picture_till_it_is_whole").expect("WorldShot already acquired the adapter");
+        shot.advance_to(1.0 / 60.0);
+        let rules = GameRules::of(Some(GameId::Halo3)).camera;
+        let camera = shot.opening_camera();
+        let mut input = shot.input(camera.view(rules, SIZE));
+        let mut host = ViewportResources::new(gpu, LDR_FORMAT);
+        host.decode_textures_on_workers(4);
+        let hdr = hdr_target_format(gpu, RenderRules::of(shot.preview.world.assets.game).hdr);
+        let state = ViewState::new(VIEW, OwnerId(1), &shot.preview.world);
+        let mut pane = Pane { gpu, host, state, caps: GraphCaps::of(gpu, hdr, SIZE), app_frame: 0 };
+
+        let (gate, _) = pane.draw(&shot, &mut input);
+        assert!(!gate.shown && !pane.host.has_picture(VIEW), "control: a fresh pane's first frame has nothing to show");
+        let started = Instant::now();
+        while !pane.draw(&shot, &mut input).0.shown {
+            assert!(started.elapsed() < Duration::from_secs(600), "the first level never opened its gate");
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let held = pane.picture();
+
+        let Some(mut reloaded) = WorldShot::level(GameId::Halo3, SCENARIO, None) else { return };
+        reloaded.advance_to(1.0 / 60.0);
+        pane.state = ViewState::new(VIEW, OwnerId(1), &reloaded.preview.world);
+        let mut input = reloaded.input(camera.view(rules, SIZE));
+        let started = Instant::now();
+        let mut waited = 0;
+        loop {
+            let (gate, _) = pane.draw(&reloaded, &mut input);
+            if gate.shown {
+                break;
+            }
+            waited += 1;
+            assert!(pane.host.has_picture(VIEW), "pass {waited} of the reload shows the card");
+            assert_eq!(differing(&held, &pane.picture()), 0, "pass {waited} of the reload is not the held picture");
+            assert!(started.elapsed() < Duration::from_secs(600), "the reloaded level never opened its gate");
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        println!("riverworld: the reloaded level waited {waited} passes behind the held picture");
+        assert!(waited > 0, "the reload's gate opened at once: nothing was held, the case is not tested");
+    }
 }
 
 /// Halo 3's exposure meter in a still view whose surfaces come back in

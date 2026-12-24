@@ -51,6 +51,8 @@ use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::{compose, translation};
 use blam_tags::math::real_math::unit_or_unchanged;
 use blam_tags_definitions::runtime::TagReference;
+use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 /// Everything `objects` carry, by kind, in the game's creation order: object
@@ -81,6 +83,10 @@ pub struct CarriedThings {
     pub cloths: Vec<Carried<ClothDefinition>>,
     pub widgets: Vec<Carried<WidgetDefinition>>,
     pub sounds: Vec<CarriedSound>,
+    /// What the definitions of these objects hang on them, read once: an
+    /// object that draws other permutations is hung again from it
+    /// ([`CarriedDefinitions::place_on`]).
+    pub hung: CarriedDefinitions,
 }
 
 /// An attached sound: its tag, which the sound world reads, and its place.
@@ -101,13 +107,14 @@ impl CarriedThings {
         family.sort_unstable_by_key(|object| object.0);
         family.dedup();
         let without_model = ObjectModel::default();
-        let mut by_definition: Vec<Option<DefinitionThings<'_>>> = Vec::new();
-        by_definition.resize_with(objects.definitions.len(), || None);
+        let mut hung = CarriedDefinitions::default();
         let mut things = Self::default();
         for index in family {
             let Some(object) = objects.get(index) else { continue };
             let Some(definition) = objects.definition_of(index) else { continue };
-            let Some(wearer) = Wearer::of(objects, index, definition, &without_model) else { continue };
+            let Some(worn) = wearer_of(objects, index, definition) else { continue };
+            let Some(drawn) = objects.get(worn) else { continue };
+            let wearer = Wearer::new(objects, worn, &drawn.permutations, &without_model);
             if matches!(object.origin, ObjectOrigin::Sky { .. }) {
                 // Halo 4 and H2A start the active BSP defaults' sky effects
                 // as attached effects on the sky objects (0x140E2D180).
@@ -123,8 +130,29 @@ impl CarriedThings {
                 }
                 continue;
             }
-            let Some(slot) = object.definition.and_then(|at| by_definition.get_mut(at as usize)) else { continue };
-            slot.get_or_insert_with(|| DefinitionThings::read(definition, objects.game, tags)).place(&wearer, &mut things);
+            hung.read(definition, objects.game, tags).place(&wearer, &mut things);
+        }
+        things.hung = hung;
+        things
+    }
+
+    /// The cloth sheets alone that `objects` wear, in the order [`carried`]
+    /// has them: all that a world without game shaders runs. The sheets are
+    /// read with the definitions that hang them, so no tag is read here.
+    pub fn cloths_of(objects: &LevelObjects) -> Self {
+        let without_model = ObjectModel::default();
+        let mut things = Self::default();
+        for (index, object) in objects.iter() {
+            if matches!(object.origin, ObjectOrigin::Sky { .. }) {
+                continue;
+            }
+            let Some(definition) = objects.definition_of(index) else { continue };
+            let Some(worn) = wearer_of(objects, index, definition) else { continue };
+            let Some(drawn) = objects.get(worn) else { continue };
+            let wearer = Wearer::new(objects, worn, &drawn.permutations, &without_model);
+            if wears_widgets(wearer.game, definition.kind) {
+                place_cloths(definition, &wearer, &mut things);
+            }
         }
         things
     }
@@ -185,21 +213,21 @@ struct Wearer<'a> {
     game: GameId,
 }
 
+/// Whose markers the things of `object`, of `definition`, hang on: `object`
+/// itself, or its parent for a weapon that is an `extension of parent`: a held
+/// one hands its marker lookup to the unit that holds it (Halo 2 0x9CD070,
+/// Halo 3 0x180343CCC, ODST 0x140ABC7F0), and its things read the unit's
+/// functions.
+fn wearer_of(objects: &LevelObjects, object: ObjectIndex, definition: &ObjectDefinition) -> Option<ObjectIndex> {
+    let extends_parent = matches!(&definition.role, ObjectRole::Weapon(weapon) if weapon.extension_of_parent);
+    let parent = objects.get(object)?.parent.filter(|_| extends_parent);
+    Some(parent.unwrap_or(object))
+}
+
 impl<'a> Wearer<'a> {
-    /// `object` itself, or its parent for a weapon that is an `extension of
-    /// parent`: a held one hands its marker lookup to the unit that holds it
-    /// (Halo 2 0x9CD070, Halo 3 0x180343CCC, ODST 0x140ABC7F0), and its
-    /// things read the unit's functions.
-    fn of(objects: &'a LevelObjects, object: ObjectIndex, definition: &ObjectDefinition, without_model: &'a ObjectModel) -> Option<Self> {
-        let extends_parent = matches!(&definition.role, ObjectRole::Weapon(weapon) if weapon.extension_of_parent);
-        let parent = objects.get(object)?.parent.filter(|_| extends_parent);
-        let object = parent.unwrap_or(object);
-        Some(Self {
-            object,
-            model: objects.model_of(object).map_or(without_model, |model| &**model),
-            permutations: &objects.get(object)?.permutations,
-            game: objects.game,
-        })
+    /// `object`, which draws `permutations`.
+    fn new(objects: &'a LevelObjects, object: ObjectIndex, permutations: &'a [Option<u16>], without_model: &'a ObjectModel) -> Self {
+        Self { object, model: objects.model_of(object).map_or(without_model, |model| &**model), permutations, game: objects.game }
     }
 
     fn find(&self, name: &str, rule: MarkerRule) -> Vec<MarkerAt> {
@@ -297,10 +325,124 @@ impl Hanger {
     }
 }
 
+/// What the definitions of a world's objects hang on them, each read once
+/// with every tag it names: where a marker lies and which of them an object's
+/// permutations draw is all that differs between its objects, and between
+/// one permutation and another.
+#[derive(Clone, Default)]
+pub struct CarriedDefinitions {
+    /// By the address of the definition each was read for, which it holds.
+    read: BTreeMap<usize, Arc<DefinitionThings>>,
+}
+
+impl fmt::Debug for CarriedDefinitions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CarriedDefinitions").field("read", &self.read.len()).finish()
+    }
+}
+
+/// Every definition of a kind that objects can hang on themselves, placed now
+/// or not: one on a marker of a permutation the load doesn't draw shows once
+/// that permutation is picked, and is drawn with what the load made for it.
+/// A definition comes once for each object definition that hangs it.
+#[derive(Debug, Default)]
+pub struct Hangable {
+    pub lights: Vec<Arc<LightDefinition>>,
+    pub cheap_lights: Vec<Arc<CheapLightDefinition>>,
+    pub flares: Vec<Arc<LensFlareDefinition>>,
+    pub trails: Vec<Arc<TrailDefinition>>,
+    pub volumes: Vec<Arc<LightVolumeDefinition>>,
+    pub tracers: Vec<Arc<TracerDefinition>>,
+    pub particle_systems: Vec<Arc<CeParticleSystemDefinition>>,
+    pub screen_effects: Vec<Arc<ScreenEffectDefinition>>,
+    pub cheap_emitters: Vec<Arc<CheapEmitterDefinition>>,
+    pub liquids: Vec<Arc<LiquidDefinition>>,
+    pub leaves: Vec<Arc<LeavesDefinition>>,
+    pub antennas: Vec<Arc<AntennaDefinition>>,
+    pub widgets: Vec<Arc<WidgetDefinition>>,
+}
+
+impl CarriedDefinitions {
+    fn read(&mut self, definition: &Arc<ObjectDefinition>, game: GameId, tags: &Tags) -> &DefinitionThings {
+        let read = self.read.entry(Arc::as_ptr(definition) as usize);
+        read.or_insert_with(|| Arc::new(DefinitionThings::read(definition, game, tags)))
+    }
+
+    /// `other`'s too; where both read a definition, `other`'s.
+    pub fn extend(&mut self, other: &Self) {
+        self.read.extend(other.read.iter().map(|(at, things)| (*at, Arc::clone(things))));
+    }
+
+    /// What the objects whose things hang on one of `wearers` carry when each
+    /// wearer draws the permutations `drawn` gives it, in the order
+    /// [`CarriedThings::of`] has them: a held weapon that extends its holder is
+    /// among them. A sky object isn't, nor an object of a definition not read
+    /// here. A marker is found under the permutations the object draws, as the
+    /// game finds it each time it asks (Halo 3 Sapien: the lens flares of an
+    /// object's attachments look theirs up as they are drawn, 0x14085F990, by
+    /// 0x140944640, which reads the object's current region permutations).
+    pub fn place_on<'a>(
+        &self,
+        objects: &'a LevelObjects,
+        wearers: &[ObjectIndex],
+        drawn: impl Fn(ObjectIndex) -> Option<&'a [Option<u16>]>,
+    ) -> CarriedThings {
+        let without_model = ObjectModel::default();
+        let mut things = CarriedThings::default();
+        for (index, object) in objects.iter() {
+            if matches!(object.origin, ObjectOrigin::Sky { .. }) {
+                continue;
+            }
+            let Some(definition) = objects.definition_of(index) else { continue };
+            let Some(read) = self.read.get(&(Arc::as_ptr(definition) as usize)) else { continue };
+            let Some(worn) = wearer_of(objects, index, definition).filter(|worn| wearers.contains(worn)) else { continue };
+            let Some(permutations) = drawn(worn) else { continue };
+            read.place(&Wearer::new(objects, worn, permutations, &without_model), &mut things);
+        }
+        things
+    }
+
+    /// Every definition these objects can hang on themselves (the type's doc).
+    pub fn hangable(&self) -> Hangable {
+        let mut out = Hangable::default();
+        for things in self.read.values() {
+            for (_, hung) in &things.attached {
+                match hung {
+                    Hung::Light(light) => {
+                        out.lights.push(Arc::clone(&light.first));
+                        out.lights.extend(light.further.iter().chain(&light.without_marker).cloned());
+                        out.volumes.extend(light.volume.iter().cloned());
+                    }
+                    Hung::CheapLight(light) => out.cheap_lights.push(Arc::clone(light)),
+                    Hung::Flare(flare) => out.flares.push(Arc::clone(flare)),
+                    Hung::Trail(trail) => out.trails.push(Arc::clone(trail)),
+                    Hung::Volume(volume) => out.volumes.push(Arc::clone(volume)),
+                    Hung::Tracer(tracer) => out.tracers.push(Arc::clone(tracer)),
+                    Hung::ParticleSystem(system) => out.particle_systems.push(Arc::clone(system)),
+                    Hung::ScreenEffect(screen) => out.screen_effects.push(Arc::clone(screen)),
+                    Hung::CheapEmitter(emitter) => out.cheap_emitters.push(Arc::clone(emitter)),
+                    // An effect is started whatever its marker; a sound isn't
+                    // drawn.
+                    Hung::Effect(_) | Hung::Sound => {}
+                }
+            }
+            if wears_widgets(things.game, things.definition.kind) {
+                out.antennas.extend(things.definition.antennas.iter().cloned());
+                out.widgets.extend(things.definition.widgets.iter().cloned());
+                out.liquids.extend(things.liquids.iter().map(|liquid| Arc::clone(&liquid.definition)));
+                out.leaves.extend(things.leaves.iter().map(|system| Arc::clone(&system.definition)));
+            }
+        }
+        out
+    }
+}
+
 /// What one definition hangs on each of its objects.
-struct DefinitionThings<'a> {
-    definition: &'a ObjectDefinition,
-    attached: Vec<(&'a ObjectAttachment, Hung)>,
+struct DefinitionThings {
+    definition: Arc<ObjectDefinition>,
+    game: GameId,
+    /// By position in the definition's `attachments`.
+    attached: Vec<(usize, Hung)>,
     liquids: Vec<HungWidget<LiquidDefinition>>,
     leaves: Vec<HungWidget<LeavesDefinition>>,
 }
@@ -449,10 +591,10 @@ fn without_scale(local: [f32; 12]) -> [f32; 12] {
     unscaled
 }
 
-impl<'a> DefinitionThings<'a> {
-    fn read(definition: &'a ObjectDefinition, game: GameId, tags: &Tags) -> Self {
+impl DefinitionThings {
+    fn read(definition: &Arc<ObjectDefinition>, game: GameId, tags: &Tags) -> Self {
         let attached: Vec<_> =
-            definition.attachments.iter().filter_map(|attachment| Some((attachment, Hung::read(attachment, tags)?))).collect();
+            definition.attachments.iter().enumerate().filter_map(|(at, attachment)| Some((at, Hung::read(attachment, tags)?))).collect();
         let (mut liquids, mut leaves) = (Vec::new(), Vec::new());
         // The groups `widgets` allows in these games; the definition holds
         // every other kind.
@@ -464,7 +606,7 @@ impl<'a> DefinitionThings<'a> {
             for widget in &other.liquids {
                 let Some(liquid) = form::<LiquidDefinition>(&widget.tag, tags) else { continue };
                 // Without an effect that runs it, it stays at scale 0.
-                let Some(scale) = driver_of(&attached, &liquid) else { continue };
+                let Some(scale) = driver_of(&definition.attachments, &attached, &liquid) else { continue };
                 liquids.push(HungWidget {
                     definition: liquid,
                     marker: widget.marker.clone(),
@@ -476,11 +618,12 @@ impl<'a> DefinitionThings<'a> {
                 leaves.push(HungWidget { definition: system, marker: widget.marker.clone(), hanger: Hanger::widget(widget.index) });
             }
         }
-        Self { definition, attached, liquids, leaves }
+        Self { definition: Arc::clone(definition), game, attached, liquids, leaves }
     }
 
     fn place(&self, wearer: &Wearer<'_>, things: &mut CarriedThings) {
-        for (attachment, hung) in &self.attached {
+        for (at, hung) in &self.attached {
+            let Some(attachment) = self.definition.attachments.get(*at) else { continue };
             let (name, hanger) = (attachment.marker.as_str(), Hanger::attachment(attachment));
             let each = |use_: MarkerUse| wearer.attached(name, use_);
             match hung {
@@ -512,13 +655,7 @@ impl<'a> DefinitionThings<'a> {
             let at = wearer.first(&antenna.marker, wearer.rule(MarkerUse::Antenna));
             things.antennas.extend(at.map(|at| Hanger::widget(index).at(antenna, at)));
         }
-        for (index, cloth) in (0..).zip(&self.definition.cloths) {
-            // A Halo CE flag names its markers down the pole.
-            let top = cloth.flag.as_ref().and_then(|flag| flag.attachments.first());
-            let marker = top.map_or(&cloth.attach_marker, |(_, marker)| marker);
-            let at = wearer.first(marker, wearer.rule(MarkerUse::Cloth));
-            things.cloths.extend(at.map(|at| Hanger::widget(index).at(cloth, at)));
-        }
+        place_cloths(&self.definition, wearer, things);
         for (index, widget) in (0..).zip(&self.definition.widgets) {
             things.widgets.extend(widget_place(widget, wearer).map(|at| Hanger::widget(index).at(widget, at)));
         }
@@ -537,6 +674,19 @@ impl<'a> DefinitionThings<'a> {
             let at = wearer.first(&system.marker, MARKER).or_else(middle);
             things.leaves.extend(at.map(|at| system.hanger.at(&system.definition, at)));
         }
+    }
+}
+
+/// The sheets of `definition`, each on the first of its markers that the
+/// wearer's permutations draw; a sheet without one is not made (Halo 3 Sapien
+/// `cloth_new` 0x1409E3210 drops it when 0x1409E3880 finds none).
+fn place_cloths(definition: &ObjectDefinition, wearer: &Wearer<'_>, things: &mut CarriedThings) {
+    for (index, cloth) in (0..).zip(&definition.cloths) {
+        // A Halo CE flag names its markers down the pole.
+        let top = cloth.flag.as_ref().and_then(|flag| flag.attachments.first());
+        let marker = top.map_or(&cloth.attach_marker, |(_, marker)| marker);
+        let at = wearer.first(marker, wearer.rule(MarkerUse::Cloth));
+        things.cloths.extend(at.map(|at| Hanger::widget(index).at(cloth, at)));
     }
 }
 
@@ -572,13 +722,13 @@ fn widget_place(widget: &WidgetDefinition, wearer: &Wearer<'_>) -> Option<Marker
 /// The primary scale of the first attachment whose effect has a part of
 /// `liquid`: a `standard` liquid starts at nothing until that effect's
 /// `liquid_set_scale`.
-fn driver_of(attached: &[(&ObjectAttachment, Hung)], liquid: &Arc<LiquidDefinition>) -> Option<FunctionName> {
-    attached.iter().find_map(|(attachment, hung)| {
+fn driver_of(attachments: &[ObjectAttachment], attached: &[(usize, Hung)], liquid: &Arc<LiquidDefinition>) -> Option<FunctionName> {
+    attached.iter().find_map(|(at, hung)| {
         let Hung::Effect(effect) = hung else { return None };
         let mut parts = effect.events.iter().flat_map(|event| &event.parts);
         // One tag is one form, so the part holds the very `Arc`.
         let runs_it = parts.any(|part| matches!(&part.kind, EffectPartKind::Liquid(run) if Arc::ptr_eq(run, liquid)));
-        runs_it.then_some(attachment.primary_scale)
+        attachments.get(*at).filter(|_| runs_it).map(|attachment| attachment.primary_scale)
     })
 }
 
@@ -798,5 +948,33 @@ mod tests {
     fn a_lights_own_volume_drops_the_markers_scale() {
         let scaled = [2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 5.0, 6.0, 7.0];
         assert_eq!(without_scale(scaled), translation([5.0, 6.0, 7.0]));
+    }
+
+    /// Without game shaders a world carries its sheets alone, read from the
+    /// definitions: each kit flag's sheets as the whole read places them.
+    #[test]
+    fn the_sheets_alone_are_placed_as_the_whole_read_places_them() {
+        use crate::objects::object_placement::{ObjectPicks, opened_object};
+        use crate::tag_files::test_kits;
+        for (game, path) in [
+            (GameId::HaloCe, r"weapons\flag\flag"),
+            (GameId::Halo2, r"objects\weapons\multiplayer\flag\flag"),
+            (GameId::Halo3, r"objects\weapons\multiplayer\flag\flag"),
+            (GameId::HaloReach, r"objects\weapons\multiplayer\flag\flag"),
+        ] {
+            let Some(kit) = test_kits::kit(game) else { continue };
+            let tags = kit.tags();
+            let tag = TagReference { group: Some(u32::from_be_bytes(*b"weap")), path: path.to_owned() };
+            let objects = opened_object(&tag, &ObjectPicks::default(), &tags).unwrap_or_else(|error| panic!("{game:?}: {error}"));
+            let whole = carried(&objects, &tags);
+            let alone = CarriedThings::cloths_of(&objects);
+            assert!(!alone.cloths.is_empty(), "{game:?}: no sheet");
+            assert_eq!(alone.cloths.len(), whole.cloths.len(), "{game:?}");
+            for (alone, whole) in alone.cloths.iter().zip(&whole.cloths) {
+                assert!(Arc::ptr_eq(&alone.definition, &whole.definition), "{game:?}");
+                assert_eq!((alone.at, alone.source), (whole.at, whole.source), "{game:?}");
+            }
+            assert!(alone.lights.is_empty() && alone.effects.is_empty() && alone.antennas.is_empty(), "{game:?}: more than sheets");
+        }
     }
 }

@@ -902,6 +902,9 @@ pub(in crate::tag_files) struct TreeReader<'a> {
     end: usize,
     /// Leave payloads of more than [`TagSkim::PAYLOAD`] bytes where they are.
     skip: bool,
+    /// With `skip`: big blocks of plain rows are such payloads too
+    /// ([`passes_over_rows`](crate::tag_files::tag_skim::passes_over_rows)).
+    pub(in crate::tag_files) skip_rows: bool,
     cache: ReadCache,
 }
 
@@ -935,6 +938,7 @@ impl<'a> TreeReader<'a> {
             at: input.position(),
             end: input.data().len(),
             skip,
+            skip_rows: true,
             cache: ReadCache::default(),
         })
     }
@@ -956,6 +960,7 @@ impl<'a> TreeReader<'a> {
             at,
             end,
             skip: true,
+            skip_rows: true,
             cache: ReadCache::default(),
         })
     }
@@ -1924,6 +1929,7 @@ impl TagBlockData {
         // A validated struct size fits a u32, so this cannot overflow.
         let raw_size = struct_layout.size as u64 * u64::from(count);
         let may_pass = reader.skip
+            && reader.skip_rows
             && raw_size > TagSkim::PAYLOAD as u64
             && holds_only_plain_values(layout, struct_layout.index as usize);
         let raw_data = reader.payload(raw_size, may_pass, "tgbl")?;

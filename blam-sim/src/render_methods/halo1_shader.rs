@@ -1062,4 +1062,25 @@ mod tests {
         let entered = (1..100).take_while(|layer| walk.enter(*layer)).count();
         assert_eq!(entered, LayerWalk::<usize>::LIMIT);
     }
+
+    /// With `BLAM_TEST_HCEEK`: the marine's eyes read their blink from
+    /// `A out`, so eyes with no object behind them stay open and its output
+    /// shuts them.
+    #[test]
+    fn an_eye_shader_reads_its_blink_from_an_object_function() {
+        use crate::render::render_globals_dx9::DX9_TEXTURE_ROWS;
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::HaloCe) else { return };
+        let tags = kit.tags();
+        let tag = tags
+            .tag((b"soso", r"characters\marine\shaders\eyes_charles"))
+            .expect("the marine's eye shader reads");
+        let animation = map_animation(tag.root(), 0, [1.0; 2], [0.0; 2], 0.0);
+        assert_eq!(animation.sources, [None, Some(0), None]);
+        let mut rows = [[0.0; 4]; DX9_TEXTURE_ROWS];
+        animation.apply(&mut rows, 0.0, &[0.0; 4]);
+        assert_eq!(rows[1][3], 0.0);
+        animation.apply(&mut rows, 0.0, &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(rows[1][3], -0.06);
+        assert!(animation.moves(&[0.0; 4]));
+    }
 }

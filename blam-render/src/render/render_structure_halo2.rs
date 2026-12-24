@@ -17,7 +17,7 @@ use crate::rasterizer::SamplerState;
 use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_instance::InstanceLighting;
 use crate::render::render_mesh::{PartKind, SortPlane, SortPoint, StreamDesc, layout_id_with};
-use crate::render::render_objects_halo2::{h2_material, queue_material};
+use crate::render::render_objects_halo2::{h2_geometry_material, queue_material};
 use crate::render::render_structure::{LightKind, StructureMaterialRequest, StructurePiece, StructureRules};
 use crate::render::render_surface_library::SurfaceKey;
 use crate::render::views::render_player_view_halo2::entries::TRANSPARENT;
@@ -102,7 +102,7 @@ impl H2StructureRules {
         let turns = Dx9Material::turns(&shader, Dx9Place::Structure, &part);
         let mut entries = Vec::new();
         for turn in 0..turns {
-            let Some(entry) = h2_material(cx, key, &shader, Dx9Place::Structure, Dx9Part { turn, ..part }, inputs.clone()) else { continue };
+            let Some(entry) = h2_geometry_material(cx, key, &shader, Dx9Place::Structure, Dx9Part { turn, ..part }, &inputs.clone()) else { continue };
             for transparent in [false, true] {
                 let made = queue_material(entry.clone(), transparent);
                 if let Some(made) = made {

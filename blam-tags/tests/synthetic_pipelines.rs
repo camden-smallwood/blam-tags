@@ -479,8 +479,10 @@ fn a_moved_placement_is_baked_into_the_cluster() {
     }
 }
 
-/// An object placed twice is instanced geometry: one definition, two
-/// placements, and the placements carry their translations back out.
+/// An object placed by two `%` instances is instanced geometry: one
+/// definition, two placements, and the placements carry their translations
+/// back out. The `%` decides it, as in tool (H3 MCC tool.exe
+/// `sub_140189700`), not the number of placements.
 #[test]
 fn a_twice_placed_object_is_instanced_geometry() {
     let mut ass = box_ass();
@@ -498,7 +500,7 @@ fn a_twice_placed_object_is_instanced_geometry() {
     for (k, x) in [(2, 500.0f32), (3, 900.0)] {
         ass.instances.push(AssInstance {
             object_index: 1,
-            name: format!("prop{k}"),
+            name: format!("%prop{k}"),
             unique_id: k,
             local_translation: RealPoint3d { x, y: 0.0, z: 0.0 },
             ..Default::default()
@@ -560,6 +562,37 @@ fn a_twice_placed_object_is_instanced_geometry() {
     assert!((prop - authored).abs() < 0.05, "prop extent {prop} vs authored {authored}");
 }
 
+/// Render-only geometry draws but does not collide: a material whose
+/// `BM_FLAGS` carries `!` adds nothing to the structure collision, as tool
+/// clears its collision bit (H3 MCC tool.exe `sub_14010E0F0`). Docks' source
+/// is mostly such "RO" materials; taking them in made 40,136 collision
+/// planes where tool's tag has 8,317.
+#[test]
+fn render_only_geometry_stays_out_of_the_structure_collision() {
+    let mut ass = box_ass();
+    ass.materials.push(AssMaterial {
+        name: "glass".into(),
+        material_name: "RO".into(),
+        bm_strings: vec!["BM_FLAGS 0001000000000000000000".into()],
+    });
+    let mut pane = ass.objects[0].clone();
+    if let AssObjectPayload::Mesh { vertices, triangles } = &mut pane.payload {
+        for v in vertices.iter_mut() {
+            v.position.x = v.position.x * 0.1 + 1000.0;
+            v.position.y *= 0.1;
+            v.position.z *= 0.1;
+        }
+        for t in triangles.iter_mut() {
+            t.material = 1;
+        }
+    }
+    ass.objects.push(pane);
+    ass.instances.push(AssInstance { object_index: 1, name: "pane".into(), unique_id: 1, parent_id: -1, ..Default::default() });
+    let (_, report) = sbsp_from(&ass);
+    assert_eq!(report.clusters, 2, "the render-only box still draws");
+    assert_eq!(report.collision_surfaces, 6, "only the plain box collides: {:?}", report.collision_rings);
+}
+
 /// A scene with nothing to render is refused rather than written empty.
 /// What the importer reports it could not write keeps every entry it made
 /// along the way: a refused portal stays in the list beside the standing
@@ -610,15 +643,67 @@ fn a_refused_portal_stays_in_the_not_written_report() {
     );
 }
 
-/// A scene whose only mesh is placed twice has geometry, all of it
-/// instanced; it is refused for having no cluster, not as empty.
+/// A scene whose only mesh is placed only by `%` instances has geometry,
+/// all of it instanced; it is refused for having no cluster, not as empty.
 #[test]
 fn a_scene_whose_every_mesh_is_instanced_is_refused_for_having_no_cluster() {
     use blam_tags::sbsp_import::{structure_bsp_from_ass, SbspError};
     let mut ass = box_ass();
-    ass.instances.push(AssInstance { object_index: 0, name: "box copy".into(), unique_id: 1, parent_id: -1, ..Default::default() });
+    ass.instances[1].name = "%box".into();
+    ass.instances.push(AssInstance { object_index: 0, name: "%box copy".into(), unique_id: 1, parent_id: -1, ..Default::default() });
     let err = structure_bsp_from_ass(&ass, &schema("halo3_mcc", "scenario_structure_bsp")).unwrap_err();
     assert_eq!(err, SbspError::NoClusters);
+}
+
+/// Tool's rule for instanced geometry is the instance's name, not how often
+/// its object is placed (H3 MCC tool.exe `sub_140189700`): a prop placed
+/// twice by instances without `%` is structure, two clusters each baked
+/// where its instance puts it; the same prop placed once by a `%` instance
+/// is instanced geometry. Docks' source has 213 structure instances and
+/// 515 `%` ones; counting placements made 454 clusters of it where tool's
+/// tag has 57.
+#[test]
+fn instanced_geometry_is_named_by_a_percent_not_counted_by_placements() {
+    let mut ass = box_ass();
+    let mut prop = ass.objects[0].clone();
+    if let AssObjectPayload::Mesh { vertices, .. } = &mut prop.payload {
+        for v in vertices {
+            v.position.x *= 0.1;
+            v.position.y *= 0.1;
+            v.position.z *= 0.1;
+        }
+    }
+    ass.objects.push(prop);
+    let placed = |name: &str, unique_id: i32, x: f32| AssInstance {
+        object_index: 1,
+        name: name.into(),
+        unique_id,
+        local_translation: RealPoint3d { x, y: 0.0, z: 0.0 },
+        ..Default::default()
+    };
+
+    // Twice, without `%`: both copies are structure.
+    let mut twice = ass.clone();
+    twice.instances.push(placed("prop_a", 2, 500.0));
+    twice.instances.push(placed("prop_b", 3, 900.0));
+    let (tag, report) = sbsp_from(&twice);
+    assert_eq!(report.clusters, 3, "the box and both copies of the prop are structure");
+    assert_eq!((report.instance_definitions, report.instance_placements), (0, 0));
+    let clusters = tag.root().field_path("clusters").unwrap().as_block().unwrap();
+    let mut lows: Vec<f32> = (0..clusters.len())
+        .map(|i| clusters.element(i).unwrap().read_real_bounds("bounds x").lower)
+        .collect();
+    lows.sort_by(f32::total_cmp);
+    // The prop spans x in a tenth of the box's, moved 5 and 9 world units.
+    assert!((lows[1] - (WORLD_LO[0] * 0.1 + 5.0)).abs() < 1e-3, "{lows:?}");
+    assert!((lows[2] - (WORLD_LO[0] * 0.1 + 9.0)).abs() < 1e-3, "{lows:?}");
+
+    // Once, with `%`: instanced geometry, the box alone is structure.
+    let mut once = ass.clone();
+    once.instances.push(placed("%prop", 2, 500.0));
+    let (_, report) = sbsp_from(&once);
+    assert_eq!(report.clusters, 1, "only the box is structure");
+    assert_eq!((report.instance_definitions, report.instance_placements), (1, 1));
 }
 
 #[test]

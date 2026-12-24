@@ -346,4 +346,38 @@ mod tests {
         assert_eq!(model.vertices[1].position, [1.0, 0.0, 0.0], "world units");
         assert_eq!(model.vertices[1].normal, [0.0, 0.0, 1.0]);
     }
+
+    /// The kit's own collision and physics models build their meshes, and a
+    /// shipped BSP its render layer beside the others.
+    #[test]
+    fn real_kit_collision_physics_and_bsp_tags_build_previews() {
+        use crate::tag_files::test_kits::{kit, kit_root, tags_under};
+        use blam_tags::game::GameId;
+        let (Some(root), Some(kit)) = (kit_root(GameId::Halo3), kit(GameId::Halo3)) else { return };
+        let tags = kit.tags();
+        let folder = root.join("objects").join("vehicles");
+        for (extension, group, build) in [
+            ("collision_model", *b"coll", collision_model_geometry as fn(&blam_tags::TagFile, Option<&[blam_tags::JmsNode]>) -> Result<LoadedRenderModel, String>),
+            ("physics_model", *b"phmo", physics_model_geometry),
+        ] {
+            let paths = tags_under(&root, &folder, extension);
+            assert!(!paths.is_empty(), "the kit's vehicles have {extension} tags");
+            let mut built = 0;
+            for path in paths.into_iter().take(10) {
+                let reference = TagReference { group: Some(u32::from_be_bytes(group)), path };
+                let raw = tags.raw(&reference).unwrap_or_else(|error| panic!("{}: {error}", reference.path));
+                // A tag with nothing to show says so; what builds has vertices.
+                if let Ok(model) = build(&raw, None) {
+                    assert!(!model.vertices.is_empty(), "{}", reference.path);
+                    built += 1;
+                }
+            }
+            assert!(built > 0, "no {extension} of the kit's vehicles built");
+        }
+        let bsp = TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: r"levels\dlc\sidewinder\sidewinder".to_owned() };
+        let model = structure_bsp_geometry(&bsp, false, &tags).unwrap_or_else(|error| panic!("{error}"));
+        assert!(!model.vertices.is_empty());
+        assert!(model.regions.iter().any(|region| region.name == RENDER_REGION), "no render layer");
+        assert!(model.regions.iter().any(|region| region.name == COLLISION_REGION), "no collision layer");
+    }
 }

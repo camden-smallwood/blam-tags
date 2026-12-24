@@ -118,7 +118,7 @@ use crate::sound::sound_scene::{SourceOwner, strip_tag_extension};
 /// never meet the picture's, which count from 0 (`RunId`).
 pub(crate) const SOUND_RUNS: u32 = 0x8000_0000;
 
-/// The tick an event with no length of its own stands for, in seconds.
+/// A tick of the game clock, in seconds.
 const ONE_TICK: f64 = 1.0 / 60.0;
 
 /// How far into its begin an onset is reported: rounding can put the very
@@ -263,7 +263,11 @@ impl EffectClock {
         let events = (0..effect.events.len())
             .filter_map(|index| {
                 let begin = f64::from(times.begins_at(index)?);
-                let duration = f64::from(times.duration(index)?).max(ONE_TICK);
+                // As the run rolled it: a game that bakes durations made it a
+                // tick at least; Halo 3, ODST and Reach keep a 0 as authored,
+                // an event that enters and leaves in one update while the
+                // next begins (`event_update_time`, Reach 0x1405CCD60).
+                let duration = f64::from(times.duration(index)?).max(0.0);
                 Some(RunEvent { event: u16::try_from(index).ok()?, begin, end: begin + duration })
             })
             .collect();
@@ -472,19 +476,28 @@ impl EffectRun {
     /// The onsets after `opens`, the exits after `exits_open` and the end of
     /// the run, up to `range`'s end (world seconds).
     fn report_events(&mut self, opens: f64, exits_open: f64, range: Range, found: &mut Vec<StepEvent>) {
+        // The latest onset of an event of no time, which the run's end may
+        // not come before.
+        let mut last_onset = None;
         for event in &self.plan.events {
             let begin = self.began + event.begin;
             if opens < begin && begin <= range.to {
                 // Event 0's too: `EffectStarted` marks only the effect's
                 // creation (the loop slots it holds for its life), never an
                 // event's sounds.
-                let at = time_at((begin + ONSET_LEAD).max(range.from), range.rate);
+                let onset = (begin + ONSET_LEAD).max(range.from);
+                let at = time_at(onset, range.rate);
                 found.push(self.event(at, StepEventKind::EffectEventEntered { effect: self.plan.effect.clone(), event: event.event, instance: self.instance }));
+                if event.end <= event.begin {
+                    // It leaves in the update it entered.
+                    found.push(self.exit(event.event, at));
+                    last_onset = Some(last_onset.map_or(onset, |last: f64| last.max(onset)));
+                }
             }
         }
         let run_end = self.began + self.length;
         let over = run_end <= range.to;
-        for event in &self.plan.events {
+        for event in self.plan.events.iter().filter(|event| event.end > event.begin) {
             let end = self.began + event.end;
             if exits_open < end && end <= range.to + EXIT_SLACK {
                 found.push(self.exit(event.event, time_at(end.max(range.from), range.rate)));
@@ -492,7 +505,8 @@ impl EffectRun {
         }
         if over {
             self.state = RunState::Ended;
-            found.push(self.event(time_at(run_end.max(range.from), range.rate), StepEventKind::EffectEnded { effect: self.plan.effect.clone(), cancelled: false, instance: self.instance }));
+            let end = last_onset.map_or(run_end, |onset| onset.max(run_end)).max(range.from);
+            found.push(self.event(time_at(end, range.rate), StepEventKind::EffectEnded { effect: self.plan.effect.clone(), cancelled: false, instance: self.instance }));
         }
     }
 }
@@ -658,6 +672,53 @@ mod tests {
         assert_eq!(entered(&out.events, 1).len(), 1);
         let exit = out.events.iter().find(|event| matches!(event.kind, StepEventKind::EffectEventExited { event: 1, .. })).expect("the rolled event ends");
         assert!((exit.at.as_ticks() / 60.0 - end).abs() < 1e-5);
+    }
+
+    /// Halo 3, ODST and Reach keep an event's 0 duration (`event_update_time`,
+    /// Reach 0x1405CCD60): it enters and leaves in one update, the next event
+    /// begins at once, and a run of nothing else ends there too, each in order.
+    #[test]
+    fn an_event_of_no_time_enters_and_leaves_in_its_update() {
+        use blam_tags::game::GameId;
+        use blam_tags_definitions::runtime::TagReference;
+        use crate::effects::effects::definition::{EffectEvent, EffectFlags};
+
+        let event = |duration| EffectEvent { delay: [0.0; 2], duration, skip_fraction: 0.0, parts: Vec::new(), ce_particles: Vec::new() };
+        let definition = |game, events| Arc::new(EffectDefinition {
+            tag: TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: "fx\\instant".to_owned() },
+            game,
+            flags: EffectFlags::default(),
+            death_delay: [0.0; 2],
+            loop_start: None,
+            always_visible_distance: 0.0,
+            size_scale: 1.0,
+            locations: Vec::new(),
+            events,
+        });
+        let run = |definition: &Arc<EffectDefinition>| {
+            let times = EffectTimes::of(definition, 3);
+            let (mut effects, mut world, mut out) = (EffectClock::default(), WorldClock::new(60.0), StepEvents::default());
+            effects.start(OWNER, definition, &times, TickTime::at(Tick(0)), EffectInputs::default(), &world.advance_ticks(60), &mut out);
+            out.events
+        };
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
+            let events = run(&definition(game, vec![event([0.0; 2]), event([0.5; 2])]));
+            assert_eq!((entered(&events, 0), exited(&events, 0)), (vec![0], vec![0]), "{game:?}");
+            assert_eq!((entered(&events, 1), exited(&events, 1)), (vec![0], vec![30]), "{game:?}: the next begins at once");
+            let at = |wanted: &dyn Fn(&StepEventKind) -> bool| events.iter().position(|e| wanted(&e.kind));
+            let (enters, exits) = (
+                at(&|kind| matches!(kind, StepEventKind::EffectEventEntered { event: 0, .. })),
+                at(&|kind| matches!(kind, StepEventKind::EffectEventExited { event: 0, .. })),
+            );
+            assert!(enters < exits, "{game:?}: it leaves after it entered");
+
+            let alone = run(&definition(game, vec![event([0.0; 2])]));
+            let kinds: Vec<&StepEventKind> = alone.iter().map(|e| &e.kind).collect();
+            assert!(matches!(
+                kinds.as_slice(),
+                [StepEventKind::EffectStarted { .. }, StepEventKind::EffectEventEntered { .. }, StepEventKind::EffectEventExited { .. }, StepEventKind::EffectEnded { .. }]
+            ), "{game:?}: {kinds:?}");
+        }
     }
 
     /// device-edges.md (H4 `0x140f2c790`, H2AMP `0x140f2bcb0`): the scale

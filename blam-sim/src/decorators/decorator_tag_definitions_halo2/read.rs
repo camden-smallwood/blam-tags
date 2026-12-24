@@ -5,7 +5,7 @@ use blam_tags::TagStruct;
 use blam_tags::bitmap::BitmapHeader;
 use blam_tags_definitions::runtime::TagReference;
 
-use super::{Class, ClassKind, Halo2Set, Permutation, Plate, RawVertex, Sprite};
+use super::{Class, ClassKind, FADE_RATES, Halo2Set, Permutation, Plate, RawVertex, Sprite};
 use crate::decorators::decorators_halo2::placement::{Record, lighting_terms};
 use crate::tag_files::TagLoadError;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
@@ -95,9 +95,9 @@ fn read_permutation(element: &TagStruct<'_>) -> Permutation {
         base_map_tint: element.real("base map tint percentage").clamp(0.0, 1.0),
         lightmap_tint: element.real("lightmap tint percentage").clamp(0.0, 1.0),
         fade: match &*element.option("fade distance") {
-            "close" => Some(0.375),
-            "medium" => Some(0.1875),
-            "far" => Some(0.125),
+            "close" => Some(FADE_RATES[0]),
+            "medium" => Some(FADE_RATES[1]),
+            "far" => Some(FADE_RATES[2]),
             _ => None,
         },
     }

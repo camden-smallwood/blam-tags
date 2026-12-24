@@ -256,6 +256,28 @@ impl SeamMap {
         out
     }
 
+    /// The clusters matched to `c` across seam slot `seam` (Reach Sapien
+    /// `0x1405D6FE0`): `c`'s BSP must be on the seam and the other side
+    /// connected; then each entry with `c` on its side gives its partner.
+    /// Unlike [`Self::connected_cluster_references`] an entry without a
+    /// partner gives nothing.
+    pub fn clusters_across_seam(&self, c: ClusterReference, seam: usize) -> Vec<ClusterReference> {
+        let Some(mapping) = self.seams.get(seam) else { return Vec::new() };
+        let side = usize::from(mapping.bsps[1] == Some(c.bsp));
+        if mapping.bsps[side] != Some(c.bsp) {
+            return Vec::new();
+        }
+        let Some(other) = mapping.bsps[1 - side] else { return Vec::new() };
+        mapping
+            .clusters
+            .iter()
+            .filter(|m| m.clusters[side] == Some(c.cluster))
+            .filter_map(|m| m.clusters[1 - side])
+            .map(|cluster| ClusterReference { bsp: other, cluster })
+            .take(MAXIMUM_SEAM_CONNECTED_CLUSTER_REFERENCES)
+            .collect()
+    }
+
     /// The root of `c`'s seam-connected set: `c` itself when it is on no
     /// seam.
     pub fn root(&self, c: ClusterReference) -> ClusterReference {

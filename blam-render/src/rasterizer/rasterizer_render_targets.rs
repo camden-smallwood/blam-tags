@@ -111,3 +111,21 @@ fn target(
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     GpuTexture { texture, view, format, size: [size[0], size[1], 1], mips: 1 }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Halo 4's and H2A's camouflage depth bias is the integer the game hands
+    /// D3D for its 32-bit float depth (`D32_FLOAT_S8X24_UINT`, Halo 4 Sapien
+    /// 0x140C26351); it means the same distance only on a 32-bit float depth
+    /// of ours. Both of our depth formats are one; `Depth24Plus` (the
+    /// control) is not.
+    #[test]
+    fn the_depth_is_32_bit_float_as_the_games_reversed_depth() {
+        let float = |format: wgpu::TextureFormat| format.aspect_specific_format(wgpu::TextureAspect::DepthOnly) == Some(wgpu::TextureFormat::Depth32Float);
+        assert!(float(DEPTH_FORMAT));
+        assert!(float(wgpu::TextureFormat::Depth32Float));
+        assert!(!float(wgpu::TextureFormat::Depth24Plus), "control");
+    }
+}

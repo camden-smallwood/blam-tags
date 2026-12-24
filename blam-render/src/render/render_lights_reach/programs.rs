@@ -472,4 +472,23 @@ mod tests {
         assert!(ndc(10.0, 0.0, 0.0)[2].abs() < 1e-4, "farthest at its end");
         assert!(record([0.5, 2.0, 0.0, 0.0], Some(shadow)).camera().is_none(), "a sphere has no map");
     }
+
+    /// A cheap light's color takes the view's exposure whole, a light of a tag
+    /// or of the structure the scene's share (Sapien 0x140B96D36..0x140B96D50
+    /// hands `render_cheap_light` its own exposure). Nothing else of the
+    /// record is exposed.
+    #[test]
+    fn screen_lights_take_the_gl_previews_exposure_and_fade() {
+        let exposure = [0.25, 0.0, 2.0, 0.0];
+        let color = |cheap: bool| {
+            let mut light = record([1.0, 1.0, 0.0, 0.0], None);
+            light.rows[7][3] = if cheap { 1.0 } else { 0.0 };
+            let rows = light_rows(&light, exposure, &View::default(), None);
+            assert_eq!(rows[4..8], light.rows[..4], "only the color is exposed");
+            assert_eq!(rows[8][3], light.rows[4][3]);
+            [rows[8][0], rows[8][1], rows[8][2]]
+        };
+        assert_eq!(color(true), [8.0, 10.0, 12.0], "the cheap light's exposure");
+        assert_eq!(color(false), [1.0, 1.25, 1.5], "the scene's share");
+    }
 }

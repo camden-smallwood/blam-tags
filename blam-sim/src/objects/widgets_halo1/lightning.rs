@@ -248,6 +248,7 @@ impl CeLightningDefinition {
                 ],
             )
         };
+        let first = quads.len();
         for at in 0..last {
             let (top, bottom, near) = vertex(at);
             let (next_top, next_bottom, far) = vertex(at + 1);
@@ -255,6 +256,21 @@ impl CeLightningDefinition {
             let color = std::array::from_fn(|channel| (near[channel] + far[channel]) * 0.5);
             quads.push(sprite.quad([top, next_top, bottom, next_bottom], color));
         }
+        let middle = bolt_middle(points);
+        for quad in &mut quads[first..] {
+            quad.center = middle;
+        }
     }
+}
+
+/// What a strip is sorted by: the middle of the bounds of its points, not of
+/// its corners (CE Sapien's lightning draw, 0x739C91 to 0x739D7D, takes the
+/// least and most of each point's place and hands their mean to the
+/// transparent geometry submit at 0x739E21).
+pub(super) fn bolt_middle(points: &[BoltPoint]) -> [f32; 3] {
+    let (least, most) = points.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(least, most), point| {
+        (std::array::from_fn(|axis| least[axis].min(point.place[axis])), std::array::from_fn(|axis| most[axis].max(point.place[axis])))
+    });
+    std::array::from_fn(|axis| (least[axis] + most[axis]) * 0.5)
 }
 

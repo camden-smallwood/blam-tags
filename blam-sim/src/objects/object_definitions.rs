@@ -56,7 +56,7 @@ use crate::objects::widgets_halo1::WidgetDefinition;
 use crate::objects::{object_definitions_halo1, object_definitions_reach};
 use crate::physics::havok_broadphase_halo3::{PhysicsModel, VariantPermutation, read_first_variant_region, read_physics_model};
 use crate::render::render_lightmap_shadows::ShadowCasterRules;
-use crate::tag_files::LoadedTag;
+use crate::tag_files::{LoadedTag, Tags};
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::units::units::UnitDefinition;
 
@@ -112,6 +112,8 @@ pub struct ObjectDefinition {
     pub attachments: Vec<ObjectAttachment>,
     pub functions: Option<Arc<ObjectFunctions>>,
     pub shadow: ObjectShadow,
+    /// It moves before the others in a tick (`early mover`).
+    pub early_mover: bool,
     pub lighting: ObjectLightingFlags,
     pub collision: Option<TagReference>,
     pub physics: Option<TagReference>,
@@ -230,6 +232,30 @@ impl CamoRules {
 }
 
 impl ObjectDefinition {
+    /// Whether it wears the camouflage of the object it hangs on, where it has
+    /// none of its own.
+    ///
+    /// Halo CE draws what hangs on an object with that object's camouflage (MCC
+    /// Sapien 0x5E72C0: the effect goes down with the call at 0x5E7863, and
+    /// 0x5E7514 puts a unit's own in its place). Halo 2 submits an object's
+    /// children inside its camouflaged submission, with its shader and amount
+    /// (MCC Sapien 0x672B87, 0x672D03 to 0x672DFD), but for a weapon whose
+    /// `multiplayer weapon type` is not `none` (0x674660), which loses both
+    /// (0x672D2B to 0x672D49).
+    pub fn wears_parents_camouflage(&self) -> bool {
+        match self.game {
+            GameId::HaloCe => true,
+            GameId::Halo2 => !self.is_multiplayer_objective(),
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved
+            | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => false,
+        }
+    }
+
+    /// Whether it is a weapon with a `multiplayer weapon type`.
+    pub fn is_multiplayer_objective(&self) -> bool {
+        matches!(&self.role, ObjectRole::Weapon(weapon) if weapon.multiplayer_objective)
+    }
+
     /// The variant `name` picks (`object_lookup_variant_index_from_name`, Ares
     /// `objects.cpp:3804`, Halo 2 0x9C76D0; `model_find_variant_by_name`, Halo
     /// 2 0x61E300, Reach 0x140460280): an empty name takes `default_variant`,
@@ -283,6 +309,32 @@ impl ObjectDefinition {
         (0u16..).zip(drawn.iter()).map(|(region, drawn)| if self.shield_regions.contains(&region) { Some(1) } else { *drawn }).collect()
     }
 }
+
+/// Why an opened object or `.model` (`tag`) has nothing of its own to draw,
+/// where it names no render model: an object that names no model, or a
+/// `.model` without a render model. `None` where one is named (one that did not
+/// load is noted where it is read), and where the game's objects draw no
+/// render model tag (Campaign Evolved's Unreal meshes, Halo 5).
+pub fn no_model_reason(tags: &Tags, tag: &TagReference, game: GameId) -> Option<&'static str> {
+    if matches!(game, GameId::CampaignEvolved | GameId::Halo5) {
+        return None;
+    }
+    let own = tags.tag(tag).ok()?;
+    let root = own.root();
+    if tag.group == Some(u32::from_be_bytes(*b"hlmt")) {
+        return root.reference("render model").is_none().then_some(NO_RENDER_MODEL);
+    }
+    let object = object_struct(root, 0)?;
+    let Some(model) = object.reference("model") else { return Some("This object references no model.") };
+    // Halo CE's object names its gbxmodel itself.
+    if game == GameId::HaloCe {
+        return None;
+    }
+    let model = tags.tag(model).ok()?;
+    model.root().reference("render model").is_none().then_some(NO_RENDER_MODEL)
+}
+
+const NO_RENDER_MODEL: &str = "This model tag has no render model reference.";
 
 /// The struct in a definition's tag that holds what every object has: the root
 /// itself, or the first struct in it, and so on.
@@ -449,6 +501,7 @@ impl RuntimeTag for ObjectDefinition {
             attachments,
             functions: ObjectFunctions::read(&root, model_root, game).map(Arc::new),
             shadow: ObjectShadow::read(kind, &root, &object, model_root, game),
+            early_mover: object.has_flag("flags", "early mover"),
             lighting,
             collision,
             physics,
@@ -1179,6 +1232,21 @@ impl ModelRegion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An opened object that names no model says so; one that names a model
+    /// with a render model says nothing.
+    #[test]
+    fn an_object_without_a_model_says_why() {
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let reference = |group: &[u8; 4], path: &str| TagReference { group: Some(u32::from_be_bytes(*group)), path: path.to_owned() };
+        let fire = reference(b"ssce", "sound\\visual_fx\\fire_inside_windows\\fire_inside_windows");
+        assert_eq!(no_model_reason(&tags, &fire, GameId::Halo3), Some("This object references no model."));
+        let chief = reference(b"bipd", "objects\\characters\\masterchief\\masterchief");
+        assert_eq!(no_model_reason(&tags, &chief, GameId::Halo3), None);
+        let model = reference(b"hlmt", "objects\\characters\\masterchief\\masterchief");
+        assert_eq!(no_model_reason(&tags, &model, GameId::Halo3), None);
+    }
 
     fn region(name: &str, permutations: &[&str]) -> ModelRegion {
         let permutation = |name: &&str| ModelPermutation { name: (*name).to_owned(), sections: Vec::new() };

@@ -65,19 +65,18 @@ fn declarations_only(source: &str, name: &str) -> bool {
     source.lines().all(|line| !line.contains(name) || declaration(line, name))
 }
 
-// The expanded reference replicates the high bits into the low bits of
-// each byte. Normalizing the 5/6-bit integers directly changes the lobes.
+// The game's device reads the stored words as B5G6R5_UNORM (format 85), each
+// channel divided by its own largest value: 31, 63 and 31. Halo 2 Anniversary
+// Sapien asks the device which formats it supports (0x140BD31B0) and widens
+// 565 words to bytes only without that one (0x140C99476); Halo 4 Sapien has
+// the same pair (0x140BD3CE0, 0x140C965B6). Direct3D requires the format of
+// every feature level 11 device, which these vs_5_0 shaders need.
 const EXPAND: &str = r"
 vec4 baboon_probe565(in texture2DArray tex, ivec3 pos, int lod) {
     vec4 raw = texelFetch(tex, pos, lod);
     uvec2 bytes = uvec2(round(raw.rg * 255.0));
     uint word = bytes.x | (bytes.y << 8u);
-    uint r = word >> 11u;
-    uint g = (word >> 5u) & 63u;
-    uint b = word & 31u;
-    uvec3 rgb = uvec3((r << 3u) | (r >> 2u), (g << 2u) | (g >> 4u), (b << 3u) | (b >> 2u));
-    uint rgba = rgb.r | (rgb.g << 8u) | (rgb.b << 16u);
-    return vec4(unpackUnorm4x8(rgba).rgb, raw.a);
+    return vec4(float(word >> 11u) / 31.0, float((word >> 5u) & 63u) / 63.0, float(word & 31u) / 31.0, raw.a);
 }
 ";
 

@@ -12,7 +12,7 @@ use blam_sim::render::camera_fx_settings::ExposureStops;
 use blam_sim::render::render_view::View;
 use blam_sim::structures::cluster_partitions::engine_point;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-use blam_tags::math::real_math::{Aabb, Plane, SphereTest, sphere_test};
+use blam_tags::math::real_math::Aabb;
 use blam_tags::render_method::GlobalSortLayer;
 
 use crate::effects::effect_feed::{EffectStage, EffectStageDraw, stage_with_effects};
@@ -36,7 +36,7 @@ use crate::render::render_view_features::FeatureGame;
 use crate::render::views::game_views::Halo4Game;
 use crate::render_methods::gen3_entries::{EntrySpec, ShaderEntry, StateRule};
 use crate::render_methods::gen3_material::Gen3Material;
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, guarded_result};
 use crate::render_methods::render_method_submit::{
     DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialSort, MaterialTexture,
     PassRef, Sharing, SortLayer, StorageData, VertexKind, next_revision,
@@ -283,7 +283,8 @@ pub(crate) fn native_instance(
     cx: &LoadCx<'_>, sink: &mut SceneSink, shader: &SpriteShader, kind: NativeEffect,
     route: EffectRoute, constants: NativeConstants, inputs: SurfaceInputs,
 ) -> Result<u32, String> {
-    let material = NativeMaterial::load(cx.materials().map_err(|error| error.to_string())?, shader, kind, route, constants, inputs)?;
+    let build = cx.materials().map_err(|error| error.to_string())?;
+    let material = guarded_result(build.tags, None, || NativeMaterial::load(build, shader, kind, route, constants, inputs))?;
     let material = sink.material(MaterialEntry { passes: Arc::new(material), origin: None, wants_scope_camera: false });
     // Its real indices arrive with the frame, and only the kit's storage
     // fetch supplies the vertex. The scene's ordinary lists skip this slot.
@@ -315,12 +316,20 @@ pub(crate) fn owner_fade(cx: &FrameContext<'_>, owner: Option<ObjectIndex>) -> f
     cx.game.halo4().and_then(|view| view.objects.choice.get(owner.at())).map_or(1.0, |lod| (lod.near + lod.far).clamp(0.0, 1.0))
 }
 
-pub(crate) fn part_seen<D>(cx: &FrameContext<'_>, frustum: &[Plane], part: &RunningPart<'_, D>) -> bool {
-    let sphere = &part.bounds;
-    if sphere_test(frustum, sphere) == SphereTest::Outside {
+/// Whether its carrier shows and the view's PVS keeps it. The view's planes are
+/// the caller's to ask: a particle system's emitters are each tested by their
+/// own radius ([`ParticleWorld::live`](blam_sim::effects::particles::sim::ParticleWorld::live)), as `submit` does.
+pub(crate) fn part_seen<D>(cx: &FrameContext<'_>, part: &RunningPart<'_, D>) -> bool {
+    if !crate::effects::effect_feed::carried_shown(cx.input, cx.world.objects, part.now.object) {
         return false;
     }
-    if let (Some(walk), Some(_)) = (&cx.visible.walk, part.cluster) {
+    let sphere = &part.bounds;
+    // Halo 4 and Halo 2 Anniversary choose effects by the camera cluster's
+    // stored PVS row (`effect_update`, Sapien 0x140653A90 and 0x140651970).
+    if let Some(kept) = crate::effects::effect_feed::in_stored_pvs(cx, part.pvs_location()) {
+        return kept;
+    }
+    if let (Some(walk), Some(_)) = (&cx.visible.walk, part.pvs_location().cluster()) {
         return cx.visible.clusters.iter().any(|cluster| walk.region.test_sphere(*cluster, engine_point(sphere.center), sphere.radius));
     }
     true
@@ -414,6 +423,35 @@ mod tests {
         assert_eq!(&bytes[..4], &[0xAA; 4]);
         assert_eq!(&bytes[8..20], &[0xAA; 12]);
         assert_eq!(&bytes[24..], &[0xAA; 24]);
+    }
+
+    /// Sorted particles draw over the accumulation in the transparents,
+    /// tested against the scene's depth attached read only (the soft fade
+    /// samples it), far to near; solid ones near to far in their own stage,
+    /// and distortion adds no stage here (the control).
+    #[test]
+    fn the_object_particles_draw_over_the_accumulation() {
+        use crate::effects::effect_feed::EffectViewTerms;
+        use crate::render::render_stages::StageKind;
+        let stages = |route: EffectRoute| {
+            let batch = EffectStage::new(Vec::new(), Vec::new(), storage_of(&[0u32; 4]), Arc::new(EffectViewTerms::default()), &View::default());
+            let mut list = StageList::<Halo4Game>::new();
+            route.push(&mut list, Arc::new(batch));
+            list.finish()
+        };
+        let sorted = stages(EffectRoute::Sorted);
+        assert_eq!(sorted.len(), 1);
+        let stage = &sorted[0];
+        assert_eq!((stage.id, &stage.targets.color, stage.targets.depth), (StageId::Transparents, &vec![TargetRef::Hdr], Some(TargetRef::Depth)));
+        assert!(stage.depth_read_only);
+        assert!(stage.reads.contains(&(TargetRef::Depth, Read::Material)));
+        let StageKind::Draw(draw) = &stage.kind else { panic!("a draw stage") };
+        assert_eq!((draw.order, draw.entry), (DrawOrder::BackToFront, TRANSPARENT_ENTRY));
+        let solid = stages(EffectRoute::Solid);
+        let StageKind::Draw(draw) = &solid[0].kind else { panic!("a draw stage") };
+        assert_eq!((solid[0].id, draw.order, draw.entry), (StageId::SolidParticles, DrawOrder::FrontToBack, SOLID));
+        assert!(solid[0].depth_read_only);
+        assert!(stages(EffectRoute::Distortion).is_empty());
     }
 
     #[test]

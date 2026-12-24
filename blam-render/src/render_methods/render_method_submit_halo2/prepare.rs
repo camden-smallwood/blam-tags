@@ -12,7 +12,8 @@ use std::sync::Arc;
 use blam_shade::shader_library::{Halo2Vertex, PassRequest, ShaderFile, TranslatedPass};
 use blam_shade::translate::SamplerBinding;
 use blam_shade::translate::translate_halo2::ConstantBinding;
-use blam_sim::render::parameter_animation::{Dx9AnimatedRow, Dx9Animation, Dx9RowForm};
+use blam_sim::effects::particles_halo2::h2_scale_row;
+use blam_sim::render::parameter_animation::{Dx9AnimatedRow, Dx9Animation};
 use blam_sim::render::render_globals_dx9::{DEFAULT_DIRECT_VECTOR, DEFAULT_INDIRECT_VECTOR, DX9_TEXTURE_ROWS, fill_components};
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::render_methods::material_rules::ConstantPrecision;
@@ -28,16 +29,15 @@ use crate::rasterizer::Filter;
 use crate::render::render_stages::CopyWhen;
 use crate::render_methods::dx9_material::{Dx9Place, layer_entry};
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::render_methods::render_method_submit_dx9::{Dx9DrawPass, Dx9DrawTexture, Dx9Target, Dx9TextureSource, identity_rows};
+use crate::render_methods::render_method_submit_dx9::{DX9_TINT_REGISTERS, Dx9DrawPass, Dx9DrawTexture, Dx9Target, Dx9TextureSource, Dx9Tints, identity_rows};
 
 /// Vertex registers holding a lightmap pass's light vectors.
 const LIGHT_DIRECT_REGISTER: i32 = 8;
 const LIGHT_INDIRECT_REGISTER: i32 = 9;
 
-/// Vertex registers a pass's `Vn` constants tint through: the color facing the
-/// eye, and at a glancing angle.
-const TINT_FACING_REGISTER: i32 = 10;
-const TINT_GLANCING_REGISTER: i32 = 11;
+/// The first of the `Vn` registers the kit's vertex shaders read (`Vn10`,
+/// c202): [`Dx9Tints`] holds it and the five after it.
+const FIRST_TINT_REGISTER: i32 = 10;
 
 /// `zwriteout`, which every pixel shader of the kit multiplies its output by
 /// and no pass sets: the game keeps it at 1.
@@ -202,10 +202,11 @@ fn default_texture_rows(vertex_shader: &str, scales: bool) -> [[f32; 4]; DX9_TEX
 }
 
 /// `pass`'s vertex constants, in order: a lightmap stage's light vectors, the
-/// `Vn` tints, then the rows, by value or by the map's tiling.
+/// `Vn10` to `Vn15` registers, then the rows, by value or by the map's tiling.
 fn fill_vertex(draw: &mut Dx9DrawPass, pass: &Dx9Pass, uses: RowUse, tags: &Tags) {
     let lightmap = lights_by_vectors(&pass.vertex_shader);
     draw.texture_rows = default_texture_rows(&pass.vertex_shader, uses.scales);
+    draw.tints = Dx9Tints::default();
     let [x, y, z, _] = DEFAULT_DIRECT_VECTOR;
     draw.light_direct = [x, y, z];
     let [x, y, z, _] = DEFAULT_INDIRECT_VECTOR;
@@ -230,24 +231,16 @@ fn fill_vertex(draw: &mut Dx9DrawPass, pass: &Dx9Pass, uses: RowUse, tags: &Tags
             continue;
         }
         if constant.bank == RegisterBank::Vn {
-            let facing = match constant.register {
-                TINT_FACING_REGISTER => true,
-                TINT_GLANCING_REGISTER => false,
-                _ => continue,
-            };
+            // Below `Vn10` no stage of the kit reads them.
+            let Some(register) = tint_register(constant.register) else { continue };
             let mask = component_mask(constant.components);
             let animations = animations_of(pass, &constant.parameter);
-            let (tint, animated) = if facing {
-                (&mut draw.tint_facing, &mut draw.animated_tint_facing)
-            } else {
-                (&mut draw.tint_glancing, &mut draw.animated_tint_glancing)
-            };
-            fill_components(tint, value.map_or([1.0; 4], parameter_vector), mask);
+            fill_components(&mut draw.tints.values[register], value.map_or([1.0; 4], parameter_vector), mask);
             if !animations.is_empty() {
-                animated.push((mask, animations));
+                draw.tints.animated[register].push((mask, animations));
             }
             if let Some(which) = which {
-                draw.externs.extend(written(mask).map(|component| (Dx9Target::Tint { facing, component }, which)));
+                draw.externs.extend(written(mask).map(|component| (Dx9Target::Tint { register, component }, which)));
             }
             continue;
         }
@@ -267,7 +260,7 @@ fn fill_vertex(draw: &mut Dx9DrawPass, pass: &Dx9Pass, uses: RowUse, tags: &Tags
             continue;
         }
         let [x, y] = pass.scale(&constant.parameter);
-        let Some(form) = scale_row(row, constant.components, [x, y]) else { continue };
+        let Some(form) = h2_scale_row(row, constant.components, [x, y]) else { continue };
         let animations: Vec<_> = animations_of(pass, &constant.parameter).into_iter().filter(Dx9Animation::is_transform).collect();
         if !animations.is_empty() {
             draw.animated_rows.push(Dx9AnimatedRow { register: at, form, scale: [x, y, x], animations });
@@ -275,44 +268,15 @@ fn fill_vertex(draw: &mut Dx9DrawPass, pass: &Dx9Pass, uses: RowUse, tags: &Tags
     }
 }
 
+/// The place in [`Dx9Tints`] of the `Vn` register `register`.
+fn tint_register(register: i32) -> Option<usize> {
+    let at = usize::try_from(register.checked_sub(FIRST_TINT_REGISTER)?).ok()?;
+    (at < DX9_TINT_REGISTERS).then_some(at)
+}
+
 /// The components `mask` writes.
 fn written(mask: [bool; 4]) -> impl Iterator<Item = usize> {
     (0..4).filter(move |&component| mask[component])
-}
-
-/// A row filled from a parameter's tiling, in the form its `components` name;
-/// `None` when they name none.
-fn scale_row(row: &mut [f32; 4], components: ComponentMask, [x, y]: [f32; 2]) -> Option<Dx9RowForm> {
-    let form = match components {
-        ComponentMask::Row1 => {
-            *row = [x, 0.0, 0.0, 0.0];
-            Dx9RowForm::Row1
-        }
-        ComponentMask::Row2 => {
-            *row = [0.0, y, 0.0, 0.0];
-            Dx9RowForm::Row2
-        }
-        ComponentMask::Row3 => {
-            *row = [0.0, 0.0, x, 0.0];
-            Dx9RowForm::Row3
-        }
-        ComponentMask::SimpleXform => {
-            *row = [x, y, 0.0, 0.0];
-            Dx9RowForm::SimpleXform
-        }
-        ComponentMask::ScaleXy => {
-            row[0] = x;
-            row[1] = y;
-            Dx9RowForm::ScaleXy
-        }
-        ComponentMask::ScaleZw => {
-            row[2] = x;
-            row[3] = y;
-            Dx9RowForm::ScaleZw
-        }
-        ComponentMask::X | ComponentMask::Y | ComponentMask::Z | ComponentMask::W | ComponentMask::Rgb | ComponentMask::Other => return None,
-    };
-    Some(form)
 }
 
 // ------------------------------------------------------------- the pixel side
@@ -538,6 +502,15 @@ fn copy_of_the_frame(name: &str) -> Option<CopyWhen> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Vn10` to `Vn15` are the six tint registers; the kit's vertex shaders
+    /// read no other `Vn`.
+    #[test]
+    fn vn10_to_vn15_are_the_tint_registers() {
+        let places: Vec<Option<usize>> = (8..=17).map(tint_register).collect();
+        assert_eq!(places, [None, None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), None, None]);
+        assert_eq!(tint_register(-1), None);
+    }
 
     #[test]
     fn ordinary_stage_filters_match_the_mcc_sampler_bits() {

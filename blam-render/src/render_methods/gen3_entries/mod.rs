@@ -54,9 +54,9 @@ pub use crate::render_methods::gen3_material::{EntryCase, EntrySpec};
 use crate::render_methods::material_pass_rules::Gen3Rules;
 use crate::render_methods::render_method_submit::{EntryName, VertexKind};
 
-pub use halo3::{HALO3_DECAL, HALO3_OBJECT, HALO3_STRUCTURE, HALO3_WATER, ODST_OBJECT, ODST_STRUCTURE};
-pub use halo4::{H4_DECAL, H4_EFFECT, H4_OBJECT, H4_SHADOW_POLICY, H4_STRUCTURE, H4_WATER};
-pub use reach::{REACH_DECAL, REACH_OBJECT, REACH_STRUCTURE, REACH_WATER};
+pub use halo3::{HALO3_DECAL, HALO3_OBJECT, HALO3_OBJECT_PAGE, HALO3_STRUCTURE, HALO3_WATER, ODST_OBJECT, ODST_OBJECT_PAGE, ODST_STRUCTURE};
+pub use halo4::{H2A_WATER, H4_DECAL, H4_EFFECT, H4_OBJECT, H4_SHADOW_POLICY, H4_STRUCTURE, H4_WATER};
+pub use reach::{REACH_DECAL, REACH_OBJECT, REACH_OBJECT_PAGE, REACH_STRUCTURE, REACH_WATER};
 
 // ------------------------------------------------------------- entry names
 //
@@ -70,6 +70,27 @@ pub use reach::{REACH_DECAL, REACH_OBJECT, REACH_STRUCTURE, REACH_WATER};
 pub const ALBEDO: EntryName = EntryName("albedo");
 /// An opaque surface's light over its albedo: structure and objects.
 pub const LIT: EntryName = EntryName("halo3_object_lit");
+/// An object page with its PRT switch off: the light of a part whose mesh has
+/// a transfer stream, by the probe alone, in place of [`LIT`].
+pub const LIT_WITHOUT_TRANSFER: EntryName = EntryName("halo3_object_lit_without_transfer");
+/// The same for a blended part, in place of
+/// [`TRANSPARENT_ENTRY`](crate::render::render_transparents::TRANSPARENT_ENTRY).
+pub const TRANSPARENT_WITHOUT_TRANSFER: EntryName = EntryName("halo3_transparent_without_transfer");
+/// The same for Reach's fur coat, in place of its lit pass.
+pub const FUR_LIT_WITHOUT_TRANSFER: EntryName = EntryName("reach_fur_lit_without_transfer");
+
+/// The entry a stage asks for in place of `entry` when the transfer baked into
+/// the vertices is left out ([`DrawStage::without_transfer`]). Only the parts
+/// of a mesh with a transfer stream have it; the others draw `entry`.
+///
+/// [`DrawStage::without_transfer`]: crate::render::render_stages::DrawStage::without_transfer
+pub fn without_transfer(entry: EntryName) -> Option<EntryName> {
+    use crate::render::render_objects_reach::FUR_LIT;
+    use crate::render::render_transparents::TRANSPARENT_ENTRY;
+    [(LIT, LIT_WITHOUT_TRANSFER), (TRANSPARENT_ENTRY, TRANSPARENT_WITHOUT_TRANSFER), (FUR_LIT, FUR_LIT_WITHOUT_TRANSFER)]
+        .into_iter()
+        .find_map(|(with, without)| (with == entry).then_some(without))
+}
 /// A decal method on a model or a structure part, into the albedo before the
 /// lights.
 pub const DECAL: EntryName = EntryName("halo3_albedo_decal");
@@ -785,7 +806,7 @@ fn lit() -> PassState {
 }
 
 /// An object under camouflage over the finished picture.
-fn camouflage() -> PassState {
+pub(crate) fn camouflage() -> PassState {
     over(BlendKey::new(blend_state(AlphaBlendMode::AlphaBlend)), [RGBA; 4])
 }
 

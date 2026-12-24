@@ -223,3 +223,86 @@ fn an_export_is_read_by_name() {
     assert_eq!([read(&child, "power"), read(&child, "B out")], [1.0, 0.0]);
     assert_eq!(child.last_on(FunctionName::A_OUT, 1.0), Some(OnSpan { begins: 0.0, ends: None }));
 }
+
+/// The object of `group` at `path` in the kit, its functions
+/// as the definition reads them, and its tag.
+fn kit_functions(tags: &crate::tag_files::Tags, group: [u8; 4], path: &str) -> (CeObjectFunctions, crate::tag_files::LoadedTag) {
+    let group = &group;
+    let tag = tags.tag((group, path)).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let functions = CeObjectFunctions::read(&tag.root()).unwrap_or_else(|| panic!("{path}: no functions"));
+    (functions, tag)
+}
+
+/// Its four outputs at rest, `time` seconds in.
+fn at_rest(functions: &CeObjectFunctions, time: f64) -> [f32; 4] {
+    functions.outputs(&functions.input_values(&FunctionInputs::default()), time, &[0.0; 4]).map(|output| output.value)
+}
+
+/// With `BLAM_TEST_HCEEK`: a function's `invert` is read by the option's name,
+/// though the tag stores it with help after a `#`; the plasma rifle has
+/// functions with it and without.
+#[test]
+fn kit_functions_read_their_invert_flag() {
+    let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::HaloCe) else { return };
+    let tags = kit.tags();
+    let (rifle, _) = kit_functions(&tags, *b"weap", r"weapons\plasma rifle\plasma rifle");
+    let functions: Vec<&CeObjectFunction> = rifle.functions.iter().flatten().collect();
+    assert!(functions.iter().any(|function| function.invert), "the plasma rifle inverts a function");
+    assert!(functions.iter().any(|function| !function.invert));
+}
+
+/// With `BLAM_TEST_HCEEK`: real objects at rest, by what their tags say.
+#[test]
+fn kit_objects_rest_where_their_inputs_put_them() {
+    let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::HaloCe) else { return };
+    let tags = kit.tags();
+    let biped = |path: &str| kit_functions(&tags, *b"bipd", path);
+    let (cyborg, tag) = biped(r"characters\cyborg\cyborg");
+    // Only the shield hit reads an output, the second, off one input.
+    assert_eq!(cyborg.reaching([false, true, false, false]).0, [true, false, false, false]);
+    let (group, path) = read_ce_modifier_shader(&tag).expect("a modifier shader");
+    assert_eq!(group, u32::from_be_bytes(*b"spla"));
+    assert!(path.ends_with("shield hit"), "{path}");
+    // `recent shield damage` drives the glow a shield hit's plasma reads.
+    assert_eq!(at_rest(&cyborg, 1.0)[1], 0.0);
+    assert_eq!(cyborg.inputs[0].name(), Some(FunctionName::of("recent shield damage")));
+    // `transition_function_evaluate` reads 1.0 from its table's entry 1022, a
+    // byte short of full.
+    let full = cyborg.outputs(&[1.0, 1.0, 0.0, 0.0], 1.0, &[0.0; 4])[1].value;
+    assert!((full - 254.0 / 255.0).abs() < 1e-6, "{full}");
+    assert_eq!(at_rest(&biped(r"characters\elite\elite").0, 1.0)[0], 0.0);
+    // The sentinel's last function runs off `alive`.
+    assert_eq!(at_rest(&biped(r"characters\sentinel\sentinel").0, 1.0)[3], 1.0);
+    // The monitor's idle animation has no input to hold it still.
+    let (monitor, _) = biped(r"characters\monitor\monitor");
+    assert!(monitor.moves(&[FunctionName::HALO1_OUTPUTS[2]], &FunctionInputs::default()));
+}
+
+/// With `BLAM_TEST_HCEEK`: firing the assault rifle's trigger lights its
+/// `illumination`, which one of the rifle's functions reads, and that goes
+/// dark again over the trigger's illumination recovery time. Unfired, it is
+/// dark.
+#[test]
+fn firing_the_held_rifle_lights_its_muzzle_flash() {
+    use crate::items::weapons::{WeaponDefinition, WeaponShots};
+    use crate::math::random_math_halo1::CeRandom;
+    let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::HaloCe) else { return };
+    let tags = kit.tags();
+    let (rifle, tag) = kit_functions(&tags, *b"weap", r"weapons\assault rifle\assault rifle");
+    let illumination = FunctionName::of("illumination");
+    assert!(rifle.inputs.iter().any(|source| source.name() == Some(illumination)), "a function reads the illumination");
+    let weapon = WeaponDefinition::read(&tag.root(), blam_tags::game::GameId::HaloCe);
+    let mut shots = WeaponShots::default();
+    let outputs = |shots: &WeaponShots, time: f64| {
+        let mut inputs = FunctionInputs::default();
+        inputs.set(illumination, shots.input(&weapon, illumination, time));
+        rifle.outputs(&rifle.input_values(&inputs), time, &[0.0; 4]).map(|output| output.value)
+    };
+    let dark = |time: f64| at_rest(&rifle, time);
+    assert_eq!(shots.input(&weapon, illumination, 10.0), None, "unfired, the muzzle is dark");
+    assert!(shots.fire(&weapon, 0, 1.0, 10.0, &mut CeRandom::default()).is_some(), "the trigger plays a firing effect");
+    assert!(shots.input(&weapon, illumination, 10.01).is_some_and(|value| value > 0.0), "the shot lights the rifle");
+    assert_ne!(outputs(&shots, 10.01), dark(10.01), "and a function with it");
+    assert_eq!(shots.input(&weapon, illumination, 15.0), None, "and it goes dark");
+    assert_eq!(outputs(&shots, 15.0), dark(15.0));
+}

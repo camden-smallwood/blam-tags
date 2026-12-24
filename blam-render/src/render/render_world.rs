@@ -35,6 +35,7 @@ use blam_tags::math::real_math::{Aabb, BoundingSphere};
 use crate::cache::texture_table::TextureTable;
 use crate::main::load_pool::{RequestSink, panic_detail};
 use crate::main::preview_load::SceneBase;
+use crate::objects::cloth::SheetSwitches;
 use crate::render::render_frame_graph::GraphCaps;
 use crate::render::render_game_frame::{FrameContext, GameFrame, StepContext, ViewContext};
 use crate::render::render_instance::{Instance, InstanceLighting, InstanceTable, PartChoice};
@@ -136,11 +137,17 @@ pub struct LevelAssets {
     pub visibility: Option<Arc<LevelVisibility>>,
     /// Baked structure and sky lighting indexed by final instance slot.
     pub piece_lights: Arc<crate::render_methods::engine_rows::PieceLights>,
+    /// The BSPs' cubemaps, which objects bind by their row
+    /// (`LevelObject::cubemap`). Level geometry has its BSP's in its materials.
+    pub cubes: Arc<crate::cubemaps::cubemap::LevelCubes>,
     /// Scenario inputs for level material functions.
     pub interpolators: Arc<[(blam_sim::objects::object_functions::names::FunctionName, f32)]>,
     /// Instance, mesh and material origins, cluster counts. Only for picking,
     /// coloring and edits.
     pub origins: Arc<SceneOrigins>,
+    /// Which instances are the sheets objects wear: every view and the shadow
+    /// pass leave out those the editor hides.
+    pub sheets: SheetSwitches,
     /// With what an edit and a refresh build materials. `None`: nothing here
     /// can be edited (a mesh without a tag).
     pub stores: Option<MaterialStores>,
@@ -408,7 +415,13 @@ impl RenderWorld {
         #[cfg(feature = "test-support")]
         mark(4);
         let time = self.shader_time();
-        let stages = self.game.frame(&FrameContext { world, sim: &self.sim, input, visible: &visible, game: &game, exposure, time, caps });
+        let mut stages = self.game.frame(&FrameContext { world, sim: &self.sim, input, visible: &visible, game: &game, exposure, time, caps });
+        if input.studio.as_ref().is_some_and(|studio| studio.switches.back_faces) {
+            stages.show_back_faces();
+        }
+        if input.studio.as_ref().is_some_and(|studio| !studio.switches.prt) {
+            stages.leave_out_transfer();
+        }
         #[cfg(feature = "test-support")]
         mark(5);
         ViewFrame {
@@ -425,7 +438,9 @@ impl RenderWorld {
             layers: input.layers,
             game,
             studio_light: input.studio.as_deref().and_then(|studio| studio_light_direction(studio, &input.view)),
+            camouflaged: input.camouflaged(),
             only: input.only.clone(),
+            hidden: Arc::clone(&input.hidden),
             stages,
         }
     }
@@ -457,7 +472,9 @@ impl RenderWorld {
             layers: input.layers,
             game: state.game.empty_view(),
             studio_light: None,
+            camouflaged: false,
             only: input.only.clone(),
+            hidden: Arc::clone(&input.hidden),
             stages: FrameDesc::default(),
         }
     }
@@ -527,7 +544,13 @@ impl RenderWorld {
                 images.push((texture, kind));
             }
         };
-        let stages = self.game.warm(&FrameContext { world, sim: &self.sim, input, visible: &visible, game: &game, exposure, time, caps }, &mut visit);
+        let mut stages = self.game.warm(&FrameContext { world, sim: &self.sim, input, visible: &visible, game: &game, exposure, time, caps }, &mut visit);
+        if input.studio.as_ref().is_some_and(|studio| studio.switches.back_faces) {
+            stages.show_back_faces();
+        }
+        if input.studio.as_ref().is_some_and(|studio| !studio.switches.prt) {
+            stages.leave_out_transfer();
+        }
         // A draw binds one image of an animated slot, and the pictures that
         // come later would be missing for a moment.
         if crate::render_methods::material_build::warm_all_images() {
@@ -550,7 +573,9 @@ impl RenderWorld {
                 layers: input.layers,
                 game,
                 studio_light: input.studio.as_deref().and_then(|studio| studio_light_direction(studio, &input.view)),
+                camouflaged: input.camouflaged(),
                 only: None,
+                hidden: Arc::default(),
                 stages,
             },
             images,
@@ -768,8 +793,10 @@ impl RenderWorld {
             clusters: Arc::default(),
             visibility: None,
             piece_lights: Arc::default(),
+            cubes: Arc::default(),
             interpolators: Arc::default(),
             origins: Arc::default(),
+            sheets: SheetSwitches::default(),
             stores: None,
         };
         let states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&tags));
@@ -1141,6 +1168,7 @@ mod tests {
             transient: false,
             view_formats: false,
             uniform_limit: 1 << 16,
+            max_volume: 2048,
         }
     }
 
@@ -1311,5 +1339,83 @@ mod tests {
         meshes.set(MeshId(4), vertices, Some(Arc::from([0u32])));
         assert_eq!([4, 2, 3].map(|mesh| revision(&meshes, mesh)), [Some(3), Some(2), None]);
         assert_eq!(revision(&held, 4), Some(1), "a packet keeps what it had");
+    }
+
+    static PANICKING_RECORDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STEADY_RECORDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A stage that counts its draws, and panics in them when asked.
+    #[derive(Debug)]
+    struct CountedHook {
+        panics: bool,
+    }
+
+    impl crate::render::render_stages::FrameHook for CountedHook {
+        fn record(&self, _cx: &mut crate::render::render_stages::HookContext<'_>) -> Result<(), String> {
+            if self.panics {
+                PANICKING_RECORDS.fetch_add(1, Ordering::Relaxed);
+                panic!("a test draw's frame panicked");
+            }
+            STEADY_RECORDS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// The picture cleared, then the hook: a frame must leave its picture
+    /// written, or the graph refuses it before any stage records. The hook
+    /// has an id of no stage the recorder runs itself (it records the
+    /// occlusion tests and polls in place of any hook of theirs).
+    fn hooked(panics: bool) -> FrameDesc {
+        use crate::render::render_frame_ids::StageId;
+        use crate::render::render_stages::{ClearValues, StageDesc, TargetRef, TargetSet};
+        let picture = StageDesc {
+            targets: TargetSet { color: vec![TargetRef::Ldr], ..TargetSet::default() },
+            clear: Some(ClearValues { color: Some([0.0; 4]), ..ClearValues::default() }),
+            ..StageDesc::clear(StageId::Clear)
+        };
+        FrameDesc { stages: vec![picture, StageDesc::hook(StageId::Overlay, Arc::new(CountedHook { panics }))], ..FrameDesc::default() }
+    }
+
+    /// A draw that panics while the host records it is reported as the view's
+    /// fatal problem, with the panic's words, and is not drawn again over a
+    /// second app frame; the painter's encoder still submits without a
+    /// validation error. Control: the same draw not panicking reports nothing
+    /// and is drawn each frame.
+    #[test]
+    fn a_draw_that_panics_is_reported_and_not_drawn_again() {
+        use crate::rasterizer::rasterizer_errors::with_error_scope;
+        use crate::rasterizer::rasterizer_render_targets::LDR_FORMAT;
+        use crate::render::views::render_view::{ViewUse, ViewportResources};
+        let Some(gpu) = crate::harness::device::gpu_for("a_draw_that_panics_is_reported_and_not_drawn_again") else { return };
+        for panics in [true, false] {
+            let world = if panics {
+                RenderWorld::with_frame(Some(GameId::Halo3), scene(), |_| hooked(true))
+            } else {
+                RenderWorld::with_frame(Some(GameId::Halo3), scene(), |_| hooked(false))
+            };
+            let mut host = ViewportResources::new(gpu, LDR_FORMAT);
+            let mut state = ViewState::new(ViewId(1), OwnerId(1), &world);
+            let caps = GraphCaps::of(gpu, wgpu::TextureFormat::Rgba16Float, [64, 64]);
+            for app_frame in 1..=2 {
+                host.begin_app_frame(app_frame, &[(ViewId(1), ViewUse::Visible)]);
+                let frame = world.view_frame(&mut state, &input(app_frame), &caps);
+                let packet = world.packet(frame, None, &state);
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("the painter's, in the test") });
+                host.prepare(&packet, &mut encoder);
+                let submitted = with_error_scope(gpu, || gpu.queue.submit([encoder.finish()]));
+                assert!(submitted.is_ok(), "the painter's encoder submits after the draw (panics: {panics}): {submitted:?}");
+            }
+            let problem = state.feedback.read(|report| report.problem.clone());
+            if panics {
+                assert!(
+                    matches!(&problem, Some(ViewProblem::Fatal(why)) if why.contains("crashed") && why.contains("a test draw's frame panicked")),
+                    "the panic is reported: {problem:?}"
+                );
+                assert_eq!(PANICKING_RECORDS.load(Ordering::Relaxed), 1, "a draw that panicked is not drawn again");
+            } else {
+                assert_eq!(problem, None, "the control reports nothing");
+                assert_eq!(STEADY_RECORDS.load(Ordering::Relaxed), 2, "the control draws each frame");
+            }
+        }
     }
 }

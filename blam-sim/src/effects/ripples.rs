@@ -29,7 +29,7 @@ use crate::effects::surroundings::{SurfaceTest, Surroundings};
 use crate::game::game_clock::{SimClock, StepPolicy};
 use crate::game::game_rules::MCC_TICK_RATE;
 use crate::math::random_math::Random;
-use crate::objects::object_placement::ObjectKinds;
+use crate::objects::object_placement::{ObjectIndex, ObjectKinds};
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// `k_real_epsilon`.
@@ -190,7 +190,7 @@ impl RippleRules {
                 water_velocity[2] = 20.0 * squared;
             }
         }
-        InteractionEvent { position, object_velocity, water_velocity }
+        InteractionEvent { position, object_velocity, water_velocity, owner: None }
     }
 }
 
@@ -200,6 +200,9 @@ struct InteractionEvent {
     position: [f32; 3],
     object_velocity: [f32; 3],
     water_velocity: [f32; 3],
+    /// Not the game's: the object of the effect that made it, so a view that
+    /// hides its type leaves its ripple out ([`RippleWorld::rows_shown`]).
+    owner: Option<ObjectIndex>,
 }
 
 /// `s_ripple_particle` (116 bytes, in the structured buffer the GPU passes
@@ -232,6 +235,8 @@ struct RippleParticle {
     func_descend: i32,
     func_pattern: i32,
     func_foam: i32,
+    /// [`InteractionEvent::owner`]; not in the buffer.
+    owner: Option<ObjectIndex>,
 }
 
 impl RippleParticle {
@@ -263,6 +268,7 @@ impl RippleParticle {
         func_descend: 0,
         func_pattern: 0,
         func_foam: 0,
+        owner: None,
     };
 
     /// `ripple_add`'s particle for `event` (Ares `render_water.cpp:715-781`).
@@ -314,6 +320,7 @@ impl RippleParticle {
             func_descend: i32::from(definition.descend_function),
             func_pattern: i32::from(definition.pattern_transition),
             func_foam: i32::from(definition.foam_fade_function),
+            owner: event.owner,
         }
     }
 
@@ -483,9 +490,15 @@ impl RippleRing {
     /// The live ones as the structured buffer holds them: Halo 3's
     /// `s_ripple_particle`s, or Reach's padded `s_ripple`s.
     fn rows(&self) -> Arc<[u8]> {
+        self.rows_where(|_| true)
+    }
+
+    /// [`Self::rows`] of the live ones `keep` keeps.
+    fn rows_where(&self, keep: impl Fn(&RippleParticle) -> bool) -> Arc<[u8]> {
+        let live = self.live().filter(|particle| keep(particle));
         match self.rules {
-            RippleRules::Halo3 => self.live().flat_map(RippleParticle::bytes).collect(),
-            RippleRules::Reach => self.live().flat_map(RippleParticle::reach_bytes).collect(),
+            RippleRules::Halo3 => live.flat_map(RippleParticle::bytes).collect(),
+            RippleRules::Reach => live.flat_map(RippleParticle::reach_bytes).collect(),
         }
     }
 }
@@ -623,7 +636,8 @@ impl RippleWorld {
                 // itself was not read and is taken as Halo 3's [inferred].
                 let reach = ripple.interaction_max_distance();
                 if cx.moment.eyes.iter().any(|eye| distance(eye.position, surface) < reach) {
-                    events.push((**ripple, ring.rules.interaction_event(surface, [0.0; 3], flow)));
+                    let owner = at.place.marker().map(|marker| marker.object);
+                    events.push((**ripple, InteractionEvent { owner, ..ring.rules.interaction_event(surface, [0.0; 3], flow) }));
                 }
             }
             // `ripple_check_new` stamps the add, then while a ripple is active
@@ -651,6 +665,20 @@ impl RippleWorld {
     /// [`REACH_RIPPLE_PARTICLE_BYTES`] in Reach.
     pub fn rows(&self) -> Arc<[u8]> {
         Arc::clone(&self.rows)
+    }
+
+    /// [`Self::rows`] without the ripples of the objects `shown` refuses, for
+    /// a view that hides their types; `None` when it refuses none of the live
+    /// ones' (then [`Self::rows`] stands).
+    pub fn rows_shown(&self, shown: impl Fn(ObjectIndex) -> bool) -> Option<Arc<[u8]>> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let hidden = |particle: &RippleParticle| particle.owner.is_some_and(|owner| !shown(owner));
+        if !self.ring.live().any(hidden) {
+            return None;
+        }
+        Some(self.ring.rows_where(|particle| !hidden(particle)))
     }
 
     /// Goes up whenever [`Self::rows`] changes.
@@ -759,7 +787,7 @@ mod tests {
             duration_min: 1.0,
             ..RippleDefinition::default()
         };
-        let event = InteractionEvent { position: [1.0, 2.0, 3.0], object_velocity: [0.0, 0.0, -2.0], water_velocity: [1.0, 0.0, 0.0] };
+        let event = InteractionEvent { position: [1.0, 2.0, 3.0], object_velocity: [0.0, 0.0, -2.0], water_velocity: [1.0, 0.0, 0.0], owner: None };
         let one = [(definition, event)];
         let mut ring = RippleRing::default();
         assert!(!ring.is_active(0), "no ripple yet");
@@ -815,7 +843,7 @@ mod tests {
         let still = RippleRules::Reach.interaction_event([0.0; 3], [0.0; 3], [0.005, 0.0, 0.0]);
         assert_eq!(still.water_velocity, [0.005, 0.0, 0.0], "2.5e-5 is under the threshold");
         let halo3 = RippleRules::Halo3.interaction_event([1.0, 2.0, 3.0], [0.0; 3], flow);
-        assert_eq!(halo3, InteractionEvent { position: [1.0, 2.0, 3.0], object_velocity: [0.0; 3], water_velocity: flow });
+        assert_eq!(halo3, InteractionEvent { position: [1.0, 2.0, 3.0], object_velocity: [0.0; 3], water_velocity: flow, owner: None });
     }
 
     /// Reach's ring (`ripple_add` `0x8277F260`, `is_active_ripple_exist`
@@ -853,6 +881,24 @@ mod tests {
         // A step of no game time adds nothing (`game_dt > 1e-5`; Halo 3 `≥`).
         assert_eq!(reach.add(12, 0.00001, &batch, &mut half), 0);
         assert_eq!(halo3.add(12, 0.00001, &batch, &mut half), 3);
+    }
+
+    /// A view that hides an object's type leaves the ripples its effects
+    /// made out of the rows it draws, and keeps the others; hiding none
+    /// leaves the shared rows. Control: the ring itself keeps them all.
+    #[test]
+    fn a_hidden_objects_ripples_leave_the_rows_of_that_view() {
+        let definition = RippleDefinition { duration_min: 2.0, duration_max: 2.0, ..RippleDefinition::default() };
+        let of = |owner| (definition, InteractionEvent { owner, ..InteractionEvent::default() });
+        let mut world = RippleWorld::default();
+        world.ring.add(0, 1.0 / 30.0, &[of(Some(ObjectIndex(1))), of(Some(ObjectIndex(2))), of(None)], &mut half);
+        world.rows = world.ring.rows();
+        assert_eq!(world.rows().len(), 3 * RIPPLE_PARTICLE_BYTES);
+        assert_eq!(world.rows_shown(|_| true), None, "nothing hidden: the shared rows");
+        let without = world.rows_shown(|object| object != ObjectIndex(1)).expect("one hidden");
+        assert_eq!(without.len(), 2 * RIPPLE_PARTICLE_BYTES);
+        assert_eq!(&without[..], &world.rows()[RIPPLE_PARTICLE_BYTES..], "the others as they were");
+        assert_eq!(world.rows_shown(|_| false).map(|rows| rows.len()), Some(RIPPLE_PARTICLE_BYTES), "one made by no object stays");
     }
 
     #[test]

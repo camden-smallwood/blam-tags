@@ -191,7 +191,10 @@ impl H3LightDefinition {
     /// Whether it changes with time alone: a function on the clock that is not
     /// constant. That its object's functions move is theirs to tell.
     pub(crate) fn animates(&self) -> bool {
-        self.color.iter().chain(&self.intensity).any(|function| function.input.is_none() && function.function.as_constant().is_none())
+        // The color by the whole test with its colour stops (Sapien
+        // 0x140474A90), the intensity by its curve.
+        self.color.iter().any(|function| function.input.is_none() && !function.function.is_constant())
+            || self.intensity.iter().any(|function| function.input.is_none() && function.function.as_constant().is_none())
     }
 
     /// Whether it lights what it reaches in a pass of its own, with its gel and

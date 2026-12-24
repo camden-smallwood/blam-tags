@@ -19,6 +19,7 @@ fn finish(tag: &mut TagFile, game: GameId, present: impl Fn(TagReferenceAt<'_>) 
         GameId::HaloCe => return finish_ce(tag),
         GameId::CampaignEvolved | GameId::Halo5 => return,
     };
+    let bakes = crate::game::game_rules::GameRules::of(Some(game)).effects.bakes_event_durations;
     let root = tag.root();
     let sources = root.elements("locations");
     let events = root.elements("events");
@@ -69,9 +70,10 @@ fn finish(tag: &mut TagFile, game: GameId, present: impl Fn(TagReferenceAt<'_>) 
                 write_name(&mut event, "event name", format!("event {i}"));
             }
             // Halo 2 0x6C56E0, Halo 4 0x1406B4E90: if zero is possible
-            // the entire duration range becomes one game tick.
+            // the entire duration range becomes one game tick. Halo 3, ODST
+            // and Reach Sapien leave it as authored (`bakes_event_durations`).
             let [lower, upper] = effect_bounds(event.as_ref(), DURATION);
-            if lower <= 0.0 && upper >= 0.0 {
+            if bakes && lower <= 0.0 && upper >= 0.0 {
                 write(&mut event, DURATION, TagFieldData::RealBounds(RealBounds { lower: tick, upper: tick }));
             }
             for (name, reference) in [("parts", "type"), ("particle systems", "particle")] {
@@ -347,5 +349,112 @@ mod tests {
         let beam = root.elements("events")[0].elements("beams")[0];
         assert_eq!(beam.index("location"), Some(0));
         assert_eq!(root.elements("locations")[0].string_id("marker name"), "beam");
+    }
+
+    /// The tick a game's load bakes an event's duration that can be 0 to.
+    fn baked_tick(game: GameId) -> f32 {
+        if game == GameId::Halo2 { 1.0 / 30.0 } else { 1.0 / 60.0 }
+    }
+
+    /// Halo 2's load (0x6C56E0, 1/30 s) and Halo 4's and Halo 2
+    /// Anniversary's (Sapien 0x1406B4F1D..0x1406B4F62 and 0x1406B47D0:
+    /// `lower <= 0 <= upper`, then 1 over the ticks a second) turn a duration
+    /// that can be 0 into both bounds a tick, and leave one that cannot be 0
+    /// as authored. MCC Halo 3, ODST and Reach Sapien leave both: their
+    /// postprocess's event loop changes nothing (Halo 3 0x1405BFE0D, Reach
+    /// 0x14063EF19..0x14063EF37), and only the 360 cache build's scrubber
+    /// bakes, which the old test took for the load. Halo CE's leaves both.
+    #[test]
+    fn each_game_bakes_event_durations_as_its_postprocess_does() {
+        for (game, folder, bakes) in [
+            (GameId::Halo2, "halo2_mcc", true),
+            (GameId::Halo3, "halo3_mcc", false),
+            (GameId::Halo3Odst, "halo3odst_mcc", false),
+            (GameId::HaloReach, "haloreach_mcc", false),
+            (GameId::Halo4, "halo4_mcc", true),
+            (GameId::Halo2Amp, "halo2amp_mcc", true),
+        ] {
+            assert_eq!(crate::game::game_rules::GameRules::of(Some(game)).effects.bakes_event_durations, bakes, "{game:?}");
+            let mut tag = TagFile::new(definitions_root().join(folder).join("effect.json")).expect("effect schema");
+            {
+                let mut root = tag.root_mut();
+                let mut field = root.field_mut("events").expect("events field");
+                let mut events = field.as_block_mut().expect("events block");
+                for duration in [[0.0, 3.0], [1.0, 3.0]] {
+                    let slot = events.add_element();
+                    let mut event = events.element_mut(slot).expect("event");
+                    write(&mut event, DURATION, TagFieldData::RealBounds(RealBounds { lower: duration[0], upper: duration[1] }));
+                }
+            }
+            finish(&mut tag, game, |_| true);
+            let events = tag.root().elements("events");
+            let can_be_zero = if bakes { [baked_tick(game); 2] } else { [0.0, 3.0] };
+            assert_eq!(effect_bounds(events[0], DURATION), can_be_zero, "{game:?}: one that can be 0");
+            assert_eq!(effect_bounds(events[1], DURATION), [1.0, 3.0], "{game:?}: one that cannot");
+        }
+        assert!(!crate::game::game_rules::GameRules::of(Some(GameId::HaloCe)).effects.bakes_event_durations);
+    }
+
+    /// With `BLAM_TEST_HREK` and `BLAM_TEST_H3EK`: a kit effect's events, as the
+    /// effect is read, keep their authored durations, those that can be 0
+    /// too: MCC Reach and Halo 3 Sapien do not bake them at load (see
+    /// `each_game_bakes_event_durations_as_its_postprocess_does`). The old
+    /// check expected the 360 scrubber's tick here.
+    #[test]
+    fn a_kit_effects_durations_follow_its_games_bake() {
+        use crate::effects::effects::definition::EffectDefinition;
+        for (game, path) in [
+            (GameId::HaloReach, r"objects\equipment\armor_lockup\fx\looping"),
+            (GameId::Halo3, r"objects\weapons\support_low\brute_shot\fx\detonation"),
+        ] {
+            let Some(kit) = crate::tag_files::test_kits::kit(game) else { continue };
+            let tags = kit.tags();
+            let raw = tags.raw((b"effe", path)).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let effect = tags.runtime::<EffectDefinition>((b"effe", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let stored = raw.root().elements("events");
+            assert_eq!(effect.events.len(), stored.len(), "{game:?}");
+            let mut can_be_zero = 0;
+            for (at, (event, stored)) in effect.events.iter().zip(&stored).enumerate() {
+                let [lower, upper] = effect_bounds(*stored, DURATION);
+                can_be_zero += usize::from(lower <= 0.0 && upper >= 0.0);
+                assert_eq!(event.duration, [lower, upper], "{game:?} event {at}");
+            }
+            assert!(can_be_zero > 0, "{game:?}: {path} has an event of no duration");
+        }
+    }
+
+    /// The particle systems of event 0 of `path`, as the load leaves them, by
+    /// their tag.
+    fn kept_systems(game: GameId, path: &str) -> Option<(Vec<String>, Vec<String>)> {
+        let kit = crate::tag_files::test_kits::kit(game)?;
+        let tags = kit.tags();
+        let names = |root: TagStruct<'_>| -> Vec<String> {
+            root.elements("events")[0].elements("particle systems").iter().map(|system| system.reference("particle").map(|at| at.name.to_owned()).unwrap_or_default()).collect()
+        };
+        let raw = tags.raw((b"effe", path)).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let finished = tags.tag((b"effe", path)).unwrap_or_else(|error| panic!("{path}: {error}"));
+        Some((names(raw.root()), names(finished.root())))
+    }
+
+    /// With `BLAM_TEST_HREK`: Reach's scrubber deletes a `disabled for
+    /// debugging` system, so it draws no seed: m70's smelter keeps systems 2 to
+    /// 5 of its six.
+    #[test]
+    fn kit_reach_scrubbed_systems_draw_no_seed() {
+        let Some((stored, kept)) = kept_systems(GameId::HaloReach, r"levels\solo\m70\fx\smelters\smelter01_base_01") else { return };
+        assert_eq!(stored.len(), 6);
+        assert_eq!(kept, stored[2..].to_vec());
+    }
+
+    /// With `BLAM_TEST_H3EK`: Halo 3's postprocess deletes a `disabled for
+    /// debugging` system (MCC tool.exe `effect_validate_events` 0x140A82D60),
+    /// so it draws no seed: 040lb's secondary explosion keeps systems 0, 1, 4,
+    /// 5 and 6.
+    #[test]
+    fn kit_halo3_postprocess_deletes_disabled_systems() {
+        let Some((stored, kept)) = kept_systems(GameId::Halo3, r"fx\cinematics\040lb_cov_flee\01\secondary_explosion") else { return };
+        assert_eq!(stored.len(), 7);
+        let expected: Vec<String> = [0, 1, 4, 5, 6].iter().map(|&at| stored[at].clone()).collect();
+        assert_eq!(kept, expected);
     }
 }

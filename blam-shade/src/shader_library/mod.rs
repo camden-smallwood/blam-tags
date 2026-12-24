@@ -690,7 +690,34 @@ impl Shared {
             return known;
         }
         stages.insert(made.id(), Arc::downgrade(&made));
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(dir) = std::env::var_os("BABOON_SHADER_DUMP")
+            && let StageSource::Glsl { source, .. } = made.source()
+        {
+            dump_source(std::path::Path::new(&dir), source);
+        }
         made
+    }
+}
+
+/// With `BABOON_SHADER_DUMP` set to a folder, [`Shared::stage`] writes each
+/// translated source there once, named by its hash: every shader a test run
+/// makes, so a change that should leave the GLSL as it was can be diffed
+/// against a dump taken before it. The pixel gates see what a program draws,
+/// not its text.
+#[cfg(any(test, feature = "test-support"))]
+fn dump_source(dir: &std::path::Path, source: &str) {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    let hash = hasher.finish();
+    let path = dir.join(format!("{hash:016x}.glsl"));
+    if path.exists() {
+        return;
+    }
+    // Written aside and renamed, since workers on other threads may write the same one.
+    let aside = dir.join(format!("{hash:016x}.{:?}.part", std::thread::current().id()));
+    if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&aside, source).is_ok() {
+        let _ = std::fs::rename(&aside, &path);
     }
 }
 
@@ -984,6 +1011,7 @@ mod field_name {
         [super::DEFINITION_FIELD, "include file", "code"]
             .into_iter()
             .chain(CLASSIFICATIONS.iter().map(|&(_, field)| field))
+            .chain(super::engine_shaders::ENGINE_SHADERS.iter().filter_map(|row| row.explicit))
             .find(|&field| field == name)
             .ok_or_else(|| serde::de::Error::custom("unknown cached shader field"))
     }
@@ -993,6 +1021,21 @@ mod field_name {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// `BABOON_SHADER_DUMP`'s writer: one file a source, named by its hash,
+    /// written once.
+    #[test]
+    fn a_dump_holds_each_source_once() {
+        let dir = std::env::temp_dir().join(format!("blam-shade-dump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dump_source(&dir, "void main() {}\n");
+        dump_source(&dir, "void main() {}\n");
+        dump_source(&dir, "void main() { gl_Position = vec4(0.0); }\n");
+        let mut written: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap()).collect();
+        written.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(written, ["void main() { gl_Position = vec4(0.0); }\n", "void main() {}\n"]);
+    }
 
     const EFFECT: &str = "\
 #include \"common.fxh\"
@@ -1105,6 +1148,35 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
             assert!(text.contains("textureLod(") && !text.contains("textureLodOffset("), "{game:?}");
             naga_check(text, Stage::Pixel).unwrap_or_else(|error| panic!("{game:?}: {error}\n{text}"));
         }
+    }
+
+    /// Halo 4's engine shaders are the ones `rasterizer_globals` names: a mod
+    /// that points a row at another shader draws that one, and a kit without
+    /// the tag has none.
+    #[test]
+    fn a_halo4_engine_shader_is_the_one_rasterizer_globals_names() {
+        struct Globals(Option<&'static str>);
+
+        impl ShaderSources for Globals {
+            fn file(&self, file: &ShaderFile) -> Result<Arc<SourceText>, SourceError> {
+                match (file, self.0) {
+                    (ShaderFile::Tag { group, field, .. }, Some(path)) if group == b"rasg" && *field == "explicit shaders[187]/explicit pixel shader" => {
+                        Ok(Arc::new(SourceText::of(path)))
+                    }
+                    _ => Err(SourceError::Missing),
+                }
+            }
+        }
+
+        let request = PassRequest::Engine { shader: engine_shaders::HALO4_SCREEN_LIGHT, case: 0 };
+        let fault = in_memory().session(Arc::new(Globals(Some("shaders\\modded\\light")))).pass(&request).expect_err("no such shader");
+        assert!(
+            matches!(&fault.why, ShaderFaultKind::MissingFile(ShaderFile::Embedded { shader, .. }) if shader == "shaders\\modded\\light"),
+            "{:?}",
+            fault.why
+        );
+        let fault = in_memory().session(Arc::new(Globals(None))).pass(&request).expect_err("no such shader");
+        assert!(matches!(&fault.why, ShaderFaultKind::MissingFile(ShaderFile::Tag { group, .. }) if group == b"rasg"), "{:?}", fault.why);
     }
 
     fn on_disk(folder: &std::path::Path) -> ShaderLibrary {
@@ -1379,7 +1451,7 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
         );
         let session = in_memory().session(Files::new(&effect, None));
         let mut request = technique("many");
-        let fault = session.pass(&request).unwrap_err();
+        let fault = session.pass(&request).expect_err("no such shader");
         let ShaderFaultKind::TooManySamplers { interface } = &fault.why else { panic!("{fault:?}") };
         assert_eq!(interface.textures.len(), textures);
         assert!(Arc::ptr_eq(interface, &session.reflect(&request).unwrap()));
@@ -1463,5 +1535,19 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
         };
         let text = serde_json::to_string(&seen).unwrap();
         assert_eq!(serde_json::from_str::<FileSeen>(&text).unwrap(), seen);
+    }
+
+    /// Two questions are worked on at once: holding the right to answer one
+    /// keeps nobody from the other; only the same question waits for its
+    /// answer.
+    #[test]
+    fn different_questions_are_made_at_the_same_time() {
+        let store: Store<String, str> = Store::default();
+        let fits = |_: &FileList| true;
+        let Err(first) = store.find(&"a".to_owned(), &fits) else { panic!("nothing is known yet") };
+        let Err(second) = store.find(&"b".to_owned(), &fits) else { panic!("nothing is known yet") };
+        assert_eq!(lock(&store.table).asked.len(), 2, "both are at work");
+        drop((first, second));
+        assert!(lock(&store.table).asked.is_empty());
     }
 }

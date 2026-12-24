@@ -20,6 +20,9 @@ use crate::units::units_halo1::{resting_screens, weapon_class};
 const ANY: &str = "any";
 const DUAL: &str = "dual";
 const UNARMED: &str = "unarmed";
+// Halo 2 Sapien 0xA28060: the base actions that turn weapon IK off (from
+// 0xA281F7; the seat entries through 0x9EBF70's list), and the only overlays
+// it stays on through (0xA2811D..0xA281E8).
 const NO_IK_ACTIONS: &[&str] = &[
     "flying_front", "flying_back", "flying_left", "flying_right", "user_animation", "resurrect_front",
     "resurrect_back", "melee_continuous", "leap_start", "leap_airborne", "airborne_dead", "landing_dead",
@@ -32,6 +35,132 @@ const IK_OVERLAYS: &[&str] = &[
     "melee_lunge", "melee_lunge_airborne", "melee_off_hand", "melee_strike_1", "melee_strike_2",
     "melee_strike_3", "melee_strike_4", "melee_tackle", "leap_melee",
 ];
+
+/// When a unit's weapon IK runs, Halo 3 and later
+/// (`unit_animation_allows_weapon_ik`, called from the biped's node-matrix
+/// postprocess): the primary impulse channel's impulse decides first (none,
+/// or one of `impulses`, keeps it on; any other turns it off); then a unit
+/// entering or leaving a seat turns it off; else its state may (`states_off`
+/// off, `forced_state` on); then the playing clips' `disable weapon ik` turns
+/// it off and `force weapon ik on` on. Lists by string-id name, resolved
+/// through each Sapien's string table.
+#[derive(Debug, Clone, Copy)]
+struct WeaponIkRule {
+    impulses: &'static [&'static str],
+    entering: &'static [&'static str],
+    exiting: &'static [&'static str],
+    states_off: &'static [&'static str],
+    forced_state: &'static str,
+}
+
+const IK_IMPULSES_HALO3: &[&str] = &[
+    "chamber_1", "chamber_2", "fire_1", "fire_2", "charged_1", "charged_2", "melee", "melee_airborne",
+    "leap_melee", "melee_1sthit", "melee_1sthit2idle", "melee_2ndhit", "melee_2ndhit2idle", "melee_3rdhit",
+    "melee_lunge", "melee_lunge_airborne", "melee_lunge_unaimed", "melee_lunge_unaimed_airborne", "melee_back",
+    "melee_left", "melee_right", "melee_dash", "melee_dash_airborne", "melee_strike_1", "melee_strike_2",
+    "melee_strike_3", "melee_strike_4", "melee_off_hand", "melee_flurry", "melee_tackle",
+];
+const IK_IMPULSES_REACH: &[&str] = &[
+    "chamber_1", "chamber_2", "fire_1", "fire_2", "charged_1", "charged_2", "melee", "melee_airborne",
+    "leap_melee", "melee_1sthit", "melee_1sthit2idle", "melee_2ndhit", "melee_2ndhit2idle", "melee_3rdhit",
+    "melee_strike_overheated", "melee_strike_vent", "melee_lunge", "melee_lunge_airborne", "melee_lunge_unaimed",
+    "melee_lunge_unaimed_airborne", "melee_back", "melee_left", "melee_right", "melee_dash", "melee_dash_airborne",
+    "melee_strike_1", "melee_strike_2", "melee_strike_3", "melee_strike_4", "melee_strike_dash",
+    "melee_strike_dash_airborne", "melee_off_hand", "melee_flurry", "melee_tackle",
+];
+const SEAT_ENTERING: &[&str] = &["enter", "enter_a", "enter_b", "enter_c", "enter_d"];
+const SEAT_EXITING: &[&str] = &["exit", "exit_a", "exit_b", "exit_c", "exit_d"];
+const NO_IK_STATES_HALO3: &[&str] = &[
+    "flying_front", "flying_back", "flying_left", "flying_right", "resurrect_front", "resurrect_back",
+    "melee_continuous", "leap_start", "leap_airborne", "airborne_dead", "landing_dead", "exit", "h_ping",
+    "user_animation",
+];
+const NO_IK_STATES_REACH: &[&str] = &[
+    "flying_front", "flying_back", "flying_left", "flying_right", "resurrect_front", "resurrect_back",
+    "melee_continuous", "leap_start", "leap_airborne", "airborne_dead", "landing_dead", "h_ping", "user_animation",
+];
+
+/// The names a unit plays on its primary impulse channel rather than as its
+/// state: its actions and its animation impulses (Ares
+/// `unit_animation_constants.h`, `_unit_action_*` and
+/// `_unit_animation_impulse_*`, Halo 3). A previewed clip with one of these
+/// actions plays as the impulse over the idle state; any other plays as the
+/// state with no impulse. Every name is a string id of each game's global
+/// table (MCC Sapien: Halo 3 0x140E67490, ODST 0x140F31610, Reach
+/// 0x1418B06E0, Halo 4 0x141B65D40, Halo 2 Anniversary 0x141B667D0), but for
+/// Halo 3 and ODST, which have no `melee_strike_overheated`,
+/// `melee_strike_vent`, `melee_strike_dash` or `melee_strike_dash_airborne`.
+const UNIT_IMPULSES: &[&str] = &[
+    "disarm", "drop", "ready", "ready_overheated", "put_away", "reload_1", "reload_2", "disarm_left", "drop_left",
+    "ready_left", "ready_left_overheated", "put_away_left", "reload_1_left", "reload_2_left", "overheat",
+    "throw_grenade", "throw_overheated", "melee", "melee_back", "melee_left", "melee_right", "melee_1sthit",
+    "melee_1sthit2idle", "melee_2ndhit", "melee_2ndhit2idle", "melee_3rdhit", "melee_strike_1", "melee_strike_2",
+    "melee_strike_3", "melee_strike_4", "leap_melee", "melee_airborne", "melee_dash", "melee_lunge",
+    "melee_lunge_unaimed", "melee_dash_airborne", "melee_lunge_airborne", "melee_lunge_unaimed_airborne",
+    "melee_off_hand", "melee_tackle", "melee_flurry", "melee_strike_overheated", "melee_strike_vent",
+    "melee_strike_dash", "melee_strike_dash_airborne", "fire_1", "fire_2", "charged_1", "charged_2", "chamber_1",
+    "chamber_2", "fire_1_left", "fire_2_left", "charged_1_left", "charged_2_left", "chamber_1_left",
+    "chamber_2_left", "overheating", "overheated", "o_h_exit", "overheating_left", "overheated_left",
+    "o_h_exit_left", "berserk", "signal_move", "signal_attack", "warn", "surprise_front", "surprise_back",
+    "evade_left", "evade_right", "evade_front", "evade_back", "dive_front", "dive_back", "dive_left",
+    "dive_right", "celebrate", "panic", "brace", "point", "found", "order_attack", "order_search",
+    "order_grenade", "sniff", "track", "shakefist",
+];
+
+impl WeaponIkRule {
+    fn of(game: GameId) -> Option<Self> {
+        match game {
+            // Halo 3 MCC Sapien 0x1409A8490 (from the biped postprocess
+            // 0x14098C870, `biped` type slot +0x128); ODST 0x140A48540 (from
+            // 0x140A2B640). Seat entry: 0x1409ACD70 / 0x140A4D000.
+            GameId::Halo3 | GameId::Halo3Odst => Some(Self {
+                impulses: IK_IMPULSES_HALO3,
+                entering: SEAT_ENTERING,
+                exiting: &[],
+                states_off: NO_IK_STATES_HALO3,
+                forced_state: "exit_and_detach",
+            }),
+            // Reach MCC Sapien 0x1410D72B0 (from the biped postprocess
+            // 0x1410EEDC0, slot +0x130); Halo 4 0x14123D290 (from 0x1411F33C0)
+            // and Halo 2 Anniversary 0x14125AE00 (from 0x141222510), the
+            // Halo 4 X360 debug build's `unit_animation_allows_weapon_ik`
+            // 0x84067088. Seat entry and exit: Reach 0x1411156F0/0x141115770,
+            // Halo 4 0x14123B490/0x14123B530, Halo 2 Anniversary
+            // 0x141259000/0x1412590A0.
+            GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => Some(Self {
+                impulses: IK_IMPULSES_REACH,
+                entering: SEAT_ENTERING,
+                exiting: SEAT_EXITING,
+                states_off: NO_IK_STATES_REACH,
+                forced_state: "exit_and_detach",
+            }),
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+        }
+    }
+
+    /// Whether weapon IK runs under `impulse` (`None`: the channel is empty)
+    /// with the unit in `state`, the playing clips' flags `off` and `forced`.
+    fn allows(self, impulse: Option<&str>, state: &str, off: bool, forced: bool) -> bool {
+        let mut runs = impulse.is_none_or(|impulse| self.impulses.contains(&impulse));
+        if self.entering.contains(&state) || self.exiting.contains(&state) || self.states_off.contains(&state) {
+            runs = false;
+        } else if state == self.forced_state {
+            runs = true;
+        }
+        (runs && !off) || forced
+    }
+
+    /// [`Self::allows`] for a clip with `action` played by itself: as the
+    /// primary impulse over the idle state when the unit plays the action as
+    /// an impulse, else as the state.
+    fn allows_clip(self, action: &str, off: bool, forced: bool) -> bool {
+        if UNIT_IMPULSES.contains(&action) {
+            self.allows(Some(action), "idle", off, forced)
+        } else {
+            self.allows(None, action, off, forced)
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphIk {
@@ -110,10 +239,13 @@ impl UnitHolds {
         let eligible = chain.graphs.iter().map(|graph| graph.clips.iter().map(|clip| {
             let name = clip.name.split('%').next().unwrap_or(&clip.name);
             let (mode, action) = clip_words(name, is_ce);
-            let runs = !clip.weapon_ik_off && if is_ce {
-                clip_runs_weapon_ik(name)
+            let runs = if is_ce {
+                !clip.weapon_ik_off && clip_runs_weapon_ik(name)
+            } else if let Some(rule) = WeaponIkRule::of(game) {
+                rule.allows_clip(action, clip.weapon_ik_off, clip.weapon_ik_forced)
             } else {
-                !NO_IK_ACTIONS.contains(&action)
+                !clip.weapon_ik_off
+                    && !NO_IK_ACTIONS.contains(&action)
                     && (!overlays.contains(action) || action.starts_with("aim_") || IK_OVERLAYS.contains(&action))
             };
             runs.then(|| mode.to_owned())
@@ -226,6 +358,13 @@ impl UnitHolds {
         let mut hands = Vec::new();
         let mut used = BTreeSet::new();
         let skeleton = rules.legacy_weapon_ik.then(|| SkeletonCache::of(&self.nodes));
+        // A unit holding a weapon in each hand runs no weapon IK: the biped
+        // postprocess clears it when both weapon slots are set (Halo 2 MCC
+        // Sapien 0xA2977A -> 0x9EBEA0, Halo 3 0x14098C938 -> 0x140979170,
+        // ODST 0x140A2B708 -> 0x140A16CF0, Reach 0x1410EEEB5 -> 0x1410BA270,
+        // Halo 4 0x1411F34C9 -> 0x1411D1FC0, Halo 2 Anniversary 0x141222619
+        // -> 0x141201120). Halo CE has no second hand.
+        let dual = selections.iter().all(Option::is_some);
         for (index, (held, selection)) in self.held.iter().zip(selections).enumerate() {
             let (Some(held), Some(selection)) = (held, selection) else { continue };
             if held.option.option != selection.option {
@@ -235,6 +374,7 @@ impl UnitHolds {
                 markers.extend(ik_markers(&held.markers, IkHolder::Weapon(index as u8 + 1), Some(&held.hold)));
             }
             if let Some(model) = &skeleton
+                && !dual
                 && self.ik_allowed(clip)
             {
                 for entry in self.ik(clip, Some(selection)) {
@@ -333,5 +473,180 @@ mod tests {
         let model = ObjectModel { markers: vec![marker(1, 0), marker(2, 1)], ..ObjectModel::default() };
         assert_eq!(shown_markers(&model, &[Some(1)])[0].node, 2);
         assert!(shown_markers(&model, &[None]).is_empty());
+    }
+
+    /// Halo 3 and ODST (Sapien 0x1409A8490, 0x140A48540): the impulse decides
+    /// first, so a reload turns weapon IK off and the melee impulses, the
+    /// unaimed lunges and the side melees among them, leave it on; the state
+    /// then turns it off (seat entry, `exit`, the flying and dying states) or
+    /// on (`exit_and_detach`); the clip's flags decide last.
+    #[test]
+    fn halo3_weapon_ik_follows_the_impulse_then_the_state() {
+        for game in [GameId::Halo3, GameId::Halo3Odst] {
+            let rule = WeaponIkRule::of(game).expect("a Halo 3 rule");
+            let runs = |action: &str| rule.allows_clip(action, false, false);
+            assert!(runs("idle") && runs("move_front") && runs("airborne"), "{game:?}: states with no impulse");
+            assert!(!runs("reload_1") && !runs("throw_grenade") && !runs("ready"), "{game:?}: other impulses");
+            for kept in ["fire_1", "chamber_2", "melee", "melee_left", "melee_right", "melee_lunge_unaimed_airborne", "melee_tackle"] {
+                assert!(runs(kept), "{game:?}: {kept}");
+            }
+            assert!(!runs("melee_strike_vent"), "{game:?}: not in Halo 3's list");
+            for off in ["enter", "enter_c", "exit", "flying_left", "airborne_dead", "user_animation", "h_ping"] {
+                assert!(!runs(off), "{game:?}: {off}");
+            }
+            assert!(runs("exit_a"), "{game:?}: only `exit` itself is a no-IK state");
+            assert!(rule.allows(Some("reload_1"), "exit_and_detach", false, false), "{game:?}: the state forces it on");
+            assert!(!rule.allows(Some("melee"), "enter", false, false), "{game:?}: seat entry wins");
+            assert!(!rule.allows_clip("idle", true, false), "{game:?}: disable weapon ik");
+            assert!(rule.allows_clip("reload_1", false, true), "{game:?}: force weapon ik on");
+            assert!(rule.allows_clip("enter", true, true), "{game:?}: force wins over disable");
+        }
+    }
+
+    /// Reach, Halo 4 and Halo 2 Anniversary (Sapien 0x1410D72B0, 0x14123D290,
+    /// 0x14125AE00): Halo 3's rule with the overheated, vented and dash
+    /// strikes among the impulses kept, and the seat exits beside the entries.
+    #[test]
+    fn reach_and_later_weapon_ik_also_keeps_the_strikes_and_drops_seat_exits() {
+        for game in [GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            let rule = WeaponIkRule::of(game).expect("a rule");
+            let runs = |action: &str| rule.allows_clip(action, false, false);
+            assert!(runs("idle") && !runs("reload_1") && !runs("reload_2"), "{game:?}");
+            for kept in ["melee_strike_overheated", "melee_strike_vent", "melee_strike_dash", "melee_strike_dash_airborne", "melee_left"] {
+                assert!(runs(kept), "{game:?}: {kept}");
+            }
+            for off in ["enter_a", "exit", "exit_b", "exit_d", "resurrect_back", "landing_dead"] {
+                assert!(!runs(off), "{game:?}: {off}");
+            }
+            assert!(runs("exit_and_detach") && rule.allows(Some("put_away"), "exit_and_detach", false, false), "{game:?}");
+            assert!(rule.allows_clip("exit", false, true), "{game:?}: force weapon ik on");
+        }
+        assert!(WeaponIkRule::of(GameId::Halo2).is_none(), "Halo 2 keeps its own lists");
+    }
+
+    /// The Halo 3 kit's Master Chief: its clips, its graph and its holds, no
+    /// weapon known.
+    fn kit_chief() -> Option<(ObjectClips, Arc<AnimationGraphChain>, UnitHolds)> {
+        let kit = crate::tag_files::test_kits::kit(GameId::Halo3)?;
+        let tags = kit.tags();
+        let path = r"objects\characters\masterchief\masterchief";
+        let chief = tags.runtime::<ObjectDefinition>((b"bipd", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let clips = ObjectClips::new(&tags);
+        let chain = clips.chain(&chief).expect("the chief's graph");
+        let holds = UnitHolds::read(&chief, &chain, &[]);
+        Some((clips, chain, holds))
+    }
+
+    fn held(class: &str, kind: &str) -> Equippable {
+        Equippable {
+            option: blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"weap")), path: kind.into() },
+            kind: kind.into(), class: class.into(), dual: true, only_dual: false,
+        }
+    }
+
+    /// Which arm an overlay was laid on: `None` the whole body, `Some(true)`
+    /// the left arm alone, `Some(false)` all but the left arm.
+    fn arm(layer: &OverlayPlay, left_arm: &[bool]) -> Option<bool> {
+        let left = left_arm.iter().position(|&on| on).expect("a node of the left arm");
+        let other = left_arm.iter().position(|&on| !on).expect("a node off the left arm");
+        match (layer.nodes.node(left).is_some(), layer.nodes.node(other).is_some()) {
+            (true, true) => None,
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            (false, false) => panic!("an overlay laid on no node"),
+        }
+    }
+
+    /// One weapon: its class and kind's grip lies over the clip, on the whole
+    /// body while weapon IK runs and off the left arm while it does not
+    /// (Halo 3 MCC Sapien 0x1409A8490: `reload_1` plays on the primary
+    /// impulse channel and is not one of the impulses weapon IK stays on
+    /// through, whichever block of the graph holds the clip). With nothing
+    /// held, no grip. The Halo 3 kit's Master Chief.
+    #[test]
+    fn one_weapon_grips_with_the_whole_body_only_while_ik_runs() {
+        let Some((clips, chain, holds)) = kit_chief() else { return };
+        let clip = |name: &str| chain.find(name).unwrap_or_else(|| panic!("the chief has no {name}"));
+        let magnum = held("pistol", "hp");
+        let grip = clips.load(&chain, clip("combat:pistol:hp:grip")).unwrap_or_else(|error| panic!("{error}"));
+        let left_arm = &chain.graphs[usize::from(clip("combat:pistol:hp:grip").graph)].left_arm;
+        let (idle, reload) = (clip("combat:pistol:idle"), clip("combat:pistol:hp:reload_1"));
+        assert!(holds.ik_allowed(idle), "the idle runs weapon IK");
+        assert!(!holds.ik_allowed(reload), "a reload turns weapon IK off");
+        for (played, whole_body) in [(idle, true), (reload, false)] {
+            let play = holds.play(&clips, &chain, played, Some(&magnum), None).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(play.overlays.len(), 1, "{}: the grip alone", chain.clip(played).name);
+            let layer = &play.overlays[0];
+            assert!(Arc::ptr_eq(&layer.clip, &grip) || layer.clip.transforms == grip.transforms, "the magnum's grip");
+            assert_eq!(arm(layer, left_arm), (!whole_body).then_some(false), "{}", chain.clip(played).name);
+        }
+        let bare = holds.play(&clips, &chain, idle, None, None).unwrap_or_else(|error| panic!("{error}"));
+        assert!(bare.overlays.is_empty(), "nothing held, no grip");
+    }
+
+    /// Two weapons: the arm offsets of each, then the grip of each, each on
+    /// its own side (the primary off the left arm, the secondary on it alone),
+    /// each the nearest the graph has for its kind. The Halo 3 kit's Master
+    /// Chief.
+    #[test]
+    fn two_weapons_each_lay_their_own_side_with_the_nearest_clip() {
+        let Some((clips, chain, holds)) = kit_chief() else { return };
+        let clip = |name: &str| chain.find(name).unwrap_or_else(|| panic!("the chief has no {name}"));
+        let pose = |name: &str| clips.load(&chain, clip(name)).unwrap_or_else(|error| panic!("{error}"));
+        let idle = clip("combat:dual:idle");
+        let left_arm = &chain.graphs[usize::from(clip("combat:dual:hp:grip").graph)].left_arm;
+        let laid = |primary: &Equippable, secondary: &Equippable| {
+            holds.play(&clips, &chain, idle, Some(primary), Some(secondary)).unwrap_or_else(|error| panic!("{error}")).overlays
+        };
+        let check = |layers: &[OverlayPlay], want: &[(&str, bool)]| {
+            for (layer, &(name, left)) in layers.iter().zip(want) {
+                let pose = pose(name);
+                assert!(Arc::ptr_eq(&layer.clip, &pose) || layer.clip.transforms == pose.transforms, "{name}");
+                assert_eq!(arm(layer, left_arm), Some(left), "{name}");
+            }
+        };
+        let (magnum, plasma) = (held("pistol", "hp"), held("pistol", "pp"));
+        let layers = laid(&magnum, &plasma);
+        assert_eq!(layers.len(), 4);
+        check(&layers, &[
+            ("combat:dual:hp:arm_offsets", false),
+            ("combat:dual:pp:arm_offsets", true),
+            ("combat:dual:hp:grip", false),
+            ("combat:dual:pp:grip", true),
+        ]);
+        // A kind the graph has no rows of takes the class's own.
+        let layers = laid(&magnum, &held("pistol", "unlisted"));
+        assert!(layers.len() >= 2, "both arm offsets");
+        check(&layers[..2], &[("combat:dual:hp:arm_offsets", false), ("combat:dual:arm_offsets", true)]);
+    }
+
+    /// A weapon in each hand turns weapon IK off (Halo 3 MCC Sapien
+    /// 0x14098C938: the biped postprocess clears it when 0x140979170 finds
+    /// both weapon slots set). The Halo 3 kit's Master Chief holding a plasma
+    /// pistol, which its graph's pistol IK reaches for (`left_hand` to the
+    /// pistol's `left_hand_cyborg`), then one in each hand.
+    #[test]
+    fn two_held_weapons_turn_weapon_ik_off() {
+        use crate::objects::object_placement::{ObjectPicks, opened_object};
+        use blam_tags_definitions::runtime::TagReference;
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let named = |group: &[u8; 4], path: &str| TagReference { group: Some(u32::from_be_bytes(*group)), path: path.to_owned() };
+        let chief_path = r"objects\characters\masterchief\masterchief";
+        let pistol = named(b"weap", r"objects\weapons\pistol\plasma_pistol\plasma_pistol");
+        let chief = tags.runtime::<ObjectDefinition>((b"bipd", chief_path), &()).unwrap_or_else(|error| panic!("{chief_path}: {error}"));
+        let clips = ObjectClips::new(&tags);
+        let chain = clips.chain(&chief).expect("the chief's graph");
+        let hands = |secondary: Option<TagReference>, played: &str| {
+            let picks = ObjectPicks { primary: Some(pistol.clone()), secondary, ..ObjectPicks::default() };
+            let objects = opened_object(&named(b"bipd", chief_path), &picks, &tags).unwrap_or_else(|error| panic!("{error}"));
+            let holds = UnitHolds::read(&chief, &chain, &[]).with_objects(&objects, &chain);
+            assert!(holds.held[0].is_some() && holds.held[1].is_some() == picks.secondary.is_some(), "{played}: the pistols held");
+            let clip = chain.find(played).unwrap_or_else(|| panic!("the chief has no {played}"));
+            let play = holds.play(&clips, &chain, clip, None, None).unwrap_or_else(|error| panic!("{error}"));
+            play.weapon_ik.iter().filter(|ik| matches!(ik, WeaponIk::Hand(_))).count()
+        };
+        assert!(hands(None, "combat:pistol:idle") > 0, "one pistol: the left hand reaches for it");
+        assert_eq!(hands(Some(pistol.clone()), "combat:dual:idle"), 0, "two pistols: no weapon IK");
     }
 }

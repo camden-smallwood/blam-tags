@@ -13,9 +13,10 @@ use blam_sim::render_methods::render_method_forms::{
 };
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::render_methods::surface_shader::SurfaceShader;
-use blam_sim::tag_files::Tags;
 use blam_sim::tag_files::test_kits::kit;
+use blam_sim::tag_files::{TagKit, Tags};
 use blam_tags::game::GameId;
+use blam_tags::{OpenTag, OpenTags, TagFieldData, TagFile, TagStore, TagVersion};
 use blam_tags::render_method::GlobalRenderMethodFlags;
 
 use crate::cache::texture_table::TextureTable;
@@ -27,7 +28,7 @@ use crate::render::render_structure::LightKind;
 use crate::render::render_world::MaterialStores;
 use crate::render_methods::dressed::{Dressed, EntryRest};
 use crate::render_methods::gen3_entries::{ALBEDO, DECAL, EntrySpec, H4_OBJECT, HALO3_DECAL, HALO3_OBJECT, LIT, ODST_OBJECT, REACH_OBJECT};
-use crate::render_methods::gen3_material::{Gen3Material, MaterialChange, engine_role, mask_unwritten_targets, names_texture, phase_mask, role_sampler};
+use crate::render_methods::gen3_material::{Gen3Material, MaterialChange, engine_role, mask_unwritten_targets, names_texture, phase_mask, role_sampler, studio_turned_node};
 use crate::render_methods::material_build::{PassStore, SurfaceInputs};
 use crate::render_methods::render_method_submit::{EntryName, MaterialPasses, PassRef, VertexKind, ViewVariant};
 
@@ -40,7 +41,23 @@ struct Bench {
 
 impl Bench {
     fn of(game: GameId) -> Option<Self> {
+        Some(Self::over(game, kit(game)?))
+    }
+
+    /// `game`'s kit with the unsaved tags `documents` makes open over its
+    /// files, each in the place of the file of its name.
+    fn with_documents(game: GameId, documents: impl FnOnce(&Tags) -> Vec<([u8; 4], &'static str, TagFile)>) -> Option<Self> {
         let kit = kit(game)?;
+        let open = OpenTags::default();
+        for (id, (group, name, tag)) in (1u64..).zip(documents(&kit.tags())) {
+            let key = kit.tags().key((&group, name)).unwrap_or_else(|why| panic!("{name}: {why}"));
+            open.set(key, OpenTag { tag: Arc::new(tag), version: TagVersion::Document { id, revision: 0 } });
+        }
+        let store = TagStore::new(Arc::clone(kit.store().backend()), kit.store().instances().clone(), open);
+        Some(Self::over(game, TagKit::new(store, kit.definitions_root().into(), kit.forms().clone())))
+    }
+
+    fn over(game: GameId, kit: TagKit) -> Self {
         let tags = kit.tags();
         let stores = MaterialStores {
             shaders: ShaderLibrary::new(ShaderLibraryConfig::default()),
@@ -49,7 +66,7 @@ impl Bench {
             anisotropy_level: 1.0,
             sink: RequestSink::none(),
         };
-        Some(Self { game, tags, stores })
+        Self { game, tags, stores }
     }
 
     fn method(&self, group: [u8; 4], name: &str) -> FinishedRenderMethod {
@@ -311,6 +328,8 @@ fn engine_pictures_are_known_by_name() {
         ("normal_texture", ExternTexture::Normal),
         ("scene_ldr_texture", ExternTexture::SceneColor),
         ("tex_ldr_buffer", ExternTexture::SceneColor),
+        ("tex_ldr_buffer_texture", ExternTexture::SceneColor),
+        ("tex_depth_buffer_texture", ExternTexture::Depth),
         ("sceneTexture_texture", ExternTexture::CamoSource),
         ("psDepthSampler_texture", ExternTexture::Depth),
         ("k_vs_sampler_atm_fog_table", ExternTexture::FogTable),
@@ -395,4 +414,237 @@ fn a_texture_is_called_as_its_parameter() {
     assert!(!names_texture("control_map_SpGlRf", "control_map_spglrf"));
     assert!(!names_texture("color_mapTexture", "color"), "the longer name is another parameter");
     assert!(!names_texture("color", "color_map"));
+}
+
+/// Light Follows Camera turns a Halo 4 hologram's rig about the vertical by the
+/// eye's heading; the Default light and no light leave the node as it is.
+#[test]
+fn a_hologram_rig_turns_with_the_studio_light() {
+    let rows = [[1.0, 0.0, 0.0, 5.0], [0.0, 1.0, 0.0, 6.0], [0.0, 0.0, 1.0, 7.0]];
+    // Looking down -y, so the eye stands at +y: a quarter turn.
+    let forward = [0.0, -1.0, 0.0];
+    assert_eq!(studio_turned_node(rows, None, forward), rows);
+    assert_eq!(studio_turned_node(rows, Some([0.0; 3]), forward), rows);
+    let turned = studio_turned_node(rows, Some([-0.4, 0.7, 0.6]), forward);
+    let want = [[0.0, -1.0, 0.0, 5.0], [1.0, 0.0, 0.0, 6.0], [0.0, 0.0, 1.0, 7.0]];
+    for (got, want) in turned.as_flattened().iter().zip(want.as_flattened()) {
+        assert!((got - want).abs() < 1e-6, "{turned:?}");
+    }
+}
+
+/// Halo 4: a material with holes casts through its own `shadow_generate`, whose
+/// pixel stage cuts the holes out; a solid one's technique writes its depth
+/// alone. The kit's shaders say which: Valhalla's leaves and the cruise
+/// missile's hull.
+#[test]
+fn halo4_foliage_casts_through_its_own_alpha_tested_shadow_generate() {
+    use crate::render::render_shadow_pass::SHADOW_GENERATE;
+    let Some(bench) = Bench::of(GameId::Halo4) else { return };
+    let made = |name: &str| {
+        let form = bench.tags.runtime::<FinishedMaterial>((b"mat ", name), &MethodPlace::Tag).unwrap_or_else(|error| panic!("{name}: {error}"));
+        bench.made(&SurfaceShader::Material(form), H4_OBJECT)
+    };
+    let leaves = made(r"levels\multi\z11_valhalla\materials\tree_valhalla_leaves");
+    let pass = leaves.pass(SHADOW_GENERATE, VertexKind::Skinned).expect("the leaves cast");
+    let fragment = pass.fragment.as_ref().expect("the leaves' caster has a pixel stage");
+    assert!(fragment.source().text().contains("discard"), "it cuts out the holes");
+
+    let solid = made(r"objects\vehicles\remote_vehicles\rv_cruise_missile\shaders\rv_cruise_missile");
+    let pass = solid.pass(SHADOW_GENERATE, VertexKind::Skinned).expect("a solid material casts too");
+    assert!(pass.fragment.is_none(), "a solid caster writes its depth alone");
+}
+
+/// Rescue's vertex-lit foliage is single-pass: it draws in the albedo pass
+/// alone, writing its depth, and no light or shadow pass takes it
+/// (`part_is_renderable_for_pass`, Halo 4 Sapien 0x140C28C40). On an instance
+/// its albedo reads the vertex light. Valhalla's alpha-tested leaves, the
+/// control, keep their two passes.
+#[test]
+fn rescue_vertex_lit_foliage_draws_in_the_albedo_pass_alone() {
+    use crate::render::render_shadow_pass::SHADOW_GENERATE;
+    use crate::render_methods::gen3_entries::{H4_STRUCTURE, SPOTLIGHT};
+    let Some(bench) = Bench::of(GameId::Halo4) else { return };
+    let form = |name: &str| bench.tags.runtime::<FinishedMaterial>((b"mat ", name), &MethodPlace::Tag).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let foliage = form(r"environments\shared\materials\jungle\jungle_plant_whispfern_wind");
+    assert!(foliage.submit.draws_albedo_only(), "the material is single-pass");
+    let leaves = form(r"levels\multi\z11_valhalla\materials\tree_valhalla_leaves");
+    assert!(!leaves.submit.draws_albedo_only(), "control: alpha-tested foliage keeps two passes");
+
+    let shader = SurfaceShader::Material(foliage);
+    let session = bench.stores.session(&bench.tags);
+    let cx = bench.stores.build(bench.game, &bench.tags, &session);
+    let placed = Gen3Material::new(&cx, &shader, H4_STRUCTURE, LightKind::PerVertex, PrtKind::None, SurfaceInputs::default()).expect("the albedo translates");
+    for vertex in [VertexKind::World, VertexKind::Rigid] {
+        let albedo = placed.pass(ALBEDO, vertex).unwrap_or_else(|| panic!("{vertex:?}: an albedo pass"));
+        assert!(albedo.state.depth_write, "{vertex:?}");
+        for entry in [LIT, SPOTLIGHT] {
+            assert!(placed.pass(entry, vertex).is_none(), "{vertex:?}: no {entry:?}");
+        }
+    }
+    let interface = placed.pass(ALBEDO, VertexKind::Rigid).and_then(|pass| pass.interface.clone()).expect("a translated pass");
+    assert!(interface.textures.iter().any(|binding| binding.name.contains("vs_bsp_lightprobe_data")), "an instance reads its vertex light");
+
+    let object = bench.made(&shader, H4_OBJECT);
+    assert!(object.pass(ALBEDO, VertexKind::Skinned).is_some_and(|pass| pass.state.depth_write));
+    for entry in [LIT, SHADOW_GENERATE, SPOTLIGHT] {
+        assert!(object.pass(entry, VertexKind::Skinned).is_none(), "an object's part: no {entry:?}");
+    }
+}
+
+/// Reach's water binds each map its options declare to the bitmap the method
+/// names: `forge_halo_ocean_water` (reflection `static`, foam `paint`) its
+/// environment map and both foam maps. A map its options leave out shows no
+/// bitmap of the tag's: the ocean names bump maps that its `default`
+/// waveshape does not declare (only `waveshape_bump` does), and m70's molten
+/// metal (waveshape `default`, reflection and foam `none`) names stale ones.
+#[test]
+fn reach_water_layer_binds_the_maps_its_options_declare() {
+    use crate::render_methods::gen3_entries::REACH_WATER;
+    const OCEAN: &str = r"levels\multi\forge_halo\shaders\water\forge_halo_ocean_water";
+    const MOLTEN: &str = r"levels\solo\m70\shaders\water\m70_molten_metal";
+    let Some(bench) = Bench::of(GameId::HaloReach) else { return };
+    let bound = |path: &str| -> Vec<(String, Option<blam_tags::TagKey>)> {
+        let material = bench.made(&surface(&bench.method(*b"rmw ", path)), REACH_WATER);
+        let mut found = Vec::new();
+        for (entry, vertex, _) in passes(&material) {
+            let plan = material.entry(entry, vertex).expect("the pass's plan");
+            let interface = plan.pass.interface.as_deref().expect("a translated pass");
+            for (binding, picture) in interface.textures.iter().zip(plan.first_pictures()) {
+                found.push((binding.name.clone(), picture.and_then(|picture| picture.key.tag().cloned())));
+            }
+        }
+        assert!(!found.is_empty(), "{path}: a pass reads textures");
+        found
+    };
+    let of = |bound: &[(String, Option<blam_tags::TagKey>)], name: &str| -> Vec<Option<blam_tags::TagKey>> {
+        let name = format!("UserParameterTexture_{name}");
+        bound.iter().filter(|(known, _)| *known == name).map(|(_, key)| key.clone()).collect()
+    };
+    let ocean = bound(OCEAN);
+    for (name, bitmap) in [
+        ("environment_map", r"levels\multi\forge_halo\bitmaps\forge_halo_cubemap_ocean"),
+        ("foam_texture", r"levels\multi\forge_halo\bitmaps\water\big_foam"),
+        ("foam_texture_detail", r"levels\multi\forge_halo\bitmaps\water\forge_halo_foam_alt_foam"),
+    ] {
+        let wanted = bench.tags.key((b"bitm", bitmap)).unwrap_or_else(|why| panic!("{bitmap}: {why}"));
+        let keys = of(&ocean, name);
+        assert!(!keys.is_empty(), "the ocean's passes read its declared {name}");
+        assert!(keys.iter().all(|key| key.as_ref() == Some(&wanted)), "the ocean's {name}: {keys:?}");
+    }
+    for name in ["bump_map", "bump_detail_map"] {
+        assert!(of(&ocean, name).iter().all(Option::is_none), "control: the ocean names its {name} but does not declare it");
+    }
+    let molten = bound(MOLTEN);
+    for name in ["bump_map", "bump_detail_map", "foam_texture", "foam_texture_detail", "environment_map"] {
+        assert!(of(&molten, name).iter().all(Option::is_none), "m70's undeclared {name}");
+    }
+}
+
+/// With each game's kit: every pass of a material binds at most
+/// [`MAX_SAMPLERS`] samplers. Halo 3, ODST and Reach give each texture a
+/// sampler of its own (`SamplerSlots::PerTexture`): their shaders, written for
+/// sixteen sampler registers, read 16 textures at most (the candidates read 13
+/// at most). Halo 4 and Halo 2 Anniversary share samplers by state in a pass of
+/// more (`SharedAbove16`; their `next_texture_only.fxh` declares textures from
+/// 16 on without a sampler), so there at least one candidate must read past 16
+/// textures, or the grouping decided nothing: the layered terrains and the
+/// water with the most bitmap parameters of their kits.
+///
+/// [`MAX_SAMPLERS`]: blam_shade::interface::MAX_SAMPLERS
+#[test]
+fn sampler_groups_fit_every_kit_material_pass() {
+    use std::collections::BTreeSet;
+
+    use blam_shade::interface::MAX_SAMPLERS;
+    use crate::render_methods::gen3_entries::{H4_OBJECT, H4_WATER, HALO3_STRUCTURE, ODST_STRUCTURE, REACH_WATER};
+
+    type Sweep = (GameId, [u8; 4], &'static [&'static str], &'static [EntrySpec]);
+    let methods: [Sweep; 3] = [
+        (GameId::Halo3, *b"rmtr", &[
+            r"levels\dlc\bunkerworld\shaders\nature\ground",
+            r"objects\levels\multi\isolation\shaders\cust_wall",
+            r"levels\multi\s3d_lockout\shaders\lct_lava_ground_blend_01a",
+            r"levels\multi\s3d_lockout\shaders\main_wall_blend_01",
+        ], HALO3_STRUCTURE),
+        (GameId::Halo3Odst, *b"rmtr", &[r"levels\atlas\sc110\shaders\park_bowl_1"], ODST_STRUCTURE),
+        (GameId::HaloReach, *b"rmw ", &[r"levels\solo\m70\shaders\water\m70_molten_metal"], REACH_WATER),
+    ];
+    let materials: [(GameId, &str, &'static [EntrySpec]); 9] = [
+        (GameId::Halo4, r"environments\multi\covenant\cov_teleport_pod_001_mp\cov_teleport_pod_001_mp_metal", H4_OBJECT),
+        // `srf_ca_layered_three_height_detailnormalx2`: 12 bitmaps.
+        (GameId::Halo4, r"levels\multi\ca_forge_bonanza\shaders\ca_bonanza_terrain01", H4_OBJECT),
+        // `water_complete`: 11 bitmaps, and the water's own targets.
+        (GameId::Halo4, r"environments\shared\materials\desert\desert_river", H4_WATER),
+        (GameId::Halo2Amp, r"environments\shared\crates\unsc\unsc_fuel_canister\material\unsc_fuel_canister_dmg", H4_OBJECT),
+        // `srf_pbr_ca_terrain_macrocolor_paintrough_on_alpha`: 12 bitmaps.
+        (GameId::Halo2Amp, r"levels\sway\ca_relic\materials\natural\ca_relic_terrain_section_1", H4_OBJECT),
+        // The same terrain blended (`..._vertalpha_clip_paintrough_on_alpha_blend`, 12).
+        (GameId::Halo2Amp, r"levels\sway\ca_relic\materials\natural\ca_relic_terrain_section_1_skirt", H4_OBJECT),
+        // `srf_pbr_rock_detail2_world_grime_water_sparkle`: 12, with world-space maps.
+        (GameId::Halo2Amp, r"levels\sway\ca_sanctuary\materials\rocks\h2a_sanctuary_cliffwall", H4_OBJECT),
+        // `srf_pbr_rock_world_grime_up_vrough_water`.
+        (GameId::Halo2Amp, r"levels\sway\ca_sanctuary\materials\rocks\ca_sanctuary_rockflat_water", H4_OBJECT),
+        // `srf_pbr_ice_up_detail_parallax`: 11, with parallax.
+        (GameId::Halo2Amp, r"levels\sway\ca_lockout\materials\ca_lockout_icecliff", H4_OBJECT),
+    ];
+    let shares_samplers = |game: GameId| matches!(game, GameId::Halo4 | GameId::Halo2Amp);
+    let mut made = Vec::new();
+    for (game, group, names, entries) in methods {
+        let Some(bench) = Bench::of(game) else { continue };
+        for &name in names {
+            let shader = surface(&bench.method(group, name));
+            made.push((game, name, bench.made(&shader, entries)));
+        }
+    }
+    for (game, name, entries) in materials {
+        let Some(bench) = Bench::of(game) else { continue };
+        let form = bench.tags.runtime::<FinishedMaterial>((b"mat ", name), &MethodPlace::Tag).unwrap_or_else(|error| panic!("{name}: {error}"));
+        made.push((game, name, bench.made(&SurfaceShader::Material(form), entries)));
+    }
+    // No material shader of the H2A kit declares more than 12 textures of its
+    // own (its passes read 16 at most), so the case is the cliffwall's shader,
+    // unsaved, with its up-facing layer on as well: 14 of its own.
+    const CLIFF_SHADER: &str = r"shaders\material_shaders\materials\srf_pbr_rock_detail2_world_grime_water_sparkle";
+    const CLIFFWALL: &str = r"levels\sway\ca_sanctuary\materials\rocks\h2a_sanctuary_cliffwall";
+    let edited = Bench::with_documents(GameId::Halo2Amp, |tags| {
+        let mut shader = TagFile::clone(&tags.raw((b"mats", CLIFF_SHADER)).unwrap_or_else(|why| panic!("{CLIFF_SHADER}: {why}")));
+        let main = shader
+            .root()
+            .elements("source shader files")
+            .into_iter()
+            .position(|file| file.read_long_string("shader path").is_some_and(|path| path.ends_with("srf_pbr_rock_detail2_world_grime_water_sparkle.fx")))
+            .expect("the effect's own file");
+        let data = format!("source shader files[{main}]/shader data");
+        let text = shader.root().field_path(&data).and_then(|field| field.as_data().map(<[u8]>::to_vec)).expect("the effect's text");
+        let mut with_up = b"#define USE_UPFACING_LAYER\r\n".to_vec();
+        with_up.extend_from_slice(&text);
+        shader.root_mut().field_path_mut(&data).expect("the effect's text").set(TagFieldData::Data(with_up)).expect("text");
+        vec![(*b"mats", CLIFF_SHADER, shader)]
+    });
+    if let Some(bench) = edited {
+        let form = bench.tags.runtime::<FinishedMaterial>((b"mat ", CLIFFWALL), &MethodPlace::Tag).unwrap_or_else(|error| panic!("{CLIFFWALL}: {error}"));
+        made.push((GameId::Halo2Amp, "h2a_sanctuary_cliffwall, its shader's up-facing layer on", bench.made(&SurfaceShader::Material(form), H4_OBJECT)));
+    }
+    let mut most: Vec<(GameId, &str, usize)> = Vec::new();
+    for (game, name, material) in made {
+        let mut textures = 0;
+        for (entry, _, pass) in passes(&material) {
+            let interface = pass.interface.as_deref().expect("a translated pass");
+            textures = textures.max(interface.textures.len());
+            let samplers: BTreeSet<u32> = interface.textures.iter().map(|binding| binding.sampler_slot).collect();
+            assert!(samplers.len() <= MAX_SAMPLERS as usize, "{game:?} {name}, {entry:?}: {} samplers", samplers.len());
+            if !shares_samplers(game) {
+                assert!(interface.textures.len() <= MAX_SAMPLERS as usize, "{game:?} {name}, {entry:?}: {} textures, each with its own sampler", interface.textures.len());
+            }
+        }
+        most.push((game, name, textures));
+    }
+    let games: BTreeSet<GameId> = most.iter().map(|(game, ..)| *game).filter(|game| shares_samplers(*game)).collect();
+    for game in games {
+        let of_game: Vec<_> = most.iter().filter(|(of, ..)| *of == game).map(|(_, name, textures)| (*name, *textures)).collect();
+        assert!(
+            of_game.iter().any(|(_, textures)| *textures > MAX_SAMPLERS as usize),
+            "{game:?}: no pass of {of_game:?} reads more than {MAX_SAMPLERS} textures, so the grouping decided nothing"
+        );
+    }
 }

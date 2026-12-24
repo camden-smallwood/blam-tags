@@ -115,6 +115,17 @@ fn per_frame(from: f64, time: f64, step: &mut dyn FnMut(f64, f32)) -> bool {
     true
 }
 
+/// `game_time_get` at `time`, for the games from Halo 2 on: whole ticks of 1/60 s.
+/// Reach Sapien 0x140418370 reads the count at +12 of the game time globals, which
+/// 0x1404180F0 raises by one per game tick (from 0x1404C286E); the rate at +6 is the
+/// options' (0x1404188FA), and `game_options_new` (0x1404BFAA0) puts 60 there
+/// (0x14040BA70: the 60.0 at 0x1417FA874 over an interval of 1).
+///
+/// Ticks before 0, which a pre-roll runs through, count back from it and wrap.
+pub fn game_tick_at(time: f64) -> u32 {
+    (time / TICK + TICK_SLACK).floor() as i64 as u32
+}
+
 /// How a function input named `game time` counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeWrap {
@@ -202,6 +213,18 @@ mod tests {
         let (reset, steps) = ran(&mut clock, now, 1, StepPolicy::PerFrame, 6.0);
         assert!(!reset);
         assert_eq!(steps.len(), 60, "ten minutes behind");
+    }
+
+    /// Every tick has a number of its own, also where its time as a sum of
+    /// sixtieths rounds down, and a frame within a tick has that tick's.
+    #[test]
+    fn game_ticks_count_sixty_a_second() {
+        for tick in 0..10_000u32 {
+            let time = f64::from(tick) / 60.0;
+            assert_eq!(game_tick_at(time), tick);
+            assert_eq!(game_tick_at(time + 1.0 / 120.0), tick);
+        }
+        assert_eq!(game_tick_at(-1.0 / 60.0), u32::MAX, "the tick before the first");
     }
 
     /// Halo CE's ticks: none on a frame shorter than one, never more than two,

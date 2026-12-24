@@ -597,4 +597,125 @@ mod tests {
         };
         assert!(signed.shows(&outputs) && signed.shows(&[1.0, 0.0, 0.0, 0.0]));
     }
+
+    fn wave(function: PeriodicFunction, period: f32, scale: f32) -> TextureWave {
+        TextureWave {
+            function,
+            period,
+            phase: 0.0,
+            scale,
+        }
+    }
+
+    fn map(waves: [TextureWave; 3], sources: [Option<usize>; 3]) -> CeMapAnimation {
+        CeMapAnimation {
+            row: 0,
+            sources,
+            waves,
+            center: [0.5, 0.5],
+            scale: [2.0, 3.0],
+            offset: [0.0; 2],
+            rotation: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_full_turn_of_rotation_leaves_the_rows_square() {
+        let still = wave(PeriodicFunction::One, 1.0, 360.0);
+        let idle = wave(PeriodicFunction::Zero, 1.0, 1.0);
+        let animation = map([idle.clone(), idle, still], [None; 3]);
+        let mut rows = [[0.0; 4]; DX9_TEXTURE_ROWS];
+        animation.apply(&mut rows, 1.0, &[0.0; 4]);
+        assert_eq!(rows[0], [2.0, 0.0, 0.0, 0.0]);
+        assert_eq!(rows[1], [0.0, 3.0, 0.0, 0.0]);
+        assert!(!animation.moves(&[0.0; 4]));
+    }
+
+    #[test]
+    fn scrolling_moves_and_an_input_that_rests_does_not() {
+        let scroll = wave(PeriodicFunction::Slide, 2.0, 1.0);
+        let idle = wave(PeriodicFunction::One, 1.0, 1.0);
+        let mut animation = map([scroll, idle.clone(), idle], [None; 3]);
+        assert!(animation.moves(&[0.0; 4]));
+        animation.sources[0] = Some(0);
+        assert!(!animation.moves(&[0.0; 4]));
+        assert!(animation.moves(&[1.0, 0.0, 0.0, 0.0]));
+
+        // A pass asks with the outputs as they stand, so an output resting
+        // away from 0 keeps its map scrolling.
+        let pass = CeModelAnimation {
+            maps: vec![animation],
+            ..Default::default()
+        };
+        assert!(!PassAnimation::moves(&pass));
+        assert!(pass.moves_with(&[0.5, 0.0, 0.0, 0.0]));
+        assert!(!pass.moves_with(&[0.0; 4]));
+    }
+
+    #[test]
+    fn a_meter_follows_its_sources_and_an_unset_one_reads_one() {
+        let meter = CeMeter {
+            sources: [Some(0), None, Some(1), None],
+            flash: [1.0, 0.5, 0.0],
+            maximum: [0.0; 3],
+            minimum: [0.0; 3],
+            background: [0.0; 3],
+            tint: [1.0; 3],
+            transparency: None,
+            negative: true,
+        };
+        let constants = meter.constants(&[0.25, 0.75, 0.0, 0.0]);
+        assert_eq!(constants[0], [1.0, 0.5, 0.0, 0.25]);
+        assert_eq!(constants[2][3], 0.75);
+        assert_eq!(constants[1][3], 1.0 / 8.0);
+        assert_eq!(constants[5], [-1.0, -0.5, -0.0, -1.0]);
+    }
+
+    #[test]
+    fn plasma_rests_unseen_and_its_output_brings_it_up() {
+        let noise = CePlasmaNoise {
+            period: 2.0,
+            direction: [1.0, 0.0, 0.0],
+            scale: 3.0,
+        };
+        let plasma = CePlasma {
+            intensity_source: Some(1),
+            intensity_exponent: 1.0,
+            offset_source: Some(1),
+            offset_exponent: 2.0,
+            offset_amount: 0.03,
+            perpendicular: [1.0; 4],
+            parallel: [1.0; 4],
+            primary: noise.clone(),
+            secondary: noise,
+        };
+        let animation = CeModelAnimation {
+            plasma: Some(plasma),
+            ..Default::default()
+        };
+        // Half a period along: the noise volume wraps, so whole repeats drop.
+        let mut rows = [[0.0; 4]; DX9_TEXTURE_ROWS];
+        animation.apply_rows(&mut rows, 1.0, &[0.0; 4]);
+        assert_eq!(rows[7][3], 0.0);
+        assert_eq!(rows[0], [3.0, 0.0, 0.0, 0.5]);
+        assert!(!animation.moves_with(&[0.0; 4]));
+
+        animation.apply_rows(&mut rows, 1.0, &[0.0, 0.5, 0.0, 0.0]);
+        assert_eq!(rows[7][3], 0.5);
+        assert!((rows[0][2] - 0.0075).abs() < 1e-6);
+        assert!(animation.moves_with(&[0.0, 0.5, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_pass_says_which_outputs_it_reads() {
+        let idle = wave(PeriodicFunction::One, 1.0, 1.0);
+        let map = map([idle.clone(), idle.clone(), idle], [None, Some(2), None]);
+        let animation = CeModelAnimation {
+            maps: vec![map],
+            fade_source: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(animation.outputs_read(), [false, true, true, false]);
+        assert_eq!(CeModelAnimation::default().outputs_read(), [false; 4]);
+    }
 }

@@ -169,6 +169,8 @@ pub struct PlannedOwner {
     /// At rest (3x4: the forward, left and up axes scaled, then the
     /// position).
     pub transform: [f32; 12],
+    /// Of two rows with one name the first is the marker, the other a place
+    /// that still has a one-shot ([`hold_markers`]).
     pub markers: Vec<PlannedMarker>,
     pub functions: Vec<FunctionName>,
     pub attachments: Vec<PlannedAttachment>,
@@ -811,6 +813,26 @@ impl<'a> OwnerLists<'a> {
     }
 }
 
+/// Halo 3: the places `old` had for its markers and `owner` has no more
+/// (another permutation is drawn, with a marker of the name on another node),
+/// after `owner`'s own, for the one-shots that play at them. A one-shot looks
+/// its marker up once, as it starts, and keeps the node and the point on it
+/// (Sapien 0x14050DE40; its tracker 0x1405051A0 poses that node, 0x1405052B0,
+/// and never asks for the marker again). A loop looks the name up at each
+/// refresh (0x14050E6D0 → 0x140506570 → 0x14094C540 at 0x1405068AC, the name
+/// of the attachment's row, 0x14094BCB0), so it takes the first of the name,
+/// `owner`'s own. Nothing is held for another object or another model.
+fn hold_markers(owner: &mut PlannedOwner, old: &PlannedOwner) {
+    if (owner.origin, &owner.definition, &owner.model) != (old.origin, &old.definition, &old.model) {
+        return;
+    }
+    for marker in &old.markers {
+        if marker.at.is_some() && !owner.markers.contains(marker) {
+            owner.markers.push(marker.clone());
+        }
+    }
+}
+
 /// What an owner definition's footsteps are looked up in.
 #[derive(Clone)]
 struct Stepper {
@@ -1275,8 +1297,13 @@ impl<'a> Preparation<'a> {
         });
     }
 
-    fn add_owner(&mut self, owner: PlannedOwner) {
+    fn add_owner(&mut self, mut owner: PlannedOwner) {
         let old = self.previous.filter(|previous| previous.lineage == self.plan.lineage).and_then(|previous| previous.owner(owner.owner)).map(|(_, old)| old);
+        if self.plan.game == GameId::Halo3
+            && let Some(old) = old
+        {
+            hold_markers(&mut owner, old);
+        }
         self.plan.owners.push(match old {
             Some(old) if **old == owner => Arc::clone(old),
             _ => Arc::new(owner),
@@ -1491,7 +1518,10 @@ fn variant_name(definition: &ObjectDefinition, variant: &str) -> Option<Arc<str>
 mod tests {
     use blam_tags::{OpenTags, StringIdData, TagFieldData, TagFile, TagReferenceData};
 
+    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+
     use super::*;
+    use crate::objects::object_markers::Follow;
     use crate::objects::object_placement::{ObjectPicks, opened_object};
     use crate::tag_files::test_kits::{definitions_root, documents, documents_in, kit, open_document};
 
@@ -1652,6 +1682,45 @@ mod tests {
         let functions: Vec<Option<u16>> = [spin, FunctionName::NONE, power, spin].into_iter().map(|name| lists.function(name)).collect();
         assert_eq!(functions, [Some(0), None, Some(1), Some(0)]);
         assert_eq!(lists.functions, [spin, power]);
+    }
+
+    /// A plan made after another permutation was picked keeps, behind the
+    /// marker the name finds now, the place it had before, for the one-shots
+    /// still playing there; the plan after that is the same again, and
+    /// another model holds nothing.
+    #[test]
+    fn a_marker_that_moved_to_another_node_holds_its_old_place() {
+        let at = |node| PlannedMarker { name: Arc::from("muzzle"), at: Some(MarkerAt { object: ObjectIndex(0), marker: Some(node), node, local: IDENTITY_TRANSFORM, follow: Follow::Node }) };
+        let owner = |markers| PlannedOwner {
+            owner: SourceOwner::Object(ObjectIndex(0)),
+            origin: Some(ObjectOrigin::Opened),
+            kind: Some(ObjectType::Biped),
+            definition: None,
+            parent: None,
+            held: None,
+            name: None,
+            variant: None,
+            model: None,
+            transform: IDENTITY_TRANSFORM,
+            markers,
+            functions: Vec::new(),
+            attachments: Vec::new(),
+            sounds: Arc::default(),
+            rtpcs: Vec::new(),
+            sweeteners: Vec::new(),
+            sound_scenery: None,
+            effects: Vec::new(),
+        };
+        let before = owner(vec![at(1)]);
+        let mut picked = owner(vec![at(2)]);
+        hold_markers(&mut picked, &before);
+        assert_eq!(picked.markers, [at(2), at(1)]);
+        let mut again = owner(vec![at(2)]);
+        hold_markers(&mut again, &picked);
+        assert_eq!(again, picked);
+        let mut other = PlannedOwner { model: Some(TagReference { group: None, path: "other".to_owned() }), ..owner(vec![at(2)]) };
+        hold_markers(&mut other, &before);
+        assert_eq!(other.markers, [at(2)]);
     }
 
     /// A game without a sound path has no plan.

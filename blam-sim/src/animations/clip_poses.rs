@@ -640,4 +640,245 @@ mod tests {
         let next = cache.flight(key);
         assert!(!std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&next)));
     }
+
+    /// The Halo 2 elite's sword melee moves its right hand between the frames
+    /// of its two sound cues (1 and 9): the marker a cue's sound plays at goes
+    /// with the clip.
+    #[test]
+    fn kit_halo2_elite_melee_moves_the_hand_marker() {
+        use blam_tags::math::matrix_math::transform_point;
+        use crate::game::game_time::AUTHORED_TICK_RATE;
+        use crate::tag_files::test_kits::kit;
+        let Some(kit) = kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let elite = tags.runtime::<ObjectDefinition>((b"bipd", r"objects\characters\elite\elite"), &()).unwrap_or_else(|error| panic!("the elite: {error}"));
+        let model = elite.model.clone().expect("the elite's model");
+        let clips = ObjectClips::new(&tags);
+        let chain = clips.chain(&elite).expect("the elite's graph");
+        let clip = chain.find("combat:sword:melee:var0").expect("the elite's sword melee");
+        let mut play = clips.play(&chain, clip, &model.nodes).expect("the melee decodes");
+        play.clock = crate::animations::animation_playback::PlaybackClock::Once;
+        let marker = model.markers.iter().find(|marker| marker.group == "right_hand_elite").expect("the right hand marker");
+        let skeleton = SkeletonCache::of(&model.nodes);
+        let hand = [1u16, 9].map(|frame| {
+            play.time = f64::from(frame) / f64::from(AUTHORED_TICK_RATE);
+            let mut posed = PosedSkeleton::default();
+            pose_skeleton(&skeleton, &play, &mut posed);
+            let node = posed.worlds.get(usize::from(marker.node)).expect("the marker's node is posed");
+            let at = transform_point(node, [marker.local[9], marker.local[10], marker.local[11]]);
+            assert!(at.iter().all(|value| value.is_finite()), "frame {frame}: {at:?}");
+            at
+        });
+        assert!(hand[0].iter().zip(&hand[1]).any(|(a, b)| (a - b).abs() > 1e-3), "{hand:?}");
+    }
+
+    /// A kit object's model, the clips that decode its graph, and its chain.
+    fn kit_chain(game: GameId, group: [u8; 4], path: &str) -> Option<(Arc<ObjectModel>, ObjectClips, Arc<AnimationGraphChain>)> {
+        let group = &group;
+        let kit = crate::tag_files::test_kits::kit(game)?;
+        let tags = kit.tags();
+        let object = tags.runtime::<ObjectDefinition>((group, path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let model = object.model.clone().unwrap_or_else(|| panic!("{path}: its model"));
+        let clips = ObjectClips::new(&tags);
+        let chain = clips.chain(&object).unwrap_or_else(|| panic!("{path}: its graph"));
+        Some((model, clips, chain))
+    }
+
+    /// Where the model's nodes stand at `frame` of `play`.
+    fn worlds_at(model: &ObjectModel, play: &mut ClipPlay, frame: u16) -> Vec<[f32; 12]> {
+        use crate::game::game_time::AUTHORED_TICK_RATE;
+        play.clock = PlaybackClock::Once;
+        play.time = f64::from(frame) / f64::from(AUTHORED_TICK_RATE);
+        let mut posed = PosedSkeleton::default();
+        pose_skeleton(&SkeletonCache::of(&model.nodes), play, &mut posed);
+        posed.worlds
+    }
+
+    /// Angle between two `[i, j, k, w]` rotations, in degrees.
+    fn rotation_angle(a: [f32; 4], b: [f32; 4]) -> f32 {
+        let dot = a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>().abs().min(1.0);
+        2.0 * dot.acos().to_degrees()
+    }
+
+    /// A kit model's idle decodes onto its nodes and moves, and its first
+    /// frame sits nearer the bind pose in the rotation convention the decode
+    /// took than in the opposite one, which a wrong conjugation fails.
+    fn plays_its_idle(game: GameId, group: [u8; 4], path: &str, idle: &str) {
+        let group = &group;
+        let Some((model, clips, chain)) = kit_chain(game, *group, path) else { return };
+        let clip = chain.find(idle).unwrap_or_else(|| panic!("{path}: no '{idle}'"));
+        let mut play = clips.play(&chain, clip, &model.nodes).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let pose = Arc::clone(&play.clip);
+        assert!(pose.frames > 1, "{path}: '{idle}' has {} frames", pose.frames);
+        let (mut chosen, mut opposite, mut mapped) = (0.0, 0.0, 0);
+        for node in 0..usize::from(pose.nodes) {
+            let Some(target) = play.nodes.node(node) else { continue };
+            mapped += 1;
+            let RealQuaternion { i, j, k, w } = pose.transforms[node].rotation;
+            let bind = model.nodes[target].bind_rotation;
+            chosen += rotation_angle([i, j, k, w], bind);
+            opposite += rotation_angle([-i, -j, -k, w], bind);
+        }
+        assert!(mapped > 0, "{path}: '{idle}' reaches no node of the model");
+        assert!(chosen < opposite, "{path}: '{idle}' frame 0 is nearer the bind pose conjugated ({opposite:.1} against {chosen:.1})");
+        let first = worlds_at(&model, &mut play, 0);
+        let later = worlds_at(&model, &mut play, pose.frames / 2);
+        assert!(first.iter().zip(&later).any(|(a, b)| a.iter().zip(b).any(|(a, b)| (a - b).abs() > 1e-4)), "{path}: '{idle}' stands still");
+    }
+
+    #[test]
+    fn a_halo_ce_biped_plays_its_idle() {
+        plays_its_idle(GameId::HaloCe, *b"bipd", r"characters\cyborg\cyborg", "stand rifle idle");
+    }
+
+    #[test]
+    fn a_halo_2_model_plays_its_idle() {
+        plays_its_idle(GameId::Halo2, *b"hlmt", r"objects\characters\masterchief\masterchief", "combat:rifle:idle");
+    }
+
+    /// A real Halo 3 model lists its clips, and the first playable one of more
+    /// than a frame decodes onto its skeleton, the pelvis included.
+    #[test]
+    fn a_real_kits_animation_decodes_into_frames() {
+        let Some((model, clips, chain)) = kit_chain(GameId::Halo3, *b"hlmt", r"objects\characters\masterchief\masterchief") else { return };
+        let entries = chain.entries();
+        let entry = entries.iter().find(|entry| entry.playable && entry.frame_count > 1).expect("a playable clip");
+        let clip = chain.find(&entry.name).expect("listed by its name");
+        let play = clips.play(&chain, clip, &model.nodes).unwrap_or_else(|error| panic!("{}: {error}", entry.name));
+        assert!(play.clip.frames > 1);
+        assert_eq!(play.clip.transforms.len(), usize::from(play.clip.frames) * usize::from(play.clip.nodes));
+        let pelvis = model.nodes.iter().position(|node| node.name == "pelvis").expect("the chief's pelvis");
+        assert!((0..usize::from(play.clip.nodes)).any(|node| play.nodes.node(node) == Some(pelvis)), "{} misses the pelvis", entry.name);
+    }
+
+    /// A Halo CE graph that lists no nodes of its own animates its
+    /// gbxmodel's.
+    #[test]
+    fn a_halo_ce_vehicle_animates_its_gbxmodels_nodes() {
+        let Some((model, clips, chain)) = kit_chain(GameId::HaloCe, *b"vehi", r"vehicles\warthog\warthog") else { return };
+        let entries = chain.entries();
+        let entry = entries.iter().find(|entry| entry.playable && entry.frame_count > 1).expect("a playable clip");
+        let clip = chain.find(&entry.name).expect("listed by its name");
+        let play = clips.play(&chain, clip, &model.nodes).unwrap_or_else(|error| panic!("{}: {error}", entry.name));
+        assert!((0..usize::from(play.clip.nodes)).any(|node| play.nodes.node(node).is_some()), "'{}' decoded onto no nodes", entry.name);
+    }
+
+    /// Miranda's own graph holds a few clips, and everything else she plays
+    /// comes from the graphs she inherits: listed once a name, a child's
+    /// clip in place of its parent's, and an inherited one plays.
+    #[test]
+    fn a_model_lists_and_plays_what_its_graph_inherits() {
+        let Some((model, clips, chain)) = kit_chain(GameId::Halo2, *b"hlmt", r"objects\characters\miranda\miranda") else { return };
+        assert!(chain.graphs.len() > 1, "Miranda inherits a graph");
+        let entries = chain.entries();
+        let mut names: Vec<_> = entries.iter().map(|entry| &entry.name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), entries.len(), "a child's clip replaces its parent's");
+        assert!(entries.len() > chain.graphs[0].clips.len(), "the inherited clips are listed");
+        let inherited = entries.iter()
+            .filter(|entry| entry.playable && entry.frame_count > 1)
+            .filter_map(|entry| chain.find(&entry.name))
+            .find(|clip| clip.graph > 0)
+            .expect("an inherited clip plays");
+        let play = clips.play(&chain, inherited, &model.nodes).unwrap_or_else(|error| panic!("{error}"));
+        assert!(play.clip.frames > 0);
+        let pelvis = model.nodes.iter().position(|node| node.name == "pelvis").expect("Miranda's pelvis");
+        assert!((0..usize::from(play.clip.nodes)).any(|node| play.nodes.node(node) == Some(pelvis)));
+    }
+
+    /// Halo CE lays an overlay as `delta × base` on the rotations as the tag
+    /// stores them (`overlay_animation_apply`, CE Sapien 0x58D9A0: rotation
+    /// `delta × base` at 0x58DB05..0x58DC11, translation added at 0x58DC6A,
+    /// scale multiplied at 0x58DCED). The decode conjugates every CE rotation
+    /// (`invert_clip`), so the stored values are the conjugates.
+    #[test]
+    fn a_halo_ce_overlay_is_applied_in_the_games_order() {
+        let Some((_, clips, chain)) = kit_chain(GameId::HaloCe, *b"bipd", r"characters\cyborg\cyborg") else { return };
+        let name = "stand rifle aim-still";
+        let clip = chain.find(name).unwrap_or_else(|| panic!("the cyborg has no '{name}'"));
+        assert_eq!(chain.clip(clip).kind, AnimationType::Overlay, "{name} is not an overlay");
+        let base = chain.base_for(clip).expect("the cyborg's idle");
+        let laid = clips.load(&chain, clip).unwrap_or_else(|error| panic!("{error}"));
+        let idle = clips.load(&chain, base).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(laid.nodes, idle.nodes, "one skeleton");
+        let (decoded, _) = read(&clips.kit, &chain, clip).unwrap_or_else(|error| panic!("{error}"));
+        let flags = decoded.node_flags.as_ref().expect("node flags");
+        let tracks = decoded.animated_tracks.as_ref().expect("animated tracks");
+        let nodes = usize::from(laid.nodes);
+        let (mut track, mut orders_differ) = (0, false);
+        for node in 0..nodes {
+            if !flags.animated_rotation.bit(node) {
+                continue;
+            }
+            for (frame, delta) in tracks.rotations[track].iter().enumerate() {
+                let delta = delta.conjugate();
+                let base = idle.transforms[frame % usize::from(idle.frames) * nodes + node].rotation.conjugate();
+                let want = (delta * base).conjugate().normalized();
+                let reversed = (base * delta).conjugate().normalized();
+                orders_differ |= want.dot(reversed).abs() < 0.999;
+                let got = laid.transforms[frame * nodes + node].rotation;
+                assert!(got.dot(want).abs() > 0.9999, "node {node} frame {frame}: {got:?} against {want:?}");
+            }
+            track += 1;
+        }
+        assert!(track > 0, "{name} animates no rotation");
+        assert!(orders_differ, "{name} can't tell the two orders apart");
+    }
+
+    /// The nodes an action's clip leaves alone stand where its idle puts them,
+    /// not at bind.
+    #[test]
+    fn a_ce_replacement_clip_leaves_its_unanimated_nodes_to_the_idle() {
+        let Some((_, clips, chain)) = kit_chain(GameId::HaloCe, *b"bipd", r"characters\cyborg\cyborg") else { return };
+        let melee = chain.find("stand pistol b melee").expect("the cyborg's pistol melee");
+        let idle = chain.find("stand pistol idle").expect("the cyborg's pistol idle");
+        assert_eq!(chain.base_for(melee), Some(idle));
+        let (decoded, _) = read(&clips.kit, &chain, melee).unwrap_or_else(|error| panic!("{error}"));
+        let flags = decoded.node_flags.expect("node flags");
+        let (melee, idle) = (clips.load(&chain, melee).unwrap(), clips.load(&chain, idle).unwrap());
+        let nodes = usize::from(melee.nodes);
+        assert!(melee.frames > 8);
+        let left_alone: Vec<_> = (0..nodes).filter(|&node| !flags.animated_rotation.bit(node)).collect();
+        assert!(!left_alone.is_empty());
+        let idle_frame = 8 % usize::from(idle.frames);
+        // The idle's rotation, which the pose store normalizes once more: the
+        // same turn to the float's last place.
+        for node in left_alone {
+            let (got, want) = (melee.transforms[8 * nodes + node].rotation, idle.transforms[idle_frame * nodes + node].rotation);
+            assert!(got.to_array().iter().zip(want.to_array()).all(|(a, b)| (a - b).abs() <= 1e-6), "node {node}: {got:?} against {want:?}");
+        }
+    }
+
+    /// Halo 3 retargets a replacement's object-space entries onto the named
+    /// node's animated children only, so every bone the clip does not animate
+    /// stays on its base.
+    #[test]
+    fn a_halo3_replacement_leaves_unanimated_bones_on_the_base() {
+        let Some((_, clips, chain)) = kit_chain(GameId::Halo3, *b"hlmt", r"objects\characters\masterchief\masterchief") else { return };
+        let name = "combat:pistol:hp:reload_1";
+        let clip = chain.find(name).unwrap_or_else(|| panic!("the chief has no '{name}'"));
+        assert!(!chain.clip(clip).object_space_parents.is_empty(), "{name} carries no object-space entries");
+        let base = chain.base_for(clip).expect("its base");
+        let (laid, beneath) = (clips.load(&chain, clip).unwrap(), clips.load(&chain, base).unwrap());
+        let graph = &chain.graphs[usize::from(clip.graph)];
+        let (skeleton, base_skeleton) = (skeleton(&chain, graph, clip).unwrap(), skeleton(&chain, &chain.graphs[usize::from(base.graph)], base).unwrap());
+        let (decoded, _) = read(&clips.kit, &chain, clip).unwrap_or_else(|error| panic!("{error}"));
+        let flags = decoded.node_flags.expect("node flags");
+        let nodes = usize::from(laid.nodes);
+        let mut unanimated = 0;
+        for (node, own) in skeleton.nodes.iter().enumerate() {
+            if flags.animated_rotation.bit(node) {
+                continue;
+            }
+            let Some(at) = base_skeleton.nodes.iter().position(|other| other.name == own.name) else { continue };
+            unanimated += 1;
+            let want = beneath.transforms[at].rotation;
+            for frame in 0..usize::from(laid.frames) {
+                let got = laid.transforms[frame * nodes + node].rotation;
+                assert!(got.dot(want).abs() > 0.9999, "{} moved off the base at frame {frame}: {got:?} against {want:?}", own.name);
+            }
+        }
+        assert!(unanimated > 0, "{name} animates every bone");
+    }
 }

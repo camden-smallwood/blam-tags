@@ -85,7 +85,7 @@ fn material(parameters: Vec<MaterialParameter>) -> Material {
 }
 
 /// Every bitmap exists, none is a cube.
-fn any_bitmap(_: &str) -> Option<bool> {
+fn any_bitmap(_: &str, _: &str) -> Option<bool> {
     Some(false)
 }
 
@@ -153,7 +153,7 @@ fn a_texture_keeps_its_own_transform_only_without_functions_or_zero_scale() {
 
 #[test]
 fn bitmaps_fall_back_from_reference_to_paths_to_white() {
-    let exists = |path: &str| matches!(path, "objects\\a\\found" | "shaders\\default_bitmaps\\bitmaps\\gray_50" | "objects\\cube").then_some(path == "objects\\cube");
+    let exists = |_: &str, path: &str| matches!(path, "objects\\a\\found" | "shaders\\default_bitmaps\\bitmaps\\gray_50" | "objects\\cube").then_some(path == "objects\\cube");
     let shader_parameter = |name: &str, register: u8, path: &str| MaterialParameter {
         bitmap_path: path.to_owned(),
         ..sampler(name, register, [1.0, 1.0, 0.0, 0.0])
@@ -389,7 +389,7 @@ fn kit_materials_read_and_bake() {
     let shader = MaterialShader::from_tag(&read(&format!("{}.material_shader", material.shader.replace('\\', "/"))));
     assert!(!shader.parameters.is_empty());
     assert!(shader.parameters.iter().any(|parameter| parameter.register_index != 0), "the shader holds the registers");
-    let exists = |path: &str| tags.join(format!("{}.bitmap", path.replace('\\', "/"))).is_file().then_some(false);
+    let exists = |_: &str, path: &str| tags.join(format!("{}.bitmap", path.replace('\\', "/"))).is_file().then_some(false);
     let baked = bake(&material, &shader, &exists);
     assert!(!baked.textures.is_empty());
     let white = crate::render_method::DEFAULT_BITMAP;
@@ -432,7 +432,7 @@ fn every_kit_material_bakes() {
     }
     assert!(paths.len() > 6000, "kit materials: {}", paths.len());
     let mut shaders: std::collections::HashMap<String, Option<MaterialShader>> = std::collections::HashMap::new();
-    let exists = |path: &str| tags.join(format!("{}.bitmap", path.replace('\\', "/"))).is_file().then_some(false);
+    let exists = |_: &str, path: &str| tags.join(format!("{}.bitmap", path.replace('\\', "/"))).is_file().then_some(false);
     let (mut baked_count, mut missing_shader, mut textures, mut white) = (0, 0, 0, 0);
     for path in &paths {
         let material = Material::from_tag(&crate::TagFile::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display())));

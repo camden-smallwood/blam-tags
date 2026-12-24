@@ -311,6 +311,19 @@ fn level_animation_code(light: &LevelLight) -> u32 {
 }
 
 impl H2LightDefinition {
+    /// It does not light the object it hangs on, nor that object's parents:
+    /// `ignore parent object` counts only with `ignore all parents`, flags
+    /// 0x2800 together (Sapien `0x814E93`).
+    pub fn unlit_parents(&self) -> bool {
+        self.ignore_parent && self.ignore_all_parents
+    }
+
+    /// Those objects cast none of its shadow: `don't shadow parent` with
+    /// `ignore all parents`, flags 0x3000 together (Sapien `0x814EA1`).
+    pub fn shadowless_parents(&self) -> bool {
+        self.dont_shadow_parent && self.ignore_all_parents
+    }
+
     pub(crate) fn read(cx: &BuildContext<'_>) -> Result<Self, TagLoadError> {
         let tag = cx.own()?;
         let root = tag.root();
@@ -619,6 +632,22 @@ mod tests {
             search: LightSearch { point: [0.0; 3], bounds, falls_back: true, owner: None, end: None },
             gobo: None,
         }
+    }
+
+    /// Sapien `0x814DC0` tests the stored flags with the masks 0x2800 and
+    /// 0x3000: `ignore parent object` (bit 11) and `don't shadow parent` (bit
+    /// 12) each count only together with `ignore all parents` (bit 13).
+    #[test]
+    fn a_lamps_parent_flags_count_only_with_ignore_all_parents() {
+        let stored = |value: u32| made(&[("flags", TagFieldData::LongFlags { value, names: Vec::new() })], &[]);
+        let rules = |light: H2LightDefinition| (light.unlit_parents(), light.shadowless_parents());
+        assert_eq!(rules(stored(0x2800)), (true, false));
+        assert_eq!(rules(stored(0x3000)), (false, true));
+        assert_eq!(rules(stored(0x3800)), (true, true));
+        assert_eq!(rules(stored(0x0800)), (false, false), "ignore parent object alone");
+        assert_eq!(rules(stored(0x1000)), (false, false), "don't shadow parent alone");
+        assert_eq!(rules(stored(0x2000)), (false, false), "ignore all parents alone");
+        assert_eq!(rules(made(&[], &["ignore parent object", "ignore all parents"])), (true, false), "by name too");
     }
 
     /// The load step (Sapien `0xA51670`) of a tag with nothing in it.

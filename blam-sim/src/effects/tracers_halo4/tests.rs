@@ -346,3 +346,87 @@ fn appearance_flags_are_the_definitions_options_at_their_places() {
     }
     assert_eq!(options.len(), crate::effects::tracer_properties_halo4::APPEARANCE_FLAGS.len(), "every option is read");
 }
+
+/// With `BLAM_TEST_H4EK`: m90's beam hole reads as a point-to-point tracer
+/// that fades from its origin (its tag's `origin fade range` 5 and `cutoff`
+/// 3), and run between two markers 4 apart lays its profiles from the start
+/// toward the end, its length held to the gap. Every point-to-point
+/// `tracer_system` of the kit reads each element it does not disable for
+/// debugging onto its material (the kit holds 117 such systems).
+#[test]
+fn kit_halo_4_tracers_read_and_run_between_their_markers() {
+    use crate::effects::tracer_properties_halo4::ORIGIN_FADED;
+    use crate::tag_files::test_kits::{kit, kit_root, tags_under};
+    use blam_tags::game::GameId;
+    let Some((kit, root)) = kit(GameId::Halo4).zip(kit_root(GameId::Halo4)) else {
+        return;
+    };
+    let tags = kit.tags();
+    let path = r"environments\solo\m90_sacrifice\fx\beams\parts\beam_beamhole";
+    let beam = tags.runtime::<TracerDefinition>((b"trac", path), &()).expect(path);
+    assert!(beam.point_to_point);
+    let element = beam.tracers.first().expect("its tracer");
+    assert_ne!(element.appearance & ORIGIN_FADED, 0, "the beam hole fades from its origin");
+    assert_eq!(element.origin_fade, Some([3.0, 5.0]));
+    let mut state = TracerState { effect_a: 1.0, ..TracerState::default() };
+    let profiles = element.stateless(&mut state, [0.0; 3], [0.0, 0.0, 4.0]);
+    assert!(profiles.len() >= 2, "{}", profiles.len());
+    assert!(state.length <= 4.0, "held to the gap: {}", state.length);
+    let (first, last) = (profiles[0].position, profiles[profiles.len() - 1].position);
+    assert!(last[2] > first[2], "the profiles run toward the end: {first:?} {last:?}");
+    assert_eq!([last[0], last[1]], [first[0], first[1]], "along the gap");
+
+    let (mut read, mut failures) = (0, Vec::new());
+    for relative in tags_under(&root, &root, "tracer_system") {
+        let tag = tags.tag((b"trac", relative.as_str())).expect(&relative);
+        let system = tag.root();
+        if !system.has_flag("tracer system flags", "point-to-point") {
+            continue;
+        }
+        let wanted = system.elements("tracers").into_iter().filter(|element| !element.has_flag("flags", "disabled for debugging")).count();
+        let definition = tags.runtime::<TracerDefinition>((b"trac", relative.as_str()), &()).expect(&relative);
+        if definition.tracers.len() == wanted {
+            read += wanted;
+        } else {
+            failures.push(relative);
+        }
+    }
+    eprintln!("NOTE KIT {read} point-to-point tracers read, {} systems failed: {failures:?}", failures.len());
+    assert!(failures.is_empty(), "{failures:?}");
+    assert!(read > 100, "tracers read: {read}");
+}
+
+/// Halo 4 Sapien 0x1409BCAA9: a profile is laid down with the tint its
+/// tracer had then and keeps it; one laid with none is white at an exponent
+/// of 0 (0x1409BCAC5), the control.
+#[test]
+fn a_tracers_profiles_keep_the_tint_they_were_laid_down_with() {
+    let tracer = trail(10.0, None);
+    let path: Vec<[f32; 3]> = (0..4).map(|step| [step as f32, 0.0, 0.0]).collect();
+    let tint = [0.5, 0.25, 1.0, 0.2];
+    let mut tinted = RunningTracer { random: 1, tint: Some(tint), ..Default::default() };
+    run(&tracer, &mut tinted, &path, 0.1);
+    let colors: Vec<[f32; 4]> = tinted.rows.iter().flat_map(|row| &row.slots).map(|profile| profile.initial_color).collect();
+    assert!(colors.len() > 1 && colors.iter().all(|color| *color == tint), "{colors:?}");
+    let mut plain = RunningTracer { random: 1, ..Default::default() };
+    run(&tracer, &mut plain, &path, 0.1);
+    assert!(plain.rows.iter().flat_map(|row| &row.slots).all(|profile| profile.initial_color == [1.0, 1.0, 1.0, 0.0]));
+}
+
+/// `effect_lightprobe_get_lightmap_tint_rgbe` (Halo 4 Sapien 0x1409B7EA0):
+/// the brightest channel brought to 2^min(log2, 1) once decoded, the
+/// exponent in 255ths, a dark colour left as it is at an exponent of 0.
+#[test]
+fn the_lightmap_tint_is_encoded_as_halo_4_does() {
+    use crate::render::render_exposure::lightmap_tint_rgbe;
+    let decode = |[r, g, b, e]: [f32; 4]| [r, g, b].map(|channel| channel * e.exp2());
+    assert_eq!(lightmap_tint_rgbe([0.5, 0.25, 0.125]), [0.5, 0.25, 0.125, 0.0], "dark: as it is");
+    let bright = lightmap_tint_rgbe([8.0, 4.0, 2.0]);
+    assert_eq!(bright[3], 1.0);
+    let decoded = decode(bright);
+    assert!((decoded[0] - 2.0).abs() < 1e-4 && (decoded[1] - 1.0).abs() < 1e-4, "{decoded:?}");
+    let middle = lightmap_tint_rgbe([1.5, 0.75, 0.0]);
+    assert_eq!(middle[3], ((1.5f32.log2() * 255.0) as i32) as f32 / 255.0);
+    let decoded = decode(middle);
+    assert!((decoded[0] - 1.5).abs() < 1e-3, "{decoded:?}");
+}

@@ -46,15 +46,18 @@ use blam_tags::render_geometry::{IndexRange, VertexRange};
 use crate::render::views::render_player_view_halo2::entries;
 use blam_shade::interface::{StorageBinding, TextureKind};
 use blam_sim::render_methods::render_method_forms::BitmapUse;
+use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::render_methods::material_build::{guarded_material, guarded_result};
 use crate::render::render_frame_ids::StageId;
 use crate::render::render_frame_slots::Halo2Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext};
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId, pick_kind};
 use crate::render::render_layer_filter::Layer;
+use crate::render::render_lights_reach::carrier_shown_by;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{DrawOrder, DrawStage, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
 use crate::render::render_visibility::VisibleSet;
@@ -274,11 +277,12 @@ impl Halo2DecalLayer {
             cx.cancel.check()?;
             let Some(bitmap) = decal.bitmap.as_ref() else { continue };
             let Some(key) = cx.tags.noted(cx.tags.key(bitmap)) else { continue };
+            let named = key.clone();
             let material_key = (key.clone(), decal.layer, decal.bitmap_index, decal.color.map(f32::to_bits));
             let material = *materials.entry(material_key).or_insert_with(|| {
                 let texture = build.textures.get(cx.tags, &BitmapUse::Tag(key), decal.bitmap_index as u32, TextureKind::D2, DECAL_SAMPLER)?;
                 let [r, g, b] = decal.color;
-                match decal_material(&library, decal.layer, &texture, [r, g, b, 1.0], false) {
+                match guarded_result(cx.tags, Some(&named), || decal_material(&library, decal.layer, &texture, [r, g, b, 1.0], false)) {
                     Ok(passes) => Some(sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false })),
                     Err(why) => {
                         cx.note(format!("{}: {why}", decal.definition.path));
@@ -374,13 +378,16 @@ impl Halo2DecalLayer {
 }
 
 type LiveKey = (String, u8, usize);
-type LiveCells = Vec<(Vec<ClusterReference>, StorageData)>;
+/// Each live decal's clusters, the object of the effect that made it, and its
+/// corners.
+type LiveCells = Vec<(Vec<ClusterReference>, Option<ObjectIndex>, StorageData)>;
 
 struct LiveLayer {
     level: LoadedLevel,
     definitions: HashMap<String, Halo2DecalDefinition>,
     recent: Halo2DecalRecent,
-    live: Vec<(f64, Halo2DecalMesh)>,
+    /// When each was made, by the effect of which object.
+    live: Vec<(f64, Option<ObjectIndex>, Halo2DecalMesh)>,
     slots: HashMap<LiveKey, (u32, EntryName, Arc<Mutex<LiveCells>>)>,
     time: f64,
 }
@@ -414,7 +421,8 @@ impl LiveLayer {
                     continue;
                 }
                 let Some(texture) = build.textures.get(cx.tags, &BitmapUse::Tag(bitmap_key.clone()), image as u32, TextureKind::D2, DECAL_SAMPLER) else { continue };
-                let Ok(inner) = decal_material(library, definition.layer, &texture, [1.0; 4], true) else { continue };
+                let made = guarded_material(cx.tags, Some(&bitmap_key), || decal_material(library, definition.layer, &texture, [1.0; 4], true).ok());
+                let Some(inner) = made else { continue };
                 let entry = decal_role(definition.layer).2;
                 let (Some(original), cells) = (inner.pass(entry, VertexKind::World), Arc::new(Mutex::new(Vec::new()))) else { continue };
                 let mut interface = original.interface.as_deref().cloned().unwrap_or_default();
@@ -444,20 +452,20 @@ impl LiveLayer {
             return;
         }
         self.time = time;
-        self.live.retain(|(born, mesh)| mesh.life.lifetime <= 0.0 || (time - born) < f64::from(mesh.life.lifetime));
+        self.live.retain(|(born, _, mesh)| mesh.life.lifetime <= 0.0 || (time - born) < f64::from(mesh.life.lifetime));
         for request in requests {
             let at = Halo2EffectDecalRequest {
                 definition: request.decal, origin: request.origin, velocity: request.direction,
                 radius_modifier: request.scale, time: request.time as f32,
             };
             let meshes = halo2_effect_decal_new(&self.level.level, &self.definitions, &at, &mut DecalRandom(request.seed), &mut self.recent);
-            self.live.extend(meshes.into_iter().map(|mesh| (request.time, mesh)));
+            self.live.extend(meshes.into_iter().map(|mesh| (request.time, request.owner, mesh)));
         }
         if self.live.len() > MOST_DECALS {
             self.live.drain(..self.live.len() - MOST_DECALS);
         }
         let mut batches: HashMap<LiveKey, LiveCells> = HashMap::new();
-        for (born, mesh) in &self.live {
+        for (born, owner, mesh) in &self.live {
             let Some(bitmap) = &mesh.bitmap else { continue };
             let age = (time - born) as f32;
             let [r, g, b] = mesh.color;
@@ -474,13 +482,32 @@ impl LiveLayer {
             if !bytes.is_empty() {
                 let clusters = if mesh.clusters.is_empty() { vec![ClusterReference { bsp: mesh.bsp, cluster: mesh.cluster }] } else { mesh.clusters.clone() };
                 batches.entry((bitmap.path.to_ascii_lowercase(), mesh.layer, mesh.bitmap_index)).or_default()
-                    .push((clusters, StorageData::new(bytes.into())));
+                    .push((clusters, *owner, StorageData::new(bytes.into())));
             }
         }
         for (key, (_, _, cells)) in &self.slots {
             *cells.lock().unwrap_or_else(PoisonError::into_inner) = batches.remove(key).unwrap_or_default();
         }
     }
+}
+
+/// Whether a live decal draws in `draw`'s view: one of its clusters is seen,
+/// and the view does not hide the type of the object whose effect made it.
+fn drawn(draw: &DrawContext<'_>, clusters: &[ClusterReference], owner: Option<ObjectIndex>) -> bool {
+    let frame = draw.frame;
+    let objects = draw.world.objects.objects();
+    live_shown(clusters, owner, |cluster| frame.visible.clusters.contains(cluster), |owner| {
+        carrier_shown_by(&frame.hidden, frame.only.is_some(), objects, owner)
+    })
+}
+
+fn live_shown(
+    clusters: &[ClusterReference],
+    owner: Option<ObjectIndex>,
+    seen: impl Fn(&ClusterReference) -> bool,
+    shown: impl Fn(ObjectIndex) -> bool,
+) -> bool {
+    clusters.iter().any(seen) && owner.is_none_or(shown)
 }
 
 struct LiveMaterial {
@@ -506,8 +533,8 @@ impl MaterialPasses for LiveMaterial {
         self.inner.bind(entry, draw, out);
         let cells = self.cells.lock().unwrap_or_else(PoisonError::into_inner);
         let mut bytes = Vec::new();
-        for (clusters, records) in &*cells {
-            if clusters.iter().any(|cluster| draw.frame.visible.clusters.contains(cluster))
+        for (clusters, owner, records) in &*cells {
+            if drawn(draw, clusters, *owner)
                 && bytes.len() + records.bytes.len() <= LIVE_CORNERS as usize * 48
             {
                 bytes.extend_from_slice(&records.bytes);
@@ -523,9 +550,9 @@ impl MaterialPasses for LiveMaterial {
     fn live_indices(&self, _: EntryName, draw: &DrawContext<'_>) -> Option<std::ops::Range<u32>> {
         let cells = self.cells.lock().unwrap_or_else(PoisonError::into_inner);
         let mut count = 0;
-        for (clusters, records) in &*cells {
+        for (clusters, owner, records) in &*cells {
             let corners = (records.bytes.len() / 48) as u32;
-            if clusters.iter().any(|cluster| draw.frame.visible.clusters.contains(cluster)) && count + corners <= LIVE_CORNERS {
+            if drawn(draw, clusters, *owner) && count + corners <= LIVE_CORNERS {
                 count += corners;
             }
         }
@@ -544,6 +571,20 @@ mod tests {
     use blam_shade::stage::StageSource;
 
     use super::*;
+
+    /// A live decal made by a hidden object's effect leaves the view that
+    /// hides its type; one made by no object, or a shown one, stays.
+    /// Control: an unseen cluster draws nothing.
+    #[test]
+    fn a_hidden_objects_live_decals_go_with_it() {
+        let here = [ClusterReference { bsp: 0, cluster: 3 }];
+        let seen = |cluster: &ClusterReference| cluster.cluster == 3;
+        let shown = |object: ObjectIndex| object != ObjectIndex(4);
+        assert!(!live_shown(&here, Some(ObjectIndex(4)), seen, shown));
+        assert!(live_shown(&here, Some(ObjectIndex(5)), seen, shown));
+        assert!(live_shown(&here, None, seen, shown));
+        assert!(!live_shown(&[ClusterReference { bsp: 0, cluster: 2 }], None, seen, shown), "control");
+    }
 
     /// Each layer's blob, scalar and stage follow the table; the multiply
     /// layers differ only in their scalar and blend (the control: they are

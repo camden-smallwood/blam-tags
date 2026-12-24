@@ -53,7 +53,7 @@ pub struct ReceiverKinds {
 impl ReceiverKinds {
     /// The sky receives nothing, and what a rig adds for its own stages is not
     /// there for others.
-    fn take(self, instance: &Instance) -> bool {
+    pub(crate) fn take(self, instance: &Instance) -> bool {
         let is = |tags: DrawableTags| instance.tags.intersects(tags);
         !is(DrawableTags::SKY.union(DrawableTags::RIG))
             && (self.structure && is(DrawableTags::STRUCTURE)

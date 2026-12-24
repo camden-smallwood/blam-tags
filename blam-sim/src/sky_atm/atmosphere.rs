@@ -1295,6 +1295,40 @@ mod tests_scattering {
         assert!(i_toward[0] > i_away[0], "{i_toward:?} {i_away:?}");
         assert_eq!(compute_scattering(&DISABLED, eye, toward), ([1.0; 3], [0.0; 3]));
     }
+
+    /// Riverworld's sky dome (`skydome.shader`, `use custom setting` 1,
+    /// `haze_skydome`) fogs with that setting alone. At sky distance (the dome
+    /// reaches 7400 units up and out) from the spawn its inscatter is blue:
+    /// straight up about (0.104, 0.174, 0.499), at the horizon about (0.85,
+    /// 0.88, 1.35) with the dome's own color extinguished. The numbers are a
+    /// double-precision port of `compute_scattering` over the setting's
+    /// multipliers, the port `curves_match_the_reference_port` holds the
+    /// curves to. The controls: the disabled set scatters nothing, and the
+    /// level's view setting (0, `haze_level`) is another blue.
+    #[test]
+    fn riverworld_skydome_setting_scatters_blue_at_sky_distance() {
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let tag = TagReference { group: Some(u32::from_be_bytes(*b"skya")), path: r"levels\multi\riverworld\sky\riverworld".to_owned() };
+        let level = tags.runtime::<LevelAtmosphere>(&tag, &()).unwrap_or_else(|error| panic!("{error}"));
+        let dome = custom_constants(&level, 1, None);
+        let eye = [78.09, -56.76, 2.8];
+        let (up_extinction, up) = compute_scattering(&dome, eye, [78.09, -56.76, 7396.0]);
+        let (horizon_extinction, horizon) = compute_scattering(&dome, eye, [7500.0, -56.76, 2.8]);
+        let (_, thin) = compute_scattering(&custom_constants(&level, 0, None), eye, [78.09, -56.76, 7396.0]);
+        let close = |got: [f32; 3], want: [f32; 3], what: &str| {
+            for (g, w) in got.iter().zip(want) {
+                assert!(((g - w) / w).abs() < 0.01, "{what}: {got:?} against {want:?}");
+            }
+        };
+        close(up, [0.104_104, 0.173_992, 0.498_808], "straight up");
+        close(up_extinction, [0.881_276, 0.807_789, 0.640_569], "straight up, extinction");
+        close(horizon, [0.853_794, 0.880_059, 1.345_657], "the horizon");
+        assert!(horizon_extinction.iter().all(|e| *e < 1e-5), "the horizon's own color is gone: {horizon_extinction:?}");
+        assert!(up[2] > 2.5 * up[0] && horizon[2] > horizon[0], "blue: {up:?} {horizon:?}");
+        assert_eq!(compute_scattering(&DISABLED, eye, [78.09, -56.76, 7396.0]), ([1.0; 3], [0.0; 3]), "the control: unfogged");
+        assert!((thin[2] - up[2]).abs() > 0.01, "the control: the view's setting is another blue ({thin:?})");
+    }
 }
 
 #[cfg(test)]

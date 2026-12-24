@@ -137,14 +137,6 @@ fn packed_vertex(stage: &Arc<ShaderStage>, encoding: InstanceEncoding, interface
     if let Some(attribute) = interface.attributes.iter_mut().find(|attribute| attribute.location == location) {
         attribute.ty = ValueType::UVec4;
     }
-    if encoding == InstanceEncoding::Odst {
-        // The shared PC text converts its normalized quaternion from [0,1]
-        // to [-1,1], but ODST supplies the latter directly (0x14196B4E0).
-        text = text.replace(
-            "layout(location = 9) in vec4 a_TEXCOORD2;",
-            "layout(location = 9) in vec4 packed_TEXCOORD2;\n#define a_TEXCOORD2 (0.5 * packed_TEXCOORD2 + vec4(0.5))",
-        );
-    }
     let modern = matches!(encoding, InstanceEncoding::Reach | InstanceEncoding::Halo4);
     if modern {
         text = text.replace("layout(location = 16) in float a_POSITION1;", "layout(location = 16) in uint packed_POSITION1;\n#define a_POSITION1 packed_POSITION1");
@@ -227,5 +219,50 @@ mod tests {
         assert!(source.contains("in uvec4 packed_COLOR2;"));
         assert!(source.contains("in uint packed_POSITION1;"));
         assert_eq!(interface.attributes.last().map(|attribute| attribute.location), Some(STRIP_PLACE));
+    }
+
+    /// Halo 3 and ODST: the placement's four position words reach the PC
+    /// shader's `instance_position_int` as whole numbers, neither normalized
+    /// nor signed. The stream feeds them as `Uint16x4` at the location the
+    /// rewrite declares unsigned, and the rewrite turns them into floats
+    /// unchanged; the stream is the game's 16 bytes.
+    #[test]
+    fn the_layout_reads_the_instance_as_the_pc_shader_does() {
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
+
+        let source = "#version 450 core\nlayout(location = 8) in vec4 a_TEXCOORD1;\nvec4 p = a_TEXCOORD1;\n";
+        let original = ShaderStage::new("test", StageSource::Glsl { source: source.into(), fragment: false }, "main");
+        for encoding in [InstanceEncoding::Halo3, InstanceEncoding::Odst] {
+            let layout = instance_layout(encoding);
+            assert_eq!(layout.attributes.iter().map(|attribute| attribute.offset + attribute.format.size()).max(), Some(16), "{encoding:?}");
+            let words = layout.attributes.iter().find(|attribute| attribute.offset == 0).expect("the position words");
+            assert_eq!(words.format, VertexFormat::Uint16x4, "{encoding:?}");
+            let stage = packed_vertex(&original, encoding, &mut WgpuInterface::default()).expect("translated vertex");
+            let StageSource::Glsl { source, .. } = stage.source() else { panic!("GLSL vertex") };
+            assert!(source.contains(&format!("layout(location = {}) in uvec4 packed_TEXCOORD1;", words.location)), "{encoding:?}: {source}");
+            assert!(source.contains("#define a_TEXCOORD1 vec4(packed_TEXCOORD1)"), "{encoding:?}: {source}");
+        }
+    }
+
+    /// ODST's vertex shader turns a plant by `instance_quaternion` as it comes
+    /// (`decorators.hlsl_include`: `quaternion_transform_point`, with no `* 2 -
+    /// 1` before it), and its instance element is signed (0x14196B4E0), so the
+    /// rewrite leaves the rotation alone. Squeezed into 0 to 1, litter that
+    /// lies on the ground stood on its edges.
+    #[test]
+    fn the_rotation_reaches_the_shader_as_it_is_packed() {
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
+
+        let rotation = "layout(location = 9) in vec4 a_TEXCOORD2;\nvec4 q = a_TEXCOORD2;\n";
+        let source = format!("#version 450 core\nlayout(location = 8) in vec4 a_TEXCOORD1;\n{rotation}");
+        let original = ShaderStage::new("test", StageSource::Glsl { source: source.into(), fragment: false }, "main");
+        for (encoding, format) in [(InstanceEncoding::Halo3, VertexFormat::Unorm8x4), (InstanceEncoding::Odst, VertexFormat::Snorm8x4)] {
+            let layout = instance_layout(encoding);
+            let element = layout.attributes.iter().find(|attribute| attribute.location == 9).expect("the rotation");
+            assert_eq!((element.offset, element.format), (8, format), "{encoding:?}");
+            let stage = packed_vertex(&original, encoding, &mut WgpuInterface::default()).expect("translated vertex");
+            let StageSource::Glsl { source, .. } = stage.source() else { panic!("GLSL vertex") };
+            assert!(source.ends_with(rotation), "{encoding:?}: {source}");
+        }
     }
 }

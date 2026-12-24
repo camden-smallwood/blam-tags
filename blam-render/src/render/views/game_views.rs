@@ -16,9 +16,13 @@ use blam_sim::render::lighting_interface::ProbeLighting;
 use blam_sim::render::render_fog_halo1::Halo1ViewFog;
 use blam_sim::render::render_view::View;
 use blam_sim::scenario::level_wind::WindClock;
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::sky_atm::atmosphere::AtmosphereConstants;
+use blam_tags::game::GameId;
 
 use crate::effects::effect_feed::{EffectViewTerms, ParticleFog, ReachParticleFog};
+use crate::effects::particle_emitter::studio_particle_lighting;
+use crate::render::render_studio::studio_light_direction;
 use crate::render::lighting_interface_reach::gel::ReachGel;
 use crate::render::render_frame_slots::{Halo1Slot, Halo2Slot, Halo3Slot, Halo4Slot, ReachSlot};
 use crate::render::render_game_frame::{FrameContext, FrameGame};
@@ -99,6 +103,13 @@ pub struct Halo2View {
     pub patchy: H2PatchyView,
     /// Bump environment registers left by the ocean grid for later draws.
     pub carried_bumpenv: Option<[[f32; 4]; 3]>,
+    /// c21 to c25 from the active BSP's first water definition, which a
+    /// section of a `water` shader reads (MCC Sapien `0x812340`).
+    pub water_vertex_rows: Option<[[f32; 4]; 5]>,
+    /// Pixel c0 to c2 from the same definition, which every section draw of
+    /// a `water` shader writes over its pass's own (MCC Sapien `0x812340`,
+    /// called at `0xAA8234`), whether or not the grid is drawn.
+    pub water_pixel_rows: Option<[[f32; 4]; 3]>,
     pub weather: H2WeatherView,
     pub lights: H2LightsView,
     pub shadows: H2ShadowsView,
@@ -158,6 +169,12 @@ pub struct Halo3View {
     pub wind: WindView,
     pub visr: Option<VisrView>,
     pub(crate) scope_screen: Option<ScopePicture>,
+    /// The camera cluster's stored PVS row, which decides the effect parts that
+    /// stand in a cluster instead of the portals
+    /// (`effect_feed::effect_pvs_row`).
+    /// Empty outside the map; `None` without a level or a stored PVS, and the
+    /// walk then decides.
+    pub effect_pvs: Option<Arc<[ClusterReference]>>,
 }
 
 #[derive(Default)]
@@ -215,6 +232,12 @@ pub struct ReachView {
     pub wetness: Wetness,
     pub screen: ScreenEffectView,
     pub wind: WindView,
+    /// The camera cluster's stored PVS row, which decides the effect parts that
+    /// stand in a cluster instead of the portals
+    /// (`effect_feed::effect_pvs_row`).
+    /// Empty outside the map; `None` without a level or a stored PVS, and the
+    /// walk then decides.
+    pub effect_pvs: Option<Arc<[ClusterReference]>>,
 }
 
 #[derive(Default)]
@@ -246,6 +269,12 @@ pub struct Halo4View {
     pub underwater: Option<UnderwaterView>,
     pub screen: ScreenEffectView,
     pub wind: WindView,
+    /// The camera cluster's stored PVS row, which decides the effect parts that
+    /// stand in a cluster instead of the portals
+    /// (`effect_feed::effect_pvs_row`).
+    /// Empty outside the map; `None` without a level or a stored PVS, and the
+    /// walk then decides.
+    pub effect_pvs: Option<Arc<[ClusterReference]>>,
 }
 
 #[derive(Default)]
@@ -484,7 +513,11 @@ fn terms<G: FeatureGame>(cx: &FrameContext<'_>, fog: impl FnOnce(&G::View, Expos
         stops: cx.exposure.stops + G::screen(view).sample.settings.stops(),
         illum: SelfIllum { preferred: fx.self_illum_preferred, scale: fx.self_illum_scale },
     });
-    EffectViewTerms { exposure, fog: fog(view, exposure), scale }
+    // Halo 3, ODST and Reach turn their default probe with the studio light;
+    // the default lighting of the others stands still (`studio_light`).
+    let turns = matches!(cx.world.assets.game, Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach));
+    let toward = cx.input.studio.as_deref().filter(|_| turns).and_then(|studio| studio_light_direction(studio, &cx.input.view));
+    EffectViewTerms { exposure, fog: fog(view, exposure), scale, studio_lighting: studio_particle_lighting(toward) }
 }
 
 /// The table and the fog light a particle's vertex shader reads, under

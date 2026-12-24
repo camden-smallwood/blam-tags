@@ -41,7 +41,7 @@ use crate::decorators::decorator_layer::DecoratorLayer;
 use crate::decorators::decorator_wind::DecoratorWind;
 use crate::decorators::decorators::Halo3DecoratorPass;
 use crate::effects::decals::{DecalLayer, Halo3DecalRules};
-use crate::effects::effect_feed::EffectLayer;
+use crate::effects::effect_feed::{EffectLayer, effect_pvs_row};
 use crate::effects::effect_scenery::EffectFeatures;
 use crate::effects::weather::Halo3Weather;
 use crate::main::preview_load::{LoadCx, LoadError};
@@ -68,8 +68,8 @@ use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_shields::{Halo3ShieldRules, ShieldLayer};
 use crate::render::render_ssao::Halo3Ssao;
 use crate::render::render_stages::{
-    ClearValues, DrawOrder, DrawStage, FrameDesc, HdrFormat, PassFilter, Read, Select, StageDesc, StageKind, StageParts, StageView, StippleDraw,
-    StippleMode, TargetDesc, TargetRef, TargetSet,
+    ClearValues, DrawOrder, DrawStage, FrameDesc, HdrFormat, PassFilter, Read, Select, SortedGroup, StageDesc, StageKind, StageParts, StageView,
+    StippleDraw, StippleMode, TargetDesc, TargetRef, TargetSet,
 };
 use crate::render::render_structure::StructureLayer;
 use crate::render::render_transparents::{TRANSPARENT_ENTRY, transparents_stage};
@@ -77,6 +77,7 @@ use crate::render::render_visibility::{VisibleLevel, VisibleSet, WalkLimit, walk
 use crate::render::render_water::WaterFeature;
 use crate::render::render_world::{SimWorld, WorldKind, WorldRef};
 use crate::render::screen_picture_end::PictureEnd;
+use crate::render::studio_camouflage::show_backdrop_through;
 use crate::render::screen_postprocess::ScreenPass;
 use crate::render::views::game_views::{DefaultLight, Halo3Game, Halo3View, Halo3ViewState, ScopePicture, SunLight};
 use crate::render::views::render_plain_frame::plain_level_frame;
@@ -197,6 +198,10 @@ impl Halo3Level {
         }
 
         out.sky = visible_sky(level, &visible.clusters);
+        // `effect_update` marks an effect unseen when its location's cluster
+        // is not in the camera cluster's stored row (Halo 3 Sapien
+        // 0x1404FB36F, ODST 0x140562FAF).
+        out.effect_pvs = effect_pvs_row(&level.portals, cluster, cx.input.all_clusters);
         // Halo 3 lights by the sky in view (`0x14082C570`), ODST by the
         // scenario's first wherever the camera is (`0x1408B9420`).
         let rule = GameRules::of(Some(game_of(odst))).sky.default_light;
@@ -366,7 +371,7 @@ impl Halo3Frame {
             targets.push(TargetDesc::sized(TargetId::ScopeScreen, format, SCOPE_SIZE));
             shaders.push(SCOPE_PASS.stage().clone());
         }
-        if stages.iter().any(|stage| stage.id == StageId::BehindCopy && matches!(stage.kind, StageKind::Copy { to: BEHIND, .. })) {
+        if any_stage(&stages, &|stage| stage.id == StageId::BehindCopy && matches!(stage.kind, StageKind::Copy { to: BEHIND, .. })) {
             let target = TargetDesc::full(TargetId::Behind, cx.caps.hdr);
             if !targets.contains(&target) {
                 targets.push(target);
@@ -377,10 +382,11 @@ impl Halo3Frame {
         if !self.odst && stages.iter().any(|stage| stage.id == StageId::StipplePattern) {
             shaders.extend(pattern_shaders());
         }
-        let mut frame = FrameDesc { targets, stages, shaders, hdr: HdrFormat::Srgb8, occlusion: None };
+        let mut frame = FrameDesc { targets, stages, shaders, hdr: HdrFormat::Srgb8, occlusion: None, coverage: cx.input.studio.is_some() };
         if !self.odst {
             clear_under_shadow_volumes(&mut frame);
         }
+        show_backdrop_through(&mut frame, cx.world, &cx.visible.set);
         frame
     }
 
@@ -396,9 +402,17 @@ impl Halo3Frame {
     }
 }
 
-/// Particles, weather and glass share the see-through sort. If camouflage
-/// splits the geometry into several explicit stages, the last stage owns the
-/// effects too.
+/// Whether `test` holds for one of `stages` or of the stages of their sorted
+/// groups.
+fn any_stage(stages: &[StageDesc], test: &dyn Fn(&StageDesc) -> bool) -> bool {
+    stages.iter().any(|stage| {
+        test(stage)
+            || matches!(&stage.kind, StageKind::Draw(draw) if draw.sorted_groups.iter().any(|group| any_stage(&group.stages, test)))
+    })
+}
+
+/// Particles, weather and glass share the see-through sort. Of several such
+/// stages, the last owns the effects.
 fn sort_effects_with_glass(stages: &mut Vec<StageDesc>) {
     let is_glass_sort = |stage: &StageDesc| {
         stage.id == StageId::Transparents
@@ -535,24 +549,37 @@ impl GameFrame for Halo3Frame {
 /// Scope and history are view externs, bound by the material at draw time.
 /// Keep their pixels for the surface stages that can bind them.
 fn surface_picture_reads(stages: &mut [StageDesc], has_history: bool) {
-    let mut scope_ready = false;
-    let mut behind_ready = false;
+    picture_reads_in(stages, has_history, &mut false, &mut false);
+}
+
+/// [`surface_picture_reads`] on `stages`, the stages of their sorted groups
+/// first: those are drawn inside the list that holds them.
+fn picture_reads_in(stages: &mut [StageDesc], has_history: bool, scope_ready: &mut bool, behind_ready: &mut bool) {
     for stage in stages {
+        if let StageKind::Draw(draw) = &mut stage.kind
+            && !draw.sorted_groups.is_empty()
+        {
+            let mut groups = draw.sorted_groups.to_vec();
+            for group in &mut groups {
+                picture_reads_in(&mut group.stages, has_history, scope_ready, behind_ready);
+            }
+            draw.sorted_groups = groups.into();
+        }
         match (stage.id, &stage.kind) {
-            (StageId::ScopeScreen, StageKind::Clear | StageKind::FullScreen(_)) => scope_ready = true,
-            (_, StageKind::Copy { to: BEHIND, .. }) => behind_ready = true,
+            (StageId::ScopeScreen, StageKind::Clear | StageKind::FullScreen(_)) => *scope_ready = true,
+            (_, StageKind::Copy { to: BEHIND, .. }) => *behind_ready = true,
             (
                 StageId::Albedo | StageId::ObjectAlbedoDecals | StageId::StaticLighting | StageId::StaticLightingFaded
                 | StageId::SkyTransparents | StageId::Transparents,
                 StageKind::Draw(_),
             ) => {
-                if scope_ready {
+                if *scope_ready {
                     stage.reads.push((SCOPE_SCREEN, Read::Sample));
                 }
                 if has_history {
                     stage.reads.push((LAST_PICTURE, Read::Sample));
                 }
-                if behind_ready && !stage.reads.iter().any(|(target, _)| *target == BEHIND) {
+                if *behind_ready && !stage.reads.iter().any(|(target, _)| *target == BEHIND) {
                     stage.reads.push((BEHIND, Read::Material));
                 }
             }
@@ -699,40 +726,43 @@ fn see_through_stage(id: StageId, tags: DrawableTags, view: Option<Arc<StageView
 /// of their own, because the sky's origin is nobody's distance; then one list of
 /// everybody else's, with the effects. `parts`: whether the see-through parts
 /// show, or the effects alone.
+///
+/// A camouflaged object is one element of that list (Halo 3 Sapien
+/// `0x1408603D7`, ODST `0x1408D5246`): `add_element` (`0x14084ADB0`) gets the
+/// normal layer, no offset and the object's middle, so the list's own layer and
+/// distance order place it among the parts of everybody else, part by part. Its
+/// own parts, glass too, are not elements: `0x140860DC0` hands every one of them
+/// to the object's context, which the element's callback (`0x14085D560`) draws.
 fn push_see_through(cx: &FrameContext<'_>, parts: bool, camouflaged: &[Camouflaged], out: &mut StageList<Halo3Game>) {
     if parts {
         out.push(Halo3Slot::SkyTransparents, see_through_stage(StageId::SkyTransparents, DrawableTags::SKY, None));
     }
     let geometry = if parts { LEVEL.union(DrawableTags::OBJECT) } else { DrawableTags::default() };
-    if camouflaged.is_empty() {
-        out.push(Halo3Slot::Transparents, see_through_stage(StageId::Transparents, geometry.union(EFFECTS), None));
-        return;
+    let mut list = see_through_stage(StageId::Transparents, geometry.union(EFFECTS), None);
+    if let StageKind::Draw(draw) = &mut list.kind
+        && !camouflaged.is_empty()
+    {
+        draw.parts = nothing_of(camouflaged);
+        draw.sorted_groups = camouflaged.iter().enumerate().map(|(at, object)| camouflage_group(cx, object, at == 0)).collect();
     }
-    let view = &cx.input.view;
-    let of_a_camouflaged = |slot: u32| camouflaged.iter().any(|object| object.holds(slot));
-    let mut left: Vec<(u32, f32)> = cx.visible.set.instances.iter().copied().filter(|(slot, _)| !of_a_camouflaged(*slot)).collect();
-    for (at, object) in camouflaged.iter().enumerate() {
-        // The sort knows parts, a stage only instances: what stands behind the
-        // object by its middle comes first. The effects stay in the last sort,
-        // for theirs is no place.
-        let is_behind = |slot: u32| {
-            cx.world.instance(slot).tags.intersects(geometry) && view.depth_of(cx.world.sphere(slot).center) > object.depth
-        };
-        let (behind, front) = left.into_iter().partition(|(slot, _)| is_behind(*slot));
-        left = front;
-        let behind: Vec<(u32, f32)> = behind;
-        if !behind.is_empty() {
-            out.push(Halo3Slot::Transparents, see_through_stage(StageId::Transparents, geometry, Some(only(cx, behind))));
-        }
-        if at == 0 {
-            // Resolved once, before the first of them (`0x1806CDE00`).
-            out.push(Halo3Slot::Transparents, behind_copy());
-        }
-        for stage in camouflage_stages(Some(&only(cx, object.slots.clone())), object.is_whole) {
-            out.push(Halo3Slot::Transparents, stage);
-        }
+    out.push(Halo3Slot::Transparents, list);
+}
+
+/// What the sort draws at a camouflaged object's place. The picture behind is
+/// resolved once, by the first element of camouflage the sort reaches
+/// (`0x14084BDD0`, armed at the start of the see-through parts by
+/// `0x14084BDA0`). Its copy leads the `first` group listed, and the planner
+/// moves it to whichever group the sort draws first
+/// (`render_plan::splice_groups`): layers and planes may put a nearer object
+/// before the farthest.
+fn camouflage_group(cx: &FrameContext<'_>, object: &Camouflaged, first: bool) -> SortedGroup {
+    let view = only(cx, object.slots.clone());
+    let mut stages = Vec::new();
+    if first {
+        stages.push(behind_copy());
     }
-    out.push(Halo3Slot::Transparents, see_through_stage(StageId::Transparents, geometry.union(EFFECTS), Some(only(cx, left))));
+    stages.extend(camouflage_stages(Some(&view), object.is_whole));
+    SortedGroup { center: object.center, offset: 0.0, stages }
 }
 
 impl FrameFeature<Halo3Game> for Surfaces {
@@ -779,30 +809,27 @@ impl FrameFeature<Halo3Game> for Surfaces {
 /// picture).
 #[derive(Debug)]
 struct Camouflaged {
-    /// Of the root's middle, along the view.
-    depth: f32,
+    /// The root's middle, where it sorts.
+    center: [f32; 3],
     /// Nothing of its own look is left.
     is_whole: bool,
     /// In the order of the view, with their fades.
     slots: Vec<(u32, f32)>,
 }
 
-impl Camouflaged {
-    fn holds(&self, slot: u32) -> bool {
-        self.slots.iter().any(|(own, _)| *own == slot)
-    }
-}
-
 /// How camouflaged an object is, as the byte the engine packs it into: as its
-/// own state says, else as much as what it hangs on.
+/// own state says with what its effects' camo parts add
+/// ([`EffectWorld::effect_camo_amount`](blam_sim::effects::effect_world::EffectWorld::effect_camo_amount)),
+/// else as much as what it hangs on.
 fn camouflage_of(cx: &FrameContext<'_>, object: ObjectIndex) -> u8 {
-    if cx.input.studio.as_deref().is_some_and(|studio| studio.switches.camo) {
+    if cx.input.camouflaged() {
         return u8::MAX;
     }
     let states = cx.world.objects;
     let mut next = Some(object);
     while let Some(object) = next.filter(|object| object.at() < states.len()) {
-        let byte = (states.row(object).camo.clamp(0.0, 1.0) * 255.0) as u8;
+        let amount = cx.sim.effects.effect_camo_amount(object, states.row(object).camo);
+        let byte = (amount.clamp(0.0, 1.0) * 255.0) as u8;
         if byte > 0 {
             return byte;
         }
@@ -824,14 +851,15 @@ fn camouflaged(cx: &FrameContext<'_>) -> Vec<Camouflaged> {
         let is_whole = amount == u8::MAX;
         let root = cx.world.objects.objects().get(object).map_or(object, |row| row.root);
         let family = families.entry((root, is_whole)).or_insert_with(|| Camouflaged {
-            depth: cx.input.view.depth_of(cx.world.sphere(slot).center),
+            center: cx.world.sphere(slot).center,
             is_whole,
             slots: Vec::new(),
         });
         family.slots.push((slot, fade));
     }
     let mut found: Vec<Camouflaged> = families.into_values().collect();
-    found.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    let depth = |object: &Camouflaged| cx.input.view.depth_of(object.center);
+    found.sort_by(|a, b| depth(b).total_cmp(&depth(a)));
     found
 }
 
@@ -1143,7 +1171,7 @@ mod tests {
     #[test]
     fn the_stages_leave_camouflaged_objects_out() {
         assert_eq!(nothing_of(&[]), None);
-        let object = |slots: &[u32]| Camouflaged { depth: 0.0, is_whole: true, slots: slots.iter().map(|slot| (*slot, 1.0)).collect() };
+        let object = |slots: &[u32]| Camouflaged { center: [0.0; 3], is_whole: true, slots: slots.iter().map(|slot| (*slot, 1.0)).collect() };
         let parts = nothing_of(&[object(&[9, 4]), object(&[7])]).expect("a list");
         assert_eq!(parts.0.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), [4, 7, 9]);
         assert!(parts.0.iter().all(|(_, parts)| parts.is_empty()));
@@ -1159,5 +1187,52 @@ mod tests {
         let stages = camouflage_stages(None, true);
         assert!(!stages[0].depth_read_only && stages[1].depth_read_only);
         assert_eq!(stages[1].reads, [(BEHIND, Read::Sample)]);
+    }
+
+    /// Every switch of an object's page on, each feature's stages in the
+    /// place `c_player_view::render` (Halo 3 Sapien `0x1407EA350`) draws them
+    /// ([`Halo3Slot`]): albedo and decals, the static lighting, the shadows'
+    /// apply and the lights after it, the see-through parts, the shield over
+    /// them, then the bloom before the composite. With the switches off, none
+    /// of the switched stages is there (the control).
+    #[test]
+    fn features_take_the_games_places() {
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_studio::StudioSwitches;
+        let Some(mut shot) = WorldShot::object(GameId::Halo3, (b"bipd", r"objects\characters\masterchief\masterchief")) else { return };
+        let view = shot.opening_camera().view(GameRules::of(Some(GameId::Halo3)).camera, [640, 360]);
+        let mut ids = |on: bool| {
+            let mut input = shot.input(view);
+            let switches = &mut Arc::make_mut(input.studio.as_mut().expect("an object's page")).switches;
+            *switches = StudioSwitches { shield: on, self_shadow: on, bloom: on, lights: on, effects: on, ..*switches };
+            shot.frame(&input).stages.stages.iter().map(|stage| stage.id).collect::<Vec<_>>()
+        };
+        let (on, off) = (ids(true), ids(false));
+        // In draw order; a feature with nothing to draw for this object has no stage.
+        let order: [&[StageId]; 9] = [
+            &[StageId::Albedo],
+            &[StageId::ObjectAlbedoDecals],
+            &[StageId::StaticLighting],
+            &[StageId::ShadowMap, StageId::ShadowApply, StageId::SelfShadowApply],
+            &[StageId::RerenderLight, StageId::ObjectLights],
+            &[StageId::Transparents],
+            &[StageId::Shield],
+            &[StageId::BloomSource, StageId::BloomThreshold, StageId::BloomDown, StageId::BloomBlurAcross, StageId::BloomBlurDown, StageId::BloomAdd],
+            &[StageId::Composite],
+        ];
+        let places: Vec<(usize, usize)> = order.iter().enumerate()
+            .flat_map(|(rank, ids)| on.iter().enumerate().filter(|(_, id)| ids.contains(id)).map(move |(at, _)| (rank, at)))
+            .collect();
+        for (rank, at) in &places {
+            for (later, after) in &places {
+                assert!(later <= rank || after > at, "{:?} at {at} before {:?} at {after}: {on:?}", on[*at], on[*after]);
+            }
+        }
+        for required in [StageId::Albedo, StageId::StaticLighting, StageId::Transparents] {
+            assert!(on.contains(&required), "no {required:?} in {on:?}");
+        }
+        for switched in [StageId::Shield, StageId::SelfShadowApply, StageId::RerenderLight] {
+            assert!(!off.contains(&switched), "{switched:?} with its switch off: {off:?}");
+        }
     }
 }

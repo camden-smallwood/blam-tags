@@ -44,7 +44,7 @@ use crate::tag_files::TagFileName;
 /// its big bytes in the data fields of its header struct.) A block with a tag
 /// reference, a string id, a data field or a block in its rows is never a
 /// payload, however big: every reference, string id and block length of the
-/// tag can be read from a skim.
+/// tag can be read from a skim. Neither is any block of a bitmap.
 ///
 /// It cannot be saved, edited, or given to something that wants a
 /// [`TagFile`], and it is never put in the raw table. A block that was passed
@@ -114,8 +114,9 @@ impl SkimmedFile {
     /// [`read_range`](crate::tag_files::TagFilesBackend::read_range) counts
     /// from there too.
     pub fn without_payloads(mut tag: TagFile) -> Self {
+        let rows_pass = passes_over_rows(tag.header.group_tag);
         let stream = tag.main_stream_mut();
-        leave_block(&stream.layout, &mut stream.data);
+        leave_block(&stream.layout, &mut stream.data, rows_pass);
         Self { tag: Arc::new(tag), in_file: true }
     }
 
@@ -138,34 +139,43 @@ impl SkimmedFile {
     }
 }
 
+/// Whether a skim of a tag of `group_tag` passes over big blocks of plain rows.
+/// Not of a bitmap: its pixels are data fields, and its blocks say what the
+/// images and sprites are, however many (03b_newmombasa's second lightmap has
+/// 585 images, 67,860 bytes of rows).
+pub(in crate::tag_files) fn passes_over_rows(group_tag: u32) -> bool {
+    group_tag != u32::from_be_bytes(*b"bitm")
+}
+
 /// Take a block's payloads, and those of everything below it, out of the
 /// file's buffer.
-fn leave_block(layout: &TagLayout, block: &mut TagBlockData) {
+fn leave_block(layout: &TagLayout, block: &mut TagBlockData, rows_pass: bool) {
     // Halo 2 keeps string ids and references in the row; such a block is read.
-    let plain = block.raw_data.len() > TagSkim::PAYLOAD
+    let plain = rows_pass
+        && block.raw_data.len() > TagSkim::PAYLOAD
         && block.elements.first().is_some_and(|row| holds_only_plain_values(layout, row.struct_index as usize));
     leave_payload(&mut block.raw_data, plain);
     if let Some(trailing) = block.classic.as_mut().and_then(|classic| classic.trailing.as_mut()) {
         leave_payload(trailing, true);
     }
     for element in block.elements.stored_mut() {
-        leave_struct(layout, element);
+        leave_struct(layout, element, rows_pass);
     }
 }
 
-fn leave_struct(layout: &TagLayout, element: &mut TagStructData) {
+fn leave_struct(layout: &TagLayout, element: &mut TagStructData, rows_pass: bool) {
     for entry in &mut element.sub_chunks {
         match &mut entry.content {
-            TagSubChunkContent::Struct(nested) => leave_struct(layout, nested),
+            TagSubChunkContent::Struct(nested) => leave_struct(layout, nested, rows_pass),
             TagSubChunkContent::Array(elements) => {
-                elements.iter_mut().for_each(|element| leave_struct(layout, element));
+                elements.iter_mut().for_each(|element| leave_struct(layout, element, rows_pass));
             }
-            TagSubChunkContent::Block(block) => leave_block(layout, Arc::make_mut(block)),
+            TagSubChunkContent::Block(block) => leave_block(layout, Arc::make_mut(block), rows_pass),
             TagSubChunkContent::Data(payload) => leave_payload(payload, true),
             TagSubChunkContent::Resource(resource) => match &mut **resource {
                 TagResourceChunk::Exploded { exploded, struct_data, .. } => {
                     leave_payload(exploded, false);
-                    leave_struct(layout, struct_data);
+                    leave_struct(layout, struct_data, rows_pass);
                 }
                 TagResourceChunk::Xsync { payload, .. } => leave_payload(payload, false),
                 TagResourceChunk::Null => {}
@@ -699,6 +709,28 @@ mod tests {
         }
         root.field_path_mut("bitmaps").expect("the field").as_block_mut().expect("a block").add_element();
         assert_eq!(check(&tag.write_to_bytes().expect("the tag writes")), 1);
+    }
+
+    /// The images of a bitmap are rows of numbers alone, and enough of them are
+    /// more bytes than a payload may have.
+    #[test]
+    fn a_skim_reads_every_image_of_a_bitmap() {
+        let mut tag =
+            TagFile::new(crate::test_kits::definition("halo3_mcc/bitmap.json")).expect("the Halo 3 bitmap schema");
+        let mut root = tag.root_mut();
+        root.field_path_mut("processed pixel data").expect("the field")
+            .set(TagFieldData::Data(vec![7; TagSkim::PAYLOAD + 1])).expect("the data is set");
+        let mut field = root.field_path_mut("bitmaps").expect("the field");
+        let mut images = field.as_block_mut().expect("a block");
+        for _ in 0..3000 {
+            images.add_element();
+        }
+        let bytes = tag.write_to_bytes().expect("the tag writes");
+        assert_eq!(check(&bytes), 1, "the pixels alone");
+        let skim = SkimmedFile::read(std::io::Cursor::new(&bytes)).expect("the file is skimmed");
+        let images = skim.tag.root().field_path("bitmaps").and_then(|field| field.as_block()).expect("a block");
+        let row = images.block_data.expect("the rows").raw_data.len() / images.len();
+        assert!(images.is_read() && images.len() * row > TagSkim::PAYLOAD, "{} rows of {row}", images.len());
     }
 
     /// A block without elements of the root, whose rows are plain or not, gets

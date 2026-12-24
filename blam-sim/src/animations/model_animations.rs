@@ -840,4 +840,197 @@ mod tests {
         let broken = Skeleton { nodes: vec![node("root", -1), node("extra", 0), node("hand", 1)] };
         assert!(compatible(&source, &broken).is_none());
     }
+
+    /// `(mode, class, set, actions, overlays)` of a made-up unit graph.
+    type UnitRow<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a [&'a str]);
+    /// A unit's graph of `(mode, class, kind, actions, overlays)` rows, each
+    /// clip named `mode:class:action` (`mode:class:kind:action` for a kind
+    /// other than `any`), and `(mode, class, marker, attach to)` weapon IK.
+    fn unit_graph(rows: &[UnitRow<'_>], ik: &[(&str, &str, &str, &str)]) -> ModelAnimationGraph {
+        fn class_of<'a>(modes: &'a mut Vec<GraphMode>, mode: &str, class: &str) -> &'a mut GraphWeaponClass {
+            let at = modes.iter().position(|row| row.label == mode).unwrap_or_else(|| {
+                modes.push(GraphMode { label: mode.into(), ..GraphMode::default() });
+                modes.len() - 1
+            });
+            let classes = &mut modes[at].weapon_classes;
+            let at = classes.iter().position(|row| row.label == class).unwrap_or_else(|| {
+                classes.push(GraphWeaponClass { label: class.into(), ..GraphWeaponClass::default() });
+                classes.len() - 1
+            });
+            &mut classes[at]
+        }
+        let mut graph = ModelAnimationGraph::default();
+        for &(mode, class, kind, actions, overlays) in rows {
+            let mut set = GraphSet { label: ANY.into(), ..GraphSet::default() };
+            for (list, names, kind_of) in [(&mut set.actions, actions, AnimationType::Base), (&mut set.overlays, overlays, AnimationType::Overlay)] {
+                for &action in names {
+                    let name = if kind == ANY { format!("{mode}:{class}:{action}") } else { format!("{mode}:{class}:{kind}:{action}") };
+                    list.push(GraphAction { label: action.into(), animation: local(graph.clips.len() as i16), ..GraphAction::default() });
+                    graph.clips.push(GraphClip { kind: kind_of, ..clip(&name) });
+                }
+            }
+            class_of(&mut graph.modes, mode, class).weapon_types.push(GraphWeaponType { label: kind.into(), sets: vec![set], ..GraphWeaponType::default() });
+        }
+        for &(mode, class, marker, attach_to) in ik {
+            class_of(&mut graph.modes, mode, class).weapon_ik.push(blam_tags::animation::GraphMarkerIk { marker: marker.into(), attach_to: attach_to.into() });
+        }
+        graph
+    }
+
+    fn weapon(name: &str, class: &str, kind: &str, dual: bool, only_dual: bool) -> crate::units::units::Equippable {
+        crate::units::units::Equippable {
+            option: blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"weap")), path: name.into() },
+            kind: kind.into(), class: class.into(), dual, only_dual,
+        }
+    }
+
+    /// The holds of a Halo 3 unit with `graph` and the weapons `known`. The
+    /// unit is a biped tag with nothing set; only its graph speaks.
+    fn holds(graph: ModelAnimationGraph, known: &[crate::units::units::Equippable]) -> (AnimationGraphChain, crate::units::unit_animation::UnitHolds) {
+        use crate::objects::object_definitions::ObjectDefinition;
+        use crate::tag_files::test_kits::{definitions_root, documents};
+        let biped = blam_tags::TagFile::new(definitions_root().join("halo3_mcc").join("biped.json")).expect("the biped definition");
+        let kit = documents(GameId::Halo3, vec![(b"bipd", "unit", biped)]);
+        let unit = kit.tags().runtime::<ObjectDefinition>((b"bipd", "unit"), &()).unwrap_or_else(|error| panic!("{error}"));
+        let chain = chain(GameId::Halo3, [graph]);
+        let holds = crate::units::unit_animation::UnitHolds::read(&unit, &chain, known);
+        (chain, holds)
+    }
+
+    /// `animation_weapon_ik_iterator_next`: the exact mode and class first,
+    /// then the mode's `any` class, the `any` mode's class, and `any` of both.
+    #[test]
+    fn weapon_ik_walks_the_exact_entries_before_any() {
+        let graph = unit_graph(
+            &[("combat", "pistol", ANY, &["idle"], &[]), ("combat", ANY, ANY, &["idle"], &[]), (ANY, "pistol", ANY, &["idle"], &[]), (ANY, ANY, ANY, &["idle"], &[])],
+            &[(ANY, ANY, "left_hand", "last"), (ANY, "pistol", "left_hand", "other"), ("combat", ANY, "left_hand", "any"), ("combat", "pistol", "left_hand", "left_hand_mc")],
+        );
+        let magnum = weapon("magnum", "pistol", "hp", false, false);
+        let (chain, holds) = holds(graph, std::slice::from_ref(&magnum));
+        let idle = chain.find("combat:pistol:idle").expect("the idle");
+        let walked: Vec<_> = holds.ik(idle, Some(&magnum)).iter().map(|ik| ik.attach_to.as_str()).collect();
+        assert_eq!(walked, ["left_hand_mc", "any", "other", "last"]);
+        assert!(holds.ik(idle, None).is_empty(), "no weapon, no IK");
+    }
+
+    /// From Halo 2 on, weapon IK runs through actions but those named in
+    /// `NO_IK_ACTIONS`, and through the aiming overlays and those of
+    /// `IK_OVERLAYS`; another mode's points are not this one's.
+    #[test]
+    fn weapon_ik_stays_on_for_what_the_game_leaves_it_on_for() {
+        let graph = unit_graph(
+            &[
+                ("combat", "pistol", ANY, &["idle", "exit", "enter_a", "flying_front"], &["aim_still_up", "reload_1"]),
+                ("combat", "pistol", "hp", &[], &["fire_1"]),
+                ("crouch", "pistol", ANY, &["idle"], &[]),
+            ],
+            &[("combat", "pistol", "left_hand", "left_hand_mc")],
+        );
+        let magnum = weapon("magnum", "pistol", "hp", false, false);
+        let (chain, holds) = holds(graph, std::slice::from_ref(&magnum));
+        let runs = |name: &str| !holds.ik(chain.find(name).unwrap_or_else(|| panic!("{name}")), Some(&magnum)).is_empty();
+        for name in ["combat:pistol:idle", "combat:pistol:hp:fire_1", "combat:pistol:aim_still_up"] {
+            assert!(runs(name), "{name}");
+        }
+        for name in ["combat:pistol:reload_1", "combat:pistol:exit", "combat:pistol:enter_a", "combat:pistol:flying_front"] {
+            assert!(!runs(name), "{name}");
+        }
+        assert!(!runs("crouch:pistol:idle"), "another mode's points");
+    }
+
+    /// The search tries `any` for the type, then the class, before the mode:
+    /// the `combat` mode's `any` class wins over the `any` mode's own pistol.
+    #[test]
+    fn a_clip_is_found_along_the_games_search_path() {
+        let graph = unit_graph(
+            &[("any", "pistol", "hp", &["grip"], &[]), ("combat", ANY, ANY, &["grip"], &[]), ("crouch", "pistol", ANY, &["grip"], &[])],
+            &[],
+        );
+        let chain = chain(GameId::Halo3, [graph]);
+        let find = |mode| chain.find_action(mode, "pistol", "hp", "grip").map(|clip| chain.clip(clip).name.as_str());
+        assert_eq!(find("combat"), Some("combat:any:grip"));
+        assert_eq!(find("crouch"), Some("crouch:pistol:grip"));
+        assert_eq!(find("flying"), Some("any:pistol:hp:grip"), "the any mode last");
+    }
+
+    /// The search ends at the first slot with a clip, whichever graph of the
+    /// chain the clip lies in, and goes on past a slot with none
+    /// (`c_model_animation_graph::find_action`, Ares 0x1804DA130: the loop
+    /// asks the next weapon type only while the id is not valid).
+    #[test]
+    fn a_slot_in_another_graph_ends_the_search_and_an_empty_one_does_not() {
+        let child = unit_graph(&[("any", "pistol", "hp", &["grip"], &[])], &[]);
+        let parent = unit_graph(&[("combat", ANY, ANY, &["grip"], &[])], &[]);
+        let inherited = chain(GameId::Halo3, [child.clone(), parent]);
+        let grip = inherited.find_action("combat", "pistol", "hp", "grip").expect("a grip");
+        assert_eq!((grip.graph, inherited.clip(grip).name.as_str()), (1, "combat:any:grip"), "the parent's, before the child's any mode");
+
+        let mut empty = unit_graph(&[("combat", ANY, ANY, &["grip"], &[])], &[]);
+        empty.modes[0].weapon_classes[0].weapon_types[0].sets[0].actions[0].animation = AnimationId { graph: -1, index: -1 };
+        let own = chain(GameId::Halo3, [child, empty]);
+        let grip = own.find_action("combat", "pistol", "hp", "grip").expect("a grip");
+        assert_eq!(own.clip(grip).name, "any:pistol:hp:grip", "an empty slot does not end it");
+    }
+
+    /// The pairs a unit may hold: what pairs goes in the left hand only beside
+    /// a primary that pairs, and what only pairs is no primary.
+    fn paired_unit(dual: bool) -> (AnimationGraphChain, crate::units::unit_animation::UnitHolds, [crate::units::units::Equippable; 3]) {
+        let rows: [UnitRow<'_>; 3] = [
+            ("combat", "pistol", ANY, &["idle"], &[]),
+            ("combat", "missile", ANY, &["idle"], &[]),
+            ("combat", "dual", ANY, &["idle"], &[]),
+        ];
+        let rows = if dual { &rows[..] } else { &rows[..2] };
+        let weapons = [
+            weapon("magnum", "pistol", "magnum", true, false),
+            weapon("rocket", "missile", "rocket", false, false),
+            weapon("shield", "pistol", "shield", true, true),
+        ];
+        let (chain, holds) = holds(unit_graph(rows, &[]), &weapons);
+        (chain, holds, weapons)
+    }
+
+    fn names(weapons: Vec<&crate::units::units::Equippable>) -> Vec<&str> {
+        let mut names: Vec<_> = weapons.into_iter().map(|weapon| weapon.option.path.as_str()).collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn the_left_hand_opens_only_for_a_primary_that_pairs() {
+        let (_, holds, [magnum, rocket, _]) = paired_unit(true);
+        assert!(holds.secondaries(&rocket).is_empty());
+        assert_eq!(names(holds.secondaries(&magnum)), ["magnum", "shield"]);
+    }
+
+    #[test]
+    fn what_only_pairs_is_no_primary() {
+        let (_, holds, _) = paired_unit(true);
+        assert_eq!(names(holds.primaries()), ["magnum", "rocket"]);
+    }
+
+    #[test]
+    fn a_unit_with_no_dual_clips_has_no_left_hand() {
+        let (_, holds, [magnum, ..]) = paired_unit(false);
+        assert!(holds.secondaries(&magnum).is_empty());
+        assert_eq!(names(holds.primaries()), ["magnum", "rocket"]);
+    }
+
+    /// Reach keeps a type's actions and overlays in its `any` set, which the
+    /// Spartan's rifles and its grip are read from. The grip is an overlay
+    /// (`combat:rifle:ar`'s `any` set lists it under `overlay animations` and
+    /// has no actions), found as the unit's grip is found (`find_overlay`).
+    #[test]
+    fn a_reach_graph_reads_its_slots_from_the_any_set() {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::objects::object_definitions::ObjectDefinition;
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let path = r"objects\characters\spartans\spartans";
+        let spartan = tags.runtime::<ObjectDefinition>((b"bipd", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let chain = ObjectClips::new(&tags).chain(&spartan).expect("the Spartan's graph");
+        let grip = chain.find_overlay(["combat", "rifle", "ar"], "grip").expect("combat:rifle:ar grip");
+        assert_eq!(chain.clip(grip).name, "combat:rifle:ar:grip");
+        assert!(chain.find_action("combat", "rifle", ANY, "idle").is_some(), "the rifle class idles under any");
+    }
 }

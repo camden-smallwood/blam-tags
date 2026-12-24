@@ -21,6 +21,7 @@ pub(super) fn read_far_imposter(cx: &BuildContext<'_>, model_tag: &TagStruct<'_>
     let impo = cx.noted(cx.tag(at))?;
     let root = impo.root();
     if !fits(&imposter_meshes(&root), &model.regions) {
+        cx.note(out_of_step(at.name));
         return None;
     }
     let tag = TagReference { group: Some(at.group), path: at.name.to_owned() };
@@ -43,6 +44,14 @@ pub(super) fn read_far_imposter(cx: &BuildContext<'_>, model_tag: &TagStruct<'_>
         ..ObjectModel::default()
     };
     Some(FarModel { model: Arc::new(far), kind: FarModelKind::Imposter(Arc::new(geometry)) })
+}
+
+/// Why the imposter `path` is left out: the game drops it.
+fn out_of_step(path: &str) -> String {
+    format!(
+        "{path}.imposter_model: its regions, permutations or meshes no longer line up with the render model's, so the game \
+         unloads it. It needs generating again."
+    )
 }
 
 /// The mesh of each permutation of each region of an `imposter_model`.
@@ -95,5 +104,13 @@ mod tests {
         assert!(!fits(&[vec![0, 1]], &model), "a region less");
         assert!(!fits(&[vec![0], vec![2]], &model), "a permutation less");
         assert!(!fits(&[vec![0, 3], vec![2]], &model), "another mesh");
+    }
+
+    /// An imposter that is left out says so, and what to do.
+    #[test]
+    fn an_imposter_out_of_step_with_its_model_says_why() {
+        let note = out_of_step("objects\\vehicles\\covenant\\banshee\\banshee");
+        assert!(note.starts_with("objects\\vehicles\\covenant\\banshee\\banshee.imposter_model: "), "{note}");
+        assert!(note.contains("generating again"), "{note}");
     }
 }

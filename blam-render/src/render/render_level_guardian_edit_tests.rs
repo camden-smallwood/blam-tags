@@ -233,3 +233,609 @@ fn assert_placement_state(live: &LoadedPreview, fresh: &LoadedPreview, placement
         (live, fresh) => panic!("lighting sources disagree: {live:?} vs {fresh:?}"),
     }
 }
+
+/// With `BLAM_TEST_H3EK`: deleting a placement in its document takes the
+/// object it made out of the view (its state is no longer shown, and none of
+/// its instances is drawn), whatever its type; another placed object stays.
+#[test]
+fn a_deleted_placement_hides_what_it_made() {
+    use blam_sim::objects::object_placement::ObjectIndex;
+    use blam_sim::scenario::scenario_edit::PlacementPaths;
+
+    let Some(source) = kit_source(GAME) else { return };
+    if device::gpu().is_none() {
+        return;
+    }
+    let shaders = ShaderLibrary::new(ShaderLibraryConfig { folder: None, ..ShaderLibraryConfig::default() });
+    let documents = OpenTags::default();
+    let live_kit = kit(&source, &documents);
+    let mut live = load_guardian(loader(&live_kit, &shaders));
+    let mut input = live.input(view_at(GAME, [-7.95, -9.23, 18.95], 2.15, -0.39, [640, 360]));
+    input.all_clusters = true;
+
+    let drawn_objects = |shot: &mut WorldShot, input: &crate::render::views::render_view_frame::ViewInput| -> std::collections::BTreeSet<ObjectIndex> {
+        let frame = shot.frame(input);
+        let instances = &shot.preview.world.instances;
+        frame.visible.set.instances.iter().filter_map(|&(slot, _)| instances.get(slot).object).collect()
+    };
+    let before = drawn_objects(&mut live, &input);
+    // Two drawn objects of placements that the document holds as rows.
+    let scenario = &live.preview.level.as_ref().expect("Guardian level").scenario;
+    let objects = live.preview.world.objects.objects();
+    let placed: Vec<(ObjectIndex, PlacementSlot)> = objects
+        .iter()
+        .filter_map(|(id, row)| {
+            let ObjectOrigin::Placed { placement, .. } = row.origin else { return None };
+            let slot = PlacementSlot(placement);
+            let editable = scenario.placements.get(slot.at()).and_then(|placed| address_of(placed, scenario)).is_some();
+            (editable && before.contains(&id)).then_some((id, slot))
+        })
+        .take(2)
+        .collect();
+    let [(deleted, placement), (kept, _)] = placed[..] else { panic!("two drawn placed objects: {placed:?}") };
+
+    let placed = scenario.placements.get(placement.at()).expect("the placement's row");
+    let address = address_of(placed, scenario).expect("an editable owner");
+    let role = role_of(&address.tag).expect("the owner's layout");
+    let key = scenario.layer(placed.source).key.clone();
+    let original = live_kit.tags().raw(&key).expect("read the placement's tag");
+    let paths: PlacementPaths = placement_paths(original.root().definition(), GAME, address.kind, role).expect("placement fields");
+    let mut without = (*original.tag).clone();
+    {
+        let mut root = without.root_mut();
+        let mut field = root.field_path_mut(paths.block).unwrap_or_else(|| panic!("{}", paths.block));
+        let mut rows = field.as_block_mut().unwrap_or_else(|| panic!("{}", paths.block));
+        rows.delete_element(address.index as usize).expect("the placement's row");
+    }
+    let without = Arc::new(without);
+    let version = TagVersion::Document { id: 1, revision: 1 };
+    let change = TagChange {
+        tag: key.clone(),
+        from: read_version(&live.preview, &key).clone(),
+        to: version.clone(),
+        parts: ChangedParts::between(&original.tag, &without, 2),
+        cause: ChangeCause::Edit,
+        settled: true,
+    };
+    documents.set(key, OpenTag { tag: without, version });
+
+    let base = live.preview.refresh_base();
+    let refresh = loader(&live_kit, &shaders).refresh(&base, std::slice::from_ref(&change)).expect("refresh Guardian");
+    drop(base);
+    let Refresh::Edits { edits, level, reads, .. } = refresh else { panic!("the delete did not edit the world") };
+    for edit in edits {
+        live.preview.world.edit(edit).expect("apply the world edit");
+    }
+    if let Some(level) = level {
+        live.preview.level = Some(level);
+    }
+    live.preview.reads = reads;
+
+    assert!(!live.preview.world.objects.row(deleted).shown, "the deleted placement's object still shows");
+    let after = drawn_objects(&mut live, &input);
+    assert!(!after.contains(&deleted), "an instance of the deleted placement's object is still drawn");
+    assert!(after.contains(&kept), "control: another placement's object went with it");
+}
+
+/// `change` to the open document, through the preview's own refresh, applied to
+/// its world.
+fn refresh_with(preview: &mut LoadedPreview, load: PreviewLoad, change: &TagChange) {
+    let base = preview.refresh_base();
+    let refresh = load.refresh(&base, std::slice::from_ref(change)).expect("refresh the level");
+    drop(base);
+    let Refresh::Edits { edits, level, reads, .. } = refresh else { panic!("the change did not edit the world") };
+    for edit in edits {
+        preview.world.edit(edit).expect("apply the world edit");
+    }
+    if let Some(level) = level {
+        preview.level = Some(level);
+    }
+    preview.reads = reads;
+}
+
+/// What the world draws of `object`: each live row's mesh and look, in slot
+/// order.
+fn object_rows(world: &RenderWorld, object: blam_sim::objects::object_placement::ObjectIndex) -> Vec<String> {
+    let instances = &world.instances;
+    instances
+        .iter()
+        .filter(|(slot, row)| row.object == Some(object) && instances.resolve(instances.handle(*slot)).is_some())
+        .map(|(_, row)| {
+            let mesh = &world.assets.meshes[row.mesh.0 as usize].desc;
+            let parts: Vec<_> = mesh.parts.iter().map(|part| (part.index_start, part.index_count, part.kind)).collect();
+            format!(
+                "{:?} {:?} {:?} {:?} {:?} {:?} {} {}",
+                row.transform, row.tags, row.pick, row.layer, row.parts, parts, mesh.vertices.bytes().len(), mesh.indices.count
+            )
+        })
+        .collect()
+}
+
+/// With `BLAM_TEST_HCEEK`: an a10 object built alone by the editor (its
+/// placement deleted, then put back by the undo, which makes it again by
+/// itself) draws as the level's load built it: the same meshes, places and
+/// looks. Control: another placement's object draws differently.
+#[test]
+fn one_object_built_alone_matches_the_level_build() {
+    use blam_sim::objects::object_placement::ObjectIndex;
+
+    const A10: &str = r"levels\a10\a10";
+    let game = GameId::HaloCe;
+    let Some(source) = kit_source(game) else { return };
+    if device::gpu().is_none() {
+        return;
+    }
+    let shaders = ShaderLibrary::new(ShaderLibraryConfig { folder: None, ..ShaderLibraryConfig::default() });
+    let documents = OpenTags::default();
+    let live_kit = kit(&source, &documents);
+    let preview = loader(&live_kit, &shaders)
+        .level(LevelRequest { scenario: A10.into(), selection: None, creation: CreationOptions::default(), previous: None, options: LoadOptions::default() })
+        .expect("load a10");
+    let mut live = WorldShot::of(preview.world);
+    live.preview.level = preview.level;
+    live.preview.index = preview.index;
+    live.preview.reads = preview.reads;
+
+    // Two drawn objects of editable placements at different places.
+    let scenario = &live.preview.level.as_ref().expect("a10").scenario;
+    let objects = live.preview.world.objects.objects();
+    let placed: Vec<(ObjectIndex, PlacementSlot)> = objects
+        .iter()
+        .filter_map(|(id, row)| {
+            let ObjectOrigin::Placed { placement, .. } = row.origin else { return None };
+            let slot = PlacementSlot(placement);
+            let editable = scenario.placements.get(slot.at()).and_then(|placed| address_of(placed, scenario)).is_some();
+            (editable && !object_rows(&live.preview.world, id).is_empty()).then_some((id, slot))
+        })
+        .take(2)
+        .collect();
+    let [(object, placement), (other, _)] = placed[..] else { panic!("two drawn placed objects: {placed:?}") };
+    let loaded = object_rows(&live.preview.world, object);
+    assert_ne!(loaded, object_rows(&live.preview.world, other), "control: two placements draw alike");
+
+    let placed = scenario.placements.get(placement.at()).expect("the placement's row");
+    let address = address_of(placed, scenario).expect("an editable owner");
+    let role = role_of(&address.tag).expect("the owner's layout");
+    let key = scenario.layer(placed.source).key.clone();
+    let original = live_kit.tags().raw(&key).expect("read the placement's tag");
+    let paths = placement_paths(original.root().definition(), game, address.kind, role).expect("placement fields");
+    let mut without = (*original.tag).clone();
+    {
+        let mut root = without.root_mut();
+        let mut field = root.field_path_mut(paths.block).unwrap_or_else(|| panic!("{}", paths.block));
+        let mut rows = field.as_block_mut().unwrap_or_else(|| panic!("{}", paths.block));
+        rows.delete_element(address.index as usize).expect("the placement's row");
+    }
+    let without = Arc::new(without);
+    let mut previous = Arc::clone(&original.tag);
+    for (revision, cause, document) in [(1, ChangeCause::Edit, without), (2, ChangeCause::Undo, Arc::clone(&original.tag))] {
+        let version = TagVersion::Document { id: 1, revision };
+        let change = TagChange {
+            tag: key.clone(),
+            from: read_version(&live.preview, &key).clone(),
+            to: version.clone(),
+            parts: ChangedParts::between(&previous, &document, 2),
+            cause,
+            settled: true,
+        };
+        documents.set(key.clone(), OpenTag { tag: Arc::clone(&document), version });
+        refresh_with(&mut live.preview, loader(&live_kit, &shaders), &change);
+        previous = document;
+    }
+    let level = live.preview.level.as_ref().expect("a10");
+    let rebuilt = level.objects.of_placement(placement.0).expect("the undo makes the object again");
+    assert!(live.preview.world.objects.row(rebuilt).shown);
+    assert_eq!(object_rows(&live.preview.world, rebuilt), loaded, "built alone, the object draws otherwise than the level's load built it");
+}
+
+/// A Halo 2 level open for live edits, as the app edits one: placements moved
+/// in their open document, the shown world refreshed from it and stepped on.
+/// Frames only; nothing is drawn.
+struct Halo2Edits {
+    shaders: ShaderLibrary,
+    documents: OpenTags,
+    kit: TagKit,
+    shot: WorldShot,
+    revision: u64,
+    time: f64,
+}
+
+/// What a Halo 2 view of the edit tests is: big enough to hold an object and
+/// what stands next to it.
+const HALO2_VIEW: [u32; 2] = [640, 360];
+
+impl Halo2Edits {
+    /// `scenario` of the Halo 2 kit, or `None` without `BLAM_TEST_H2EK` or a
+    /// GPU.
+    fn open(scenario: &str) -> Option<Self> {
+        let source = kit_source(GameId::Halo2)?;
+        device::gpu()?;
+        let shaders = ShaderLibrary::new(ShaderLibraryConfig { folder: None, ..ShaderLibraryConfig::default() });
+        let documents = OpenTags::default();
+        let kit = kit(&source, &documents);
+        let preview = loader(&kit, &shaders)
+            .level(LevelRequest { scenario: scenario.into(), selection: None, creation: CreationOptions::default(), previous: None, options: LoadOptions::default() })
+            .unwrap_or_else(|why| panic!("load {scenario}: {why}"));
+        let mut shot = WorldShot::of(preview.world);
+        shot.preview.level = preview.level;
+        shot.preview.index = preview.index;
+        shot.preview.reads = preview.reads;
+        let mut level = Self { shaders, documents, kit, shot, revision: 0, time: 0.0 };
+        level.step();
+        Some(level)
+    }
+
+    /// A quarter of a second on: the lights and shadows follow what moved.
+    fn step(&mut self) {
+        self.time += 0.25;
+        self.shot.advance_to(self.time);
+    }
+
+    fn objects(&self) -> &blam_sim::objects::object_placement::LevelObjects {
+        self.shot.preview.world.objects.objects()
+    }
+
+    /// A placed object whose placement its document holds as a row.
+    fn editable(&self, object: blam_sim::objects::object_placement::ObjectIndex) -> Option<PlacementSlot> {
+        let ObjectOrigin::Placed { placement, .. } = self.objects().get(object)?.origin else { return None };
+        let slot = PlacementSlot(placement);
+        let scenario = &self.shot.preview.level.as_ref()?.scenario;
+        address_of(scenario.placements.get(slot.at())?, scenario).map(|_| slot)
+    }
+
+    fn object_of(&self, placement: PlacementSlot) -> blam_sim::objects::object_placement::ObjectIndex {
+        self.objects().of_placement(placement.0).expect("the placement is instantiated")
+    }
+
+    fn sphere(&self, placement: PlacementSlot) -> blam_tags::math::real_math::BoundingSphere {
+        self.shot.preview.world.objects.row(self.object_of(placement)).sphere
+    }
+
+    /// The instance slots that draw the placement's object.
+    fn slots(&self, placement: PlacementSlot) -> Vec<u32> {
+        let object = self.object_of(placement);
+        let instances = &self.shot.preview.world.instances;
+        instances.iter()
+            .filter(|(slot, row)| row.object == Some(object) && instances.resolve(instances.handle(*slot)).is_some())
+            .map(|(slot, _)| slot)
+            .collect()
+    }
+
+    /// The light the placement's object carries, as it is lit now: of several,
+    /// always the same one (the least key), whatever order the world lists
+    /// them in after an edit.
+    fn light(&self, placement: PlacementSlot) -> Option<blam_sim::objects::lights_halo2::H2LitLight> {
+        use blam_sim::objects::light_definitions::LitLight;
+        let object = self.object_of(placement);
+        self.shot.preview.world.sim.effects.lights.iter()
+            .filter(|row| row.object == Some(object) && !row.made_by_effect && !row.policy.first_person_only)
+            .filter_map(|row| match &row.lit {
+                Some(LitLight::Halo2(lit)) => Some((row.key, lit)),
+                _ => None,
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, lit)| lit.clone())
+    }
+
+    /// Moves the placement by `by` in its open document, refreshes the shown
+    /// world from it and steps it on.
+    fn move_by(&mut self, placement: PlacementSlot, by: [f32; 3]) {
+        let (key, address, position) = {
+            let scenario = &self.shot.preview.level.as_ref().expect("a level").scenario;
+            let placed = scenario.placements.get(placement.at()).expect("the placement's row");
+            let address = address_of(placed, scenario).expect("an editable owner");
+            (scenario.layer(placed.source).key.clone(), address, placed.position)
+        };
+        let current = self.kit.tags().raw(&key).expect("read the placement's tag");
+        let role = role_of(&address.tag).expect("the owner's layout");
+        let paths = placement_paths(current.root().definition(), GameId::Halo2, address.kind, role).expect("placement fields");
+        let path = paths.positional_path(current.root(), address.index, paths.position).expect("the stored position");
+        let moved_to = RealPoint3d { x: position.x + by[0], y: position.y + by[1], z: position.z + by[2] };
+        let mut moved = (*current.tag).clone();
+        moved.root_mut().field_path_mut(&path).expect("the stored position")
+            .set(TagFieldData::RealPoint3d(moved_to)).expect("change the stored position");
+        let moved = Arc::new(moved);
+        self.revision += 1;
+        let version = TagVersion::Document { id: 1, revision: self.revision };
+        let change = TagChange {
+            tag: key.clone(),
+            from: read_version(&self.shot.preview, &key).clone(),
+            to: version.clone(),
+            parts: ChangedParts::between(&current.tag, &moved, 2),
+            cause: ChangeCause::Edit,
+            settled: true,
+        };
+        self.documents.set(key, OpenTag { tag: moved, version });
+        refresh_with(&mut self.shot.preview, loader(&self.kit, &self.shaders), &change);
+        let scenario = &self.shot.preview.level.as_ref().expect("a level").scenario;
+        assert_eq!(scenario.placements.get(placement.at()).expect("the placement's row").position, moved_to, "the refresh took the move");
+        self.step();
+    }
+
+    /// Moves the placement so that the center of its object's sphere lands at
+    /// `to`.
+    fn move_center_to(&mut self, placement: PlacementSlot, to: [f32; 3]) {
+        let from = self.sphere(placement).center;
+        self.move_by(placement, std::array::from_fn(|axis| to[axis] - from[axis]));
+    }
+
+    /// The frame of a view 4 units off `target` and 2 above it, looking at it,
+    /// every cluster shown.
+    fn frame_at(&mut self, target: [f32; 3]) -> Arc<crate::render::views::render_view_frame::ViewFrame> {
+        let eye = [target[0] - 4.0, target[1], target[2] + 2.0];
+        let view = super::view_at(GameId::Halo2, eye, 0.0, (-2.0_f32).atan2(4.0), HALO2_VIEW);
+        let mut input = self.shot.input(view);
+        input.all_clusters = true;
+        self.shot.frame(&input)
+    }
+}
+
+/// The slots the light standing at `at` draws again in `frame`; none where
+/// the view does not admit it.
+fn lit_by(frame: &crate::render::views::render_view_frame::ViewFrame, at: [f32; 3]) -> Vec<u32> {
+    let lights = &frame.game.halo2().expect("a Halo 2 view").lights;
+    lights.rerender.iter()
+        .filter(|light| (0..3).all(|axis| (light.constants[4][axis] - at[axis]).abs() < 1e-3))
+        .flat_map(|light| light.receivers.instances.iter().map(|&(slot, _)| slot))
+        .collect()
+}
+
+/// The slots that some object shadow of `frame` falls on.
+fn shaded_in(frame: &crate::render::views::render_view_frame::ViewFrame) -> Vec<u32> {
+    use crate::render::render_frame_ids::StageId;
+    frame.stages.stages.iter()
+        .filter(|stage| stage.id == StageId::ShadowApply)
+        .filter_map(|stage| stage.view.as_ref()?.visible.as_ref())
+        .flat_map(|visible| visible.instances.iter().map(|&(slot, _)| slot))
+        .collect()
+}
+
+fn touches(found: &[u32], slots: &[u32]) -> bool {
+    slots.iter().any(|slot| found.contains(slot))
+}
+
+/// The kit's Halo 2 levels whose placed objects carry lights.
+const HALO2_LIT_LEVELS: [&str; 3] = [r"scenarios\multi\lockout\lockout", r"scenarios\multi\turf\turf", r"scenarios\multi\cyclotron\cyclotron"];
+
+/// A Halo 2 level open for live edits, with an editable placed object that
+/// carries a lit light (`lamp`), one that casts an object shadow
+/// (`caster`), and a drawn third (`target`) that neither reaches.
+struct Halo2Lit {
+    level: Halo2Edits,
+    lamp: PlacementSlot,
+    caster: PlacementSlot,
+    target: PlacementSlot,
+}
+
+impl Halo2Lit {
+    fn open() -> Option<Self> {
+        kit_source(GameId::Halo2)?;
+        device::gpu()?;
+        for scenario in HALO2_LIT_LEVELS {
+            let mut level = Halo2Edits::open(scenario)?;
+            let objects: Vec<_> = level.objects().iter().map(|(id, _)| id).collect();
+            let placed: Vec<PlacementSlot> = objects.iter().filter_map(|&object| level.editable(object)).collect();
+            let Some(lamp) = placed.iter().copied().find(|&placement| level.light(placement).is_some()) else { continue };
+            let lamp_sphere = level.light(lamp).expect("lit").size_sphere;
+            let far = |level: &Halo2Edits, placement: PlacementSlot| {
+                let sphere = level.sphere(placement);
+                let apart = blam_tags::math::real_math::distance(sphere.center, lamp_sphere.center);
+                apart > sphere.radius + lamp_sphere.radius + 2.0 && !level.slots(placement).is_empty()
+            };
+            // A caster: one the view near it shadows.
+            let mut caster = None;
+            let candidates: Vec<PlacementSlot> = placed.iter().copied().filter(|&placement| placement != lamp && far(&level, placement)).take(64).collect();
+            for placement in candidates {
+                let object = level.object_of(placement);
+                let center = level.sphere(placement).center;
+                let frame = level.frame_at(center);
+                let draws = &frame.game.halo2().expect("a Halo 2 view").shadows.draws;
+                if draws.iter().any(|draw| draw.object == Some(object)) {
+                    caster = Some(placement);
+                    break;
+                }
+            }
+            let Some(caster) = caster else { continue };
+            let caster_sphere = level.sphere(caster);
+            // A target that neither the light nor any shadow reaches now.
+            let mut target = None;
+            let candidates: Vec<PlacementSlot> =
+                placed.iter().copied().filter(|&placement| placement != lamp && placement != caster && far(&level, placement)).take(64).collect();
+            for placement in candidates {
+                let sphere = level.sphere(placement);
+                if blam_tags::math::real_math::distance(sphere.center, caster_sphere.center) < sphere.radius + caster_sphere.radius + 4.0 {
+                    continue;
+                }
+                let frame = level.frame_at(sphere.center);
+                let slots = level.slots(placement);
+                let lamp_at = level.light(lamp).expect("lit").light.position;
+                if !touches(&shaded_in(&frame), &slots) && !touches(&lit_by(&frame, lamp_at), &slots) {
+                    target = Some(placement);
+                    break;
+                }
+            }
+            let Some(target) = target else { continue };
+            return Some(Self { level, lamp, caster, target });
+        }
+        panic!("no Halo 2 level of {HALO2_LIT_LEVELS:?} has a placed object with a lit light, a placed shadow caster and a third object apart from both");
+    }
+
+    /// Whether the lamp's light and some object shadow reach the target, seen
+    /// from next to the target.
+    fn reached(&mut self) -> (bool, bool) {
+        let level = &mut self.level;
+        let center = level.sphere(self.target).center;
+        let frame = level.frame_at(center);
+        let slots = level.slots(self.target);
+        let lamp = level.light(self.lamp).expect("the lamp stays lit").light.position;
+        (touches(&lit_by(&frame, lamp), &slots), touches(&shaded_in(&frame), &slots))
+    }
+
+    /// Where the caster stands right over the target.
+    fn over_target(&self) -> [f32; 3] {
+        let target = self.level.sphere(self.target);
+        let caster = self.level.sphere(self.caster);
+        [target.center[0], target.center[1], target.center[2] + target.radius + caster.radius + 0.05]
+    }
+}
+
+/// With `BLAM_TEST_H2EK`: a moved object takes its light and its shadow along.
+/// Brought to another object, the light reaches it and the shadow falls on it;
+/// taken away again, neither does. The light and the shadow come from the
+/// world each frame (`Halo2Lights::view`, `Halo2Shadows::view`), not from
+/// tables made at the load.
+#[test]
+fn a_moved_object_lights_and_shades_what_it_was_brought_to() {
+    let Some(mut lit) = Halo2Lit::open() else { return };
+    assert_eq!(lit.reached(), (false, false), "at rest");
+
+    let lamp_home = lit.level.sphere(lit.lamp).center;
+    let light = lit.level.light(lit.lamp).expect("lit").size_sphere.center;
+    let target = lit.level.sphere(lit.target).center;
+    let lamp_at = lit.level.light(lit.lamp).expect("lit").light.position;
+    let offset: [f32; 3] = std::array::from_fn(|axis| target[axis] - light[axis]);
+    lit.level.move_by(lit.lamp, offset);
+    // The light stands where its object took it. Its size sphere is not
+    // checked against the target: the game's sphere round a frustum's corners
+    // (MCC Sapien 0xB5EC00) is centered between the first farthest pair, and a
+    // square frustum's diagonals tie, so rounding at another place may pick
+    // another diagonal (seen: 0.826 apart along x on lockout's lamp).
+    let moved = lit.level.light(lit.lamp).expect("the moved lamp stays lit").light.position;
+    let wanted: [f32; 3] = std::array::from_fn(|axis| lamp_at[axis] + offset[axis]);
+    assert!(blam_tags::math::real_math::distance(moved, wanted) < 0.01, "the light went with its object: {moved:?} for {wanted:?}");
+    assert!(lit.reached().0, "the moved light reaches what it was brought to");
+
+    let caster_home = lit.level.sphere(lit.caster).center;
+    let over = lit.over_target();
+    lit.level.move_center_to(lit.caster, over);
+    assert_eq!(lit.reached(), (true, true), "the moved shadow falls on what it was brought to");
+
+    lit.level.move_center_to(lit.lamp, lamp_home);
+    lit.level.move_center_to(lit.caster, caster_home);
+    assert_eq!(lit.reached(), (false, false), "taken away, neither reaches it");
+}
+
+/// With `BLAM_TEST_H2EK`: an object moved into another's light and under its
+/// shadow takes both, and moved out again loses both; the lamp and the caster
+/// stay where they are.
+#[test]
+fn a_light_and_a_shadow_reach_what_is_moved_into_them() {
+    let Some(mut lit) = Halo2Lit::open() else { return };
+    assert_eq!(lit.reached(), (false, false), "at rest");
+    let (lamp, caster) = (lit.level.sphere(lit.lamp).center, lit.level.sphere(lit.caster).center);
+    let home = lit.level.sphere(lit.target).center;
+
+    let light = lit.level.light(lit.lamp).expect("lit").size_sphere.center;
+    lit.level.move_center_to(lit.target, light);
+    assert!(lit.reached().0, "moved into the light");
+
+    let caster_sphere = lit.level.sphere(lit.caster);
+    let radius = lit.level.sphere(lit.target).radius;
+    let under = [caster_sphere.center[0], caster_sphere.center[1], caster_sphere.center[2] - caster_sphere.radius - radius - 0.05];
+    lit.level.move_center_to(lit.target, under);
+    assert!(lit.reached().1, "moved under the shadow");
+
+    lit.level.move_center_to(lit.target, home);
+    assert_eq!(lit.reached(), (false, false), "moved away, it loses both");
+    let stayed = |placement: PlacementSlot, home: [f32; 3]| blam_tags::math::real_math::distance(lit.level.sphere(placement).center, home) < 1e-4;
+    assert!(stayed(lit.lamp, lamp) && stayed(lit.caster, caster), "the lamp and the caster stayed");
+}
+
+/// What stands in the shadow maps for `object`'s live rows: each stand-in's
+/// parts (start, count, and whether it is drawn with its row's own material or
+/// the shared solid pass) beside the parts of the row it stands for, sorted.
+fn stand_ins_of(world: &RenderWorld, object: blam_sim::objects::object_placement::ObjectIndex) -> Vec<String> {
+    use crate::render::render_instance::DrawableTags;
+    use crate::render::render_picking::Picked;
+
+    let instances = &world.instances;
+    let mut found: Vec<String> = instances
+        .iter()
+        .filter(|(_, row)| row.object == Some(object) && row.tags.intersects(DrawableTags::SHADOW_CASTER))
+        .filter_map(|(_, row)| {
+            let Picked::Other(_, source) = row.pick.decode() else { return None };
+            let of = instances.get(source);
+            if of.object != Some(object) || instances.resolve(instances.handle(source)).is_none() {
+                return None;
+            }
+            let own = &world.assets.meshes[of.mesh.0 as usize].desc;
+            let drawn = &world.assets.meshes[row.mesh.0 as usize].desc;
+            let own_parts: Vec<_> = own.parts.iter().map(|part| (part.index_start, part.index_count, part.kind)).collect();
+            let drawn_parts: Vec<_> = drawn.parts.iter().zip(&own.parts)
+                .map(|(part, own)| (part.index_start, part.index_count, part.material == own.material))
+                .collect();
+            let solid = drawn_parts.iter().any(|&(_, count, own)| count > 0 && !own);
+            Some(format!("{} {:?} {:?} {:?} -> {:?}", if solid { "solid" } else { "cutout" }, of.tags, of.transform, own_parts, drawn_parts))
+        })
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+/// With `BLAM_TEST_H3EK`: a Guardian object made again by the editor (its
+/// placement deleted, then put back by the undo) casts at once as the level's
+/// load made it cast: the same stand-ins, its solid parts under the shared
+/// solid pass. Without them its solid parts cast nothing until a reload, since
+/// a Halo 3 object material has a caster entry only for its holes.
+#[test]
+fn an_object_made_by_an_edit_casts_as_the_load_made_it() {
+    use blam_sim::objects::object_placement::ObjectIndex;
+
+    let Some(source) = kit_source(GAME) else { return };
+    if device::gpu().is_none() {
+        return;
+    }
+    let shaders = ShaderLibrary::new(ShaderLibraryConfig { folder: None, ..ShaderLibraryConfig::default() });
+    let documents = OpenTags::default();
+    let live_kit = kit(&source, &documents);
+    let mut live = load_guardian(loader(&live_kit, &shaders));
+
+    // A placed object with a solid part in its shadow.
+    let scenario = &live.preview.level.as_ref().expect("Guardian level").scenario;
+    let objects = live.preview.world.objects.objects();
+    let solid = |shown: &[String]| shown.iter().any(|stand_in| stand_in.starts_with("solid"));
+    let (object, placement) = objects
+        .iter()
+        .find_map(|(id, row)| {
+            let ObjectOrigin::Placed { placement, .. } = row.origin else { return None };
+            let slot = PlacementSlot(placement);
+            let editable = scenario.placements.get(slot.at()).and_then(|placed| address_of(placed, scenario)).is_some();
+            (editable && solid(&stand_ins_of(&live.preview.world, id))).then_some((id, slot))
+        })
+        .expect("a placed Guardian object with a solid caster part");
+    let loaded = stand_ins_of(&live.preview.world, object);
+
+    let placed = scenario.placements.get(placement.at()).expect("the placement's row");
+    let address = address_of(placed, scenario).expect("an editable owner");
+    let role = role_of(&address.tag).expect("the owner's layout");
+    let key = scenario.layer(placed.source).key.clone();
+    let original = live_kit.tags().raw(&key).expect("read the placement's tag");
+    let paths = placement_paths(original.root().definition(), GAME, address.kind, role).expect("placement fields");
+    let mut without = (*original.tag).clone();
+    {
+        let mut root = without.root_mut();
+        let mut field = root.field_path_mut(paths.block).unwrap_or_else(|| panic!("{}", paths.block));
+        let mut rows = field.as_block_mut().unwrap_or_else(|| panic!("{}", paths.block));
+        rows.delete_element(address.index as usize).expect("the placement's row");
+    }
+    let without = Arc::new(without);
+    let mut previous = Arc::clone(&original.tag);
+    for (revision, cause, document) in [(1, ChangeCause::Edit, without), (2, ChangeCause::Undo, Arc::clone(&original.tag))] {
+        let version = TagVersion::Document { id: 1, revision };
+        let change = TagChange {
+            tag: key.clone(),
+            from: read_version(&live.preview, &key).clone(),
+            to: version.clone(),
+            parts: ChangedParts::between(&previous, &document, 2),
+            cause,
+            settled: true,
+        };
+        documents.set(key.clone(), OpenTag { tag: Arc::clone(&document), version });
+        refresh_with(&mut live.preview, loader(&live_kit, &shaders), &change);
+        previous = document;
+    }
+    let level = live.preview.level.as_ref().expect("Guardian level");
+    let rebuilt: ObjectIndex = level.objects.of_placement(placement.0).expect("the undo makes the object again");
+    assert!(live.preview.world.objects.row(rebuilt).shown);
+    assert_eq!(stand_ins_of(&live.preview.world, rebuilt), loaded, "made by the edit, the object casts otherwise than the load made it cast");
+}

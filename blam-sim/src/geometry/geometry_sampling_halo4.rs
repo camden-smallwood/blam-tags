@@ -7,7 +7,7 @@
 //!   the 360's): a ray into the level, then by the hit surface's lightmap
 //!   record the per-pixel texel (`sample_lightprobe_textures` X `0x8338E410`
 //!   → `scenario_lightmap_point_sample` X `0x82AFB328`, read), the
-//!   interpolated per-vertex probes, or the instance's probe; then
+//!   nearest vertex's probe, or the instance's probe; then
 //!   `s_geometry_sample::SetSampleFromVMF` (X `0x829B2818`, read): each lobe
 //!   rebalanced against the surface normal and their peak energies summed.
 //! - [`halo4_blend_air_probes`]: `c_geometry_sampler::sample_air_probes` (M
@@ -30,7 +30,7 @@ use blam_tags::math::real_math::{cross, dot, minus, unit_or_unchanged};
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags::render_geometry::RenderMeshView;
 
-use crate::geometry::geometry_sampling::{LevelSampling, SampledBsp, StoredTexels, sampled_triangle, shade, transform_normal, vertices_of};
+use crate::geometry::geometry_sampling::{LevelSampling, SampledBsp, StoredTexels, sampled_triangle, transform_normal, vertices_of};
 use crate::geometry::lightprobe_definitions::StoredProbe;
 use crate::geometry::material_albedo_halo4::Halo4AlbedoSet;
 use crate::physics::collision_bsp::CollisionTestFlags;
@@ -38,8 +38,8 @@ use crate::physics::havok_environment_halo4::LAYER_DECAL;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecordKind};
 use crate::scenario::scenario_lightmap_halo4::{
-    CLEARED_VMF, DEFAULT_LIGHTING, Halo4BspEntryLighting, Halo4BspLighting, Halo4Entry, Halo4LightmapTexels, Halo4Vmf, Sh27, halo4_bsp_lighting, halo4_per_pixel_sample,
-    halo4_per_vertex_sample, halo4_probe,
+    CLEARED_VMF, DEFAULT_LIGHTING, Halo4BspEntryLighting, Halo4BspLighting, Halo4Entry, Halo4LightmapTexels, Halo4Vmf, Sh27, halo4_bsp_lighting, halo4_nearest_corner,
+    halo4_per_pixel_sample, halo4_per_vertex_ao_sample, halo4_per_vertex_sample, halo4_probe,
 };
 use crate::scenario::scenario_zone_state::{BspLightingInfo, Level};
 use crate::structures::structure_lighting_info_halo4::{Halo4AnalyticLight, Halo4LightingInfo, analytic_light_info};
@@ -586,10 +586,12 @@ pub(crate) fn closest_render_triangle(view: RenderMeshView<'_>, triangles: &[u16
 /// front-facing structure or instance surface along `v` from `start`.
 ///
 /// - instance: by its lightmap binding, per-pixel entries the texel at the
-///   interpolated lightmap UV, per-vertex the three vertices' probes
-///   (texel `vertex + offset`), decoded and then blended by the point's
-///   weights (Sapien `0x140597890`, `0x140595900`), probe and AO entries the
-///   instance's probe; the analytic light from the record
+///   interpolated lightmap UV, per-vertex the probe of the vertex with the
+///   greatest weight (texel `vertex + offset`; Sapien `0x140597890`,
+///   `0x140595900`, Halo 2 Anniversary's `0x140595840`, `0x1405938B0`), probe
+///   entries the instance's probe, per-vertex AO that probe under the
+///   blended occlusion of the three vertices; an offset of -1 is no sample
+///   (`0x1405954A5`); the analytic light from the record
 ///   (`SetAnalyticLightInfo`);
 /// - cluster part: per-vertex when flagged `per vertex lightmap part`
 ///   (offset = the `Lbsp.clusters` record's), else the texel at the
@@ -620,11 +622,9 @@ pub fn halo4_sample(level: &Level, mappings: &LevelSampling, sampling: &Halo4Sam
         return (Halo4SampleOutcome::NoLightmapForBsp, Some(out));
     };
     let Some(found) = sampled_triangle(bsp, &hit, false) else { return failed };
-    // The three vertices' probes, blended.
-    let per_vertex = |offset: i32| {
-        let [a, b, c] = found.vertices.map(|vertex| halo4_per_vertex_sample(&bs.texels, i64::from(vertex) + i64::from(offset)));
-        Some(blend_vmf([a?, b?, c?], found.hit.weights))
-    };
+    // The texels of the triangle's corners. -1: the record names none.
+    let corners = |offset: i32| (offset != -1).then(|| found.vertices.map(|vertex| i64::from(vertex) + i64::from(offset)));
+    let per_vertex = |offset: i32| halo4_per_vertex_sample(&bs.texels, corners(offset)?[halo4_nearest_corner(found.hit.weights)]);
     let vmf = match hit.instance {
         Some(instance) => {
             out.hit_instance = Some(instance);
@@ -641,7 +641,10 @@ pub fn halo4_sample(level: &Level, mappings: &LevelSampling, sampling: &Halo4Sam
             out.analytic = sampling.analytic_light(binding.analytical_light_index, hit.bsp);
             match binding.entry {
                 Halo4Entry::StaticPerVertex => per_vertex(binding.pervertex_offset),
-                Halo4Entry::StaticProbe | Halo4Entry::StaticPerPixelAo | Halo4Entry::StaticPerVertexAo => binding.probe.map(|(v, _)| v),
+                Halo4Entry::StaticProbe | Halo4Entry::StaticPerPixelAo => binding.probe.map(|(v, _)| v),
+                Halo4Entry::StaticPerVertexAo => corners(binding.pervertex_offset)
+                    .zip(binding.probe)
+                    .and_then(|(corners, (probe, _))| halo4_per_vertex_ao_sample(&bs.texels, &probe, corners, found.hit.weights)),
                 Halo4Entry::VertexColorLighting => Some(DEFAULT_LIGHTING),
                 Halo4Entry::StaticPerPixel
                 | Halo4Entry::StaticPerPixelHybridRefinement
@@ -676,10 +679,6 @@ pub fn halo4_sample(level: &Level, mappings: &LevelSampling, sampling: &Halo4Sam
         }
         None => failed,
     }
-}
-
-fn blend_vmf([a, b, c]: [Halo4Vmf; 3], [_, s, t]: [f32; 3]) -> Halo4Vmf {
-    std::array::from_fn(|k| std::array::from_fn(|j| shade(a[k][j], b[k][j], c[k][j], s, t)))
 }
 
 /// An air probe as the blend reads it: position, name, BSP, analytical

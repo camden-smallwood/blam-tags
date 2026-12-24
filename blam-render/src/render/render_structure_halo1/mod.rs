@@ -447,3 +447,134 @@ impl FrameFeature<Halo1Game> for CeTransparents {
         out.push(Halo1Slot::Transparents, stage);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use blam_sim::camera::flying_camera::FlyingCamera;
+    use blam_sim::game::game_rules::GameRules;
+    use blam_sim::structures::cluster_partitions::engine_point;
+    use blam_sim::tag_files::test_kits;
+    use blam_tags::game::GameId;
+    use blam_tags::math::real_math::{cross, dot, length, minus};
+
+    use super::{IMMEDIATE, MIRROR_GLASS, TRANSPARENT, TRANSPARENT_WATER, VertexKind};
+    use crate::harness::world_shot::WorldShot;
+    use crate::rasterizer::rasterizer_states::CullKey;
+
+    const A30: &str = r"levels\a30\a30";
+    /// Its first BSP. a10's one transparent structure shader, `cryo glass`,
+    /// is two-sided (its flags' bit 2), so no pass of it culls; a30's lights
+    /// and glass floor are one-sided.
+    const A30_A: &str = r"levels\a30\a30_a";
+
+    /// Whether a triangle whose corners land at `clip` is drawn with `cull`:
+    /// the renderer's front face is OpenGL's counter-clockwise, every stage
+    /// turning y over (`FrontFace::Cw`, `rasterizer_states`).
+    fn drawn(cull: CullKey, clip: [[f32; 4]; 3]) -> bool {
+        let ndc = clip.map(|[x, y, _, w]| [x / w, y / w]);
+        let area: f32 = (0..3).map(|at| {
+            let (a, b) = (ndc[at], ndc[(at + 1) % 3]);
+            a[0] * b[1] - b[0] * a[1]
+        }).sum();
+        if cull == CullKey::BACK {
+            area > 0.0
+        } else if cull == CullKey::FRONT {
+            area < 0.0
+        } else {
+            true
+        }
+    }
+
+    /// With `BLAM_TEST_HCEEK`: transparent structure draws the side it faces.
+    /// a30_a's largest transparent triangle in a culled pass, read from the
+    /// tag (its `surfaces` corners in its material's `uncompressed vertices`,
+    /// wound clockwise seen from where its stored normal points), seen from
+    /// the front through the view the level is drawn with, is drawn with the
+    /// cull its loaded material's pass has, and seen from behind it is not.
+    /// The control: Direct3D's cull left unturned under the y flip would
+    /// hide its front.
+    #[test]
+    fn ce_transparent_structure_draws_its_front() {
+        let game = GameId::HaloCe;
+        let Some(kit) = test_kits::kit(game) else { return };
+        let Some(shot) = WorldShot::level(game, A30, None) else { return };
+        let bsp = kit.tags().raw((b"sbsp", A30_A)).unwrap_or_else(|why| panic!("{A30_A}: {why}"));
+        let root = bsp.root();
+        let corners: Vec<[usize; 3]> = root.elements("surfaces").iter().map(|surface| {
+            let mut at = [usize::MAX; 3];
+            if let Some(vertices) = surface.field("vertices").and_then(|field| field.as_array()) {
+                for (corner, vertex) in at.iter_mut().zip(vertices.iter()) {
+                    *corner = vertex.field("a").and_then(|field| field.value()).and_then(|value| value.int_any()).map_or(usize::MAX, |v| v as usize);
+                }
+            }
+            at
+        }).collect();
+        // The cull of each culled transparent pass a loaded material has, by
+        // the material's shader.
+        let world = &shot.preview.world;
+        let culled = |group: u32, name: &str| -> Option<CullKey> {
+            world.assets.materials.iter()
+                .filter(|material| material.origin.as_ref().is_some_and(|origin| origin.shader.group == group && origin.shader.name.as_str().eq_ignore_ascii_case(name)))
+                .find_map(|material| [TRANSPARENT, IMMEDIATE, TRANSPARENT_WATER, MIRROR_GLASS].into_iter().find_map(|entry| {
+                    let cull = material.passes.pass(entry, VertexKind::World)?.state.cull;
+                    (cull != CullKey::NONE).then_some(cull)
+                }))
+        };
+        let float = |bytes: &[u8], at: usize| bytes.get(at..at + 4).map_or(f32::NAN, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        // (area, corners, normal, cull)
+        type Candidate = (f32, [[f32; 3]; 3], [f32; 3], CullKey);
+        let mut best: Option<Candidate> = None;
+        let (mut tag_wound, mut other_wound) = (0, 0);
+        for lightmap in root.elements("lightmaps") {
+            for material in lightmap.elements("materials") {
+                let Some(shader) = material.reference("shader") else { continue };
+                let Some(cull) = culled(shader.group, shader.name) else { continue };
+                let count = material.elements("vertex buffers").first().map_or(0, |buffer| buffer.int("count").max(0) as usize);
+                let blob = material.field("uncompressed vertices").and_then(|field| field.as_data()).unwrap_or_default();
+                let vertex = |v: usize, offset: usize| [0, 1, 2].map(|k| float(blob, v * 56 + offset + 4 * k));
+                let first = material.int("surfaces").max(0) as usize;
+                let surfaces = material.int("surface count").max(0) as usize;
+                for triangle in corners.iter().skip(first).take(surfaces) {
+                    if triangle.iter().any(|&v| v >= count) {
+                        continue;
+                    }
+                    let [a, b, c] = triangle.map(|v| vertex(v, 0));
+                    let normal = vertex(triangle[0], 12);
+                    let crossed = cross(minus(b, a), minus(c, a));
+                    if dot(crossed, normal) >= 0.0 {
+                        other_wound += 1;
+                        continue;
+                    }
+                    tag_wound += 1;
+                    let area = length(crossed);
+                    if best.is_none_or(|found| area > found.0) {
+                        best = Some((area, [a, b, c], normal, cull));
+                    }
+                }
+            }
+        }
+        let (_, triangle, normal, cull) = best.unwrap_or_else(|| panic!("{A30_A}: no transparent triangle in a culled pass"));
+        assert!(tag_wound > other_wound, "{A30_A}: the tag winds its triangles clockwise from the front: {tag_wound} do, {other_wound} not");
+        let n = normal.map(|axis| axis / length(normal));
+        let center = [0, 1, 2].map(|k| (triangle[0][k] + triangle[1][k] + triangle[2][k]) / 3.0);
+        let reach = triangle.iter().map(|corner| length(minus(*corner, center))).fold(0.0_f32, f32::max);
+        let distance = (reach * 2.0).max(1.0);
+        // Off the normal a little, so that the camera never looks straight up
+        // or down.
+        let tilted = [n[0] + 0.35 * n[2].abs(), n[1] + 0.2 * n[2].abs(), n[2]];
+        let from = tilted.map(|axis| axis / length(tilted));
+        let clip = |side: f32| {
+            let eye: [f32; 3] = std::array::from_fn(|k| center[k] + side * distance * from[k]);
+            let look = from.map(|axis| -side * axis);
+            let camera = FlyingCamera {
+                position: engine_point(eye), yaw: look[1].atan2(look[0]), pitch: look[2].atan2(look[0].hypot(look[1])), ..FlyingCamera::default()
+            };
+            let view = camera.view(GameRules::of(Some(game)).camera, [640, 360]);
+            triangle.map(|corner| view.clip(corner))
+        };
+        let unturned = if cull == CullKey::FRONT { CullKey::BACK } else { CullKey::FRONT };
+        assert!(drawn(cull, clip(1.0)), "{A30_A}: seen from its front it is drawn with its pass's cull {cull:?}");
+        assert!(!drawn(cull, clip(-1.0)), "{A30_A}: seen from behind it is culled");
+        assert!(!drawn(unturned, clip(1.0)), "the control: the unturned cull hides its front");
+    }
+}

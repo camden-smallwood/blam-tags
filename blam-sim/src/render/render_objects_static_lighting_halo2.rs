@@ -895,7 +895,7 @@ impl GameLighting for Halo2ObjectLighter {
             Found::Light(sample) => (sample.radiosity.lightmap, sample.radiosity.diffuse),
             Found::Dark | Found::Nothing => (GRAY, GRAY),
         };
-        SurroundingLight { diffuse, ambient, probe: [[0.0; 4]; 10] }
+        SurroundingLight { diffuse, ambient, probe: [[0.0; 4]; 10], intensity: None, color: None }
     }
 
     fn before_all(&self, scene: &LightingScene<'_>) {

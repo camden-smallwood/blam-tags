@@ -258,7 +258,7 @@ fn reflection_pass(
 const EYE_FORWARD: u32 = 0;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::render_methods::render_method_submit_dx9::Dx9TextureSource;
     use blam_sim::render::pass_animation_halo1::{CeGlow, CeScroll};
@@ -268,7 +268,7 @@ mod tests {
 
     /// A wall with a bump map and a cube map that the engine gives here, and
     /// nothing else.
-    fn wall() -> Halo1EnvironmentShader {
+    pub(in crate::render_methods::render_method_submit_halo1) fn wall() -> Halo1EnvironmentShader {
         let detail = || Halo1DetailMap { bitmap: BitmapUse::Empty(DefaultImage::Gray), scale: 1.0, wall_scale: [1.0; 2] };
         let still = CeScroll { function: PeriodicFunction::One, period: 1.0, scale: 0.0 };
         let glow = CeGlow { on: [1.0; 3], off: [0.0; 3], function: PeriodicFunction::One, period: 1.0, phase: 0.0 };

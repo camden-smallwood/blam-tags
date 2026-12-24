@@ -7,17 +7,21 @@
 //! that doesn't is compared with the PNG under the gate's tolerance and
 //! differing-pixel count, and a failure names the stages that changed. A shot
 //! that was never recorded fails: `BLAM_RENDER_BLESS=1` records it, over an old
-//! one too.
+//! one too. `BLAM_RENDER_BLESS_ONLY=<file>` records only the pictures the file
+//! names, one a line, by name or by the test that draws them (its whole path or
+//! its last segment); the others are said and checked as in any run. A picture
+//! drawn twice in one recording run must come out the same both times.
 //!
 //! Pictures of a kit's content never go into the repository:
-//! [`check_kit_golden`] keeps them in the folder `BLAM_RENDER_GOLDENS_DIR`.
+//! [`check_kit_golden`] keeps them in the folder `BLAM_RENDER_GOLDENS_DIR`,
+//! which must be an absolute path outside it.
 //!
 //! **Skips** are said and counted per game ([`skip`]).
 //! `BLAM_TEST_REQUIRE_KITS=halo2amp_mcc,halo4_mcc` makes skips for those games
 //! failures, including a missing adapter or golden directory.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use blam_tags::game::GameId;
@@ -109,21 +113,105 @@ const BLESS: &str = "BLAM_RENDER_BLESS";
 /// The folder holding the goldens: `BLAM_RENDER_GOLDENS_DIR` where set, else
 /// this crate's `src/harness/goldens`.
 pub fn goldens_dir() -> PathBuf {
-    std::env::var_os(GOLDENS_DIR).map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("src/harness/goldens"), PathBuf::from)
+    goldens_dir_from(std::env::var_os(GOLDENS_DIR))
+}
+
+/// An empty `BLAM_RENDER_GOLDENS_DIR` counts as unset, not as the working
+/// folder.
+fn goldens_dir_from(value: Option<std::ffi::OsString>) -> PathBuf {
+    value.filter(|dir| !dir.is_empty()).map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("src/harness/goldens"), PathBuf::from)
 }
 
 fn blessing() -> bool {
-    std::env::var_os(BLESS).is_some_and(|value| value == "1")
+    blessing_from(std::env::var_os(BLESS).as_deref())
 }
 
-/// One read-modify-write of a JSON file at a time across the test threads.
-static GOLDENS: Mutex<()> = Mutex::new(());
+/// Only the value `1` records.
+fn blessing_from(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
+const BLESS_ONLY: &str = "BLAM_RENDER_BLESS_ONLY";
+
+/// Whether this run records the picture `name`: it blesses, and
+/// `BLAM_RENDER_BLESS_ONLY`, where it names a file, lists the picture or the
+/// test drawing it. One left out is said, and checked as in any run.
+fn records(name: &str) -> bool {
+    if !blessing() {
+        return false;
+    }
+    let Some(only) = bless_only() else { return true };
+    let test = std::thread::current().name().unwrap_or("").to_owned();
+    let listed = listed(&only, &test, name);
+    if !listed {
+        eprintln!("{name}: not on {BLESS_ONLY}'s list (test {test}); checked, not recorded");
+    }
+    listed
+}
+
+/// The entries of `BLAM_RENDER_BLESS_ONLY`'s file, or none when it is unset;
+/// panics when the file won't read.
+fn bless_only() -> Option<Vec<String>> {
+    let path = std::env::var_os(BLESS_ONLY).filter(|path| !path.is_empty())?;
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|why| panic!("{BLESS_ONLY} {}: {why}", Path::new(&path).display()));
+    Some(parse_bless_only(&text))
+}
+
+/// One entry a line; blank lines and `#` comments left out.
+fn parse_bless_only(text: &str) -> Vec<String> {
+    text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).map(str::to_owned).collect()
+}
+
+/// Whether the picture `name`, drawn by `test` (its thread's name, the test's
+/// whole path), is on the list `only`.
+fn listed(only: &[String], test: &str, name: &str) -> bool {
+    let last = test.rsplit("::").next().unwrap_or(test);
+    only.iter().any(|entry| entry == name || (!test.is_empty() && (entry == test || entry == last)))
+}
+
+/// Panics unless `folder` is an absolute path without `..` and outside the
+/// repository this crate is in (its nearest existing ancestor resolved): the
+/// pictures of a kit are game art.
+fn assert_outside_repository(folder: &Path) {
+    assert!(
+        folder.is_absolute() && !folder.components().any(|part| part == Component::ParentDir),
+        "{GOLDENS_DIR} must be an absolute path without `..`, not {}",
+        folder.display()
+    );
+    let repository = repository();
+    let mut nearest = folder.to_path_buf();
+    let mut rest = Vec::new();
+    while !nearest.exists() {
+        let Some(name) = nearest.file_name().map(ToOwned::to_owned) else { break };
+        rest.push(name);
+        nearest.pop();
+    }
+    let mut resolved = nearest.canonicalize().unwrap_or(nearest);
+    resolved.extend(rest.iter().rev());
+    assert!(
+        !resolved.starts_with(&repository),
+        "{GOLDENS_DIR} is inside the repository ({}): pictures of a kit are game art and never go in it",
+        resolved.display()
+    );
+}
+
+/// The repository: the nearest folder holding `.git` above this crate, else
+/// the crate's own folder.
+fn repository() -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = manifest.canonicalize().unwrap_or_else(|_| manifest.to_path_buf());
+    manifest.ancestors().find(|folder| folder.join(".git").exists()).unwrap_or(&manifest).to_path_buf()
+}
+
+/// One read-modify-write of a JSON file at a time across the test threads; it
+/// holds the pictures recorded this run, by path, and their hashes.
+static GOLDENS: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
 
 /// Check shot `name` (`width × height` RGBA8) against this adapter's golden;
 /// panics when there is none, or when it is off by more than `tol` in more than
 /// `max_diff_px` pixels.
 pub fn check_golden(gpu: &Gpu, name: &str, size: [u32; 2], rgba: &[u8], tol: f32, max_diff_px: usize) -> Golden {
-    check_golden_in(&goldens_dir(), &gpu.adapter_key(), blessing(), &GoldenShot { name, size, rgba, stages: &[] }, tol, max_diff_px)
+    check_golden_in(&goldens_dir(), &gpu.adapter_key(), records(name), &GoldenShot { name, size, rgba, stages: &[] }, tol, max_diff_px)
 }
 
 /// [`check_golden`] of a picture of `game`'s kit content, with its frame's
@@ -138,8 +226,9 @@ pub fn check_kit_golden(gpu: &Gpu, game: GameId, name: &str, picture: &Picture, 
         return None;
     };
     assert!(!dir.is_empty(), "{name}: {GOLDENS_DIR} must name a folder");
+    assert_outside_repository(Path::new(&dir));
     let shot = GoldenShot { name, size: picture.size, rgba: &picture.ldr, stages };
-    Some(check_golden_in(Path::new(&dir), &gpu.adapter_key(), blessing(), &shot, tol, max_diff_px))
+    Some(check_golden_in(Path::new(&dir), &gpu.adapter_key(), records(name), &shot, tol, max_diff_px))
 }
 
 struct GoldenShot<'a> {
@@ -159,12 +248,17 @@ impl GoldenShot<'_> {
 fn check_golden_in(dir: &Path, adapter: &str, bless: bool, shot: &GoldenShot<'_>, tol: f32, max_diff_px: usize) -> Golden {
     let &GoldenShot { name, size, rgba, stages } = shot;
     assert_eq!(rgba.len(), size[0] as usize * size[1] as usize * 4, "{name}: a picture of the wrong size");
-    let _guard = GOLDENS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut recorded = GOLDENS.lock().unwrap_or_else(PoisonError::into_inner);
     let json_path = dir.join(format!("{adapter}.json"));
     let png_path = dir.join(adapter).join(format!("{name}.png"));
     let mut table = read_table(&json_path);
     let hash = sha256_hex(rgba);
     if bless {
+        // A picture that changes between draws is no golden.
+        if let Some(earlier) = recorded.get(&png_path) {
+            assert_eq!(earlier, &hash, "{name}: drawn twice this run, differently; its picture is not the same from one draw to the next");
+            return Golden::Recorded;
+        }
         std::fs::create_dir_all(dir.join(adapter)).unwrap_or_else(|why| panic!("{}: {why}", dir.join(adapter).display()));
         shot.save(&png_path).unwrap_or_else(|why| panic!("{name}: {why}"));
         let mut entry = serde_json::json!({ "sha256": hash, "size": size });
@@ -175,6 +269,7 @@ fn check_golden_in(dir: &Path, adapter: &str, bless: bool, shot: &GoldenShot<'_>
         let text = format!("{:#}\n", serde_json::Value::Object(table));
         std::fs::write(&json_path, text).unwrap_or_else(|why| panic!("{}: {why}", json_path.display()));
         eprintln!("{name}: recorded {}", png_path.display());
+        recorded.insert(png_path, hash);
         return Golden::Recorded;
     }
     let Some(golden) = table.get(name) else {
@@ -331,5 +426,75 @@ mod tests {
         assert!(required_kits("").is_empty());
         assert_eq!(required_kits("halo2amp_mcc, halo3_mcc"), [GameId::Halo2Amp, GameId::Halo3]);
         assert!(std::panic::catch_unwind(|| required_kits("halo2a")).is_err(), "a wrong id passes for none");
+    }
+
+    /// A picture drawn twice in one recording run must come out the same: the
+    /// same picture again is taken, another one is refused.
+    #[test]
+    fn a_picture_recorded_differently_twice_is_refused() {
+        let dir = std::env::temp_dir().join(format!("blam-render-goldens-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let record = |rgba: &[u8]| check_golden_in(&dir, "test-adapter", true, &GoldenShot { name: "twice", size: [1, 1], rgba, stages: &[] }, 0.0, 0);
+        assert_eq!(record(&[1, 2, 3, 4]), Golden::Recorded);
+        assert_eq!(record(&[1, 2, 3, 4]), Golden::Recorded, "the same picture again");
+        let refused = std::panic::catch_unwind(|| record(&[9, 2, 3, 4]));
+        assert!(refused.is_err(), "a picture drawn two ways was recorded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The list takes a picture by its name, or a test by its whole path or
+    /// its last segment; anything else, and every picture of a test it does
+    /// not name, is left out.
+    #[test]
+    fn the_bless_list_takes_named_pictures_and_tests_only() {
+        let only = parse_bless_only("# passing on the checkpoint\n\nhalo3_mcc-level\n  object_goldens_match  \n");
+        assert_eq!(only, ["halo3_mcc-level", "object_goldens_match"]);
+        assert!(listed(&only, "", "halo3_mcc-level"));
+        assert!(listed(&only, "render::render_level_tests::object_goldens_match", "halo4_mcc-object-warthog"));
+        assert!(listed(&only, "object_goldens_match", "reach_mcc-object-warthog"));
+        assert!(!listed(&only, "render::render_level_tests::basic_object_goldens", "halo4_mcc-object-warthog"));
+        assert!(!listed(&only, "", "halo3_mcc-level-2"));
+    }
+
+    /// Pictures of a kit never go in the repository: a folder inside it, even
+    /// one not made yet, is refused, as are the repository itself, a relative
+    /// folder and one with `..`; the temporary folder is taken.
+    #[test]
+    fn kit_pictures_inside_the_repository_are_refused() {
+        let repository = repository();
+        assert!(repository.join(".git").exists() || repository.ends_with("blam-render"));
+        let refused = |folder: PathBuf| std::panic::catch_unwind(|| assert_outside_repository(&folder)).is_err();
+        assert!(refused(Path::new(env!("CARGO_MANIFEST_DIR")).join("not-made-yet").join("goldens")), "a folder in the repository was taken");
+        assert!(refused(repository), "the repository itself was taken");
+        assert!(refused(PathBuf::from("relative")), "a relative folder was taken");
+        assert!(refused(std::env::temp_dir().join("..").join("goldens")), "a folder with `..` was taken");
+        assert_outside_repository(&std::env::temp_dir().join("blam-render-kit-goldens-outside"));
+    }
+
+    #[test]
+    fn an_empty_gate_folder_variable_counts_as_unset() {
+        let crate_goldens = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/harness/goldens");
+        assert_eq!(goldens_dir_from(Some("".into())), crate_goldens);
+        assert_eq!(goldens_dir_from(None), crate_goldens);
+        assert_eq!(goldens_dir_from(Some("/gates".into())), PathBuf::from("/gates"));
+    }
+
+    #[test]
+    fn preview_baseline_writes_require_an_explicit_one() {
+        assert!(!blessing_from(None));
+        for value in ["", "0", "false", "true", "01", "1 "] {
+            assert!(!blessing_from(Some(value.as_ref())), "{value:?}");
+        }
+        assert!(blessing_from(Some("1".as_ref())));
+    }
+
+    /// A line recorded twice and now once is named; a line now there three
+    /// times where once was recorded is named twice.
+    #[test]
+    fn a_dropped_repeat_line_is_named_not_called_a_reordering() {
+        let lines = |list: &[&str]| -> Vec<String> { list.iter().map(|line| (*line).to_owned()).collect() };
+        assert_eq!(changed_lines(&lines(&["a", "b", "b"]), &lines(&["b", "a"])), ["- b"]);
+        assert!(changed_lines(&lines(&["a", "b"]), &lines(&["b", "a"])).is_empty());
+        assert_eq!(changed_lines(&lines(&["a"]), &lines(&["a", "a", "a"])), ["+ a", "+ a"]);
     }
 }

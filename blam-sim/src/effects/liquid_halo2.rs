@@ -110,6 +110,13 @@ impl LiquidWorld {
         self.attached.extend(carried.liquids.iter().filter(|item| family.contains(&item.at.object)).cloned());
     }
 
+    /// What `family` hangs on itself is now `liquids`: it draws other
+    /// permutations. The runs are made anew each step.
+    pub(crate) fn rehang(&mut self, family: &[ObjectIndex], liquids: Vec<Carried<LiquidDefinition>>) {
+        self.attached.retain(|item| !family.contains(&item.at.object));
+        self.attached.extend(liquids);
+    }
+
     pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
         self.runs.clear();
         let mut slots = BTreeMap::<ObjectIndex, u32>::new();

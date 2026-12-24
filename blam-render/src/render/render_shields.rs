@@ -17,6 +17,30 @@
 //!   camouflage, 0x6204E0 queues it (0x620890) before the camouflage's branch,
 //!   0x753E10 draws the queue after the last camouflaged part of the same
 //!   object, and 0x7B3BB0, which draws the plasma, asks for no camouflage.
+//! - **Halo 2:** the overlay shaders of the `.model`: the hologram's and the
+//!   shield's two. They have no stage of their own. MCC Sapien submits the model
+//!   once more with each (`0x672760`), so [`ShieldLayer::submit`] puts them into
+//!   the view and the layers of their passes draw them. Those two submissions
+//!   carry section flag 0x8000 (`0x672C11`, `0x672C83`): a layer then draws the
+//!   parts with the submission's shader in place of their own (`0x82B639` hands
+//!   the override to `0x81F630`, which looks it up at `0x81F782`), as our cover
+//!   does with its one material. The shield's strength (+1DCh) is kept as a
+//!   byte at +77h of the part's render state (`0x81E9D7`; the state is the
+//!   datum of `0x13C4EC8` from +BCh, `0x81A930`). Nothing reads that byte:
+//!   not the thirteen other functions that take a part's state from the
+//!   section list (`0x81EDB0`; only `0xAA77C1` and `0xAA7841` read the
+//!   camouflage byte beside it, +76h), nor those that reach the datum, so it
+//!   changes nothing here. The hologram's submission takes the children of the
+//!   object along (`0x672982`, `0x672DFD`), so what it carries wears its
+//!   hologram shader too ([`handed_down`]); the shield's two leave them out
+//!   (`0x672C38`, `0x672C9D`). While a hologram runs the object is a group: its
+//!   own parts leave the world's layers with it (see
+//!   `render_player_view_halo2`). A shield
+//!   makes no group: the group of type 1 (`0x672B27`) comes with the
+//!   submission of flag 2, the active camouflage ("active camo group",
+//!   `0x81FE78`), and is drawn as a node of the sorted list there. A shield on
+//!   an object that is in a group is drawn with that (`0x672BB6`, `0x672C71`
+//!   copy the object's data, its group too).
 //! - **Halo 3 and ODST:** a unit's damage and its overshield
 //!   ([`ShieldImpactRule`]).
 //! - **Reach, Halo 4 and Halo 2 Anniversary:** the `shield_impact` parts of
@@ -27,6 +51,11 @@
 //! object, so it is there exactly as far as the object is: each piece takes the
 //! fade and the parts that the view chose for the mesh it covers. It has no
 //! distance of its own.
+//!
+//! **Where it draws.** Reach sorts each object's shields among the
+//! see-through parts, one element at the object's bounding sphere center 5 cm
+//! nearer (`ShieldLayer::sorted_groups`); the other games draw them in a
+//! stage of their own after the sorted list.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
@@ -42,8 +71,10 @@ use blam_sim::effects::effects::definition::{EffectDefinition, EffectPart, Effec
 use blam_sim::effects::effects::started::{EffectHost, StartedEffect};
 use blam_sim::effects::sort_bias::SortBias;
 use blam_sim::objects::carried::CarriedThings;
-use blam_sim::objects::damage_reach::ShieldImpactRule;
+use blam_sim::models::model_definitions_halo2::{OverlayKind, OverlayShader};
+use blam_sim::objects::damage_reach::{OVERSHIELD, SHIELD_DAMAGE, ShieldImpactRule};
 use blam_sim::objects::object_definitions::{ObjectDefinition, ObjectModel};
+use blam_sim::objects::object_functions::names::FunctionName;
 use blam_sim::objects::object_markers::MarkerAt;
 use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex};
 use blam_sim::objects::object_states::ObjectStates;
@@ -76,20 +107,22 @@ use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, P
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_mesh::{MeshDesc, MeshId, MeshPart, PartKind, SortPoint};
 use crate::render::render_object_layer::{ObjectLayer, ObjectSlots};
-use crate::render::render_object_model::{ModelMeshes, ModelRules, ModelSpec, PartRole};
+use crate::render::render_object_model::{ModelMeshes, ModelPart, ModelRules, ModelSpec, PartRole};
+use crate::render::render_objects_halo2::overlay_materials;
 use crate::render::render_rules::RenderRules;
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{
-    DrawOrder, DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageParts, StageView,
-    TargetRef, TargetSet,
+    DrawOrder, DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, SortedGroup, StageDesc, StageKind, StageParts,
+    StageView, TargetRef, TargetSet,
 };
 use crate::render::render_visibility::VisibleSet;
-use crate::render::render_world::LevelAssets;
+use crate::render::render_world::{LevelAssets, WorldRef};
 use crate::render::views::game_views::{Halo1Game, Halo3Game, Halo4Game, ReachGame};
+use crate::render::views::render_player_view_halo2::{entries, family_path};
 use crate::render_methods::dx9_material::{Dx9Material, Dx9Place};
 use crate::render_methods::gen3_entries::{ALBEDO, LIT, StateRule};
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, baked_sampler, fault_text};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, baked_sampler, fault_text, guarded_material};
 use crate::render_methods::material_pass_rules::MaterialPassRules;
 use crate::render_methods::material_refresh::MaterialOrigin;
 use crate::render_methods::render_method_submit::{
@@ -98,6 +131,9 @@ use crate::render_methods::render_method_submit::{
 };
 use crate::render_methods::render_method_submit_halo1::TRANSPARENT;
 use crate::render_methods::shader_pass::{ShaderPass, named_texture};
+
+/// A slot a shield is drawn over: its instance, distance and parts.
+type ShownSlot = (u32, f32, Arc<[u16]>);
 
 /// The one entry of a `shield_impact` material.
 pub const SHIELD: EntryName = EntryName("shield");
@@ -117,6 +153,10 @@ pub trait ShieldDrawRules: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy)]
 pub struct Halo1ShieldRules;
 
+/// Halo 2: no `shield_impact` tag, the overlay shaders of the `.model`.
+#[derive(Debug, Clone, Copy)]
+pub struct Halo2ShieldRules;
+
 /// Halo 3 and, with `odst`, ODST.
 #[derive(Debug, Clone, Copy)]
 pub struct Halo3ShieldRules {
@@ -134,6 +174,16 @@ pub struct ReachShieldRules;
 pub struct Halo4ShieldRules;
 
 impl ShieldDrawRules for Halo1ShieldRules {
+    fn material(&self, _cx: &MaterialBuild<'_>, _impact: &ShieldImpactDefinition, _of: &MaterialEntry) -> Option<MaterialEntry> {
+        None
+    }
+
+    fn bias(&self) -> SortBias {
+        SortBias::default()
+    }
+}
+
+impl ShieldDrawRules for Halo2ShieldRules {
     fn material(&self, _cx: &MaterialBuild<'_>, _impact: &ShieldImpactDefinition, _of: &MaterialEntry) -> Option<MaterialEntry> {
         None
     }
@@ -338,6 +388,8 @@ impl MaterialPasses for Undrawn {
 enum Source {
     /// Halo CE.
     Modifier(TagReference),
+    /// Halo 2.
+    Overlay(OverlayShader),
     /// Halo 3 and ODST.
     Flash(ShieldImpactRule, Arc<ShieldImpactDefinition>),
     /// Reach and later: that of the object's damage sections.
@@ -350,6 +402,7 @@ impl Source {
     fn tag(&self) -> &TagReference {
         match self {
             Self::Modifier(shader) => shader,
+            Self::Overlay(overlay) => &overlay.shader,
             Self::Flash(_, impact) | Self::Own(impact) | Self::Effect(impact) => &impact.tag,
         }
     }
@@ -396,7 +449,7 @@ impl<'a> Sources<'a> {
         let own = match self.own.get(&(Arc::as_ptr(definition) as usize)) {
             Some(own) => own.clone(),
             None => {
-                let own: Vec<Source> = own_shield(self.tags, self.game, definition).into_iter().collect();
+                let own = own_shields(self.tags, self.game, definition);
                 self.own.insert(Arc::as_ptr(definition) as usize, own.clone());
                 own
             }
@@ -442,7 +495,14 @@ fn effect_shields(
     }
 }
 
-/// The shield an object has without any effect.
+/// The shields an object has without any effect.
+fn own_shields(tags: &Tags, game: GameId, definition: &ObjectDefinition) -> Vec<Source> {
+    match game {
+        GameId::Halo2 => definition.overlays.iter().cloned().map(Source::Overlay).collect(),
+        _ => own_shield(tags, game, definition).into_iter().collect(),
+    }
+}
+
 fn own_shield(tags: &Tags, game: GameId, definition: &ObjectDefinition) -> Option<Source> {
     match game {
         GameId::HaloCe => {
@@ -460,7 +520,7 @@ fn own_shield(tags: &Tags, game: GameId, definition: &ObjectDefinition) -> Optio
             impact.halo3.is_some().then_some(Source::Flash(rule, impact))
         }
         GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => impact_of(tags, game, &model_tag(tags, definition)?).map(Source::Own),
-        // Halo 2's shield is a layer of the object's own shaders.
+        // Halo 2 can have several ([`own_shields`]).
         GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
     }
 }
@@ -528,7 +588,7 @@ struct Covers<'a, R: ?Sized> {
     /// By the covered mesh and the shield's tag.
     meshes: HashMap<(MeshId, TagReference), Option<Cover>>,
     /// By the shield's tag and what it covers.
-    materials: HashMap<(TagReference, Under), Option<MaterialId>>,
+    materials: HashMap<(TagReference, Under), Arc<[MaterialId]>>,
     /// The shields' passes so far. Covered materials that differ in nothing a
     /// shield reads share one.
     passes: Vec<(TagReference, PassRef, MaterialId)>,
@@ -558,6 +618,7 @@ impl<'a, R: ShieldDrawRules + ?Sized> Covers<'a, R> {
         let mut parts = Vec::new();
         let mut follows = Vec::new();
         let mut taken = HashSet::new();
+        let triangles = |part: &MeshPart, of: &ModelPart| (part.index_start, part.index_count, of.region, of.permutation, of.levels, of.instance);
         for (number, (part, of)) in (0..=u16::MAX).zip(desc.parts.iter().zip(&covered.parts)) {
             match of.role {
                 // Whether a decal takes the shield is the game's rule.
@@ -568,12 +629,28 @@ impl<'a, R: ShieldDrawRules + ?Sized> Covers<'a, R> {
             // A shader with several passes of its own has as many parts over
             // the same triangles. The same triangles in two permutations are
             // two parts, for they show at different times.
-            if !taken.insert((part.index_start, part.index_count, of.region, of.permutation, of.levels, of.instance)) {
+            if !taken.insert(triangles(part, of)) {
                 continue;
             }
             let Some(under) = sink.material_entry(part.material, self.existing.map(|assets| assets.materials.as_slice())).cloned() else { continue };
             let revision = Under::Material(under.passes.revision());
-            if let Some(material) = self.material(sink, source, revision, &under) {
+            let materials = self.material(sink, source, revision, &under);
+            if matches!(source, Source::Overlay(_)) {
+                let drawn = |material: MaterialId| {
+                    let mut drawn = Vec::new();
+                    if let Some(material) = sink.material_entry(material, self.existing.map(|assets| assets.materials.as_slice())) {
+                        material.passes.passes(&mut |entry, _, _| drawn.push(entry));
+                    }
+                    drawn
+                };
+                let same = desc.parts.iter().zip(&covered.parts).filter(|(other, its)| triangles(other, its) == triangles(part, of));
+                let own: Vec<EntryName> = same.flat_map(|(other, _)| drawn(other.material)).collect();
+                let cover: Vec<EntryName> = materials.iter().flat_map(|material| drawn(*material)).collect();
+                if hologram_leaves_out(&own, &cover) {
+                    continue;
+                }
+            }
+            for &material in materials.iter() {
                 parts.push(MeshPart { material, kind: PartKind::Transparent, ce_link: None, ..part.clone() });
                 follows.push(Follows::Part(number));
             }
@@ -605,7 +682,7 @@ impl<'a, R: ShieldDrawRules + ?Sized> Covers<'a, R> {
             for (part, (shader, shows_with)) in piece.desc.parts.iter().zip(&piece.parts) {
                 let origin = MaterialOrigin { shader: shader.clone(), place: MethodPlace::Tag };
                 let under = MaterialEntry { passes: Arc::new(Undrawn), origin: Some(origin), wants_scope_camera: false };
-                if let Some(material) = self.material(sink, source, Under::Shader(shader.clone()), &under) {
+                for &material in self.material(sink, source, Under::Shader(shader.clone()), &under).iter() {
                     parts.push(MeshPart { material, ..part.clone() });
                     follows.push(*shows_with);
                 }
@@ -628,21 +705,23 @@ impl<'a, R: ShieldDrawRules + ?Sized> Covers<'a, R> {
         Some(Cover { mesh: sink.mesh(mesh), follows: follows.into() })
     }
 
-    fn material(&mut self, sink: &mut SceneSink, source: &Source, key: Under, under: &MaterialEntry) -> Option<MaterialId> {
+    fn material(&mut self, sink: &mut SceneSink, source: &Source, key: Under, under: &MaterialEntry) -> Arc<[MaterialId]> {
         let tag = source.tag();
         let (key, entry) = match source {
-            Source::Modifier(_) => (Under::Any, TRANSPARENT),
+            Source::Modifier(_) | Source::Overlay(_) => (Under::Any, TRANSPARENT),
             Source::Flash(..) | Source::Own(_) | Source::Effect(_) => (key, SHIELD),
         };
         let key = (tag.clone(), key);
         if let Some(known) = self.materials.get(&key) {
-            return *known;
+            return Arc::clone(known);
         }
-        let made = match source {
-            Source::Modifier(shader) => modifier_material(self.cx, shader),
-            Source::Flash(_, impact) | Source::Own(impact) | Source::Effect(impact) => self.rules.material(self.cx, impact, under),
-        };
-        let id = made.map(|made| {
+        let shader = self.cx.tags.key(tag).ok();
+        let made: Vec<MaterialEntry> = guarded_material(self.cx.tags, shader.as_ref(), || match source {
+            Source::Modifier(shader) => modifier_material(self.cx, shader).into_iter().collect(),
+            Source::Overlay(overlay) => overlay_materials(self.cx, &overlay.shader),
+            Source::Flash(_, impact) | Source::Own(impact) | Source::Effect(impact) => self.rules.material(self.cx, impact, under).into_iter().collect(),
+        });
+        let ids: Arc<[MaterialId]> = made.into_iter().map(|made| {
             let pass = [VertexKind::Skinned, VertexKind::Rigid].into_iter().find_map(|vertex| made.passes.pass(entry, vertex));
             let same = pass.as_ref().and_then(|pass| self.passes.iter().find(|(of, known, _)| of == tag && Arc::ptr_eq(known, pass)));
             match same {
@@ -653,9 +732,9 @@ impl<'a, R: ShieldDrawRules + ?Sized> Covers<'a, R> {
                     id
                 }
             }
-        });
-        self.materials.insert(key, id);
-        id
+        }).collect();
+        self.materials.insert(key, Arc::clone(&ids));
+        ids
     }
 }
 
@@ -765,6 +844,9 @@ pub struct ShieldLayer<R: ShieldDrawRules> {
 #[derive(Debug, Clone)]
 pub(crate) struct ShieldDraw {
     object: ObjectIndex,
+    /// The object whose functions turn an overlay shader on: `object`, or in
+    /// Halo 2 one that it hangs on ([`handed_down`]).
+    driver: ObjectIndex,
     source: Source,
     /// The slots of the object's own instances.
     near: Vec<u32>,
@@ -799,6 +881,37 @@ impl ShieldDraw {
     }
 }
 
+/// Halo 2: whether an overlay shader with the layers `cover` does not draw over
+/// a part whose own shader has the layers `own`. MCC Sapien asks it for each
+/// part (0x81F87A to 0x81F88C, on the layer masks of the two templates): the
+/// overlay has the hologram layer (21), and the part's shader has
+/// self-illumination (7) or the transparent layer (15) but neither the texaccum
+/// (1) nor a lightmap (3), as a glow or a pane of glass.
+fn hologram_leaves_out(own: &[EntryName], cover: &[EntryName]) -> bool {
+    let has = |wanted: &[EntryName]| own.iter().any(|entry| wanted.contains(entry));
+    cover.contains(&entries::HOLOGRAM)
+        && has(&[entries::SELF_ILLUMINATION, entries::TRANSPARENT])
+        && !has(&[entries::TEXACCUM, entries::LIGHTMAP, entries::OBJECT_LIGHTMAP])
+}
+
+/// Halo 2: the hologram shaders that `object` wears of what it hangs on, the
+/// root's first, each with the object whose it is. The hologram's submission
+/// takes the children along with its shader (MCC Sapien 0x672982 to 0x67299C,
+/// 0x672D03 to 0x672DFD), a multiplayer objective too: that loses only a
+/// camouflage group's (0x672D12).
+fn handed_down(objects: &LevelObjects, object: ObjectIndex) -> Vec<(ObjectIndex, Source)> {
+    if objects.game != GameId::Halo2 {
+        return Vec::new();
+    }
+    let above = family_path(objects, object).into_iter().filter(|&above| above != object);
+    above
+        .flat_map(|above| {
+            let overlays = objects.definition_of(above).map(|definition| definition.overlays.as_slice()).unwrap_or_default();
+            overlays.iter().filter(|overlay| overlay.kind == OverlayKind::Hologram).map(move |overlay| (above, Source::Overlay(overlay.clone())))
+        })
+        .collect()
+}
+
 pub(crate) struct ShieldBuilder<'a> {
     sources: Sources<'a>,
     covers: Covers<'a, dyn ShieldDrawRules>,
@@ -812,7 +925,8 @@ impl<'a> ShieldBuilder<'a> {
             GameId::Halo3Odst => &Halo3ShieldRules { odst: true },
             GameId::HaloReach => &ReachShieldRules,
             GameId::Halo4 | GameId::Halo2Amp => &Halo4ShieldRules,
-            GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return None,
+            GameId::Halo2 => &Halo2ShieldRules,
+            GameId::CampaignEvolved | GameId::Halo5 => return None,
         };
         let effects = matches!(cx.game, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp);
         Some(Self {
@@ -832,12 +946,16 @@ impl<'a> ShieldBuilder<'a> {
     ) -> Vec<ShieldDraw> {
         let Some(definition) = objects.definition_of(object) else { return Vec::new() };
         let mut draws = Vec::new();
-        for source in self.sources.of(object, definition) {
+        let own = self.sources.of(object, definition).into_iter().map(|source| (object, source));
+        for (driver, source) in handed_down(objects, object).into_iter().chain(own) {
             let mut pieces = Vec::new();
             if let Some(model) = &slots.model {
                 for (&(over, at), row) in slots.near.iter().zip(near_rows) {
                     let Some(cover) = self.covers.over(sink, model, at, &source) else { continue };
-                    let slot = sink.instance(shield_row(row, cover.mesh, object));
+                    let row = shield_row(row, cover.mesh, object);
+                    // The first frame draws every one, by its row.
+                    let parts = if self.sources.game == GameId::Halo2 { PartChoice::All } else { row.parts.clone() };
+                    let slot = sink.instance(Instance { parts, ..row });
                     pieces.push(ShieldPiece { slot, over: Some(over), follows: cover.follows });
                 }
             }
@@ -854,7 +972,7 @@ impl<'a> ShieldBuilder<'a> {
                 }
             }
             if !pieces.is_empty() {
-                draws.push(ShieldDraw { object, source, near: slots.near.iter().map(|(slot, _)| *slot).collect(), pieces });
+                draws.push(ShieldDraw { object, driver, source, near: slots.near.iter().map(|(slot, _)| *slot).collect(), pieces });
             }
         }
         draws
@@ -905,18 +1023,113 @@ impl<R: ShieldDrawRules> ShieldLayer<R> {
 
     /// The shields that show in this view. `None`: none does.
     fn stage(&self, cx: &FrameContext<'_>) -> Option<StageDesc> {
+        let (shown, overrides) = self.shown(cx)?;
+        Some(shown_stage(self.game, cx.input.view, shown, overrides))
+    }
+
+    /// The pieces that show in this view (slot, fade, parts) and the values
+    /// they draw with. `None`: none does.
+    fn shown(&self, cx: &FrameContext<'_>) -> Option<(Vec<ShownSlot>, DrawOverrides)> {
         if cx.input.studio.as_ref().is_some_and(|studio| !studio.switches.shield) {
             return None;
         }
-        let (states, seen) = (cx.world.objects, &cx.visible.set);
+        let states = cx.world.objects;
         let running = self.running(cx);
         let depth = depth_constants(&cx.input.view);
+        let mut overrides = DrawOverrides::default();
+        let shown = self.showing(cx.world, &cx.visible.set, |draw| draw.look(states, &running), |slot, values| {
+            for (at, (name, mut value)) in ShieldValues::NAMES.into_iter().zip(values.0).enumerate() {
+                if at == DEPTH_CONSTANTS {
+                    [value[1], value[2]] = depth;
+                }
+                overrides.values.push((Some(slot), name, OverrideValue::Vec4(value)));
+            }
+        });
+        (!shown.is_empty()).then_some((shown, overrides))
+    }
 
+    /// Reach: each object's shields as one element of the sorted transparents
+    /// (`render_transparents`, Sapien 0x140B74C80). Sapien adds a visibility
+    /// object that has a shield (0x140BADF9C, 0x140BAF72D, 0x140BB012E call
+    /// 0x140B9B3C0) to that list (`add_element` 0x140BB51C0) at layer 2 with no
+    /// plane and offset -0.05 (`dword_14196D67C`, so 5 cm nearer, 0x140BB5871),
+    /// sorted from the visibility object's +0x5C. That point is the object's
+    /// bounding sphere center: 0x140AE7450 copies the object's +0x20 center
+    /// and +0x2C radius into the visibility object's +0x5C and +0x68
+    /// (0x140AE757A to 0x140AE758C) and measures its level of detail from them
+    /// (0x140AE75AA); 0x140A53C30 copies the visibility object into the list.
+    fn sorted_groups(&self, cx: &FrameContext<'_>) -> Vec<SortedGroup> {
+        let Some((shown, overrides)) = self.shown(cx) else { return Vec::new() };
+        let mut objects: Vec<(ObjectIndex, Vec<ShownSlot>)> = Vec::new();
+        for piece in shown {
+            let Some(object) = cx.world.instance(piece.0).object else { continue };
+            match objects.iter_mut().find(|(owner, _)| *owner == object) {
+                Some((_, pieces)) => pieces.push(piece),
+                None => objects.push((object, vec![piece])),
+            }
+        }
+        let states = cx.world.objects;
+        objects
+            .into_iter()
+            .map(|(object, pieces)| {
+                let values = overrides.values.iter().filter(|(slot, ..)| slot.is_some_and(|slot| pieces.iter().any(|piece| piece.0 == slot))).cloned().collect();
+                let own = DrawOverrides { values, ..DrawOverrides::default() };
+                SortedGroup {
+                    center: states.row(object).sphere.center,
+                    offset: REACH_SHIELD_SORT_OFFSET,
+                    stages: vec![shown_stage(self.game, cx.input.view, pieces, own)],
+                }
+            })
+            .collect()
+    }
+
+    /// Halo 2: puts the overlay shaders that show into the view, over the parts
+    /// that it chose of their objects. `shields`: whether the shield's two may.
+    pub(crate) fn submit(&self, world: WorldRef<'_>, shields: bool, set: &mut VisibleSet) {
+        let is_cover = |slot: u32| world.instance(slot).tags.intersects(DrawableTags::SHIELD);
+        let states = world.objects;
+        let shows = |draw: &ShieldDraw| {
+            let shown = matches!(&draw.source, Source::Overlay(overlay) if shields || overlay.kind == OverlayKind::Hologram);
+            if shown { draw.look(states, &[]) } else { None }
+        };
+        let shown = self.showing(world, set, shows, |_, _| {});
+        // Made anew: what the set has worked out was of the old list.
+        let before = std::mem::take(set);
+        set.occluder_filter = before.occluder_filter;
+        set.instances = before.instances;
+        set.instances.retain(|&(slot, _)| !is_cover(slot));
+        set.parts = before.parts;
+        set.parts.retain(|&(slot, _)| !is_cover(slot));
+        for (slot, fade, parts) in shown {
+            set.instances.push((slot, fade));
+            set.parts.push((slot, parts));
+        }
+        set.parts.sort_unstable_by_key(|(slot, _)| *slot);
+    }
+
+    /// The pieces of the hologram shaders that `object` wears, each with the
+    /// object whose shader it is.
+    pub(crate) fn holograms(&self, object: ObjectIndex) -> impl Iterator<Item = (u32, ObjectIndex)> {
+        self.draws
+            .iter()
+            .filter(move |draw| draw.object == object && matches!(&draw.source, Source::Overlay(overlay) if overlay.kind == OverlayKind::Hologram))
+            .flat_map(|draw| draw.pieces.iter().map(|piece| (piece.slot, draw.driver)))
+    }
+
+    /// The pieces that show with what is `seen` of their objects: slot, fade and
+    /// parts. `moving` hears of the values of each.
+    fn showing(
+        &self,
+        world: WorldRef<'_>,
+        seen: &VisibleSet,
+        look: impl Fn(&ShieldDraw) -> Option<Look>,
+        mut moving: impl FnMut(u32, &ShieldValues),
+    ) -> Vec<(u32, f32, Arc<[u16]>)> {
+        let states = world.objects;
         // Slot, the instance whose fade it takes, and its parts.
         let mut shown: Vec<(u32, u32, Arc<[u16]>)> = Vec::new();
-        let mut overrides = DrawOverrides::default();
         for draw in &self.draws {
-            if draw.object.at() >= states.len() {
+            if draw.object.at().max(draw.driver.at()) >= states.len() {
                 continue;
             }
             let near = draw.near.iter().copied().find(|slot| seen.contains(*slot));
@@ -930,10 +1143,10 @@ impl<R: ShieldDrawRules> ShieldLayer<R> {
             if pieces.peek().is_none() {
                 continue;
             }
-            let Some(look) = draw.look(states, &running) else { continue };
+            let Some(look) = look(draw) else { continue };
             let permutations = &states.row(draw.object).permutations;
             for (piece, over) in pieces {
-                let chosen: Option<&[u16]> = match (seen.parts_of(over), &cx.world.instance(over).parts) {
+                let chosen: Option<&[u16]> = match (seen.parts_of(over), &world.instance(over).parts) {
                     (Some(parts), _) => Some(parts),
                     (None, PartChoice::Some(parts)) => Some(parts),
                     (None, PartChoice::All) => None,
@@ -944,18 +1157,13 @@ impl<R: ShieldDrawRules> ShieldLayer<R> {
                     continue;
                 }
                 if let Look::Moving(values) = &look {
-                    for (at, (name, mut value)) in ShieldValues::NAMES.into_iter().zip(values.0).enumerate() {
-                        if at == DEPTH_CONSTANTS {
-                            [value[1], value[2]] = depth;
-                        }
-                        overrides.values.push((Some(piece.slot), name, OverrideValue::Vec4(value)));
-                    }
+                    moving(piece.slot, values);
                 }
                 shown.push((piece.slot, over, parts));
             }
         }
         if shown.is_empty() {
-            return None;
+            return Vec::new();
         }
 
         // The walk's order is not the slots', and it lists all of a level.
@@ -968,19 +1176,11 @@ impl<R: ShieldDrawRules> ShieldLayer<R> {
                 fades[*at] = fade;
             }
         }
-        let mut set = VisibleSet::default();
-        let mut parts = Vec::with_capacity(shown.len());
-        for ((slot, _, chosen), fade) in shown.into_iter().zip(fades) {
-            if fade > 0.0 {
-                set.instances.push((slot, fade));
-                parts.push((slot, chosen));
-            }
-        }
-        (!parts.is_empty()).then(|| shield_stage(self.game, cx.input.view, set, parts, overrides))
+        shown.into_iter().zip(fades).filter(|(_, fade)| *fade > 0.0).map(|((slot, _, parts), fade)| (slot, fade, parts)).collect()
     }
 
     /// Every shield at once, to load what they draw with.
-    fn warm_stage(&self, cx: &FrameContext<'_>) -> Option<StageDesc> {
+    pub(crate) fn warm_stage(&self, cx: &FrameContext<'_>) -> Option<StageDesc> {
         let mut set = VisibleSet::default();
         let mut parts = Vec::new();
         for piece in self.draws.iter().flat_map(|draw| &draw.pieces) {
@@ -1021,7 +1221,7 @@ impl<R: ShieldDrawRules> ShieldLayer<R> {
     }
 
     /// Installs shield rows prepared on the worker alongside their objects.
-    fn follow(&mut self, edit: &EditReport) {
+    pub(crate) fn follow(&mut self, edit: &EditReport) {
         if edit.moved_only || (edit.placed.is_empty() && edit.retired.is_empty()) {
             return;
         }
@@ -1053,6 +1253,7 @@ impl ShieldDraw {
         match &self.source {
             // Its intensity is the material's.
             Source::Modifier(_) => Some(Look::Kept),
+            Source::Overlay(overlay) => overlay_shows(overlay, self.driver, states).then_some(Look::Kept),
             // `shield_dynamic_quantities` is in the object's row.
             Source::Flash(rule, _) => rule.quantities(functions, time).map(|_| Look::Kept),
             Source::Own(impact) => shield_values(impact, row, functions, time).map(|values| Look::Moving(Box::new(values))),
@@ -1062,6 +1263,20 @@ impl ShieldDraw {
                 effect_shield_values(impact, &run.shield, functions, time).map(|values| Look::Moving(Box::new(values)))
             }
         }
+    }
+}
+
+/// Whether an overlay shader is on (MCC Sapien `0x81D50F`, `0x81D573` and
+/// `0x81D600`): all three ask for more than 0.
+fn overlay_shows(overlay: &OverlayShader, object: ObjectIndex, states: &ObjectStates) -> bool {
+    let raised = |name| {
+        let now = states.function(object, name);
+        now.on && now.value > 0.0
+    };
+    match overlay.kind {
+        OverlayKind::Hologram => overlay.control.as_deref().is_some_and(|control| raised(FunctionName::of(control))),
+        OverlayKind::ShieldDamaged => raised(FunctionName::of(SHIELD_DAMAGE)),
+        OverlayKind::Overshield => raised(FunctionName::of(OVERSHIELD)),
     }
 }
 
@@ -1138,6 +1353,58 @@ fn depth_constants(view: &View) -> [f32; 2] {
     if over_depth != 0.0 && near != 0.0 { [-over_depth / near, one / near] } else { [0.0, 1.0e-6] }
 }
 
+/// Reach's offset for a shield in the sorted transparents: 5 cm nearer
+/// (`dword_14196D67C`, Sapien 0x140B9B3C4).
+const REACH_SHIELD_SORT_OFFSET: f32 = -0.05;
+
+/// [`shield_stage`] of the pieces `shown` (slot, fade, parts).
+fn shown_stage(game: GameId, view: View, shown: Vec<(u32, f32, Arc<[u16]>)>, overrides: DrawOverrides) -> StageDesc {
+    let mut set = VisibleSet::default();
+    let mut parts = Vec::with_capacity(shown.len());
+    for (slot, fade, chosen) in shown {
+        set.instances.push((slot, fade));
+        parts.push((slot, chosen));
+    }
+    shield_stage(game, view, set, parts, overrides)
+}
+
+/// Puts `groups` into the sorted transparents of Reach's view, the stage that
+/// takes the shields' rows. Without that stage they draw right after it.
+fn into_transparents(groups: Vec<SortedGroup>, out: &mut StageList<ReachGame>) {
+    if groups.is_empty() {
+        return;
+    }
+    let sorted = out.find_mut(|stage| {
+        stage.id == StageId::Transparents && matches!(&stage.kind, StageKind::Draw(draw) if draw.select.tags.intersects(DrawableTags::SHIELD))
+    });
+    if let Some(StageDesc { kind: StageKind::Draw(draw), .. }) = sorted {
+        let mut all = draw.sorted_groups.to_vec();
+        all.extend(groups);
+        draw.sorted_groups = all.into();
+        return;
+    }
+    for stage in groups.into_iter().flat_map(|group| group.stages) {
+        out.push(ReachSlot::Shields, stage);
+    }
+}
+
+impl<R: ShieldDrawRules> FrameFeature<ReachGame> for ShieldLayer<R> {
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<ReachGame>) {
+        into_transparents(self.sorted_groups(cx), out);
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<ReachGame>) {
+        if let Some(stage) = self.warm_stage(cx) {
+            let center = cx.input.view.position;
+            into_transparents(vec![SortedGroup { center, offset: REACH_SHIELD_SORT_OFFSET, stages: vec![stage] }], out);
+        }
+    }
+
+    fn edited(&mut self, _cx: &StepContext<'_>, edit: &EditReport) {
+        self.follow(edit);
+    }
+}
+
 /// Adds the shields to the picture. They test the depth and sample it, so it is
 /// attached read only.
 fn shield_stage(game: GameId, view: View, visible: VisibleSet, mut parts: Vec<(u32, Arc<[u16]>)>, overrides: DrawOverrides) -> StageDesc {
@@ -1200,7 +1467,6 @@ shield_feature!(
     // the camouflaged ones too.
     Halo1Game => Halo1Slot::EffectScenery,
     Halo3Game => Halo3Slot::Shields,
-    ReachGame => ReachSlot::Shields,
     Halo4Game => Halo4Slot::Shields,
 );
 
@@ -1214,6 +1480,20 @@ mod tests {
     use crate::render::render_stages::StageKind;
 
     const SHIELDED: [GameId; 5] = [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
+
+    /// The hologram shader leaves out the parts that only glow or are seen
+    /// through (MCC Halo 2 Sapien 0x81F87A to 0x81F88C); the shield's shaders,
+    /// without the hologram layer, take them.
+    #[test]
+    fn a_hologram_leaves_out_parts_that_only_glow_or_are_seen_through() {
+        let (hologram, shield) = ([entries::HOLOGRAM], [entries::TRANSPARENT]);
+        assert!(hologram_leaves_out(&[entries::TRANSPARENT], &hologram));
+        assert!(hologram_leaves_out(&[entries::SELF_ILLUMINATION, entries::OVERLAY], &hologram));
+        assert!(!hologram_leaves_out(&[entries::TEXACCUM, entries::SELF_ILLUMINATION], &hologram));
+        assert!(!hologram_leaves_out(&[entries::OBJECT_LIGHTMAP, entries::TRANSPARENT], &hologram));
+        assert!(!hologram_leaves_out(&[entries::ENVIRONMENT], &hologram), "neither glows nor is seen through");
+        assert!(!hologram_leaves_out(&[entries::TRANSPARENT], &shield));
+    }
 
     #[test]
     fn a_shield_adds_over_the_depth_without_writing_it() {
@@ -1272,6 +1552,7 @@ mod tests {
         let object = ObjectIndex(4);
         let draw = |first, last, shield| ShieldDraw {
             object,
+            driver: object,
             source: Source::Modifier(TagReference { group: None, path: "plasma".into() }),
             near: vec![first, last],
             pieces: vec![ShieldPiece { slot: shield, over: Some(last), follows: Arc::from([Follows::Part(0)]) }],
@@ -1295,5 +1576,106 @@ mod tests {
     #[test]
     fn depth_constants_are_where_the_shield_expects_them() {
         assert_eq!(ShieldValues::NAMES[DEPTH_CONSTANTS], "depth_constants");
+    }
+
+    type ReachShields = (Vec<(u32, usize)>, usize, Option<Vec<u32>>);
+    /// A Reach kit object on its page: its shield rows (slot, parts of the
+    /// shield's mesh), the parts of its model's meshes together, and the
+    /// slots of the shield stage of the opening view (`None`: no stage).
+    fn reach_object_shields(group: [u8; 4], path: &str) -> Option<ReachShields> {
+        let group = &group;
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_layer_filter::Layer;
+        use crate::render::render_frame_ids::StageId;
+        let mut shot = WorldShot::object(GameId::HaloReach, (group, path))?;
+        let world = &shot.preview.world;
+        let parts_of = |mesh: MeshId| world.assets.meshes[mesh.0 as usize].desc.parts.len();
+        let shields: Vec<(u32, usize)> = world
+            .instances
+            .iter()
+            .filter(|(_, row)| row.object.is_some() && row.tags.intersects(DrawableTags::SHIELD))
+            .map(|(slot, row)| (slot, parts_of(row.mesh)))
+            .collect();
+        let model_parts: usize = world
+            .instances
+            .iter()
+            .filter(|(_, row)| row.object.is_some() && row.layer == Layer::Objects && !row.tags.intersects(DrawableTags::SHIELD))
+            .map(|(_, row)| parts_of(row.mesh))
+            .sum();
+        let input = shot.input(shot.opening_camera().view(GameRules::of(Some(GameId::HaloReach)).camera, [640, 360]));
+        let frame = shot.frame(&input);
+        // Reach's shields are groups of the sorted transparents.
+        let groups = reach_shield_groups(&frame.stages.stages);
+        let drawn = (!groups.is_empty()).then(|| {
+            groups
+                .iter()
+                .flat_map(|group| &group.stages)
+                .filter(|stage| stage.id == StageId::Shield)
+                .filter_map(|stage| stage.view.as_ref().and_then(|view| view.visible.as_ref()))
+                .flat_map(|visible| visible.instances.iter().map(|&(slot, _)| slot))
+                .collect()
+        });
+        Some((shields, model_parts, drawn))
+    }
+
+    /// The groups of shields in Reach's sorted transparents of `stages`.
+    fn reach_shield_groups(stages: &[StageDesc]) -> Vec<SortedGroup> {
+        let sorted = stages.iter().find(|stage| stage.id == StageId::Transparents && matches!(&stage.kind, StageKind::Draw(draw) if !draw.sorted_groups.is_empty()));
+        let Some(StageDesc { kind: StageKind::Draw(draw), .. }) = sorted else { return Vec::new() };
+        draw.sorted_groups.iter().filter(|group| group.stages.iter().any(|stage| stage.id == StageId::Shield)).cloned().collect()
+    }
+
+    /// With `BLAM_TEST_HREK`: Reach sorts a drop shield bubble's shield among
+    /// the transparents, one group for the object, from its bounding sphere's
+    /// center, 0.05 nearer, at the normal layer (Sapien 0x140B9B3C0 adds it to
+    /// `add_element` 0x140BB51C0 with layer 2 and offset -0.05; its point is the
+    /// visibility object's +0x5C, the object's +0x20 center copied at
+    /// 0x140AE758C). No shield stage is left outside the sorted list.
+    #[test]
+    fn a_reach_shield_sorts_among_the_transparents_from_its_object() {
+        use crate::harness::world_shot::WorldShot;
+        let bubble = r"objects\equipment\drop_shield\drop_shield_shield\drop_shield_shield";
+        let Some(mut shot) = WorldShot::object(GameId::HaloReach, (b"eqip", bubble)) else { return };
+        let input = shot.input(shot.opening_camera().view(GameRules::of(Some(GameId::HaloReach)).camera, [640, 360]));
+        let frame = shot.frame(&input);
+        assert!(!frame.stages.stages.iter().any(|stage| stage.id == StageId::Shield), "no shield stage outside the sorted list");
+        let groups = reach_shield_groups(&frame.stages.stages);
+        assert_eq!(groups.len(), 1, "one group for the one object");
+        let group = &groups[0];
+        assert_eq!(group.offset, -0.05);
+        let world = &shot.preview.world;
+        let slot = group.stages.iter().filter_map(|stage| stage.view.as_ref()?.visible.as_ref()).flat_map(|visible| &visible.instances).next().expect("a shown piece").0;
+        let object = world.instances.get(slot).object.expect("the shield's object");
+        assert_eq!(group.center, world.objects.row(object).sphere.center, "from the object's bounding sphere");
+    }
+
+    /// With `BLAM_TEST_HREK`: a drop shield bubble (`drop_shield_shield`, its
+    /// own shield `render always`) draws its shield at rest, on a mesh of
+    /// the parts that take one, in the shield stage of the view. The page
+    /// and a level build their shields with the same `ShieldLayer::build`.
+    #[test]
+    fn a_placed_drop_shield_draws_its_shield() {
+        let bubble = r"objects\equipment\drop_shield\drop_shield_shield\drop_shield_shield";
+        let Some((shields, _, drawn)) = reach_object_shields(*b"eqip", bubble) else { return };
+        assert!(!shields.is_empty(), "the bubble has its shield rows");
+        assert!(shields.iter().all(|&(_, parts)| parts > 0), "{shields:?}");
+        let drawn = drawn.expect("the bubble's shield shows at rest");
+        assert!(shields.iter().any(|(slot, _)| drawn.contains(slot)), "{drawn:?} draws none of {shields:?}");
+    }
+
+    /// With `BLAM_TEST_HREK`: m52's club hologram starts its effect's shield
+    /// (`m52_club_holo_shield1`) and the shield draws on the hologram's parts
+    /// that take a shield, in the shield stage. Control: the hologram's other
+    /// materials are `never render for shields`, so the shield's parts are
+    /// fewer than the parts the object draws.
+    #[test]
+    fn kit_m52_club_hologram_starts_its_effect_shield() {
+        let hologram = r"objects\levels\solo\m52\m52_club_hologram\m52_club_hologram";
+        let Some((shields, model_parts, drawn)) = reach_object_shields(*b"scen", hologram) else { return };
+        assert!(!shields.is_empty(), "the hologram's effect starts a shield");
+        let shield_parts: usize = shields.iter().map(|&(_, parts)| parts).sum();
+        assert!(shield_parts > 0 && shield_parts < model_parts, "control: {shield_parts} shield parts of {model_parts}");
+        let drawn = drawn.expect("the effect's shield shows");
+        assert!(shields.iter().any(|(slot, _)| drawn.contains(slot)), "{drawn:?} draws none of {shields:?}");
     }
 }

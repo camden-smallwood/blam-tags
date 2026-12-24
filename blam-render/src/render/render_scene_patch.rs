@@ -36,14 +36,14 @@ use blam_sim::objects::carried::CarriedThings;
 use blam_sim::objects::object_definitions::{FarModelKind, ObjectModel};
 use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin, placed_object_transform};
 use blam_sim::objects::object_states::{ObjectLight, ObjectStateEdit, ObjectStates, PreparedObjectRows};
-use blam_sim::objects::objects::sphere_contact_cluster;
+use blam_sim::objects::objects::{OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE, sphere_contact_cluster};
 use blam_sim::render::render_objects_static_lighting::{MovedLight, ObjectLighter};
 use blam_sim::scenario::level_edit::{LevelUpdate, PlacedKind, ScenarioChange};
 use blam_sim::scenario::scenario::Placement;
 use blam_sim::scenario::scenario_constants::{BspIndex, PlacementSlot};
 use blam_sim::scenario::scenario_zone_state::{Level, LoadedLevel};
 use blam_sim::structures::cluster_partitions::{
-    MAXIMUM_CLUSTERS_PER_OBJECT, ObjectLocationRetry, engine_point, object_stored_location, structure_clusters_in_sphere,
+    MAXIMUM_CLUSTERS_PER_OBJECT, ObjectLocationRetry, casts_lightmap_shadow, object_clusters_in_sphere, object_stored_location,
 };
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::tag_files::Tags;
@@ -58,18 +58,21 @@ use crate::main::preview_load::{SceneBase, level_surroundings};
 use crate::objects::cloth::CLOTH;
 use crate::render::render_instance::{DrawableTags, Instance, InstanceHandle, InstanceTable, PartChoice, PickId, pick_kind};
 use crate::render::render_layer_filter::Layer;
+use crate::render::render_lightmap_shadows::edit_caster_rules;
 use crate::render::render_lightmap_shadows_halo4::sun::mark_floating_shadow_sources;
-use crate::render::render_mesh::MeshId;
+use crate::render::render_mesh::{MeshDesc, MeshId};
 use crate::render::render_object_imposters::ImposterBuilder;
 use crate::render::render_object_layer::{ObjectLayer, ObjectSlots, complete_slots, place_object};
 use crate::render::render_object_model::{ModelMeshes, ModelRules, ObjectModelBuilder, RegionOrder, WantedParts};
 use crate::render::render_rules::RenderRules;
 use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_shadow_pass::{EditStandIns, is_posed, solid_caster_pass};
 use crate::render::render_shields::ShieldBuilder;
 use crate::render::render_sky::skies_of;
 use crate::render::render_world::LevelAssets;
 use crate::render_methods::material_build::MaterialBuild;
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId};
+use crate::render_methods::shader_pass::ShaderPass;
 
 // ------------------------------------------------------------------ the edit
 
@@ -412,8 +415,12 @@ impl<R: ModelRules> LevelEditor<R> {
                     let child = &seats[k].sphere;
                     sphere.radius = sphere.radius.max(distance(sphere.center, child.center) + child.radius);
                 }
+                // The game connects the family by this sphere 0.1 wider (Halo 3
+                // Sapien 0x140946E91, `ObjectStates::attached_sphere`).
+                sphere.radius += OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE;
             }
-            Group { key, sphere, position: [place[9], place[10], place[11]], members }
+            let casts = casts_lightmap_shadow(objects, key);
+            Group { key, sphere, position: [place[9], place[10], place[11]], casts_lightmap_shadow: casts, members }
         };
         members.into_iter().map(group).collect()
     }
@@ -446,6 +453,9 @@ struct Group {
     key: ObjectIndex,
     sphere: BoundingSphere,
     position: [f32; 3],
+    /// Whether `key` casts a lightmap shadow, by which Reach connects it with
+    /// three times its radius.
+    casts_lightmap_shadow: bool,
     /// Into the seats.
     members: Vec<usize>,
 }
@@ -462,16 +472,18 @@ struct Found {
 /// The clusters of an object as `object_reconnect_to_map` finds them (Halo 3
 /// `cluster_partition_reconnect`, Halo CE `0x8059F0`, Halo 2 `0x8733E0`): the
 /// one its sphere's center is in, with the game's own second tries, then all
-/// that the sphere reaches through portals. An object in no cluster is listed
-/// nowhere.
-fn find_clusters(game: GameId, level: &Level, sphere: &BoundingSphere, position: [f32; 3]) -> Found {
+/// that the sphere reaches through portals (Reach: through its BSPs' super
+/// node trees, `object_clusters_in_sphere`). An object in no cluster is
+/// listed nowhere.
+fn find_clusters(game: GameId, level: &Level, group: &Group) -> Found {
+    let (sphere, position) = (&group.sphere, group.position);
     let retry = ObjectLocationRetry::for_game(game);
     let touches = |center: [f32; 3], radius: f32| sphere_contact_cluster(&level.collision, level.active, center, radius);
     let contact: Option<&dyn Fn([f32; 3], f32) -> Option<ClusterReference>> = if retry.finds_by_contact() { Some(&touches) } else { None };
     let Some(start) = object_stored_location(retry, contact, &|point| level.cluster_at(point), sphere, position) else {
         return Found::default();
     };
-    let mut clusters = structure_clusters_in_sphere(&level.portals, start, engine_point(sphere.center), sphere.radius, MAXIMUM_CLUSTERS_PER_OBJECT + 1);
+    let mut clusters = object_clusters_in_sphere(&level.portals, start, *sphere, group.casts_lightmap_shadow, MAXIMUM_CLUSTERS_PER_OBJECT + 1);
     clusters.truncate(MAXIMUM_CLUSTERS_PER_OBJECT);
     Found { at: Some(start), clusters }
 }
@@ -680,7 +692,7 @@ impl<R: ModelRules> LevelEditor<R> {
         }
         let mut found = vec![Found::default(); seats.len()];
         for group in self.groups(&states, &seats) {
-            let at = find_clusters(self.game, &change.level, &group.sphere, group.position);
+            let at = find_clusters(self.game, &change.level, &group);
             for k in group.members {
                 found[k] = at.clone();
             }
@@ -749,6 +761,13 @@ impl<R: ModelRules> LevelEditor<R> {
         };
         let mut shields = ShieldBuilder::for_edit(cx, models.rules.spec().clone(), &job.world.assets, &carried);
         let mut imposters = ImposterBuilder::new(cx);
+        // Shadow stand-ins as the level's load makes them (`CasterSet::load`),
+        // so a made object casts at once with all its parts.
+        let game = self.game;
+        let solid: &mut dyn FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String> =
+            &mut |desc: &MeshDesc| solid_caster_pass(Some(game), desc.layout_id(), is_posed(desc)).build();
+        let (meshes, materials) = (job.world.assets.meshes.as_slice(), job.world.assets.materials.as_slice());
+        let mut stand_ins = edit_caster_rules(game).map(move |rules| EditStandIns::new(rules, solid, table, meshes, materials));
         let skies: BTreeMap<_, _> = skies_of(&job.change.level, &plan.objects)
             .into_iter()
             .flat_map(|(sky, objects)| objects.into_iter().map(move |object| (object, sky)))
@@ -828,12 +847,19 @@ impl<R: ModelRules> LevelEditor<R> {
                 }
             }
             let auxiliary = std::mem::take(&mut edit.added.scene.instances);
+            // The rows kept in their slots keep their stand-ins (`hung`); new
+            // rows get theirs after every row whose slot is already given.
+            let mut casters = Vec::new();
             if same {
                 for (&slot, row) in own.iter().zip(fresh) {
                     let clusters = if layer == Layer::Sky { Vec::new() } else { found.clusters.clone() };
                     edit.rows.push(RowEdit::Replace { slot, row: Box::new(row), clusters });
                 }
             } else {
+                if let Some(stand_ins) = &mut stand_ins {
+                    casters = (making.next..).zip(&fresh).filter_map(|(slot, row)| stand_ins.stand_in(&mut edit.added, slot, row)).collect();
+                    edit.notes.extend(stand_ins.take_notes());
+                }
                 edit.rows.extend(own.iter().map(|&slot| RowEdit::Retire { slot }));
                 making.next += fresh.len() as u32;
                 edit.rows.extend(fresh.into_iter().map(|row| RowEdit::Push {
@@ -843,6 +869,8 @@ impl<R: ModelRules> LevelEditor<R> {
             }
             making.next += auxiliary.len() as u32;
             edit.rows.extend(auxiliary.into_iter().map(|row| RowEdit::Push { row: Box::new(row), clusters: Vec::new() }));
+            making.next += casters.len() as u32;
+            edit.rows.extend(casters.into_iter().map(|row| RowEdit::Push { row: Box::new(row), clusters: Vec::new() }));
             for slot in hung {
                 // An imposter belongs to the definition; what casts and shields
                 // belongs to the meshes.
@@ -1082,7 +1110,7 @@ impl Drag {
         let count = groups.len().min(LOCATED_A_CALL);
         for k in 0..count {
             let group = &groups[(self.cluster_turn + k) % groups.len()];
-            let now = find_clusters(game, level, &group.sphere, group.position);
+            let now = find_clusters(game, level, group);
             if now.at.is_none() || self.clusters.get(&group.key) == Some(&now.clusters) {
                 continue;
             }

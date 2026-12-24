@@ -48,6 +48,12 @@ pub struct ChangeColors {
     /// The `initial permutations` of all four, in the tag's order.
     pub initial: Vec<InitialColor>,
     pub functions: [Vec<ChangeColorFunction>; 4],
+    /// How many elements the `change colors` block has. The object keeps
+    /// that many colors (Halo 4 Sapien asserts
+    /// `object_definition->object.change_colors.count==number_of_change_colors`
+    /// at 0x141208A11), and `render_object_update_change_colors` (Halo 4 X360
+    /// debug 0x82934148) counts the first four of them for the shader.
+    pub count: usize,
 }
 
 /// One element of a change color's `initial permutations`.
@@ -96,6 +102,7 @@ impl ChangeColors {
     pub fn read(object: &TagStruct<'_>, game: GameId) -> Self {
         let mut colors = Self::default();
         let elements = object.holder_of("change colors").map(|holder| holder.elements("change colors")).unwrap_or_default();
+        colors.count = elements.len();
         for (channel, (element, functions)) in elements.iter().zip(&mut colors.functions).enumerate() {
             let in_halo1 = game == GameId::HaloCe;
             let permutations = element.elements(if in_halo1 { "permutations" } else { "initial permutations" });
@@ -113,6 +120,15 @@ impl ChangeColors {
             }
         }
         colors
+    }
+
+    /// How many colors the shader counts (`ps_material_object_parameters` w
+    /// = 1): the first four of the `change colors` block, whether or not they
+    /// have initial permutations (`render_object_update_change_colors`, Halo 4
+    /// X360 debug 0x82934148, counts each `object_get_change_color` that
+    /// finds its index under the block's count).
+    pub fn shader_count(&self) -> u8 {
+        self.count.min(4) as u8
     }
 
     /// `object_choose_change_colors`.
@@ -268,6 +284,20 @@ mod tests {
 
     fn pick(initial: &[InitialColor], variant: Option<&str>) -> [f32; 3] {
         pick_in(GameId::Halo2, initial, variant)[0]
+    }
+
+    /// The shader counts the block's colors, not their initial permutations:
+    /// one color with three permutations is one, two colors with none are
+    /// two, and more than four are four.
+    #[test]
+    fn the_shader_counts_the_change_colors_not_their_permutations() {
+        let initial = vec![initial(0, 1.0, RED, ""), initial(0, 1.0, GREEN, ""), initial(0, 1.0, BLUE, "")];
+        let one = ChangeColors { initial, count: 1, ..ChangeColors::default() };
+        assert_eq!(one.shader_count(), 1);
+        let bare = ChangeColors { count: 2, ..ChangeColors::default() };
+        assert_eq!(bare.shader_count(), 2);
+        assert_eq!(ChangeColors { count: 6, ..ChangeColors::default() }.shader_count(), 4);
+        assert_eq!(ChangeColors::default().shader_count(), 0);
     }
 
     /// At the origin the first color's draw is 0: the first fitting entry

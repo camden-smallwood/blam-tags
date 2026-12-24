@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use blam_shade::shader_library::ShaderSession;
 use blam_sim::render_methods::render_method_forms::MethodPlace;
-use blam_sim::render_methods::surface_shader::{SurfaceShader, embedded_shader, surface_shader};
+use blam_sim::render_methods::surface_shader::{SurfaceShader, embedded_shader, geometry_shader};
 use blam_sim::tag_files::Tags;
 use blam_tags::game::GameId;
 use blam_tags::render_method::GlobalRenderMethodFlags;
@@ -82,6 +82,8 @@ pub fn refresh_materials(cx: &MaterialBuild<'_>, world: &LevelAssets, read: &Tag
         cx.textures.changed(&change.tag);
     }
 
+    // The cubes are the world's, made with its load.
+    refresh.beyond |= edited == Edited::Bitmap && world.cubes.uses_bitmap(&change.tag);
     let mut job = Job { cx, edited, tag: &change.tag, concerned: HashMap::new(), shaders: HashMap::new(), remade: HashMap::new() };
     let mut notes: BTreeSet<Arc<str>> = BTreeSet::new();
     let mut used = false;
@@ -320,7 +322,7 @@ fn place_uses_bitmap(material: &dyn MaterialPasses, tag: &TagKey) -> bool {
 
 fn shader_of(tags: &Tags, origin: &MaterialOrigin) -> SurfaceShader {
     match &origin.place {
-        MethodPlace::Tag => surface_shader(tags, Some(TagReferenceAt { group: origin.shader.group, name: origin.shader.name.as_str() })),
+        MethodPlace::Tag => geometry_shader(tags, Some(TagReferenceAt { group: origin.shader.group, name: origin.shader.name.as_str() })),
         MethodPlace::Embedded(_) => embedded_shader(tags, &origin.shader, &origin.place),
     }
 }

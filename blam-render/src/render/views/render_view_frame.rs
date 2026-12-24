@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use blam_shade::interface::TextureKind;
 use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin, ObjectType};
-use blam_sim::objects::object_states::ObjectStates;
+use blam_sim::objects::object_states::{ObjectState, ObjectStates};
 use blam_sim::render::camera_fx_settings::Measured;
 use blam_sim::render::render_view::{Mat4, View};
 use blam_sim::visibility::visibility_collection::CameraClusterState;
@@ -75,6 +75,17 @@ pub struct ViewInput {
 }
 
 impl ViewInput {
+    /// Whether the page's switch camouflages every object.
+    pub fn camouflaged(&self) -> bool {
+        self.studio.as_deref().is_some_and(|studio| studio.switches.camo)
+    }
+
+    /// How camouflaged `object` is, 0 to 1. [`ViewFrame::camouflage`] says the
+    /// same to the materials.
+    pub fn camouflage(&self, object: &ObjectState) -> f32 {
+        camouflage_shown(self.camouflaged(), object)
+    }
+
     /// The one test of `hidden` and `only`, for everything that gathers
     /// instances.
     pub fn shows(&self, world: WorldRef<'_>, slot: u32) -> bool {
@@ -220,9 +231,28 @@ pub struct ViewFrame {
     /// (`studio_light_direction`). When it changed, all `Object` rows are out
     /// of date.
     pub studio_light: Option<[f32; 3]>,
+    /// Object preview only: its switch camouflages every object in full. When
+    /// it changed, all `Object` rows are out of date.
+    pub camouflaged: bool,
     /// [`ViewInput::only`], for the draw plan.
     pub only: Option<Arc<[u32]>>,
+    /// [`ViewInput::hidden`], for what a material draws by object itself
+    /// (Halo 2's live decals).
+    pub hidden: Arc<[ObjectType]>,
     pub stages: FrameDesc,
+}
+
+impl ViewFrame {
+    /// How camouflaged `object` is, 0 to 1.
+    pub fn camouflage(&self, object: &ObjectState) -> f32 {
+        camouflage_shown(self.camouflaged, object)
+    }
+}
+
+/// How camouflaged an object is, 0 to 1: in full while the page's switch is on,
+/// else as its functions say.
+fn camouflage_shown(switched_on: bool, object: &ObjectState) -> f32 {
+    if switched_on { 1.0 } else { object.camo }
 }
 
 /// No sixth arm: the plain look returns its game's with default fields, for
@@ -669,6 +699,7 @@ mod tests {
             transient: false,
             view_formats: false,
             uniform_limit: 65536,
+            max_volume: 2048,
         };
         let input = ViewInput {
             view: View::default(),

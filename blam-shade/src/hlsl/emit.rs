@@ -3364,7 +3364,16 @@ impl<'a> Emitter<'a> {
                 let corner = self.temporary();
                 self.before.push(format!("ivec2 {size} = textureSize({texture}, 0);\n"));
                 let shift = offset.as_ref().map_or(String::new(), |offset| format!(" + {}", offset.text));
-                self.before.push(format!("ivec2 {corner} = ivec2(floor({}.xy * vec2({size}) - 0.5)){shift};\n", coordinate.text));
+                // D3D's sampler takes the texel address in fixed point, with
+                // 8 bits of fraction, rounded to the nearest: a coordinate at
+                // a texel's center (FXAA 3.11's gathers, FXAA_GATHER4_ALPHA
+                // under FXAA_HLSL_5) is exactly that texel's corner, whatever
+                // the interpolation's last bits. A bare floor took the texel
+                // before for about half of them, as the picture's size went.
+                self.before.push(format!(
+                    "ivec2 {corner} = ivec2(floor(round(({}.xy * vec2({size}) - 0.5) * 256.0) / 256.0)){shift};\n",
+                    coordinate.text
+                ));
                 // Reflect the footprint and reverse its row offsets. Gather
                 // clamps every tap, unlike Load's out-of-bounds zero, so it
                 // needs only the one size query above.
@@ -5254,5 +5263,19 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         };
         assert_eq!(texels_read_outside(&text, [64, 32], size), ["half_size"]);
         assert!(texels_read_outside(&text, [32, 16], size).is_empty());
+    }
+
+    /// A gather's footprint is placed as D3D's sampler places it, the texel
+    /// address rounded to 8 bits of fraction before the floor: at a texel's
+    /// center, where FXAA 3.11 gathers, the last bits of the interpolated
+    /// coordinate do not pick the texel before. The control: a bare floor,
+    /// as it was, is gone.
+    #[test]
+    fn a_gather_snaps_its_footprint_to_eight_fraction_bits() {
+        let source = "Texture2D picture; SamplerState s;\n\
+                      float4 main_ps(float2 u : TEXCOORD0) : SV_Target { return picture.GatherAlpha(s, u) + picture.GatherAlpha(s, u, int2(-1, -1)); }\n";
+        let text = glsl(source, "main_ps", Stage::Pixel).source;
+        assert_eq!(text.matches(") - 0.5) * 256.0) / 256.0))").count(), 2, "{text}");
+        assert!(!text.contains(") - 0.5)) + ") && !text.contains(") - 0.5));"), "{text}");
     }
 }

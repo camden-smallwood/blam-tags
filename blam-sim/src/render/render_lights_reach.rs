@@ -573,4 +573,48 @@ mod tests {
         assert_eq!(rows[3], [-2.0, 1.0, 1.0, 0.0]);
         assert_eq!(rows[4], [25.0, 5.0, 0.2, 0.0]);
     }
+
+    /// A lit light as `ReachLightDefinition::lit` builds it: a frustum's first
+    /// two rotation rows hold half the cotangent of each half angle along up
+    /// and left (`render_screenspace_light_internal`).
+    fn lit(frustum: bool) -> ReachLitLight {
+        let (forward, up, left) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        let (cot, height) = (2.0f32, 0.5f32);
+        let row = |side: [f32; 3], by: f32| -> [f32; 3] { std::array::from_fn(|axis| 0.5 * (forward[axis] - side[axis] * by)) };
+        ReachLitLight {
+            method: ReachLightMethod::Screenspace,
+            specular: true,
+            frustum,
+            cheap: false,
+            origin: [1.0, 2.0, 3.0],
+            position: [1.5, 2.0, 3.0],
+            forward,
+            up,
+            color: [2.0, 4.0, 8.0],
+            falloff_power: 3.0,
+            attenuation: [5.0, 0.25, 0.8, 4.0],
+            rotation: if frustum { [row(up, cot / height), row(left, cot), forward] } else { [up, left, forward] },
+            range: [5.0, 1.0],
+            near_fading: 0.0,
+            gel: None,
+        }
+    }
+
+    /// A frustum's tangent (1 / cot) and its height over its width come back
+    /// from its rotation rows; its axes are the light's, and its origin,
+    /// attenuation and color pass through. The control: a sphere has no
+    /// frustum.
+    #[test]
+    fn a_frustums_shape_comes_back_from_its_rotation_rows() {
+        let light = ReachScreenLight::of_lit(&lit(true), None);
+        let [tangent, aspect] = light.frustum.expect("a frustum");
+        assert!((tangent - 0.5).abs() < 1e-6 && (aspect - 0.5).abs() < 1e-6, "{tangent} {aspect}");
+        assert_eq!((light.left, light.up), ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
+        assert_eq!((light.position, light.attenuation, light.color), ([1.0, 2.0, 3.0], [5.0, 0.25, 0.8, 4.0], [2.0, 4.0, 8.0]));
+        let rows = light.rows();
+        assert_eq!(rows[5], [tangent, aspect, 1.0, 1.0]);
+        let sphere = ReachScreenLight::of_lit(&lit(false), None);
+        assert_eq!(sphere.frustum, None);
+        assert_eq!(sphere.rows()[5], [1.0, 1.0, 0.0, 1.0]);
+    }
 }

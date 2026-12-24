@@ -222,8 +222,8 @@ fn passes(pass: ModelPass<'_>) -> Vec<Dx9DrawPass> {
 
     let perpendicular = tinted(pass.perpendicular);
     let parallel = tinted(pass.parallel);
-    draw.tint_facing = std::array::from_fn(|at| perpendicular[at] - parallel[at]);
-    draw.tint_glancing = parallel;
+    draw.tints.values[0] = std::array::from_fn(|at| perpendicular[at] - parallel[at]);
+    draw.tints.values[1] = parallel;
     if !pass.two_sided {
         return vec![draw];
     }

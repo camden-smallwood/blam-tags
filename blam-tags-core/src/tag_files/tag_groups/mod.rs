@@ -54,6 +54,8 @@ pub mod tag_instances;
 mod tag_struct_reads;
 
 pub use tag_struct_reads::TagReferenceAt;
+#[cfg(any(test, feature = "test-kits"))]
+pub use tag_struct_reads::flag_reads;
 
 use std::sync::Arc;
 

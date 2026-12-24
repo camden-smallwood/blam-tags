@@ -56,7 +56,7 @@ ids! {
         RippleApply, RippleSlope, WaterReflectionClear, WaterReflection, WaterCopy, WaterDepthCopy, WaterEdgeBlend, Water, WaterDepth,
         UnderwaterCopy, UnderwaterFog, Weather, WeatherPlates, RainShelter, Rain, Splashes,
         // effects on the picture
-        CamoLightClear, CamoLight, BehindCopy, CamoDepth, Camo, CamoBloomSource, Shield, ScopeScreen,
+        CamoLightClear, CamoLight, BehindCopy, CamoDepth, Camo, CamoBloomSource, CamoBackdrop, BackdropMap, BackdropKeptClear, BackdropKept, Backdrop, Shield, ScopeScreen,
         DistortionAccumulate, DistortionCopy, DistortionApply, FlareCount, Flares, SunGlowMask, SunGlowCopy, SunGlowBlur, SunGlow,
         BloomSource, BloomThreshold, BloomThresholdLdr, BloomDown, BloomBlurAcross, BloomBlurDown, BloomAdd, Exposure,
         LightShaftsExtract, LightShaftsDown, LightShaftsMarch, LightShaftsAdd,
@@ -85,7 +85,8 @@ ids! {
         BloomTiny, BloomTinyScratch, BloomMini, BloomMiniScratch, Exposure, ExposureInput,
         HelpersDepth, Spare0, Spare1, RerenderShadowMap,
         HologramSurface, HologramDepth, HologramCombined, HologramBackground, LightShaftsTemp, DistortionSource,
-        CeFogScreenDepth, CeFogScreenCoverage,
+        CeFogScreenDepth, CeFogScreenCoverage, BackdropMap, BackdropThrough, BackdropKept, BackdropKeptBehind,
+        GammaSource,
     }
 }
 

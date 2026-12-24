@@ -33,9 +33,9 @@
 //!   placement's colour (cut to a byte, no alpha, as `bake_halo_2` packs it).
 //!   Their stream positions are counted from the octree's least corner; the
 //!   instance carries that corner and the bank shifts the view by it.
-//! - **The view's rows** (`0x9108A0`, the view constants c0–c11): c4 the
-//!   eye's right with `w` 1, c5 its up with `w` ½, c7 the eye with `w` 768
-//!   ([`view_rows`]). `c53` the fade, `(k, 3, 0, 1)` with `k` 0.375, 0.1875,
+//! - **The view's rows** (MCC Sapien `0xA6E660`, the view constants c0–c11):
+//!   c4 the eye's right with `w` 1, c5 its up with `w` ½, c7 the eye with
+//!   `w` 767.8125 (`0x443FF400`) ([`view_rows`]). `c53` the fade, `(k, 3, 0, 1)` with `k` 0.375, 0.1875,
 //!   0.125 for close, medium, far (`0xE979C4`, `0xE979D0`), set per draw.
 //!   Which fade a draw takes is the permutation's `fade distance`
 //!   `[inferred: the submit's packing of the index was not read; the GL
@@ -84,11 +84,12 @@ use crate::render::render_instance::{PartChoice, pick_kind};
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_mesh::{StreamDesc, layout_id_with};
 use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_structure::LightKind;
 use crate::render::render_stages::{DrawOrder, DrawStage, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
 use crate::render::views::game_views::Halo2Game;
 use crate::render::views::render_player_view_halo2::layer_stage;
 use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place, Dx9Rules, layer_entry};
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, guarded_result};
 use crate::render_methods::render_method_submit::{EntryFacts, MaterialSort, Pass, next_revision};
 use blam_sim::decorators::decorators_halo2::{Halo2Decorators, RawPlacement, decode_placement};
 use blam_sim::decorators::decorators_halo2::placement::{
@@ -211,12 +212,23 @@ pub(crate) fn fade_row(rate: Option<f32>) -> [f32; 4] {
     }
 }
 
-/// c4, c5 and c7 of the view constants (`0x9108A0`): right `w` 1, up `w` ½,
-/// the eye less `shift` (the instance's corner) `w` 768.
+/// c7's `w` (`0x443FF400`).
+const EYE_W: f32 = 767.8125;
+
+/// c4, c5 and c7 of the view constants (MCC Sapien `0xA6E660`): right `w` 1,
+/// up `w` ½, the eye less `shift` (the instance's corner) `w` 767.8125.
 pub fn view_rows(view: &View, shift: [f32; 3]) -> [[f32; 4]; 3] {
     let (right, up, _) = view_axes(view);
     let eye = view.position;
-    [[right[0], right[1], right[2], 1.0], [up[0], up[1], up[2], 0.5], [eye[0] - shift[0], eye[1] - shift[1], eye[2] - shift[2], 768.0]]
+    [[right[0], right[1], right[2], 1.0], [up[0], up[1], up[2], 0.5], [eye[0] - shift[0], eye[1] - shift[1], eye[2] - shift[2], EYE_W]]
+}
+
+/// c4 to c7 of the view constants (MCC Sapien `0xA6E660`) for vertices
+/// counted from the world's origin: right, up, back with `w` 2, and the eye.
+pub(crate) fn view_constant_rows(view: &View) -> [[f32; 4]; 4] {
+    let (_, _, back) = view_axes(view);
+    let [c4, c5, c7] = view_rows(view, [0.0; 3]);
+    [c4, c5, [back[0], back[1], back[2], 2.0], c7]
 }
 
 /// The bank a decorator draw reads: the level's (`level::engine_bank`) with
@@ -467,11 +479,23 @@ fn decorator_materials(build: &MaterialBuild<'_>, sink: &mut SceneSink, shader: 
     let shader_form = SurfaceShader::Halo2(form);
     let rigid = slot == DecoratorSlot::Rigid;
     let layout = if rigid { layout_id_with(&decorator_layout(), &[placement_stream(None)]) } else { decorator_layout().id() };
-    let part = Dx9Part { layout: Some(layout), classification: Some(slot.classification() as u8), ..Dx9Part::default() };
+    // Every decorator draw takes implementation 0 of its passes, whatever the
+    // level's lightmaps: the quad, model and decal set-ups write it into the
+    // draw before the pass is read (MCC Sapien `0xAA8A30` at `0xAA8A81`,
+    // `0xAA8E20` at `0xAA8E2C`, `0xAA9E50` at `0xAA9F1F`). For the lightmap
+    // layer that is the per-pixel implementation; `decorator_tex`'s pass
+    // `lightmap\decorator` has no other.
+    let part = Dx9Part {
+        layout: Some(layout),
+        classification: Some(slot.classification() as u8),
+        light: LightKind::PerPixel,
+        ..Dx9Part::default()
+    };
     let mut result = Vec::new();
     for turn in 0..Dx9Material::turns(&shader_form, Dx9Place::Structure, &part) {
         let part = Dx9Part { turn, ..part };
-        let inner = match Dx9Material::for_part(build, &shader_form, Dx9Place::Structure, part, SurfaceInputs::default()) {
+        let named = build.tags.key((b"shad", shader)).ok();
+        let inner = match guarded_result(build.tags, named.as_ref(), || Dx9Material::for_part(build, &shader_form, Dx9Place::Structure, part, SurfaceInputs::default())) {
             Ok(inner) => inner,
             Err(why) => {
                 build.tags.note(format!("decorator shader {shader}: {why}"));
@@ -885,7 +909,7 @@ mod tests {
         let plain = decorator_bank(&view, &transform, true, &rows, None, fade_row(None));
         assert_ne!(plain[0][3], bank[0][3]);
         let (right, up, _) = view_axes(&view);
-        assert_eq!((bank[4][3], bank[5][3], bank[7][3]), (1.0, 0.5, 768.0));
+        assert_eq!((bank[4][3], bank[5][3], bank[7][3]), (1.0, 0.5, 767.8125));
         assert_eq!([bank[4][0], bank[4][1], bank[4][2]], right);
         assert_eq!([bank[5][0], bank[5][1], bank[5][2]], up);
         assert_eq!(bank[7][0], view.position[0] - corner[0]);

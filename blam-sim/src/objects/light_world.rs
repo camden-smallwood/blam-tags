@@ -639,6 +639,14 @@ impl LightWorld {
         self.revision += 1;
     }
 
+    /// What `family` hangs on itself is now `lights` and `cheap`: it draws
+    /// other permutations. What its effects made stays.
+    pub(crate) fn rehang(&mut self, family: &[ObjectIndex], lights: Vec<Carried<LightDefinition>>, cheap: Vec<Carried<CheapLightDefinition>>) {
+        self.attached.retain(|light| !family.contains(&light.hung.at().object));
+        self.hang(lights, cheap);
+        self.revision += 1;
+    }
+
     fn hang(&mut self, lights: Vec<Carried<LightDefinition>>, cheap: Vec<Carried<CheapLightDefinition>>) {
         let mut slots: BTreeMap<ObjectIndex, u32> = BTreeMap::new();
         for hung in lights.into_iter().map(Hung::Light).chain(cheap.into_iter().map(Hung::Cheap)) {
@@ -896,5 +904,74 @@ mod tests {
         assert!(!counts(dim, LightRules::HALO3.dark) && counts([0.09, 0.0, 0.0], LightRules::HALO3.dark));
         assert!(counts(dim, LightRules::REACH.dark) && !counts([0.01; 3], LightRules::REACH.dark));
         assert!(counts([0.0; 3], LightRules::HALO1.dark));
+    }
+
+    /// An object that is gone takes its lights with it, and the lights of the
+    /// others stay: an edit replaces its family's lights with what it carries
+    /// now, which for a deleted object is nothing.
+    #[test]
+    fn an_object_that_is_gone_takes_its_light() {
+        use crate::objects::lights::tests::curve;
+        use crate::objects::object_attachments::{CarriedSource, Scales};
+        use crate::objects::object_definitions::AttachmentPolicy;
+        use crate::objects::object_functions::names::FunctionName;
+        use crate::objects::object_lights_reach::CheapFalloff;
+        use crate::objects::object_markers::{Follow, MarkerAt};
+        let cheap = Arc::new(CheapLightDefinition {
+            tag: TagReference { group: None, path: String::new() },
+            color: curve(Some(1.0)),
+            intensity: curve(Some(1.0)),
+            radius: curve(Some(4.0)),
+            falloff: CheapFalloff::BeginRatio(0.5),
+            fades: [0.0; 3],
+            on_time: true,
+        });
+        let on = |object: u32| Carried {
+            definition: Arc::clone(&cheap),
+            at: MarkerAt { object: ObjectIndex(object), marker: None, node: 0, local: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], follow: Follow::Node },
+            scales: Scales { primary: FunctionName::NONE, secondary: FunctionName::NONE },
+            change_color: None,
+            source: CarriedSource::Attachment { index: 0 },
+            policy: AttachmentPolicy::default(),
+        };
+        let mut world = LightWorld::new(Vec::new(), vec![on(0), on(1)]);
+        let owners = |world: &LightWorld| world.iter().map(|light| light.object).collect::<Vec<_>>();
+        assert_eq!(owners(&world), [Some(ObjectIndex(0)), Some(ObjectIndex(1))]);
+        let revision = world.list_revision();
+        world.replace(&[ObjectIndex(0)], Vec::new(), Vec::new());
+        assert_eq!(owners(&world), [Some(ObjectIndex(1))], "object 0 is gone, and its light");
+        assert_ne!(world.list_revision(), revision);
+        world.replace(&[ObjectIndex(1)], Vec::new(), vec![on(1)]);
+        assert_eq!(owners(&world), [Some(ObjectIndex(1))], "control: an edit that keeps it hangs it again");
+    }
+
+    /// A light that changes with time keeps a still view drawing, and with it
+    /// the flare the light submits, though nothing of the flare's own moves;
+    /// a steady one does not.
+    #[test]
+    fn a_flare_moves_with_a_light_that_moves() {
+        use crate::objects::lights::tests::curve;
+        use crate::objects::object_attachments::CarriedSource;
+        use crate::objects::object_definitions::AttachmentPolicy;
+        use crate::objects::object_lights_reach::CheapFalloff;
+        use crate::objects::object_markers::{Follow, MarkerAt};
+        let light = |radius| Carried {
+            definition: Arc::new(CheapLightDefinition {
+                tag: TagReference { group: None, path: String::new() },
+                color: curve(Some(1.0)),
+                intensity: curve(Some(1.0)),
+                radius,
+                falloff: CheapFalloff::BeginRatio(0.5),
+                fades: [0.0; 3],
+                on_time: true,
+            }),
+            at: MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], follow: Follow::Node },
+            scales: Scales { primary: FunctionName::NONE, secondary: FunctionName::NONE },
+            change_color: None,
+            source: CarriedSource::Attachment { index: 0 },
+            policy: AttachmentPolicy::default(),
+        };
+        assert!(LightWorld::new(Vec::new(), vec![light(curve(None))]).moves(), "a radius that runs on time");
+        assert!(!LightWorld::new(Vec::new(), vec![light(curve(Some(4.0)))]).moves(), "control: a steady light");
     }
 }

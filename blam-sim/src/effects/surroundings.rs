@@ -60,6 +60,12 @@ pub trait Surroundings: Send + Sync + std::fmt::Debug {
     fn cluster(&self, at: [f32; 3]) -> Option<ClusterReference>;
     /// Light a particle is made with (Halo CE diffuse and ambient; Halo 2 lightmap; later an air probe).
     fn light(&self, at: [f32; 3]) -> SurroundingLight;
+    /// [`Self::light`] from the placed air probes alone, for an effect that is
+    /// `lightprobe only sample airprobes` (Halo 4 and Halo 2 Anniversary).
+    /// Surroundings without air probes answer as [`Self::light`].
+    fn air_light(&self, at: [f32; 3]) -> SurroundingLight {
+        self.light(at)
+    }
     /// Roof between `at` and the sky along the weather direction.
     fn sheltered(&self, at: [f32; 3]) -> bool;
     /// Where a light is listed: its cluster by the game's rule and every cluster its bounds reach from there. `None`: nowhere (never drawn), and in a preview, which has no clusters.
@@ -171,11 +177,25 @@ pub struct SurroundingLight {
     pub diffuse: [f32; 3],
     pub ambient: [f32; 3],
     pub probe: [[f32; 4]; 10],
+    /// `s_lightmap_sample::get_intensity(…, true)` of the sample, what an
+    /// effect lightprobe hands a cheap particle emitter (Reach and Halo 4 only,
+    /// [`crate::effects::effect_lightprobe`]). `None`: the game's default
+    /// sample, or a game without one.
+    pub intensity: Option<f32>,
+    /// The sample's colour that `get_intensity` weighs (Halo 4 Sapien
+    /// 0x140C51440 with the analytic light), what a tracer tinted from the
+    /// lightmap takes ([`crate::render::render_exposure::lightmap_tint_rgbe`]).
+    /// `None`: as [`Self::intensity`].
+    pub color: Option<[f32; 3]>,
 }
 
 /// Light at a point in the open; implemented beside each game's object lighting.
 pub trait PointLightSampler: Send + Sync + std::fmt::Debug {
     fn at(&self, point: [f32; 3]) -> SurroundingLight;
+    /// From the placed air probes alone ([`Surroundings::air_light`]).
+    fn air_at(&self, point: [f32; 3]) -> SurroundingLight {
+        self.at(point)
+    }
 }
 
 /// How a game casts a particle's ray through a level.
@@ -403,6 +423,10 @@ impl Surroundings for LevelSurroundings {
         self.light.at(at)
     }
 
+    fn air_light(&self, at: [f32; 3]) -> SurroundingLight {
+        self.light.air_at(at)
+    }
+
     fn sheltered(&self, at: [f32; 3]) -> bool {
         self.shelter().covered(at)
     }
@@ -463,7 +487,62 @@ impl Surroundings for GridSurroundings {
     }
 
     fn light(&self, _: [f32; 3]) -> SurroundingLight {
-        SurroundingLight { diffuse: PREVIEW_LIGHT, ambient: PREVIEW_LIGHT, probe: *PREVIEW_PROBE }
+        SurroundingLight { diffuse: PREVIEW_LIGHT, ambient: PREVIEW_LIGHT, probe: *PREVIEW_PROBE, intensity: None, color: None }
+    }
+
+    fn sheltered(&self, _: [f32; 3]) -> bool {
+        false
+    }
+
+    fn light_listing(&self, _: &LightSearch) -> Option<LightListing> {
+        None
+    }
+}
+
+/// A level's wind and nothing else to meet: what the sheets objects wear blow
+/// in when the level is drawn without game shaders, where nothing else runs.
+/// It reads the level's clusters and wind ([`LevelSurroundings::wind`] alone),
+/// and builds no object colliders, water or roofs, which nothing there asks.
+/// Everything else answers as an object preview without a floor.
+pub struct WindSurroundings {
+    level: Arc<Level>,
+}
+
+impl WindSurroundings {
+    pub fn new(level: &Level) -> Self {
+        Self { level: Arc::new(level.clone()) }
+    }
+}
+
+impl std::fmt::Debug for WindSurroundings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("WindSurroundings").field("scenario", &self.level.scenario.path).finish_non_exhaustive()
+    }
+}
+
+impl Surroundings for WindSurroundings {
+    fn first_hit(&self, _: [f32; 3], _: [f32; 3], _: &SurfaceTest) -> Option<SurfaceHit> {
+        None
+    }
+
+    fn medium(&self, _: [f32; 3]) -> Medium {
+        Medium::Air
+    }
+
+    fn current(&self, _: [f32; 3]) -> [f32; 3] {
+        [0.0; 3]
+    }
+
+    fn wind(&self, at: [f32; 3], time: f64, use_: WindUse) -> [f32; 3] {
+        self.level.wind.at(self.cluster(at), at, time, use_)
+    }
+
+    fn cluster(&self, at: [f32; 3]) -> Option<ClusterReference> {
+        self.level.cluster_at(at)
+    }
+
+    fn light(&self, at: [f32; 3]) -> SurroundingLight {
+        GridSurroundings::default().light(at)
     }
 
     fn sheltered(&self, _: [f32; 3]) -> bool {
@@ -510,6 +589,37 @@ mod tests {
         assert_eq!(halo2.hit_point(from, down), Some([0.5, 0.5, 0.0]));
         assert_eq!(halo3.hit_point(from, down), None);
         assert_eq!(halo2.hit_point([0.5, 0.5, -1.0], [0.0, 0.0, 2.0]), None);
+    }
+
+    /// With `BLAM_TEST_H3EK`: what sheets blow in without game shaders is the
+    /// level's own wind, by the cluster of each point, and nothing to meet:
+    /// a ray down through the level's floor hits nothing, since no collider is
+    /// built for it.
+    #[test]
+    fn a_levels_wind_alone_blows_and_meets_nothing() {
+        use crate::scenario::scenario_zone_state::LevelInputs;
+        use crate::tag_files::test_kits;
+
+        let Some(kit) = test_kits::kit(GameId::Halo3) else { return };
+        let inputs = LevelInputs { scenario: r"levels\multi\riverworld\riverworld", selection: None, creation: Default::default(), previous: None, threads: 1 };
+        let level = Level::load(&kit.tags(), &inputs).unwrap_or_else(|error| panic!("riverworld: {error}"));
+        let around = WindSurroundings::new(&level);
+        let inside: Vec<[f32; 3]> = level.objects.iter()
+            .filter_map(|object| level.scenario.placements.get(object.placement as usize))
+            .map(|placed| placed.position.to_array())
+            .filter(|&at| level.cluster_at(at).is_some())
+            .take(8)
+            .collect();
+        assert!(!inside.is_empty(), "riverworld has objects in its clusters");
+        for at in inside {
+            assert_eq!(around.cluster(at), level.cluster_at(at));
+            for time in [0.0, 1.5, 7.25] {
+                assert_eq!(around.wind(at, time, WindUse::default()), level.wind.at(level.cluster_at(at), at, time, WindUse::default()), "{at:?} at {time}");
+            }
+            let down = SurfaceTest { objects: ObjectKinds::SCENERY.union(ObjectKinds::VEHICLES), media: true, two_sided: true, ..STRUCTURE };
+            assert!(around.first_hit([at[0], at[1], at[2] + 1.0], [0.0, 0.0, -100.0], &down).is_none(), "nothing is met at {at:?}");
+            assert!(around.medium(at) == Medium::Air);
+        }
     }
 
     /// The nearer hit counts, the level's at the same distance.

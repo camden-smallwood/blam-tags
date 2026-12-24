@@ -6,11 +6,12 @@
 
 use blam_sim::objects::object_change_colors::{ChangeColorFunction, ChangeColors, ColorPick, InitialColor, change_colors_at};
 use blam_sim::objects::object_functions::{FunctionName, FunctionsAt};
-use blam_tags::TagFile;
+use blam_sim::tag_files::TagKit;
 use blam_tags::game::GameId;
 use blam_tags::math::RealRgbColor;
 use blam_tags::math::color_math::{RgbInterpolation, hsv_to_rgb_halo2, rgb_colors_interpolate_halo2, rgb_to_hsv};
-use blam_tags::test_kits::kit_tags;
+use blam_tags::tag_file_backends::TagSource;
+use blam_tags::test_kits::{definitions_root, kit_tags};
 
 fn close(a: [f32; 3], b: [f32; 3]) -> bool {
     (0..3).all(|k| (a[k] - b[k]).abs() < 1e-4)
@@ -94,14 +95,21 @@ fn functions_scale_and_darken() {
 }
 
 #[test]
-#[allow(clippy::disallowed_methods, reason = "compare against the kit's stored color choices")]
 fn kit_elite_change_colors() {
-    let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let elite = TagFile::read(tags.join(r"objects\characters\elite\elite.biped".replace('\\', "/"))).expect("the elite");
+    let Some(root) = kit_tags("BLAM_TEST_H2EK") else { return };
+    // A Halo 2 tag is classic: it reads through its group's layout, as stored.
+    let source = TagSource::LooseFolder { root, game: Some(GameId::Halo2), definitions_root: definitions_root() };
+    let tags = TagKit::of_source(&source, &definitions_root()).tags();
+    let elite = tags.raw((b"bipd", r"objects\characters\elite\elite")).expect("the elite");
     let colors = ChangeColors::read(&elite.root(), GameId::Halo2);
     let of_first: Vec<&InitialColor> = colors.initial.iter().filter(|color| color.channel == 0).collect();
     assert_eq!((of_first.len(), of_first[0].variant.as_str()), (19, "minor_scl"));
-    assert!((1..4).all(|channel| colors.initial.iter().any(|color| color.channel == channel)), "all four colors");
+    // The elite's block has four colors (the shader counts them all); only
+    // the first two have initial permutations, 19 each (read from the tag).
+    assert_eq!((colors.count, colors.shader_count()), (4, 4));
+    let of_channel = |channel| colors.initial.iter().filter(|color| color.channel == channel).count();
+    assert_eq!([1, 2, 3].map(of_channel), [19, 0, 0]);
+    assert_eq!(colors.pick(&made_at([10.0, 20.0, 3.0], Some("minor_scl")))[2..], [[1.0; 3]; 2], "a color without permutations stays white");
     // Only its own permutation fits `minor_scl`, and y = 20 puts the share
     // between its bounds at 0: its lower bound.
     let picked = colors.pick(&made_at([10.0, 20.0, 3.0], Some("minor_scl")))[0];

@@ -653,4 +653,13 @@ mod tests {
         assert_eq!(varying_location("FOG0"), Some(15));
         assert_eq!(varying_location("SV_POSITION"), None);
     }
+
+    /// A binding kept by kind is declared again with the type the emitter wrote
+    /// for it (`emit.rs` `texture_type`).
+    #[test]
+    fn binding_texture_types_rebuild_as_the_emitter_wrote_them() {
+        for (kind, written) in [(TextureKind::D2, "texture2D"), (TextureKind::D2Array, "texture2DArray"), (TextureKind::D3, "texture3D"), (TextureKind::Cube, "textureCube")] {
+            assert_eq!(glsl_texture_type(kind), written, "{kind:?}");
+        }
+    }
 }

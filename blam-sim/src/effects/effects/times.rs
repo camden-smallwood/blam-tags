@@ -142,13 +142,14 @@ impl EffectTimes {
 
 /// Seed of a run. A `fixed random seed` that is not 0 is taken as it is; for
 /// any other the game takes a new random number at each start (Halo 3
-/// 0x1404FAC70, ODST 0x140562890, Halo 4 0x1406520C0), or draws from one stream
+/// 0x1404FAC70, ODST 0x140562890, Reach 0x1405C4210, Halo 4 0x1406520C0, Halo 2
+/// Anniversary 0x1406500AC) and keeps its high 16 bits, or draws from one stream
 /// all effects share (Halo CE 0x4D3A70, Halo 2 0x6FE1D0). Ours is mixed from
-/// what is started where and how often, so that no two runs move in step and a
-/// level still repeats. Halo 3's and ODST's number has 16 bits.
+/// what is started where and how often, so that a level still repeats, and has
+/// as many bits as the game's ([`EffectRules::seed_mask`](crate::effects::effect_rules::EffectRules::seed_mask)).
 ///
-/// Halo 4 and H2A draw a second number beside it (stored at +160), which would be
-/// this function's of `seed ^ 1`; no reader of it was found.
+/// Reach, Halo 4 and Halo 2 Anniversary draw a second number beside it:
+/// [`synchronized_value`].
 pub fn effect_seed(game: GameId, fixed: u32, object: Option<ObjectIndex>, slot: u32, marker: u16, starts: u32) -> u32 {
     if fixed != 0 {
         return fixed;
@@ -157,9 +158,31 @@ pub fn effect_seed(game: GameId, fixed: u32, object: Option<ObjectIndex>, slot: 
     Random::seeded(&[object, slot, u32::from(marker), starts]).0 & GameRules::of(Some(game)).effects.seed_mask
 }
 
+/// The second number an effect draws at its start, right after its seed: what its
+/// particle systems with `use synchronized random seed` start their streams from. A
+/// `fixed random seed` that is not 0 is this one too; any other start draws 16 bits
+/// (Reach Sapien 0x1405C4339 and 0x1405C434A, stored at +152 and read by
+/// 0x1405C0790; Halo 4 0x14065220F and 0x140652221, at +160, read by 0x14064D720;
+/// Halo 2 Anniversary 0x1406500EF and 0x140650101, read by 0x14064B600). `seed` is
+/// the run's [`effect_seed`].
+pub fn synchronized_value(fixed: u32, seed: u32) -> u32 {
+    if fixed != 0 { fixed } else { Random::seeded(&[seed]).bits() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tag's own seed is the synchronized value as well; without one it is a
+    /// second number of 16 bits, not the seed again.
+    #[test]
+    fn a_synchronized_value_is_the_fixed_seed_or_a_second_number() {
+        assert_eq!(synchronized_value(0x1234_5678, 0x1234_5678), 0x1234_5678);
+        let values: Vec<u32> = (1..50).map(|seed| synchronized_value(0, seed)).collect();
+        assert!(values.iter().all(|&value| value <= 0xFFFF));
+        assert!(values.iter().zip(1..).all(|(&value, seed)| value != seed));
+        assert!(values.windows(2).all(|pair| pair[0] != pair[1]), "each start has its own");
+    }
 
     /// Two copies of one effect do not move in step, a second start is not the
     /// first again, and a tag's own seed stands.
@@ -172,6 +195,49 @@ mod tests {
         }
         assert_eq!(seed(1, 0, 0), seeds[0]);
         assert_eq!(effect_seed(GameId::Halo3, 0x1234_5678, None, 0, 0, 3), 0x1234_5678);
-        assert!(effect_seed(GameId::Halo3, 0, None, 9, 0, 3) <= 0xFFFF);
+    }
+
+    /// An effect without a seed of its own keeps 16 bits of its random number
+    /// from Halo 3 on (Reach Sapien 0x1405C42F6, Halo 4 0x1406521CC, Halo 2
+    /// Anniversary 0x1406500AC); a tag's own seed keeps all 32. Control: Halo
+    /// CE and Halo 2 draw from a shared stream, whose state has 32.
+    #[test]
+    fn a_seed_the_game_draws_has_16_bits_from_halo_3_on() {
+        const FIXED: u32 = 0x1234_5678;
+        let drawn = |game| (0..32).map(|starts| effect_seed(game, 0, None, 9, 0, starts)).collect::<Vec<u32>>();
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            assert!(drawn(game).iter().all(|&seed| seed <= 0xFFFF), "{game:?}");
+            assert_eq!(effect_seed(game, FIXED, None, 9, 0, 3), FIXED, "{game:?}");
+        }
+        for game in [GameId::HaloCe, GameId::Halo2] {
+            assert!(drawn(game).iter().any(|&seed| seed > 0xFFFF), "the control: {game:?}");
+        }
+    }
+
+    /// With a loop start, `since_begun` walks the passes as `age` does: whenever
+    /// `age` says the event runs, it has begun, that long ago.
+    #[test]
+    fn since_begun_and_elapsed_follow_the_loop_start_as_age_does() {
+        use crate::effects::effects::rolls::{DrawMap, EventDraws, Repeat};
+        let event = |delay: f32, duration: f32| EventDraws { delay: [delay; 2], duration: [duration; 2], skip: 0.0, systems: Vec::new(), part_draws: Vec::new() };
+        let draws = Arc::new(EffectDraws {
+            events: vec![event(0.0, 1.0), event(0.5, 2.0)],
+            repeat: Repeat::Sequence { start: 1 },
+            reuse_parts: true,
+            map: DrawMap::Quotient,
+            deterministic: false,
+            tick: ONE_TICK,
+        });
+        let looping = EffectTimes::looping(&draws, 1, false);
+        let mut later_passes = 0;
+        for step in 0..400 {
+            let time = f64::from(step) * 0.025;
+            let Some(age) = looping.age(1, time) else { continue };
+            let since = looping.since_begun(1, time).unwrap_or_else(|| panic!("{time}: running, so begun"));
+            assert!(since <= 2.0 + 1e-3, "{time}: {since} within its duration");
+            assert!((since - f64::from(age) * 2.0).abs() < 1e-3, "{time}: {since} against age {age}");
+            later_passes += usize::from(time > 4.0);
+        }
+        assert!(later_passes > 0, "the loop came round to event 1 again");
     }
 }

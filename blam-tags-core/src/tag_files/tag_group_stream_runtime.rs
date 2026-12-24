@@ -15,6 +15,7 @@ use crate::tag_files::single_tag_file_layout::SingleTagFileLayoutIdentifier;
 use crate::tag_files::tag_data::{TagBlockData, TreeReader};
 use crate::tag_files::tag_group_layout::TagLayout;
 use crate::tag_files::tag_payload::TagBytes;
+use crate::tag_files::tag_skim::passes_over_rows;
 
 /// One of the four top-level chunks in a tag file: `tag!` (main
 /// payload), `want` (dependency list), `info` (import info), or
@@ -79,6 +80,7 @@ impl TagStream {
         let header = TagFileHeader::read(&mut Cursor::new(&head, 0, endian))?;
 
         let mut reader = TreeReader::of_file(input, size, head.len(), endian)?;
+        reader.skip_rows = passes_over_rows(header.group_tag);
         let stream = Self::read_chunks(u32::from_be_bytes(*b"tag!"), &mut reader)?;
         // As for a tag read whole: `TagFile::root` hands out the first element.
         if stream.data.elements.is_empty() {

@@ -30,20 +30,19 @@
 //! read the picture behind them. A stage only names the copies its passes may
 //! want; one is made when such a pass draws, and none otherwise.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use blam_shade::interface::TextureKind;
 use blam_sim::camera::camera_rules::CameraRules;
 use blam_sim::geometry::geometry_definitions_halo2::{H2Prt, H2PrtLighting, h2_prt_lighting, h2_prt_object_lights};
-use blam_sim::objects::damage_reach::{OVERSHIELD, SHIELD_DAMAGE};
-use blam_sim::objects::object_definitions::ObjectModel;
-use blam_sim::objects::object_functions::names::FunctionName;
+use blam_sim::objects::object_definitions::{ObjectDefinition, ObjectModel};
 use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex};
 use blam_sim::objects::object_states::ObjectStates;
 use blam_sim::render::render_globals_dx9::DEFAULT_DIRECT_VECTOR;
 use blam_sim::render::render_lights_dx9::{DEFAULT_LIGHTS, light_direction};
-use blam_sim::render::render_view::{Mat4, View, mat_mul};
+use blam_sim::render::render_view::{Mat4, View, ViewFrame, mat_mul, view_frame_of};
 use blam_sim::scenario::level_edit::ScenarioChange;
 use blam_sim::scenario::scenario_constants::{BspIndex, PlacementSlot};
 use blam_sim::scenario::scenario_fog_halo2::{FogMode, Halo2FogLevel, Halo2RenderFog, Halo2Sky, PlanarFlags};
@@ -52,9 +51,10 @@ use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structures_halo2::H2Probes;
 use blam_sim::tag_files::Tags;
 use blam_sim::visibility::visibility_collection::CameraClusterState;
+use blam_tags::TagStruct;
 use blam_tags::game::GameId;
 use blam_tags::math::RealPoint3d;
-use blam_tags::math::real_math::{Aabb, clamped_unit, cross, dot, unit_or_unchanged};
+use blam_tags::math::real_math::{Aabb, BoundingSphere, clamped_unit, cross, dot, minus, unit_or_unchanged};
 
 use crate::rasterizer::rasterizer_render_targets::{DEPTH_CLEAR, LDR_FORMAT};
 use crate::rasterizer::rasterizer_states::BlendKey;
@@ -68,9 +68,10 @@ use crate::render::render_mesh::MeshEntry;
 use crate::render::render_object_layer::{ObjectLayer, ObjectView};
 use crate::render::render_objects_halo2::H2ModelRules;
 use crate::render::render_scene::Scene;
+use crate::render::render_shields::{Halo2ShieldRules, ShieldLayer};
 use crate::render::render_scene_patch::{EditRefused, EditReport, EditView, PlacementPose, WorldEdit, WorldEditor};
 use crate::render::render_stages::{
-    ClearValues, CopyBefore, CopyWhen, DrawOrder, DrawOverrides, DrawStage, FrameDesc, Halo2TransparentGroup, HdrFormat,
+    ClearValues, CopyBefore, CopyWhen, DrawOrder, DrawOverrides, DrawStage, FrameDesc, SortedGroup, HdrFormat,
     OverrideValue, PassFilter, Read, Select, StageDesc, StageKind, StageParts, StageView, TargetDesc, TargetRef, TargetSet,
 };
 use crate::render::render_studio::{Backdrop, StudioInput, studio_light_direction};
@@ -81,7 +82,7 @@ use crate::render::screen_postprocess_halo2::{BlobQuad, depth_digits_stage, dept
 use crate::render::render_water_halo2::refraction_copies;
 use crate::render::views::game_views::{H2PrtRow, Halo2Game, Halo2View};
 use crate::render::views::render_plain_frame::plain_level_frame;
-use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
+use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState, ViewInput};
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture};
 use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, WATER_REFRACTION_TARGET};
 
@@ -112,6 +113,9 @@ pub mod entries {
     pub const OBJECT_LIGHTMAP: EntryName = EntryName("h2 object lightmap");
     pub const PRT: EntryName = EntryName("h2 prt");
     pub const ENVIRONMENT: EntryName = EntryName("h2 environment");
+    /// Render layer 20 (template layer `decal`): MCC Sapien's opaque flush
+    /// (0x82E860) draws it for the level and its objects between the
+    /// environment map (8) and self-illumination (7).
     pub const DECAL_LAYER: EntryName = EntryName("h2 decal layer");
     pub const SELF_ILLUMINATION: EntryName = EntryName("h2 self-illumination");
     pub const OVERLAY: EntryName = EntryName("h2 overlay");
@@ -127,8 +131,6 @@ pub mod entries {
     pub const WATER: EntryName = EntryName("h2 water");
     /// Render layer 17: what the bloom takes as glowing.
     pub const SELFIBLOOMINATION: EntryName = EntryName("h2 selfibloomination");
-    /// The same for the hologram shader's own bloom.
-    pub const HOLOGRAM_BLOOM: EntryName = EntryName("h2 hologram bloom");
 
     /// Render layer 16 with the planar fog and the atmospheric fog.
     pub const FOG_LAYER_PLANAR: EntryName = EntryName("h2 fog layer");
@@ -146,8 +148,6 @@ pub mod entries {
     ];
 
     pub const ACTIVE_CAMO: EntryName = EntryName("h2 active camo");
-    pub const SHIELD_DAMAGED: EntryName = EntryName("h2 shield damaged");
-    pub const OVERSHIELD: EntryName = EntryName("h2 overshield");
 
     /// The shadow that an object shown alone casts on itself: its map, the
     /// stencil mark where it falls, and the two lit layers again there with
@@ -187,6 +187,39 @@ pub mod entries {
         (HOLOGRAM, HOLOGRAM_GROUP_MASK),
     ];
 
+    /// The layers a camouflage node draws of its members, in the order it
+    /// draws them, as [`HOLOGRAM_GROUP_SOLID`] pairs them: MCC
+    /// Sapien's node callback (0x81F1B0) flushes render layers 1, 3, 8, 20
+    /// (`decal`), 7, 2, then 16 ([`CAMOUFLAGE_FOG_ENTRIES`]), 18 (the
+    /// camouflage, [`CAMOUFLAGE_GROUP_CAMO`]) and 15
+    /// ([`CAMOUFLAGE_GROUP_TRANSPARENT`]) through 0x802B00. Layer 19 (`active
+    /// camo stencil modulate`) is in its extra mask but never flushed.
+    pub const CAMOUFLAGE_GROUP_SOLID: [(EntryName, EntryName); 6] = [
+        (TEXACCUM, EntryName("h2 camo group texaccum")),
+        (OBJECT_LIGHTMAP, EntryName("h2 camo group lightmap")),
+        (ENVIRONMENT, EntryName("h2 camo group environment")),
+        (DECAL_LAYER, EntryName("h2 camo group decal layer")),
+        (SELF_ILLUMINATION, EntryName("h2 camo group self-illumination")),
+        (OVERLAY, EntryName("h2 camo group overlay")),
+    ];
+    pub const CAMOUFLAGE_FOG_ENTRIES: [EntryName; 3] = [
+        EntryName("h2 camo group fog layer"),
+        EntryName("h2 camo group fog layer 1"),
+        EntryName("h2 camo group fog layer 2"),
+    ];
+    pub const CAMOUFLAGE_GROUP_CAMO: (EntryName, EntryName) = (ACTIVE_CAMO, EntryName("h2 camo group active camo"));
+    pub const CAMOUFLAGE_GROUP_TRANSPARENT: (EntryName, EntryName) = (TRANSPARENT, EntryName("h2 camo group transparent"));
+
+    /// The entry that a pass of `entry` has on an object of a camouflage
+    /// node; `None`: the node does not draw the layer.
+    pub fn camouflage_group_entry(entry: EntryName) -> Option<EntryName> {
+        let group = CAMOUFLAGE_GROUP_SOLID.iter().chain([&CAMOUFLAGE_GROUP_CAMO, &CAMOUFLAGE_GROUP_TRANSPARENT]).find(|(world, _)| *world == entry).map(|(_, group)| *group);
+        group.or_else(|| {
+            let implementation = FOG_LAYER_ENTRIES.iter().position(|world| *world == entry)?;
+            Some(CAMOUFLAGE_FOG_ENTRIES[implementation])
+        })
+    }
+
     /// The entry that a pass of `entry` has on an object of a hologram group.
     /// Layer 17 keeps its own: it draws for every group after the transparents.
     /// `None`: the group does not draw the layer (light albedo, radiance
@@ -215,6 +248,7 @@ pub mod entries {
             Dx9Layer::ObjectLightmap => Some(OBJECT_LIGHTMAP),
             Dx9Layer::Prt => Some(PRT),
             Dx9Layer::Environment => Some(ENVIRONMENT),
+            Dx9Layer::Decal => Some(DECAL_LAYER),
             Dx9Layer::SelfIllumination => Some(SELF_ILLUMINATION),
             Dx9Layer::Overlay => Some(OVERLAY),
             Dx9Layer::LightDiffuse => default_light(0),
@@ -222,9 +256,6 @@ pub mod entries {
             Dx9Layer::Hologram => Some(HOLOGRAM),
             Dx9Layer::ActiveCamo => Some(ACTIVE_CAMO),
             Dx9Layer::Transparent => Some(TRANSPARENT),
-            Dx9Layer::ShieldDamaged => Some(SHIELD_DAMAGED),
-            Dx9Layer::Overshield => Some(OVERSHIELD),
-            Dx9Layer::HologramBloom => Some(HOLOGRAM_BLOOM),
             Dx9Layer::Bloom => Some(SELFIBLOOMINATION),
             Dx9Layer::ShadowCaster => Some(SHADOW_CASTER),
             Dx9Layer::ShadowMask => Some(SHADOW_MASK),
@@ -254,11 +285,15 @@ pub(super) struct Halo2Frame {
     available: AvailableLayers,
     surfaces: Surfaces,
     prt: PrtObjects,
-    /// The functions that raise an object's shield.
-    shield_damage: FunctionName,
-    overshield: FunctionName,
+    /// The overlay shaders of the objects, which draw with the layers.
+    shields: Option<ShieldLayer<Halo2ShieldRules>>,
     depth_digits: BlobQuad,
     editor: Option<Arc<dyn WorldEditor>>,
+    /// By object definition, what its model's flags say of joining camouflage
+    /// nodes.
+    camouflage_merges: Vec<CamouflageMerge>,
+    /// By object definition, whether its render model has a `PRT info`.
+    transfers: Vec<bool>,
 }
 
 /// What a load hands over to the frame.
@@ -268,6 +303,7 @@ pub(super) struct FrameParts {
     pub probes: BTreeMap<BspIndex, Arc<H2Probes>>,
     pub objects: Option<ObjectLayer<H2ModelRules>>,
     pub skies: Option<ObjectLayer<H2ModelRules>>,
+    pub shields: Option<ShieldLayer<Halo2ShieldRules>>,
     pub features: Halo2Features,
     pub editor: Option<Box<dyn WorldEditor>>,
     pub depth_digits: BlobQuad,
@@ -276,7 +312,7 @@ pub(super) struct FrameParts {
 impl Halo2Frame {
     /// `scene`: with everything a load put into it.
     pub(super) fn new(parts: FrameParts, scene: &Scene, states: &ObjectStates, tags: &Tags) -> Self {
-        let FrameParts { assembly, probes, objects, skies, features, editor, depth_digits } = parts;
+        let FrameParts { assembly, probes, objects, skies, shields, features, editor, depth_digits } = parts;
         let surfaces = Surfaces::of((0u32..).zip(&scene.instances), &scene.meshes, &scene.materials);
         let mut prt = PrtObjects { in_level: assembly.is_some(), probes, ..PrtObjects::default() };
         for model in surfaces.transfer.keys().filter_map(|object| states.objects().model_of(*object)) {
@@ -284,6 +320,8 @@ impl Halo2Frame {
         }
         prt.gather(&surfaces, states);
         let editor = editor.map(|editor| Arc::new(Halo2Editor { editor, models: prt.models.clone() }) as Arc<dyn WorldEditor>);
+        let camouflage_merges = states.objects().definitions.iter().map(|definition| CamouflageMerge::of_definition(tags, definition)).collect();
+        let transfers = states.objects().definitions.iter().map(|definition| has_transfer(tags, definition)).collect();
         Self {
             assembly,
             objects,
@@ -292,11 +330,24 @@ impl Halo2Frame {
             features,
             surfaces,
             prt,
-            shield_damage: FunctionName::of(SHIELD_DAMAGE),
-            overshield: FunctionName::of(OVERSHIELD),
+            shields,
             depth_digits,
             editor,
+            camouflage_merges,
+            transfers,
         }
+    }
+
+    /// Whether `object`'s render model has a `PRT info`.
+    fn transfers(&self, objects: &LevelObjects, object: ObjectIndex) -> bool {
+        let definition = objects.get(object).and_then(|object| object.definition);
+        definition.and_then(|at| self.transfers.get(at as usize)).copied().unwrap_or_default()
+    }
+
+    /// What `object`'s model says of joining camouflage nodes.
+    fn camouflage_merge(&self, objects: &LevelObjects, object: ObjectIndex) -> CamouflageMerge {
+        let definition = objects.get(object).and_then(|object| object.definition);
+        definition.and_then(|at| self.camouflage_merges.get(at as usize)).copied().unwrap_or_default()
     }
 
     fn fog_level(&self) -> Option<&Halo2FogLevel> {
@@ -546,24 +597,57 @@ impl Halo2Frame {
     fn transparent_stages(
         &self, cx: &FrameContext<'_>, shown: &Shown, fog: &PlanarFogPasses, warm: bool, out: &mut StageList<Halo2Game>,
     ) {
-        let mut camouflage_groups: Vec<_> = shown.camouflaged.iter().collect();
-        camouflage_groups.sort_by(|(a, _), (b, _)| {
-            let depth = |object| cx.input.view.depth_of(cx.world.objects.row(object).sphere.center);
-            depth(**b).total_cmp(&depth(**a))
-        });
-        for (_, slots) in camouflage_groups {
-            let camouflage = draw(entries::ACTIVE_CAMO, DrawableTags::OBJECT, PassFilter::Opaque);
-            let stage = DrawStage { order: DrawOrder::BackToFront, copy_before: copies(), ..camouflage };
-            let view = Some(view_of(cx, slots));
-            out.push(Halo2Slot::Transparents, StageDesc { view, ..layer_stage(StageId::Camo, stage) });
-        }
         // Particles are nodes of the same list (`0x815E80`), so they sort with
         // the glass around them. They have a layer of their own in the menu.
         let transparents = warm || cx.input.layers.shown(Layer::Transparents);
+        // A camouflaged object is a model group of type 1, "active camo group"
+        // (made at 0x672B27). Camouflage groups are nodes of the sorted list,
+        // like hologram groups: 0x81FB20, called at 0x820146 after the
+        // world's layers, takes a node of the transparent sort (0x81FC1C,
+        // 0xA70520) for each camouflage group not yet taken, and puts in it
+        // every group whose screen extents meet no member's
+        // ([`camouflage_nodes`]); its callback 0x81F1B0 draws the members.
+        let frame = view_frame_of(&cx.input.view);
+        let places: Vec<(GroupPlace, ObjectIndex)> = shown
+            .group_order
+            .iter()
+            .filter_map(|object| {
+                let kind = if shown.camouflaged.contains_key(object) {
+                    GroupKind::Camouflage
+                } else if transparents && shown.holograms.iter().any(|(known, _)| known == object) {
+                    GroupKind::Hologram
+                } else {
+                    return None;
+                };
+                let place = GroupPlace::of(kind, &frame, root_sphere(cx.world.objects, *object));
+                let place = match kind {
+                    GroupKind::Camouflage => place.merging(shown.merges.get(object).copied().unwrap_or_default()),
+                    GroupKind::Hologram => place,
+                };
+                Some((place, *object))
+            })
+            .collect();
+        let camouflage_groups = camouflage_nodes(&places.iter().map(|(place, _)| *place).collect::<Vec<_>>()).into_iter().map(|node| {
+            let drawn = |solid_only: bool| -> Vec<(u32, f32)> {
+                let groups = node.members.iter().filter_map(|&member| shown.in_node.get(&places[member].1));
+                groups.flat_map(|slots| node_draws(slots, solid_only)).collect()
+            };
+            let in_solid = drawn(true);
+            let (members, solid) = (view_of(cx, &drawn(false)), view_of(cx, &in_solid));
+            let mut fog_views = Vec::new();
+            fog.draws(&in_solid, |implementation, inside| {
+                let view = inside.map_or_else(|| Arc::clone(&solid), |inside| view_of(cx, inside));
+                fog_views.push((entries::CAMOUFLAGE_FOG_ENTRIES[implementation], view));
+            });
+            // The node's key is the nearest member's (0x81FF5A), its center
+            // the middle of theirs (0x81FE15 to 0x81FE5E).
+            let offset = node.key - dot(frame.forward, minus(node.center, frame.eye));
+            SortedGroup { center: node.center, offset, stages: camouflage_node_stages(&solid, &members, fog_views) }
+        });
         let decorators = warm || cx.input.layers.shown(Layer::Decorators);
         let tags = transparent_tags(transparents, decorators);
-        let list = draw(entries::TRANSPARENT, tags, PassFilter::Transparent);
-        let groups = shown.holograms.iter().filter(|_| transparents).map(|(object, slots)| {
+        let list = DrawStage { parts: shown.grouped.clone(), ..draw(entries::TRANSPARENT, tags, PassFilter::Transparent) };
+        let holograms = shown.holograms.iter().filter(|_| transparents).map(|(object, slots)| {
             let reader = self.surfaces.group_reads(cx, slots);
             let group = view_of(cx, slots);
             let mut fog_views = Vec::new();
@@ -571,29 +655,120 @@ impl Halo2Frame {
                 let view = inside.map_or_else(|| Arc::clone(&group), |inside| view_of(cx, inside));
                 fog_views.push((entries::HOLOGRAM_FOG_ENTRIES[implementation], view));
             });
-            Halo2TransparentGroup {
-                center: cx.world.objects.row(*object).sphere.center,
+            SortedGroup {
+                center: root_sphere(cx.world.objects, *object).center,
+                offset: 0.0,
                 stages: hologram_group_stages(&group, fog_views, reader),
             }
-        }).collect::<Vec<_>>();
-        let sorted = DrawStage { order: DrawOrder::Halo2Transparents, copy_before: copies(), halo2_groups: groups.into(), ..list };
+        });
+        let groups = camouflage_groups.collect::<Vec<_>>().into_iter().chain(holograms).collect::<Vec<_>>();
+        let sorted = DrawStage { order: DrawOrder::Halo2Transparents, copy_before: copies(), sorted_groups: groups.into(), ..list };
         out.push(Halo2Slot::Transparents, layer_stage(StageId::Transparents, sorted));
-        if !transparents {
-            return;
+    }
+
+    /// The overlay shaders in `set`, by the object that wears them. An object
+    /// is drawn as a hologram group only while its own runs (MCC Sapien
+    /// `0x81D5DB`; a group of any other type is left out, `0x8201E4`). A child
+    /// wears that of what it hangs on as well (0x672982), so what runs is asked
+    /// of the object whose shader it is.
+    fn overlays(&self, world: WorldRef<'_>, set: &VisibleSet) -> Overlays {
+        let mut out = Overlays::default();
+        let Some(layer) = &self.shields else { return out };
+        for &(slot, fade) in &set.instances {
+            let instance = world.instance(slot);
+            let Some(object) = instance.object.filter(|_| instance.tags.intersects(DrawableTags::SHIELD)) else { continue };
+            let covers = if let Some((_, driver)) = layer.holograms(object).find(|(cover, _)| *cover == slot) {
+                out.running.insert(driver);
+                &mut out.holograms
+            } else {
+                &mut out.shields
+            };
+            covers.entry(object).or_default().push((slot, fade));
         }
-        for (entry, slots) in [(entries::SHIELD_DAMAGED, &shown.damaged), (entries::OVERSHIELD, &shown.overshielded)] {
-            if !slots.is_empty() {
-                let stage = DrawStage { order: DrawOrder::BackToFront, ..draw(entry, DrawableTags::OBJECT, PassFilter::Transparent) };
-                out.push(Halo2Slot::Transparents, StageDesc { view: Some(view_of(cx, slots)), ..layer_stage(StageId::Shield, stage) });
+        out
+    }
+
+    /// Whether `object` is submitted with a camouflage of its own. The page's
+    /// switch camouflages the object at the root, and what that holds with it.
+    fn own_camouflage(&self, input: &ViewInput, states: &ObjectStates, object: ObjectIndex) -> bool {
+        let row = states.row(object);
+        let switched = || {
+            input.camouflage(row) > 0.0 && self.surfaces.answers(object).camouflage && states.objects().get(object).is_some_and(|object| object.parent.is_none())
+        };
+        row.camo_from.is_none() && (row.camo > 0.0 || switched())
+    }
+
+    /// `object` after all it hangs on, with what decides their groups.
+    /// `running`: whose hologram shaders run.
+    fn family<'a>(
+        &'a self, input: &'a ViewInput, states: &'a ObjectStates, running: &'a HashSet<ObjectIndex>, object: ObjectIndex,
+    ) -> impl Iterator<Item = FamilyMember> + 'a {
+        let objects = states.objects();
+        family_path(objects, object).into_iter().map(move |object| {
+            let leaves_camouflage = objects.definition_of(object).is_some_and(|definition| definition.is_multiplayer_objective());
+            FamilyMember {
+                object,
+                hologram: running.contains(&object),
+                // An objective's own sections lose the group and the shader as
+                // well (0x670F96 to 0x671021).
+                camouflaged: !leaves_camouflage && self.surfaces.answers(object).camouflage && input.camouflage(states.row(object)) > 0.0,
+                own_camouflage: self.own_camouflage(input, states, object),
+                leaves_camouflage,
             }
+        })
+    }
+
+    /// The instances of `set` that the world's layers draw again, once for
+    /// each more time: those of a multiplayer objective, and of what hangs on
+    /// it, that a camouflaged unit holds ([`submissions`]).
+    fn submitted_again(&self, cx: &ViewContext<'_>, set: &VisibleSet) -> Vec<(u32, f32)> {
+        let states = cx.world.objects;
+        let objects = states.objects();
+        let object_of = |slot: u32| {
+            let instance = cx.world.instance(slot);
+            instance.object.filter(|object| object.at() < states.len() && instance.tags.intersects(DrawableTags::OBJECT))
+        };
+        let held = |object: ObjectIndex| {
+            objects.get(object).is_some_and(|object| object.parent.is_some())
+                && objects.definition_of(object).is_some_and(|definition| definition.is_multiplayer_objective())
+        };
+        if !set.instances.iter().filter_map(|&(slot, _)| object_of(slot)).any(held) {
+            return Vec::new();
         }
+        let running = self.overlays(cx.world, set).running;
+        let mut times: BTreeMap<ObjectIndex, usize> = BTreeMap::new();
+        let mut again = Vec::new();
+        for &(slot, fade) in &set.instances {
+            let Some(object) = object_of(slot) else { continue };
+            let times = *times.entry(object).or_insert_with(|| {
+                let (group, world) = submissions(self.family(cx.input, states, &running, object));
+                // One in a group of its own is drawn by that alone.
+                if group.is_none() { world.saturating_sub(1) } else { 0 }
+            });
+            again.extend(std::iter::repeat_n((slot, fade), times));
+        }
+        again
     }
 
     /// What is special about the instances in view, found in one pass.
     fn shown(&self, cx: &FrameContext<'_>, warm: bool) -> Shown {
-        let studio = cx.input.studio.as_deref();
         let states = cx.world.objects;
+        let objects = states.objects();
         let mut shown = Shown::default();
+        // The group each object is in, by the object the group was made for.
+        let mut groups: BTreeMap<ObjectIndex, Option<Membership>> = BTreeMap::new();
+        // The roots in the order the walk reached them, which is that of the
+        // view's collection (0x671700 fills it cluster by cluster).
+        let mut collection: Vec<ObjectIndex> = Vec::new();
+        let mut collected: HashSet<ObjectIndex> = HashSet::new();
+        for &root in cx.visible.walk.iter().flat_map(|walk| &walk.roots) {
+            if collected.insert(root) {
+                collection.push(root);
+            }
+        }
+        let Overlays { mut holograms, mut shields, running } = self.overlays(cx.world, &cx.visible.set);
+        // What a hologram group leaves out and no other stage draws.
+        let mut left_out: Vec<u32> = Vec::new();
         for &(slot, fade) in &cx.visible.set.instances {
             let instance = cx.world.instance(slot);
             if instance.tags.intersects(DrawableTags::SKY) {
@@ -603,39 +778,115 @@ impl Halo2Frame {
             let Some(object) = instance.object.filter(|object| object.at() < states.len() && instance.tags.intersects(DrawableTags::OBJECT)) else {
                 continue;
             };
-            let answers = self.surfaces.answers(object);
-            let state = states.row(object);
-            if !warm && !state.shown {
+            if let Some(root) = objects.get(object).map(|object| object.root)
+                && collected.insert(root)
+            {
+                collection.push(root);
+            }
+            if !warm && !states.row(object).shown {
                 continue;
             }
-            if answers.hologram {
-                match shown.holograms.iter_mut().find(|(known, _)| *known == object) {
-                    Some((_, slots)) => slots.push((slot, fade)),
-                    None => shown.holograms.push((object, vec![(slot, fade)])),
+            // The first frame, which only loads, draws everything both ways,
+            // each object by itself.
+            let group = *groups.entry(object).or_insert_with(|| {
+                if warm {
+                    let hologram = holograms.contains_key(&object);
+                    let camouflaged = self.surfaces.answers(object).camouflage;
+                    return group_of(std::iter::once(FamilyMember { object, hologram, camouflaged, own_camouflage: false, leaves_camouflage: false }));
                 }
+                group_of(self.family(cx.input, states, &running, object))
+            });
+            let Some(Membership { kind, owner, draws }) = group else { continue };
+            match kind {
+                GroupKind::Hologram => {
+                    let slots = shown.hologram(owner);
+                    if !warm && self.own_camouflage(cx.input, states, object) {
+                        // Its camouflage takes the place of its plain
+                        // submission here too (0x672CB9), and the group's node
+                        // draws every section with the shader it came with
+                        // (0x81F528): the hologram's, and the camouflage's,
+                        // whose layer 18 the node never flushes.
+                        left_out.push(slot);
+                    } else {
+                        slots.push((slot, fade));
+                    }
+                }
+                GroupKind::Camouflage => shown.camouflaged.entry(owner).or_default().push((slot, fade)),
             }
-            // The first frame, which only loads, draws everything both ways.
-            if answers.camouflage && (warm || studio.map_or(state.camo > 0.0, |studio| studio.switches.camo)) {
-                shown.camouflaged.entry(object).or_default().push((slot, fade));
-            }
-            let shields = warm || studio.is_none_or(|studio| studio.switches.shield);
-            let raised = |name: FunctionName| shields && (warm || states.function(object, name).value > 0.0);
-            if answers.shield_damaged && raised(self.shield_damage) {
-                shown.damaged.push((slot, fade));
-            }
-            if answers.overshield && raised(self.overshield) {
-                shown.overshielded.push((slot, fade));
+            let solid = warm || !in_full(cx.input.camouflage(states.row(object)));
+            shown.in_node.entry(owner).or_default().push(NodeSlot { slot, fade, first: 0, draws, solid });
+        }
+        for (&object, &group) in &groups {
+            let Some(Membership { kind, owner, .. }) = group else { continue };
+            // The shield's two are submitted with the object's group (0x672BB6,
+            // 0x672C71), so they are in its node and not in the world.
+            let shields = shields.remove(&object).unwrap_or_default();
+            let solid = warm || !in_full(cx.input.camouflage(states.row(object)));
+            shown.in_node.entry(owner).or_default().extend(shields.iter().map(|&(slot, fade)| NodeSlot { slot, fade, first: 1, draws: 2, solid }));
+            // A camouflage node draws none of the hologram's ([`NodeSlot`]),
+            // nor does the world.
+            let covers = holograms.remove(&object).into_iter().flatten().chain(shields);
+            match kind {
+                GroupKind::Hologram => shown.hologram(owner).extend(covers),
+                GroupKind::Camouflage => shown.camouflaged.entry(owner).or_default().extend(covers),
             }
         }
-        if !warm && !shown.camouflaged.is_empty() {
-            let nothing: Arc<[u16]> = Arc::default();
-            let mut parts: Vec<(u32, Arc<[u16]>)> =
-                shown.camouflaged.values().flatten().map(|(slot, _)| (*slot, Arc::clone(&nothing))).collect();
-            parts.sort_unstable_by_key(|(slot, _)| *slot);
-            shown.solid = Some(Arc::new(StageParts(parts)));
+        // Groups are numbered as their objects are submitted: 0x6735D0 submits
+        // the view's object collection in its order, and an object takes the
+        // next number of the view's counter (`+1C8h`) when its first group is
+        // made (0x672923, 0x672AF3).
+        let order = submission_order(collection, |root| self.transfers(objects, root));
+        let mut owners: Vec<ObjectIndex> = groups.values().flatten().map(|group| group.owner).collect();
+        owners.sort_by_cached_key(|owner| {
+            let path = family_path(objects, *owner);
+            (path.first().and_then(|root| order.iter().position(|known| known == root)), submission_place(path))
+        });
+        owners.dedup();
+        shown.group_order = owners;
+        for &owner in shown.camouflaged.keys() {
+            let joined = groups.iter().filter(|(object, group)| **object != owner && group.is_some_and(|group| (group.kind, group.owner) == (GroupKind::Camouflage, owner)));
+            let own = |object: ObjectIndex| self.own_camouflage(cx.input, states, object);
+            // The last section written says how the group merges (0x81E7A0 to
+            // 0x81E813). The children are submitted after their parent; first
+            // all of them with its camouflage (0x672B87), then again each by
+            // itself (0x672DFD), which writes only for one with its own.
+            let writer = joined.map(|(object, _)| (own(*object), submission_place(family_path(objects, *object)), *object)).max();
+            let merge = match writer {
+                None => self.camouflage_merge(objects, owner),
+                Some((true, _, child)) => self.camouflage_merge(objects, child),
+                Some((false, _, _)) => CamouflageMerge::BySphere,
+            };
+            shown.merges.insert(owner, merge);
         }
+        // An object in a group is drawn by its group alone: its own sections
+        // carry the group's index (0x672923 to 0x672950, packed at 0x81E6C0),
+        // and a layer of the world draws only sections of no group (its
+        // request 0x820101 to 0x82010C, the test 0x82B8AC to 0x82B8B8).
+        let grouped = !warm && cx.input.layers.shown(Layer::Transparents);
+        let in_groups: Vec<u32> = shown.holograms.iter().filter(|_| grouped).flat_map(|(_, slots)| slots.iter().map(|(slot, _)| *slot))
+            .chain(left_out.into_iter().filter(|_| grouped)).collect();
+        // A camouflage node draws its members' transparent layer as well
+        // (0x81F1B0, masks 0x11818E and 0x8000 have layer 15).
+        let camouflaged: Vec<u32> = shown.camouflaged.values().flatten().map(|(slot, _)| *slot).collect();
+        if !warm {
+            shown.solid = nothing_of(camouflaged.iter().copied().chain(in_groups.iter().copied()));
+        }
+        shown.grouped = nothing_of(in_groups.into_iter().chain(camouflaged.into_iter().filter(|_| !warm)));
         shown
     }
+}
+
+/// Empty part lists for `slots`: a stage with them leaves those out. `None`:
+/// there are none.
+fn nothing_of(slots: impl Iterator<Item = u32>) -> Option<Arc<StageParts>> {
+    let nothing: Arc<[u16]> = Arc::default();
+    let mut parts: Vec<(u32, Arc<[u16]>)> = slots.map(|slot| (slot, Arc::clone(&nothing))).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort_unstable_by_key(|(slot, _)| *slot);
+    parts.dedup_by_key(|(slot, _)| *slot);
+    Some(Arc::new(StageParts(parts)))
 }
 
 /// The world's separate effect providers feed Halo 2's one transparent
@@ -706,7 +957,17 @@ impl GameFrame for Halo2Frame {
         {
             state.objects = ObjectView::choose(cx, objects, &state.objects, &mut visible);
         }
+        if let Some(shields) = &self.shields {
+            let shown = cx.input.studio.as_deref().is_none_or(|studio| studio.switches.shield);
+            shields.submit(cx.world, shown, &mut visible.set);
+        }
         hide_layers(&mut visible, cx.world, cx.input.layers);
+        let again = self.submitted_again(cx, &visible.set);
+        if !again.is_empty() {
+            visible.set.instances.extend(again);
+            // What the set has worked out was of the shorter list.
+            visible.set.members = OnceLock::new();
+        }
         if let Some(state) = state.halo2_mut() {
             state.prt = self.prt.rows(cx, &visible.set);
         }
@@ -769,6 +1030,9 @@ impl GameFrame for Halo2Frame {
             FrameFeature::<Halo2Game>::edited(layer, cx, edit);
         }
         self.features.list.edited(cx, edit);
+        if let Some(shields) = &mut self.shields {
+            shields.follow(edit);
+        }
         if edit.moved_only {
             self.prt.held.extend(edit.objects.iter().copied());
         } else {
@@ -794,7 +1058,7 @@ impl GameFrame for Halo2Frame {
 fn transparent_tags(world: bool, decorators: bool) -> DrawableTags {
     let mut tags = DrawableTags::PARTICLES;
     if world {
-        tags = tags.union(WORLD);
+        tags = tags.union(WORLD).union(DrawableTags::SHIELD);
     }
     if decorators {
         tags = tags.union(DrawableTags::DECORATOR);
@@ -872,7 +1136,7 @@ fn hologram_group_stages(group: &Arc<StageView>, fog: Vec<(EntryName, Arc<StageV
         } else {
             (DrawOrder::BackToFront, PassFilter::All)
         };
-        let drawn = DrawStage { order, ..draw(entry, DrawableTags::OBJECT, pass) };
+        let drawn = DrawStage { order, ..draw(entry, DrawableTags::OBJECT.union(DrawableTags::SHIELD), pass) };
         let mut stage = StageDesc { view: Some(view), ..layer_stage(StageId::Hologram, drawn) };
         if world == entries::TEXACCUM {
             stage.targets.color = vec![TargetRef::Frame(TargetId::TexAccum)];
@@ -883,6 +1147,395 @@ fn hologram_group_stages(group: &Arc<StageView>, fog: Vec<(EntryName, Arc<StageV
         stages.push(stage);
     }
     stages
+}
+
+/// The stages of one camouflage node: `members` shows all of its members,
+/// `solid` those that are not camouflaged in full. MCC Sapien's node callback
+/// (0x81F1B0) first copies the picture (0xA69F10), so the camouflage reads what
+/// is behind the node, then takes the sections of each member (0x82B460). One
+/// whose camouflage byte (`+76h`) is FFh gives layer 15 alone (0x8000), any
+/// other the layers of mask 0x11818E (1, 2, 3, 7, 8, 15, 16, 20), one of a
+/// hologram group that joined the node too; and all of them the camouflage's
+/// layer 18 (0x40000; the choice is 0x82B5E8 to 0x82B603). They are flushed in
+/// [`entries::CAMOUFLAGE_GROUP_SOLID`]'s order, then the fog, the camouflage
+/// and the transparents.
+fn camouflage_node_stages(solid: &Arc<StageView>, members: &Arc<StageView>, fog: Vec<(EntryName, Arc<StageView>)>) -> Vec<StageDesc> {
+    let mut stages = vec![StageDesc::copy(StageId::BehindCopy, TargetRef::Ldr, TargetRef::Frame(TargetId::Behind))];
+    let solid = entries::CAMOUFLAGE_GROUP_SOLID.iter().map(|&(world, entry)| (world, entry, Arc::clone(solid)));
+    let fog = fog.into_iter().map(|(entry, view)| (entries::FOG_LAYER_PLANAR, entry, view));
+    let (camo, transparent) = (entries::CAMOUFLAGE_GROUP_CAMO, entries::CAMOUFLAGE_GROUP_TRANSPARENT);
+    let last = [(camo.0, camo.1, Arc::clone(members)), (transparent.0, transparent.1, Arc::clone(members))];
+    for (world, entry, view) in solid.chain(fog).chain(last) {
+        let (order, pass) = if world == entries::TRANSPARENT {
+            (DrawOrder::Halo2Transparents, PassFilter::Transparent)
+        } else if world == entries::ACTIVE_CAMO {
+            (DrawOrder::BackToFront, PassFilter::Opaque)
+        } else {
+            (DrawOrder::BackToFront, PassFilter::All)
+        };
+        let drawn = DrawStage { order, ..draw(entry, DrawableTags::OBJECT.union(DrawableTags::SHIELD), pass) };
+        let mut stage = StageDesc { view: Some(view), ..layer_stage(StageId::Camo, drawn) };
+        if world == entries::TEXACCUM {
+            stage.targets.color = vec![TargetRef::Frame(TargetId::TexAccum)];
+            stage.reads.clear();
+        } else if world == entries::ACTIVE_CAMO {
+            // The camouflage samples the node's copy. Its material names the
+            // copy as the frame-copy target, which a plan counts only where the
+            // stage itself copies before its draws (`frame_inputs` leaves it
+            // out); the node copied once, at its start, so the stage says so.
+            for (target, how) in &mut stage.reads {
+                if *target == TargetRef::Frame(TargetId::Behind) {
+                    *how = Read::Sample;
+                }
+            }
+        }
+        stages.push(stage);
+    }
+    stages
+}
+
+/// Whether the render model of `definition` has a `PRT info`.
+fn has_transfer(tags: &Tags, definition: &ObjectDefinition) -> bool {
+    let Some(model) = &definition.model else { return false };
+    tags.tag(&model.render_model).is_ok_and(|tag| !tag.root().elements("PRT info").is_empty())
+}
+
+/// The sphere that a model group is placed by: that of the object at the root
+/// of `object`'s family, which its submission reads (0x67331D to 0x673338) and
+/// hands down to its children (0x672D03).
+fn root_sphere(states: &ObjectStates, object: ObjectIndex) -> BoundingSphere {
+    let root = states.objects().get(object).map_or(object, |object| object.root);
+    states.row(root).sphere
+}
+
+/// The order 0x6735D0 submits the view's object `collection` in: it first
+/// brings the objects whose render model has a `PRT info` to the front, each
+/// changing places with what stands there (0x6735F0 to 0x67367D, 0x791700).
+fn submission_order(mut collection: Vec<ObjectIndex>, transfers: impl Fn(ObjectIndex) -> bool) -> Vec<ObjectIndex> {
+    let mut front = 0;
+    for at in 0..collection.len() {
+        if transfers(collection[at]) {
+            collection.swap(front, at);
+            front += 1;
+        }
+    }
+    collection
+}
+
+/// `object` after all it hangs on, the root first.
+pub(crate) fn family_path(objects: &LevelObjects, object: ObjectIndex) -> Vec<ObjectIndex> {
+    let mut path = vec![object];
+    let mut at = object;
+    while let Some(parent) = objects.get(at).and_then(|object| object.parent).filter(|parent| !path.contains(parent)) {
+        path.push(parent);
+        at = parent;
+    }
+    path.reverse();
+    path
+}
+
+/// Sorts the objects of one family as they are submitted: an object before its
+/// children (0x672CCE to 0x672E1E), and of these the one attached last first
+/// (it becomes the first child, 0x9C7384 to 0x9C738D).
+fn submission_place(path: Vec<ObjectIndex>) -> Vec<Reverse<ObjectIndex>> {
+    path.into_iter().map(Reverse).collect()
+}
+
+/// What decides an object's group.
+#[derive(Debug, Clone, Copy)]
+struct FamilyMember {
+    object: ObjectIndex,
+    /// Its own hologram shader runs.
+    hologram: bool,
+    /// It draws camouflaged, by itself or with what it hangs on.
+    camouflaged: bool,
+    /// The camouflage is its own.
+    own_camouflage: bool,
+    /// A weapon with a `multiplayer weapon type` (0x674660).
+    leaves_camouflage: bool,
+}
+
+/// The group an object is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Membership {
+    kind: GroupKind,
+    /// The object the group was made for.
+    owner: ObjectIndex,
+    /// How many times a camouflage node draws the object ([`group_of`]).
+    draws: usize,
+}
+
+/// The group of the last of `family` (the root first, each hanging on the one
+/// before). A child is submitted with its parent's data, its group too
+/// (0x672D03 to 0x672D10), and makes one only where it has none (0x672923,
+/// 0x672AF3); a multiplayer objective leaves a camouflage group (0x672D12 to
+/// 0x672D49). An object that is both is in a hologram group: that is made
+/// first (type 3, 0x672950), and its node (0x81F4E0) never draws the
+/// camouflage layer 18.
+///
+/// An object is submitted once by itself (0x672CC9, or with its camouflage in
+/// place of that, 0x672CBB), once more with its hologram shader (0x67299C), and
+/// once with each hologram shader and camouflage of what it hangs on, since
+/// those submissions take the children along (0x672B5C, 0x672B74, 0x672982).
+/// All are sections of the same group and of the same render state (0x81A900
+/// finds it by the object, and one without a shader leaves its camouflage byte
+/// as it is, 0x81E977), and a camouflage node draws every section with the
+/// object's own shaders (no flag 0x8000, 0x82B633 to 0x82B640). So what a
+/// camouflaged object carries draws twice there.
+fn group_of(family: impl Iterator<Item = FamilyMember>) -> Option<Membership> {
+    submissions(family).0
+}
+
+/// [`group_of`], and how many times the world's layers draw the object: once
+/// where it has no group, and once more for each submission with a camouflage
+/// group that a multiplayer objective, itself or one it hangs on, leaves. The
+/// objective is still submitted with those, without group and shader (0x672D2B
+/// to 0x672D49), and by itself after them (0x672CCE).
+fn submissions(family: impl Iterator<Item = FamilyMember>) -> (Option<Membership>, usize) {
+    let mut group: Option<Membership> = None;
+    // The submissions so far that take the children along, and those of them
+    // that lost their group.
+    let mut rounds = 0;
+    let mut world = 0;
+    for member in family {
+        if member.leaves_camouflage && group.is_some_and(|group| group.kind == GroupKind::Camouflage) {
+            world += rounds;
+            (group, rounds) = (None, 0);
+        }
+        let own = if member.hologram {
+            Some(GroupKind::Hologram)
+        } else {
+            member.camouflaged.then_some(GroupKind::Camouflage)
+        };
+        let draws = 1 + rounds + usize::from(member.hologram);
+        let (kind, owner) = match group {
+            Some(group) => (Some(group.kind), group.owner),
+            None => (own, member.object),
+        };
+        group = kind.map(|kind| Membership { kind, owner, draws });
+        rounds += usize::from(member.hologram) + usize::from(member.own_camouflage);
+    }
+    (group, world + usize::from(group.is_none()))
+}
+
+/// An instance of an object in a group, as a camouflage node draws it: with
+/// the object's own shaders, so the covers of its hologram are not among them,
+/// but those of its shield are, whose submissions have flag 0x8000 (0x672C11,
+/// 0x672C83; 0x82B639).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NodeSlot {
+    slot: u32,
+    fade: f32,
+    /// The first round that draws it: 0, and 1 for a shield's cover, which is
+    /// submitted after the camouflage (0x672B87) and before the children by
+    /// themselves (0x672CCE).
+    first: usize,
+    /// The round after the last. [`Membership::draws`] for the object itself.
+    draws: usize,
+    /// It is not camouflaged in full: its solid layers draw too.
+    solid: bool,
+}
+
+/// The instances a camouflage node draws of one group, once for each
+/// submission. `solid_only`: those whose solid layers draw.
+fn node_draws(slots: &[NodeSlot], solid_only: bool) -> impl Iterator<Item = (u32, f32)> {
+    let rounds = slots.iter().map(|slot| slot.draws).max().unwrap_or(0);
+    // An object's shield is submitted before the object by itself.
+    let of_round = move |round| {
+        [true, false].into_iter().flat_map(move |cover| {
+            slots.iter().filter(move |slot| (slot.first > 0) == cover && (slot.first..slot.draws).contains(&round) && (slot.solid || !solid_only))
+        })
+    };
+    (0..rounds).flat_map(of_round).map(|slot| (slot.slot, slot.fade))
+}
+
+/// Whether a camouflage `amount` is FFh as the byte of a render state: it is
+/// 256 times the amount, cut, and at most 255 (0x81E983 to 0x81E9AC).
+fn in_full(amount: f32) -> bool {
+    amount * 256.0 >= 255.0
+}
+
+/// What a model group is made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupKind {
+    /// Type 1, "active camo group" (0x672B27).
+    Camouflage,
+    /// Type 3 (0x672950).
+    Hologram,
+}
+
+/// What the node pass reads of one model group (0x81E390): its sort key, the
+/// center of its object and the screen extents of the object's sphere. The
+/// submission writes them for each section it adds (0x81E4A0 at 0x81E78C to
+/// 0x81E7D6), all from the object: the key is the center's distance along the
+/// view (0x672A03 to 0x672A46), the extents
+/// `render_camera_world_sphere_to_screen_extents` (0x7F9E30) of the center
+/// and radius (`+194h`, `+1A0h`), but for a camouflaged submission whose
+/// model asks for the whole screen or none ([`CamouflageMerge`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GroupPlace {
+    kind: GroupKind,
+    key: f32,
+    center: [f32; 3],
+    /// Left, right, bottom, top, in tangents of the view.
+    extents: [f32; 4],
+}
+
+impl GroupPlace {
+    fn of(kind: GroupKind, frame: &ViewFrame, sphere: BoundingSphere) -> Self {
+        let key = dot(frame.forward, minus(sphere.center, frame.eye));
+        Self { kind, key, center: sphere.center, extents: sphere_screen_extents(frame, sphere) }
+    }
+
+    /// With the extents `merge` gives a camouflaged submission (0x81E77B to
+    /// 0x81E813).
+    fn merging(self, merge: CamouflageMerge) -> Self {
+        let extents = match merge {
+            CamouflageMerge::BySphere => self.extents,
+            CamouflageMerge::Never => [-f32::MAX, f32::MAX, -f32::MAX, f32::MAX],
+            CamouflageMerge::Always => [f32::MAX, -f32::MAX, f32::MAX, -f32::MAX],
+        };
+        Self { extents, ..self }
+    }
+}
+
+/// What a model's `flags` say of a camouflaged object joining others in a
+/// camouflage node. MCC Sapien's object submission (0x81D150, 0x81D4A5 to
+/// 0x81D4EC) sets `+16Ch` bit 3 for `active camo never merge` (or a first
+/// person object) and bit 4 for `active camo always merge` (never in first
+/// person); 0x670E70 hands them to the group writer 0x81E4A0 (0x671267,
+/// 0x67148E), which gives bit 3 extents of the whole screen, which meet every
+/// group's, and else bit 4 empty extents, which meet none (0x81E77B to
+/// 0x81E813).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CamouflageMerge {
+    #[default]
+    BySphere,
+    /// `active camo never merge`: it wins over `always merge`.
+    Never,
+    /// `active camo always merge`.
+    Always,
+}
+
+impl CamouflageMerge {
+    /// From the model `model` (its root).
+    fn of_model(model: &TagStruct<'_>) -> Self {
+        if model.has_flag("flags", "active camo never merge") {
+            Self::Never
+        } else if model.has_flag("flags", "active camo always merge") {
+            Self::Always
+        } else {
+            Self::BySphere
+        }
+    }
+
+    /// From the model that the object's tag names, or the tag itself where it
+    /// is a model opened alone.
+    fn of_definition(tags: &Tags, definition: &ObjectDefinition) -> Self {
+        let Ok(tag) = tags.tag(&definition.tag) else { return Self::default() };
+        if tag.key().group == u32::from_be_bytes(*b"hlmt") {
+            return Self::of_model(&tag.root());
+        }
+        let model = tag.root().holder_of("model").and_then(|holder| holder.reference("model"));
+        model.and_then(|model| tags.tag(model).ok()).map_or_else(Self::default, |model| Self::of_model(&model.root()))
+    }
+}
+
+/// `render_camera_world_sphere_to_screen_extents` (H2 Sapien 0x7F9E30, Ares
+/// `render_cameras.cpp`) in tangents of the view: the game maps them on to
+/// pixels by a scale and an offset that every group shares, which keeps
+/// which extents meet. A side whose tangent point is at or behind 0.01 is
+/// open; the eye inside the sphere along an axis opens both; a sphere behind
+/// the eye has extents that meet nothing.
+fn sphere_screen_extents(frame: &ViewFrame, sphere: BoundingSphere) -> [f32; 4] {
+    const EPSILON: f32 = 0.01;
+    let offset = minus(sphere.center, frame.eye);
+    let [i, j, k] = [dot(offset, frame.right), dot(offset, frame.up), dot(offset, frame.forward)];
+    let r = sphere.radius;
+    if k + r <= EPSILON {
+        return [f32::MAX, -f32::MAX, f32::MAX, -f32::MAX];
+    }
+    let axis = |a: f32| -> [f32; 2] {
+        let root = a * a + k * k - r * r;
+        if root <= EPSILON * EPSILON {
+            return [-f32::MAX, f32::MAX];
+        }
+        let sroot = root.sqrt();
+        let denom = r / (a * a + k * k);
+        let (a0, z0) = (a - (a * r + k * sroot) * denom, k - (k * r + a * sroot) * denom);
+        let (a1, z1) = (a - (a * r - k * sroot) * denom, k - (k * r - a * sroot) * denom);
+        [if z0 > EPSILON { a0 / z0 } else { -f32::MAX }, if z1 > EPSILON { a1 / z1 } else { f32::MAX }]
+    };
+    let [x0, x1] = axis(i);
+    let [y0, y1] = axis(j);
+    [x0, x1, y0, y1]
+}
+
+/// Whether two screen extents meet, as 0x81FB20 tests them (0x81FD4B to
+/// 0x81FD70): strictly, on both axes.
+fn extents_meet(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[1] > b[0] && a[3] > b[2] && b[1] > a[0] && b[3] > a[2]
+}
+
+/// One node of camouflage groups.
+#[derive(Debug, Clone, PartialEq)]
+struct CamouflageNode {
+    /// Places in the frame's groups, the first the node was made for.
+    members: Vec<usize>,
+    /// The nearest member's key.
+    key: f32,
+    /// The middle of the members' centers' bounds.
+    center: [f32; 3],
+}
+
+/// The nodes 0x81FB20 makes of the frame's model groups, in group order: one
+/// for each camouflage group no node has taken yet, which takes every group
+/// not yet taken, of any type, whose extents meet no member's (a frame has at
+/// most 32 groups, 0x81E6F9, so a node never passes the 32 of 0x81FD7A). A
+/// hologram group so taken is still a node of its own as well (0x8201E4: the
+/// taken set is 0x81FB20's own).
+///
+/// A seed is taken where 0x82BFD0 equals the pass's argument: 0x82BFD0 is true
+/// for a group whose visible sections are all of a first person object (section
+/// record `+0Ch` bit 10, 0x82C0FA, set at 0x671083 from `info.first_person`).
+/// The world's transparent pass (0x820146) asks with 0 and draws its nodes at
+/// 0x802867. The first person pass 0x8008A0, which ends the frame (0x802A6F)
+/// with the list empty again (0x802A51), flushes twice (0x82E860): the first
+/// time it asks with 1 and draws those nodes (0x82EB77); the second time it
+/// asks with 0, which makes the world's nodes once more, but it returns after
+/// layer 16 (0x82EAA6) and nothing draws them. So the world's groups are drawn
+/// once, and as a preview has no first person object, every camouflage group
+/// is a seed here.
+fn camouflage_nodes(groups: &[GroupPlace]) -> Vec<CamouflageNode> {
+    let mut taken = vec![false; groups.len()];
+    let mut nodes = Vec::new();
+    for seed in 0..groups.len() {
+        if groups[seed].kind != GroupKind::Camouflage || taken[seed] {
+            continue;
+        }
+        taken[seed] = true;
+        let mut members = vec![seed];
+        let (mut key, mut low, mut high) = (groups[seed].key, groups[seed].center, groups[seed].center);
+        for candidate in 0..groups.len() {
+            if taken[candidate] {
+                continue;
+            }
+            let place = &groups[candidate];
+            if members.iter().any(|&member| extents_meet(place.extents, groups[member].extents)) {
+                continue;
+            }
+            taken[candidate] = true;
+            members.push(candidate);
+            key = key.min(place.key);
+            for axis in 0..3 {
+                low[axis] = low[axis].min(place.center[axis]);
+                high[axis] = high[axis].max(place.center[axis]);
+            }
+        }
+        let center = std::array::from_fn(|axis| (low[axis] + high[axis]) * 0.5);
+        nodes.push(CamouflageNode { members, key, center });
+    }
+    nodes
 }
 
 /// The color the picture is cleared to, from the clear color of the fog or the
@@ -930,11 +1583,8 @@ impl Halo2Features {
 /// What the materials of an object can draw besides the usual layers.
 #[derive(Clone, Copy, Default)]
 struct Answers {
-    hologram: bool,
     group_reader: bool,
     camouflage: bool,
-    shield_damaged: bool,
-    overshield: bool,
     transfer: bool,
 }
 
@@ -942,23 +1592,16 @@ impl Answers {
     fn add(&mut self, entry: EntryName) {
         match entry {
             entries::ACTIVE_CAMO => self.camouflage = true,
-            entries::SHIELD_DAMAGED => self.shield_damaged = true,
-            entries::OVERSHIELD => self.overshield = true,
             entries::PRT => self.transfer = true,
-            entry => {
-                self.hologram |= entries::HOLOGRAM_GROUP_SOLID.iter().chain(&entries::HOLOGRAM_GROUP_TRANSPARENT).any(|(_, group)| *group == entry);
-                self.group_reader |= entry == entries::HOLOGRAM_GROUP_MASK;
-            }
+            entries::HOLOGRAM_GROUP_MASK => self.group_reader = true,
+            _ => {}
         }
     }
 
     fn union(self, other: Self) -> Self {
         Self {
-            hologram: self.hologram || other.hologram,
             group_reader: self.group_reader || other.group_reader,
             camouflage: self.camouflage || other.camouflage,
-            shield_damaged: self.shield_damaged || other.shield_damaged,
-            overshield: self.overshield || other.overshield,
             transfer: self.transfer || other.transfer,
         }
     }
@@ -996,7 +1639,8 @@ impl Surfaces {
         let mut group_readers = BTreeMap::new();
         let mut transfer: BTreeMap<ObjectIndex, Vec<u32>> = BTreeMap::new();
         for (slot, instance) in instances {
-            let Some(object) = instance.object.filter(|_| instance.tags.intersects(DrawableTags::OBJECT)) else { continue };
+            let covers = instance.tags.intersects(DrawableTags::SHIELD);
+            let Some(object) = instance.object.filter(|_| covers || instance.tags.intersects(DrawableTags::OBJECT)) else { continue };
             let Some(mesh) = meshes.get(instance.mesh.0 as usize) else { continue };
             let parts = mesh.desc.parts.iter().filter_map(|part| of_material.get(part.material.0 as usize));
             let found = parts.fold(Answers::default(), |all, part| all.union(*part));
@@ -1006,6 +1650,10 @@ impl Surfaces {
                     .filter_map(|(part, mesh_part)| of_material.get(mesh_part.material.0 as usize)?.group_reader.then_some(part))
                     .collect();
                 group_readers.insert(slot, readers);
+            }
+            if covers {
+                // The object's own shaders say what the object does.
+                continue;
             }
             if found.transfer {
                 transfer.entry(object).or_default().push(slot);
@@ -1045,19 +1693,50 @@ impl Surfaces {
     }
 }
 
+/// The overlay shaders in view, by the object that wears them.
+#[derive(Default)]
+struct Overlays {
+    holograms: BTreeMap<ObjectIndex, Vec<(u32, f32)>>,
+    /// The shield's two.
+    shields: BTreeMap<ObjectIndex, Vec<(u32, f32)>>,
+    /// The objects whose own hologram shader runs.
+    running: HashSet<ObjectIndex>,
+}
+
+impl Shown {
+    /// The hologram group made for `owner`.
+    fn hologram(&mut self, owner: ObjectIndex) -> &mut Vec<(u32, f32)> {
+        let at = self.holograms.iter().position(|(known, _)| *known == owner).unwrap_or_else(|| {
+            self.holograms.push((owner, Vec::new()));
+            self.holograms.len() - 1
+        });
+        &mut self.holograms[at].1
+    }
+}
+
 /// What of the instances in view draws apart from the others, each with its
 /// fade.
 #[derive(Default)]
 struct Shown {
     sky: Vec<(u32, f32)>,
-    /// By object, the farthest first.
+    /// By the object a group was made for, which its children join
+    /// ([`group_of`]).
     holograms: Vec<(ObjectIndex, Vec<(u32, f32)>)>,
     camouflaged: BTreeMap<ObjectIndex, Vec<(u32, f32)>>,
-    damaged: Vec<(u32, f32)>,
-    overshielded: Vec<(u32, f32)>,
+    /// What a camouflage node draws of each group, by the same objects.
+    in_node: BTreeMap<ObjectIndex, Vec<NodeSlot>>,
+    /// The objects of [`Self::holograms`] and [`Self::camouflaged`] in the
+    /// order their groups are made.
+    group_order: Vec<ObjectIndex>,
+    /// How each of [`Self::camouflaged`] joins others in a node.
+    merges: BTreeMap<ObjectIndex, CamouflageMerge>,
     /// Empty part lists for what is camouflaged: its shader takes the place of
-    /// all solid layers. `None`: nothing is.
+    /// all solid layers; and for what is in a hologram group, which the group
+    /// alone draws. `None`: nothing is.
     solid: Option<Arc<StageParts>>,
+    /// Empty part lists for what is in a hologram group or a camouflage node,
+    /// for the one sorted list of transparents. `None`: nothing is.
+    grouped: Option<Arc<StageParts>>,
 }
 
 // ------------------------------------------------------------ the sky's place
@@ -1506,8 +2185,9 @@ mod tests {
         let particles = DrawableTags::PARTICLES;
         assert_eq!(transparent_tags(false, false), particles);
         assert_eq!(transparent_tags(false, true), particles.union(DrawableTags::DECORATOR));
-        assert_eq!(transparent_tags(true, false), particles.union(WORLD));
-        assert_eq!(transparent_tags(true, true), particles.union(WORLD).union(DrawableTags::DECORATOR));
+        let world = particles.union(WORLD).union(DrawableTags::SHIELD);
+        assert_eq!(transparent_tags(true, false), world);
+        assert_eq!(transparent_tags(true, true), world.union(DrawableTags::DECORATOR));
     }
 
     /// The clear color goes through bytes, cut and not rounded, and its alpha is
@@ -1518,6 +2198,394 @@ mod tests {
         assert_eq!(clear_color([0.1, 0.2, 0.3]), bytes(25.0, 51.0, 76.0));
         assert_eq!(clear_color([0.6, 0.0, 1.0]), bytes(153.0, 0.0, 255.0));
         assert_eq!(clear_color([0.999, 2.0, -1.0]), bytes(254.0, 255.0, 0.0));
+    }
+
+    /// How many hologram groups a frame of a lone object has, and how many of its
+    /// covers are in view.
+    fn overlays_of(shot: &mut crate::harness::world_shot::WorldShot) -> [usize; 2] {
+        let input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 480]));
+        let frame = shot.frame(&input);
+        // The groups wait inside the stage that sorts them.
+        let groups = frame.stages.stages.iter().map(|stage| match &stage.kind {
+            StageKind::Draw(draw) => draw.sorted_groups.len(),
+            StageKind::FullScreen(_) | StageKind::Copy { .. } | StageKind::Clear | StageKind::Hook(_) => 0,
+        }).sum();
+        let instances = &shot.preview.world.instances;
+        let covers = frame.visible.set.instances.iter().filter(|(slot, _)| instances.get(*slot).tags.intersects(DrawableTags::SHIELD)).count();
+        [groups, covers]
+    }
+
+    /// MCC Sapien puts an object in a hologram group only for a hologram shader
+    /// whose control runs (`0x81D5DB`), and submits the model once more with each
+    /// overlay shader that is on (`0x672760`). A group for any other object would
+    /// lay its layers over its lights and shadows a second time.
+    #[test]
+    fn kit_overlay_shaders_draw_only_while_they_are_on() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::objects::object_functions::names::FunctionName;
+        const CHIEF: &str = r"objects\characters\masterchief\masterchief";
+        const TARTARUS: &str = r"objects\characters\brute\tartarus\brute_tartarus";
+        for (group, path, raised, groups) in [
+            (b"vehi", r"objects\vehicles\warthog\warthog", None, 0),
+            (b"bipd", CHIEF, Some("current_shield_damage"), 0),
+            (b"bipd", CHIEF, Some("object_overshield_amount"), 0),
+            (b"bipd", TARTARUS, Some("invincibility"), 1),
+        ] {
+            let Some(mut shot) = WorldShot::object(GameId::Halo2, (group, path)) else { return };
+            assert_eq!(overlays_of(&mut shot), [0, 0], "{path} at rest");
+            let Some(raised) = raised else { continue };
+            let input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 480]));
+            let rest = shot.draw(&input).ldr;
+            Arc::make_mut(&mut shot.preview.world.objects).set_input(ObjectIndex(0), FunctionName::of(raised), Some(1.0));
+            let [found, covers] = overlays_of(&mut shot);
+            assert_eq!(found, groups, "{path} with {raised}");
+            assert!(covers > 0, "{path} with {raised}: nothing covers it");
+            let shown = shot.draw(&input).ldr;
+            let changed = rest.as_chunks::<4>().0.iter().zip(shown.as_chunks::<4>().0).filter(|(a, b)| (0..3).any(|at| a[at].abs_diff(b[at]) > 8)).count();
+            assert!(changed > 200, "{path} with {raised}: {changed} pixels changed");
+        }
+    }
+
+    /// An object in a hologram group is drawn by its group alone: MCC Sapien
+    /// gives its own sections the group's index (0x672950) and a layer of the
+    /// world draws only sections of no group (0x82010C, 0x82B8B8). Every solid
+    /// layer and the sorted list leave Tartarus out while his hologram runs.
+    #[test]
+    fn kit_an_object_in_a_hologram_group_is_left_out_of_the_world() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::objects::object_functions::names::FunctionName;
+        const TARTARUS: &str = r"objects\characters\brute\tartarus\brute_tartarus";
+        let Some(mut shot) = WorldShot::object(GameId::Halo2, (b"bipd", TARTARUS)) else { return };
+        Arc::make_mut(&mut shot.preview.world.objects).set_input(ObjectIndex(0), FunctionName::of("invincibility"), Some(1.0));
+        let input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 480]));
+        let frame = shot.frame(&input);
+        let instances = &shot.preview.world.instances;
+        let own: Vec<u32> = frame.visible.set.instances.iter().map(|(slot, _)| *slot)
+            .filter(|slot| instances.get(*slot).object == Some(ObjectIndex(0)) && instances.get(*slot).tags.intersects(DrawableTags::OBJECT))
+            .collect();
+        assert!(!own.is_empty(), "Tartarus is not in view");
+        let mut checked = 0;
+        for stage in &frame.stages.stages {
+            let StageKind::Draw(draw) = &stage.kind else { continue };
+            let world = matches!(stage.id, StageId::TexAccum | StageId::ObjectLightmap | StageId::Environment | StageId::SelfIllumination | StageId::Overlay)
+                || (stage.id == StageId::Transparents && !draw.sorted_groups.is_empty());
+            if !world || !draw.select.tags.intersects(DrawableTags::OBJECT) {
+                continue;
+            }
+            let parts = draw.parts.as_ref().unwrap_or_else(|| panic!("{:?} draws Tartarus", stage.id));
+            for slot in &own {
+                assert!(parts.0.iter().any(|(at, parts)| at == slot && parts.is_empty()), "{:?} draws slot {slot}", stage.id);
+            }
+            checked += 1;
+        }
+        assert!(checked >= 5, "{checked} stages of the world looked at");
+    }
+
+    /// A camouflaged object is a model group of type 1, "active camo group"
+    /// (0x672B27, named at 0x81FE78), and its group is a node of the sorted
+    /// list (0x81FB20, called at 0x820146), like a hologram group: no stage
+    /// of its own before the list.
+    #[test]
+    fn kit_a_camouflaged_object_is_a_node_of_the_sorted_list() {
+        use crate::harness::world_shot::WorldShot;
+        const CHIEF: &str = r"objects\characters\masterchief\masterchief";
+        let Some(mut shot) = WorldShot::object(GameId::Halo2, (b"bipd", CHIEF)) else { return };
+        let mut input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 480]));
+        Arc::make_mut(input.studio.as_mut().expect("an object's page")).switches.camo = true;
+        let frame = shot.frame(&input);
+        let stages = &frame.stages.stages;
+        assert!(!stages.iter().any(|stage| stage.id == StageId::Camo), "the camouflage is a stage of its own");
+        let in_list = stages.iter().any(|stage| match &stage.kind {
+            StageKind::Draw(draw) if stage.id == StageId::Transparents => {
+                draw.sorted_groups.iter().any(|group| group.stages.iter().any(|stage| stage.id == StageId::Camo))
+            }
+            _ => false,
+        });
+        assert!(in_list, "no node of the sorted list draws the camouflage");
+    }
+
+    /// An object both a hologram and camouflaged is in its hologram group
+    /// alone: the submission gives it the hologram's group first (type 3,
+    /// 0x672950) and camouflage a group only where it has none (0x672AF3);
+    /// the hologram node (0x81F4E0) draws no camouflage layer. The control:
+    /// Tartarus camouflaged without his hologram is a camouflage node.
+    #[test]
+    fn kit_a_camouflaged_hologram_stays_in_its_hologram_group() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::objects::object_functions::names::FunctionName;
+        const TARTARUS: &str = r"objects\characters\brute\tartarus\brute_tartarus";
+        let nodes = |shot: &mut WorldShot, hologram: bool| {
+            let value = if hologram { 1.0 } else { 0.0 };
+            Arc::make_mut(&mut shot.preview.world.objects).set_input(ObjectIndex(0), FunctionName::of("invincibility"), Some(value));
+            let mut input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 480]));
+            Arc::make_mut(input.studio.as_mut().expect("an object's page")).switches.camo = true;
+            let frame = shot.frame(&input);
+            frame.stages.stages.iter().flat_map(|stage| match &stage.kind {
+                StageKind::Draw(draw) if stage.id == StageId::Transparents => {
+                    draw.sorted_groups.iter().map(|group| group.stages.iter().any(|stage| stage.id == StageId::Camo)).collect()
+                }
+                _ => Vec::new(),
+            }).collect::<Vec<bool>>()
+        };
+        let Some(mut shot) = WorldShot::object(GameId::Halo2, (b"bipd", TARTARUS)) else { return };
+        let count = |groups: Vec<bool>| [groups.iter().filter(|camo| **camo).count(), groups.iter().filter(|camo| !**camo).count()];
+        let [camouflaged, holograms] = count(nodes(&mut shot, false));
+        assert!(camouflaged >= 1 && holograms == 0, "camouflaged alone: {camouflaged} camouflage nodes, {holograms} hologram groups");
+        assert_eq!(count(nodes(&mut shot, true)), [0, 1], "camouflaged hologram: its hologram group alone");
+    }
+
+    /// A child is in its parent's group (0x672D03 to 0x672D10), but for a
+    /// multiplayer objective, which leaves a camouflage group (0x672D12) and
+    /// takes what hangs on it along; it stays in a hologram group.
+    #[test]
+    fn children_join_the_group_of_their_parent() {
+        let member = |object, own: Option<GroupKind>, leaves_camouflage| FamilyMember {
+            object: ObjectIndex(object),
+            hologram: own == Some(GroupKind::Hologram),
+            camouflaged: own == Some(GroupKind::Camouflage),
+            own_camouflage: own == Some(GroupKind::Camouflage),
+            leaves_camouflage,
+        };
+        let group = |family: &[FamilyMember]| group_of(family.iter().copied()).map(|group| (group.kind, group.owner));
+        let camouflaged = member(0, Some(GroupKind::Camouflage), false);
+        let hologram = member(0, Some(GroupKind::Hologram), false);
+        let (plain, flag) = (member(1, None, false), member(1, None, true));
+        assert_eq!(group(&[camouflaged, plain]), Some((GroupKind::Camouflage, ObjectIndex(0))));
+        assert_eq!(group(&[hologram, member(1, Some(GroupKind::Camouflage), false)]), Some((GroupKind::Hologram, ObjectIndex(0))));
+        assert_eq!(group(&[member(0, None, false), member(1, Some(GroupKind::Camouflage), false)]), Some((GroupKind::Camouflage, ObjectIndex(1))));
+        assert_eq!(group(&[camouflaged, flag]), None);
+        assert_eq!(group(&[camouflaged, flag, member(2, None, false)]), None);
+        assert_eq!(group(&[hologram, flag]), Some((GroupKind::Hologram, ObjectIndex(0))));
+
+        // How many times a camouflage node draws the last one.
+        let draws = |family: &[FamilyMember]| group_of(family.iter().copied()).map(|group| group.draws);
+        assert_eq!(draws(&[camouflaged]), Some(1), "its camouflage takes the place of its plain submission");
+        assert_eq!(draws(&[camouflaged, plain]), Some(2), "with its parent's camouflage, then by itself");
+        assert_eq!(draws(&[camouflaged, plain, member(2, None, false)]), Some(2));
+        assert_eq!(draws(&[camouflaged, member(1, Some(GroupKind::Camouflage), false), member(2, None, false)]), Some(3));
+        assert_eq!(draws(&[hologram]), Some(2), "with its hologram shader, then by itself");
+        assert_eq!(draws(&[hologram, plain]), Some(2));
+
+        // How many times the world's layers draw the last one.
+        let world = |family: &[FamilyMember]| submissions(family.iter().copied()).1;
+        assert_eq!(world(&[plain]), 1);
+        assert_eq!(world(&[camouflaged, plain]), 0, "its group draws it");
+        assert_eq!(world(&[camouflaged, flag]), 2, "with the camouflage's submission, but without its group, then by itself");
+        assert_eq!(world(&[camouflaged, flag, member(2, None, false)]), 2, "so does what hangs on it");
+        assert_eq!(world(&[plain, flag]), 1, "nothing is camouflaged");
+        assert_eq!(world(&[hologram, flag]), 0, "it stays in the hologram group");
+    }
+
+    /// A camouflage node takes each submission of a group for itself (0x82B460
+    /// walks the sections in the order they were added), and the solid layers
+    /// only of what is not camouflaged in full (0x82B5F0).
+    #[test]
+    fn a_camouflage_node_draws_every_submission() {
+        let slots = [NodeSlot { slot: 4, fade: 1.0, first: 0, draws: 1, solid: false }, NodeSlot { slot: 7, fade: 0.5, first: 0, draws: 2, solid: true }];
+        let shield = NodeSlot { slot: 9, fade: 1.0, first: 1, draws: 2, solid: false };
+        assert_eq!(node_draws(&[slots[0], slots[1], shield], false).map(|(slot, _)| slot).collect::<Vec<_>>(), [4, 7, 9, 7], "a shield comes between");
+        assert_eq!(node_draws(&slots, false).collect::<Vec<_>>(), [(4, 1.0), (7, 0.5), (7, 0.5)]);
+        assert_eq!(node_draws(&slots, true).collect::<Vec<_>>(), [(7, 0.5), (7, 0.5)]);
+        assert!(in_full(1.0) && in_full(0.997) && !in_full(0.99) && !in_full(0.0));
+    }
+
+    /// 0x6735D0 swaps the objects with a `PRT info` to the front, so what they
+    /// change places with goes back, and submits a child after its parent, the
+    /// one attached last first.
+    #[test]
+    fn objects_with_a_radiance_transfer_are_submitted_first() {
+        let order = submission_order([4, 5, 6, 7].map(ObjectIndex).to_vec(), |object| [6, 7].contains(&object.0));
+        assert_eq!(order, [6, 7, 4, 5].map(ObjectIndex));
+        let order = submission_order([4, 5, 6].map(ObjectIndex).to_vec(), |object| object.0 == 6);
+        assert_eq!(order, [6, 5, 4].map(ObjectIndex));
+
+        let mut family = [vec![0, 1], vec![0], vec![0, 2], vec![0, 1, 3]].map(|path| path.into_iter().map(ObjectIndex).collect::<Vec<_>>());
+        family.sort_by_key(|path| submission_place(path.clone()));
+        assert_eq!(family.map(|path| path.last().map(|object| object.0)), [Some(0), Some(2), Some(1), Some(3)]);
+    }
+
+    /// What a camouflaged unit holds wears its camouflage and is in its group
+    /// (0x672B87, 0x672DFD): one node, which draws the held object twice and
+    /// the unit once, and the solid layers of neither while the camouflage is
+    /// in full (0x82B5F0).
+    #[test]
+    fn kit_what_a_camouflaged_unit_holds_joins_its_group() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::objects::object_functions::names::FunctionName;
+        const CHIEF: &str = r"objects\characters\masterchief\masterchief";
+        const RIFLE: &str = r"objects\weapons\rifle\battle_rifle\battle_rifle";
+        let Some(mut shot) = WorldShot::armed_unit(GameId::Halo2, (b"bipd", CHIEF), (b"weap", RIFLE)) else { return };
+        let unit = ObjectIndex(0);
+        for amount in [1.0, 0.5] {
+            Arc::make_mut(&mut shot.preview.world.objects).set_input(unit, FunctionName::of("active_camouflage"), Some(amount));
+            let input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 480]));
+            let frame = shot.frame(&input);
+            let states = &shot.preview.world.objects;
+            let held: Vec<ObjectIndex> = states.objects().iter().filter(|(_, row)| row.parent == Some(unit)).map(|(index, _)| index).collect();
+            assert!(!held.is_empty(), "the unit holds nothing");
+            for &index in &held {
+                assert_eq!((states.row(index).camo, states.row(index).camo_from), (amount, Some(unit)));
+            }
+            let nodes: Vec<SortedGroup> = frame.stages.stages.iter().flat_map(|stage| match &stage.kind {
+                StageKind::Draw(draw) if stage.id == StageId::Transparents => draw.sorted_groups.to_vec(),
+                _ => Vec::new(),
+            }).collect();
+            assert_eq!(nodes.len(), 1, "the unit and the {} objects it holds are one group", held.len());
+            // How often the stage of `entry` lists each instance of `object`.
+            let instances = &shot.preview.world.instances;
+            let listed = |entry: EntryName, object: ObjectIndex| -> Vec<usize> {
+                let stage = nodes[0].stages.iter().find(|stage| matches!(&stage.kind, StageKind::Draw(draw) if draw.entry == entry)).expect("a layer of the node");
+                let set = stage.view.as_ref().and_then(|view| view.visible.as_ref()).expect("the node's own view");
+                let mut times: BTreeMap<u32, usize> = BTreeMap::new();
+                for (slot, _) in set.instances.iter().filter(|(slot, _)| instances.get(*slot).object == Some(object)) {
+                    *times.entry(*slot).or_default() += 1;
+                }
+                times.into_values().collect()
+            };
+            let all = |times: Vec<usize>, want: usize| !times.is_empty() && times.iter().all(|times| *times == want);
+            for entry in [entries::CAMOUFLAGE_GROUP_CAMO.1, entries::CAMOUFLAGE_GROUP_TRANSPARENT.1] {
+                assert!(all(listed(entry, unit), 1), "{entry:?} at {amount}: the unit");
+                assert!(held.iter().all(|&index| all(listed(entry, index), 2)), "{entry:?} at {amount}: what it holds");
+            }
+            for &(_, entry) in &entries::CAMOUFLAGE_GROUP_SOLID {
+                if amount == 1.0 {
+                    assert!(listed(entry, unit).is_empty() && held.iter().all(|&index| listed(entry, index).is_empty()), "{entry:?} in full");
+                } else {
+                    assert!(all(listed(entry, unit), 1) && held.iter().all(|&index| all(listed(entry, index), 2)), "{entry:?} at {amount}");
+                }
+            }
+        }
+    }
+
+    /// While Tartarus is camouflaged his plain submission is skipped
+    /// (0x672CB9), so his hologram group has his hologram shader alone, and no
+    /// stage draws his own layers. The control: not camouflaged, both are there.
+    #[test]
+    fn kit_a_camouflaged_hologram_draws_its_hologram_shader_alone() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::objects::object_functions::names::FunctionName;
+        const TARTARUS: &str = r"objects\characters\brute\tartarus\brute_tartarus";
+        let Some(mut shot) = WorldShot::object(GameId::Halo2, (b"bipd", TARTARUS)) else { return };
+        Arc::make_mut(&mut shot.preview.world.objects).set_input(ObjectIndex(0), FunctionName::of("invincibility"), Some(1.0));
+        for camouflaged in [false, true] {
+            let mut input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 480]));
+            Arc::make_mut(input.studio.as_mut().expect("an object's page")).switches.camo = camouflaged;
+            let frame = shot.frame(&input);
+            let instances = &shot.preview.world.instances;
+            let list = frame.stages.stages.iter().find_map(|stage| match &stage.kind {
+                StageKind::Draw(draw) if stage.id == StageId::Transparents && !draw.sorted_groups.is_empty() => Some(draw),
+                _ => None,
+            }).expect("his group");
+            let set = list.sorted_groups[0].stages.iter().find_map(|stage| stage.view.as_ref()?.visible.as_ref()).expect("the group's own view");
+            let has = |tags: DrawableTags| set.instances.iter().any(|(slot, _)| instances.get(*slot).tags.intersects(tags));
+            assert!(has(DrawableTags::SHIELD), "his hologram shader, camouflaged {camouflaged}");
+            assert_eq!(has(DrawableTags::OBJECT), !camouflaged, "his own layers, camouflaged {camouflaged}");
+            let left_out = list.parts.as_ref().expect("he is left out of the world");
+            let own = frame.visible.set.instances.iter().filter(|(slot, _)| instances.get(*slot).object == Some(ObjectIndex(0)) && instances.get(*slot).tags.intersects(DrawableTags::OBJECT));
+            for (slot, _) in own {
+                assert!(left_out.0.iter().any(|(out, parts)| out == slot && parts.is_empty()), "slot {slot}, camouflaged {camouflaged}");
+            }
+        }
+    }
+
+    /// The overshield of a camouflaged object is submitted with the object's
+    /// group (0x672C71), so its node draws it, once, and the world's list does
+    /// not. The control: not camouflaged, it has no group.
+    #[test]
+    fn kit_the_shield_of_a_camouflaged_object_is_in_its_node() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::objects::object_functions::names::FunctionName;
+        const CHIEF: &str = r"objects\characters\masterchief\masterchief";
+        let Some(mut shot) = WorldShot::object(GameId::Halo2, (b"bipd", CHIEF)) else { return };
+        for camouflage in [0.0, 1.0] {
+            let states = Arc::make_mut(&mut shot.preview.world.objects);
+            states.set_input(ObjectIndex(0), FunctionName::of("object_overshield_amount"), Some(1.0));
+            states.set_input(ObjectIndex(0), FunctionName::of("active_camouflage"), Some(camouflage));
+            let input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 480]));
+            let frame = shot.frame(&input);
+            let instances = &shot.preview.world.instances;
+            let is_cover = |slot: u32| instances.get(slot).tags.intersects(DrawableTags::SHIELD);
+            let covers: Vec<u32> = frame.visible.set.instances.iter().map(|(slot, _)| *slot).filter(|slot| is_cover(*slot)).collect();
+            assert!(!covers.is_empty(), "nothing covers him");
+            let list = frame.stages.stages.iter().find_map(|stage| match &stage.kind {
+                StageKind::Draw(draw) if stage.id == StageId::Transparents && draw.entry == entries::TRANSPARENT => Some(draw),
+                _ => None,
+            }).expect("the sorted list");
+            let left_out = |slot: u32| list.parts.as_ref().is_some_and(|parts| parts.0.iter().any(|(out, parts)| *out == slot && parts.is_empty()));
+            if camouflage == 0.0 {
+                assert!(list.sorted_groups.is_empty() && !covers.iter().any(|slot| left_out(*slot)));
+                continue;
+            }
+            let node = list.sorted_groups[0].stages.iter().find(|stage| {
+                matches!(&stage.kind, StageKind::Draw(draw) if draw.entry == entries::CAMOUFLAGE_GROUP_TRANSPARENT.1)
+            }).expect("the node's transparents");
+            let set = node.view.as_ref().and_then(|view| view.visible.as_ref()).expect("the node's own view");
+            for slot in covers {
+                assert_eq!(set.instances.iter().filter(|(drawn, _)| *drawn == slot).count(), 1, "cover {slot} in the node");
+                assert!(left_out(slot), "cover {slot} in the world");
+            }
+        }
+    }
+
+    /// A flag leaves the camouflage group of who holds it, but is submitted
+    /// with it all the same, and then by itself (0x672D12 to 0x672DFD): the
+    /// world's layers draw it twice. The control: no camouflage.
+    #[test]
+    fn kit_a_flag_held_by_a_camouflaged_unit_draws_twice() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::objects::object_functions::names::FunctionName;
+        const CHIEF: &str = r"objects\characters\masterchief\masterchief";
+        const FLAG: &str = r"objects\weapons\multiplayer\flag\flag";
+        let Some(mut shot) = WorldShot::armed_unit(GameId::Halo2, (b"bipd", CHIEF), (b"weap", FLAG)) else { return };
+        for (camouflage, times) in [(0.0, 1), (1.0, 2)] {
+            Arc::make_mut(&mut shot.preview.world.objects).set_input(ObjectIndex(0), FunctionName::of("active_camouflage"), Some(camouflage));
+            let input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 480]));
+            let frame = shot.frame(&input);
+            let objects = shot.preview.world.objects.objects();
+            let instances = &shot.preview.world.instances;
+            let mut listed: BTreeMap<u32, usize> = BTreeMap::new();
+            for (slot, _) in &frame.visible.set.instances {
+                let instance = instances.get(*slot);
+                if instance.tags.intersects(DrawableTags::OBJECT) && instance.object.is_some_and(|object| objects.get(object).is_some_and(|row| row.parent == Some(ObjectIndex(0)))) {
+                    *listed.entry(*slot).or_default() += 1;
+                }
+            }
+            assert!(!listed.is_empty(), "the flag is not in view");
+            assert!(listed.values().all(|found| *found == times), "camouflage {camouflage}: {listed:?}");
+        }
+    }
+
+    /// What a hologram carries wears its hologram shader too: that submission
+    /// takes the children along (0x672982, 0x672DFD). The hammer has no
+    /// hologram shader of its own, and none shows while Tartarus's is off.
+    #[test]
+    fn kit_what_a_hologram_carries_wears_its_shader() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::objects::object_functions::names::FunctionName;
+        const TARTARUS: &str = r"objects\characters\brute\tartarus\brute_tartarus";
+        const HAMMER: &str = r"objects\weapons\melee\gravity_hammer\gravity_hammer";
+        let Some(mut shot) = WorldShot::armed_unit(GameId::Halo2, (b"bipd", TARTARUS), (b"weap", HAMMER)) else { return };
+        let unit = ObjectIndex(0);
+        for on in [false, true] {
+            Arc::make_mut(&mut shot.preview.world.objects).set_input(unit, FunctionName::of("invincibility"), Some(if on { 1.0 } else { 0.0 }));
+            let input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 480]));
+            let frame = shot.frame(&input);
+            let objects = shot.preview.world.objects.objects();
+            let held: Vec<ObjectIndex> = objects.iter().filter(|(_, row)| row.parent == Some(unit)).map(|(index, _)| index).collect();
+            assert!(!held.is_empty(), "Tartarus holds nothing");
+            assert!(held.iter().all(|&index| objects.definition_of(index).is_some_and(|definition| definition.overlays.is_empty())), "control: a hologram of its own");
+            let groups: Vec<SortedGroup> = frame.stages.stages.iter().flat_map(|stage| match &stage.kind {
+                StageKind::Draw(draw) if stage.id == StageId::Transparents => draw.sorted_groups.to_vec(),
+                _ => Vec::new(),
+            }).collect();
+            assert_eq!(groups.len(), usize::from(on), "one group for him and what he holds");
+            let instances = &shot.preview.world.instances;
+            let covered = |object: ObjectIndex| groups.iter().flat_map(|group| &group.stages).filter_map(|stage| stage.view.as_ref()?.visible.as_ref())
+                .any(|set| set.instances.iter().any(|(slot, _)| instances.get(*slot).object == Some(object) && instances.get(*slot).tags.intersects(DrawableTags::SHIELD)));
+            for index in held.into_iter().chain([unit]) {
+                assert_eq!(covered(index), on, "object {} with the hologram {on}", index.0);
+            }
+        }
     }
 
     /// A group copies the picture before its first layer, so that its hologram
@@ -1550,6 +2618,104 @@ mod tests {
         assert!(no_reader.iter().all(|stage| matches!(stage.kind, StageKind::Draw(_))));
     }
 
+    /// A camouflage node copies the picture first (0xA69F10), then draws its
+    /// members' own layers 1, 3, 8, 20, 7, 2, the fog, the camouflage (18) and
+    /// the transparents (15), in 0x81F1B0's order; the last two of every
+    /// member, the rest of those not camouflaged in full.
+    #[test]
+    fn a_camouflage_node_copies_the_picture_then_draws_its_own_layers() {
+        let solid = Arc::new(StageView { view: View::default(), visible: None, viewport: None });
+        let members = Arc::new(StageView { view: View::default(), visible: None, viewport: None });
+        let fog = entries::CAMOUFLAGE_FOG_ENTRIES[0];
+        let stages = camouflage_node_stages(&solid, &members, vec![(fog, Arc::clone(&solid))]);
+        assert!(matches!(stages[0].kind, StageKind::Copy { from: TargetRef::Ldr, to: TargetRef::Frame(TargetId::Behind) }));
+        let drawn: Vec<(EntryName, bool)> = stages[1..]
+            .iter()
+            .filter_map(|stage| match &stage.kind {
+                StageKind::Draw(draw) => Some((draw.entry, stage.view.as_ref().is_some_and(|view| Arc::ptr_eq(view, &members)))),
+                StageKind::FullScreen(_) | StageKind::Copy { .. } | StageKind::Clear | StageKind::Hook(_) => None,
+            })
+            .collect();
+        let want: Vec<(EntryName, bool)> = entries::CAMOUFLAGE_GROUP_SOLID.into_iter().map(|(_, group)| (group, false))
+            .chain([(fog, false), (entries::CAMOUFLAGE_GROUP_CAMO.1, true), (entries::CAMOUFLAGE_GROUP_TRANSPARENT.1, true)])
+            .collect();
+        assert_eq!(drawn, want);
+        assert_eq!(entries::camouflage_group_entry(entries::ACTIVE_CAMO), Some(entries::CAMOUFLAGE_GROUP_CAMO.1));
+        assert_eq!(entries::camouflage_group_entry(entries::DECAL_LAYER), Some(entries::CAMOUFLAGE_GROUP_SOLID[3].1));
+        assert_eq!(entries::camouflage_group_entry(entries::LIGHTMAP), None, "objects draw their light in layer 3 by the object entry");
+        assert_eq!(entries::camouflage_group_entry(entries::SELFIBLOOMINATION), None);
+        assert_eq!(entries::FOG_LAYER_ENTRIES.map(entries::camouflage_group_entry), entries::CAMOUFLAGE_FOG_ENTRIES.map(Some));
+        assert_eq!(stages[1].targets.color, vec![TargetRef::Frame(TargetId::TexAccum)], "layer 1 fills the texaccum target");
+        // The camouflage samples the node's copy, which the plan does not see
+        // from its material, so the frame graph keeps the copy for it.
+        let behind = TargetRef::Frame(TargetId::Behind);
+        let samples = |stage: &StageDesc| stage.reads.iter().any(|(target, how)| *target == behind && matches!(how, Read::Sample));
+        let camo = stages.iter().find(|stage| matches!(&stage.kind, StageKind::Draw(draw) if draw.entry == entries::CAMOUFLAGE_GROUP_CAMO.1)).expect("the camouflage");
+        assert!(samples(camo), "the camouflage samples the node's copy");
+        assert!(!stages.iter().filter(|stage| !std::ptr::eq(*stage, camo)).any(samples), "control: no other layer of the node does");
+    }
+
+    /// `render_camera_world_sphere_to_screen_extents` (0x7F9E30): a sphere
+    /// ahead spans the tangents of its rim; one the eye is inside opens both
+    /// sides; one behind the eye has extents that meet nothing.
+    #[test]
+    fn a_spheres_screen_extents_are_its_tangents() {
+        let frame = ViewFrame { eye: [0.0; 3], forward: [1.0, 0.0, 0.0], right: [0.0, -1.0, 0.0], up: [0.0, 0.0, 1.0] };
+        let ahead = sphere_screen_extents(&frame, BoundingSphere { center: [10.0, 0.0, 0.0], radius: 1.0 });
+        let tangent = 1.0 / 99.0f32.sqrt();
+        for (got, want) in ahead.iter().zip([-tangent, tangent, -tangent, tangent]) {
+            assert!((got - want).abs() < 1e-5, "{ahead:?}");
+        }
+        let around = sphere_screen_extents(&frame, BoundingSphere { center: [0.5, 0.0, 0.0], radius: 1.0 });
+        assert_eq!(around, [-f32::MAX, f32::MAX, -f32::MAX, f32::MAX]);
+        let behind = sphere_screen_extents(&frame, BoundingSphere { center: [-10.0, 0.0, 0.0], radius: 1.0 });
+        assert!(!extents_meet(behind, around) && !extents_meet(behind, ahead));
+        assert!(extents_meet(ahead, around));
+    }
+
+    /// 0x81FB20: a node for each camouflage group not yet taken, joined by
+    /// every group not yet taken, hologram groups too, whose extents meet no
+    /// member's. Its key is the nearest member's, its center the middle of
+    /// theirs.
+    #[test]
+    fn camouflage_groups_that_do_not_meet_share_a_node() {
+        let group = |kind, key: f32, center: [f32; 3], extents| GroupPlace { kind, key, center, extents };
+        let groups = [
+            group(GroupKind::Camouflage, 10.0, [10.0, 0.0, 0.0], [0.0, 1.0, 0.0, 1.0]),
+            // Meets the first.
+            group(GroupKind::Camouflage, 12.0, [12.0, 0.0, 0.0], [0.5, 1.5, 0.5, 1.5]),
+            // Meets none: a hologram group joins too.
+            group(GroupKind::Hologram, 4.0, [4.0, 2.0, 0.0], [2.0, 3.0, 0.0, 1.0]),
+            // Only touches the first: extents meet strictly.
+            group(GroupKind::Camouflage, 20.0, [20.0, -2.0, 6.0], [1.0, 2.0, 1.0, 2.0]),
+        ];
+        let nodes = camouflage_nodes(&groups);
+        assert_eq!(nodes, [
+            CamouflageNode { members: vec![0, 2, 3], key: 4.0, center: [12.0, 0.0, 3.0] },
+            CamouflageNode { members: vec![1], key: 12.0, center: [12.0, 0.0, 0.0] },
+        ]);
+        let holograms_alone = [group(GroupKind::Hologram, 1.0, [0.0; 3], [0.0, 1.0, 0.0, 1.0])];
+        assert!(camouflage_nodes(&holograms_alone).is_empty(), "a hologram group makes no camouflage node");
+    }
+
+    /// A model flagged `active camo never merge` gets the whole screen
+    /// (0x81E7FE), so it meets every group and keeps a node of its own; one
+    /// flagged `active camo always merge` gets nothing (0x81E7E0), so it
+    /// meets none and joins the first node.
+    #[test]
+    fn camouflage_merge_flags_give_whole_or_empty_extents() {
+        let group = |key: f32, extents| GroupPlace { kind: GroupKind::Camouflage, key, center: [key, 0.0, 0.0], extents };
+        let apart = [0.0, 1.0, 0.0, 1.0];
+        let elsewhere = [2.0, 3.0, 2.0, 3.0];
+        assert_eq!(group(1.0, apart).merging(CamouflageMerge::BySphere).extents, apart);
+        let never = [group(1.0, apart), group(2.0, elsewhere).merging(CamouflageMerge::Never)];
+        assert_eq!(camouflage_nodes(&never).len(), 2, "never merge meets every group");
+        let always = [group(1.0, apart), group(2.0, apart).merging(CamouflageMerge::Always)];
+        let nodes = camouflage_nodes(&always);
+        assert_eq!(nodes.len(), 1, "always merge meets none");
+        assert_eq!(nodes[0].members, vec![0, 1]);
+    }
+
     /// Every layer the frame draws itself has an entry of its own, but for the
     /// three ways to store one light.
     #[test]
@@ -1563,6 +2729,25 @@ mod tests {
             }
         }
         assert_eq!(entries::layer(Dx9Layer::LightDiffuse, None), None);
+    }
+
+    /// Render layer 20 (`decal`): a pass of it answers the level's decal
+    /// stage, which MCC Sapien's opaque flush (0x82E860) draws for the level
+    /// and its objects, and its twin in a camouflage node (0x81F1B0); a
+    /// hologram group (0x81F4E0) does not draw it.
+    #[test]
+    fn decal_layer_passes_answer_the_world_and_the_camouflage_node() {
+        use crate::render_methods::dx9_material::layer_entry;
+        use blam_sim::render::render_layers_dx9::Dx9Layer;
+        assert_eq!(Dx9Layer::Decal.tag_name(), "decal");
+        assert_eq!(layer_entry(Dx9Layer::Decal), entries::DECAL_LAYER);
+        assert_eq!(entries::layer(Dx9Layer::Decal, None), Some(entries::DECAL_LAYER));
+        assert!(entries::camouflage_group_entry(entries::DECAL_LAYER).is_some());
+        assert_eq!(entries::hologram_group_entry(entries::DECAL_LAYER), None);
+        let order = Dx9Layer::ALL.iter().position(|layer| *layer == Dx9Layer::Decal);
+        let environment = Dx9Layer::ALL.iter().position(|layer| *layer == Dx9Layer::Environment);
+        let self_illumination = Dx9Layer::ALL.iter().position(|layer| *layer == Dx9Layer::SelfIllumination);
+        assert!(environment < order && order < self_illumination, "a material's passes follow the game's layer order");
     }
 
     /// A section reached through a clear and a fogged cluster is in the fog,
@@ -1651,5 +2836,175 @@ mod tests {
                 assert!(clip.abs() <= 1.0, "corner {corner}, axis {row}: {clip}");
             }
         }
+    }
+
+    /// The masterchief of the Halo 2 kit alone on its page, one frame for each
+    /// change of the page's switches. `None` without the kit or a GPU.
+    fn chief_frames(changes: &[&dyn Fn(&mut crate::render::render_studio::StudioSwitches)]) -> Option<Vec<Arc<crate::render::views::render_view_frame::ViewFrame>>> {
+        use crate::harness::world_shot::WorldShot;
+        let mut shot = WorldShot::object(GameId::Halo2, (b"bipd", r"objects\characters\masterchief\masterchief"))?;
+        let view = shot.opening_camera().view(&CameraRules::HALO2, [640, 480]);
+        Some(changes.iter().map(|change| {
+            let mut input = shot.input(view);
+            change(&mut Arc::make_mut(input.studio.as_mut().expect("an object's page")).switches);
+            shot.frame(&input)
+        }).collect())
+    }
+
+    fn entry_of(stage: &StageDesc) -> Option<EntryName> {
+        match &stage.kind {
+            StageKind::Draw(draw) => Some(draw.entry),
+            StageKind::FullScreen(_) | StageKind::Copy { .. } | StageKind::Clear | StageKind::Hook(_) => None,
+        }
+    }
+
+    fn entries_of(frame: &crate::render::views::render_view_frame::ViewFrame) -> Vec<Option<EntryName>> {
+        frame.stages.stages.iter().map(entry_of).collect()
+    }
+
+    /// The solid layers in their slots' order: texaccum and light albedo,
+    /// the object's light (its lightmap pass under the default lights, else
+    /// the object lightmap and the radiance transfer), the default lights,
+    /// environment, self-illumination, overlay, then the sorted
+    /// transparents. The radiance transfer only while its switch is on.
+    #[test]
+    fn layers_follow_the_games_order() {
+        let plain = |switches: &mut crate::render::render_studio::StudioSwitches| {
+            (switches.default_lights, switches.prt, switches.self_shadow) = (false, true, false);
+        };
+        let lit = |switches: &mut crate::render::render_studio::StudioSwitches| {
+            (switches.default_lights, switches.prt, switches.self_shadow) = (true, false, false);
+        };
+        let no_prt = |switches: &mut crate::render::render_studio::StudioSwitches| {
+            (switches.default_lights, switches.prt, switches.self_shadow) = (false, false, false);
+        };
+        let Some(frames) = chief_frames(&[&plain, &lit, &no_prt]) else { return };
+        let position = |entries: &[Option<EntryName>], entry: EntryName| {
+            entries.iter().position(|known| *known == Some(entry)).unwrap_or_else(|| panic!("no {entry:?} in {entries:?}"))
+        };
+        let plain = entries_of(&frames[0]);
+        let order = [
+            entries::TEXACCUM, entries::LIGHT_ALBEDO, entries::OBJECT_LIGHTMAP, entries::PRT, entries::ENVIRONMENT,
+            entries::SELF_ILLUMINATION, entries::OVERLAY, entries::TRANSPARENT,
+        ];
+        let at: Vec<usize> = order.iter().map(|entry| position(&plain, *entry)).collect();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
+        assert!(!plain.iter().flatten().any(|entry| entries::DEFAULT_LIGHT_ENTRIES.as_flattened().contains(entry)), "no default lights");
+
+        let lit = entries_of(&frames[1]);
+        assert!(!lit.contains(&Some(entries::OBJECT_LIGHTMAP)) && !lit.contains(&Some(entries::PRT)));
+        let lights: Vec<usize> = entries::DEFAULT_LIGHT_ENTRIES.as_flattened().iter().map(|entry| position(&lit, *entry)).collect();
+        assert!(lights.windows(2).all(|pair| pair[0] < pair[1]), "light 0 diffuse, specular, then light 1's: {lights:?}");
+        assert!(position(&lit, entries::LIGHTMAP) < lights[0] && lights[3] < position(&lit, entries::OVERLAY));
+
+        assert!(!entries_of(&frames[2]).contains(&Some(entries::PRT)), "the control: no radiance transfer while it is off");
+    }
+
+    /// The frame clears, fills the texaccum target (cleared opaque black, its
+    /// color only: the scene's depth is kept) and the light albedo into it,
+    /// then draws the lit layers onto the picture, the transparents last.
+    #[test]
+    fn the_frame_fills_texaccum_before_the_lit_layers() {
+        let Some(frames) = chief_frames(&[&|_: &mut crate::render::render_studio::StudioSwitches| {}]) else { return };
+        let stages = &frames[0].stages.stages;
+        assert_eq!(stages[0].id, StageId::Clear);
+        let texaccum = stages.iter().position(|stage| entry_of(stage) == Some(entries::TEXACCUM)).expect("a texaccum stage");
+        let albedo = &stages[texaccum + 1];
+        assert_eq!(entry_of(albedo), Some(entries::LIGHT_ALBEDO));
+        let into_texaccum = [TargetRef::Frame(TargetId::TexAccum)];
+        assert_eq!(stages[texaccum].targets.color, into_texaccum);
+        assert_eq!(albedo.targets.color, into_texaccum);
+        assert_eq!(stages[texaccum].clear, Some(ClearValues { color: Some([0.0, 0.0, 0.0, 1.0]), depth: None, stencil: None }));
+        assert!(albedo.clear.is_none());
+        let lit = [entries::OBJECT_LIGHTMAP, entries::ENVIRONMENT, entries::SELF_ILLUMINATION, entries::OVERLAY];
+        for (at, stage) in stages.iter().enumerate().filter(|(_, stage)| entry_of(stage).is_some_and(|entry| lit.contains(&entry))) {
+            assert!(at > texaccum + 1, "{:?} before the texaccum is filled", entry_of(stage));
+            assert_eq!(stage.targets.color, [TargetRef::Ldr]);
+        }
+        let last = stages.iter().rposition(|stage| matches!(entry_of(stage), Some(entry) if lit.contains(&entry))).expect("lit layers");
+        let transparents = stages.iter().position(|stage| entry_of(stage) == Some(entries::TRANSPARENT)).expect("the sorted transparents");
+        assert!(last < transparents);
+    }
+
+    /// The object's shadow on itself: without the default lights, after the
+    /// object lightmap and the radiance transfer, the caster into the map
+    /// (depth only, cleared far), the mask (stencil 1), then both lit layers
+    /// again where the stencil is 1. With the default lights, the caster and
+    /// the mask, then light 0 outside the shadow (stencil 0) in place of its
+    /// own passes, nothing drawn again. The control: off, no shadow stage.
+    #[test]
+    fn the_self_shadow_marks_then_relights() {
+        let marked = |switches: &mut crate::render::render_studio::StudioSwitches| {
+            (switches.default_lights, switches.prt, switches.self_shadow) = (false, true, true);
+        };
+        let lit = |switches: &mut crate::render::render_studio::StudioSwitches| {
+            (switches.default_lights, switches.prt, switches.self_shadow) = (true, false, true);
+        };
+        let off = |switches: &mut crate::render::render_studio::StudioSwitches| {
+            (switches.default_lights, switches.prt, switches.self_shadow) = (false, true, false);
+        };
+        let Some(frames) = chief_frames(&[&marked, &lit, &off]) else { return };
+        let stages = &frames[0].stages.stages;
+        let names = entries_of(&frames[0]);
+        let caster = names.iter().position(|entry| *entry == Some(entries::SHADOW_CASTER)).expect("a shadow caster");
+        assert!(names.iter().position(|entry| *entry == Some(entries::PRT)).is_some_and(|prt| prt < caster));
+        assert_eq!(
+            names[caster..caster + 4],
+            [Some(entries::SHADOW_CASTER), Some(entries::SHADOW_MASK), Some(entries::LIGHTMAP_SHADOWED), Some(entries::PRT_SHADOWED)],
+        );
+        let map = &stages[caster];
+        assert!(map.targets.color.is_empty());
+        assert_eq!(map.targets.depth, Some(TargetRef::Frame(TargetId::SelfShadowMap)));
+        assert_eq!(map.clear.and_then(|clear| clear.depth), Some(DEPTH_CLEAR));
+        assert!(stages[caster + 1..caster + 4].iter().all(|stage| stage.stencil_reference == 1));
+        let environment = names.iter().position(|entry| *entry == Some(entries::ENVIRONMENT)).expect("the environment");
+        assert!(caster + 3 < environment);
+
+        let names = entries_of(&frames[1]);
+        let mask = names.iter().position(|entry| *entry == Some(entries::SHADOW_MASK)).expect("a shadow mask");
+        assert_eq!(names[mask + 1], Some(entries::DEFAULT_KEY_OUTSIDE_SHADOW[0]));
+        assert_eq!(frames[1].stages.stages[mask + 1].stencil_reference, 0, "light 0 where the stencil is 0");
+        assert!(!names.contains(&Some(entries::LIGHTMAP_SHADOWED)));
+        assert!(!names.contains(&Some(entries::DEFAULT_LIGHT_ENTRIES[0][0])), "light 0 only outside the shadow");
+
+        let names = entries_of(&frames[2]);
+        assert!(!names.contains(&Some(entries::SHADOW_CASTER)) && !names.contains(&Some(entries::SHADOW_MASK)));
+    }
+
+    /// Effects are nodes of the one sorted transparent list, which comes
+    /// before the bloom: what they add is bloomed with the rest.
+    #[test]
+    fn the_effects_draw_before_the_bloom() {
+        use crate::render::render_view_features::FeatureGame;
+        assert_eq!(<Halo2Game as FeatureGame>::TRANSPARENTS, Halo2Slot::Transparents);
+        assert!(Halo2Slot::Transparents < Halo2Slot::Bloom);
+        assert!(Halo2Slot::Transparents < Halo2Slot::LensFlares);
+    }
+
+    /// 05b's lightmaps hold lighting environments with sample points and
+    /// coefficients, and the PRT objects of the level (the gondola among them)
+    /// are lit from them, cluster by cluster. Control: no probes light
+    /// nothing.
+    #[test]
+    fn kit_deltatowers_probes_light_the_gondola() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+        let Some(mut shot) = WorldShot::level(GameId::Halo2, r"scenarios\solo\05b_deltatowers\05b_deltatowers", None) else { return };
+        let level = shot.preview.level.clone().expect("a level");
+        let probes: Vec<Arc<H2Probes>> = level.bsps.iter().filter_map(|bsp| Some(Arc::clone(&bsp.lightmap.as_ref()?.halo2_probes))).collect();
+        assert!(probes.iter().any(|probes| !probes.probes.is_empty()), "no lighting environments");
+        assert!(probes.iter().flat_map(|probes| &probes.probes).any(|probe| probe.point != [0.0; 3]), "sample points read");
+        assert!(probes.iter().flat_map(|probes| &probes.probes).any(|probe| probe.sh[0][0] > 0.0), "coefficients read");
+
+        let mut input = shot.input(shot.opening_camera().view(&CameraRules::HALO2, [640, 360]));
+        input.all_clusters = true;
+        let frame = shot.frame(&input);
+        let GameView::Halo2(view) = &frame.game else { panic!("a Halo 2 view") };
+        assert!(!view.prt.is_empty(), "the level's PRT objects are lit");
+        assert!(
+            view.prt.iter().any(|row| row.lit.clusters.iter().any(|c| c[0] != 0.0 || c[1] != 0.0 || c[2] != 0.0)),
+            "some cluster takes light from the probes"
+        );
+        assert!(h2_prt_lighting(&H2Prt::default(), &H2Probes::default(), &IDENTITY_TRANSFORM, 0.0).is_none(), "no probes, no light");
     }
 }

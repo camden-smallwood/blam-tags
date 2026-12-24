@@ -124,11 +124,13 @@ fn read_reflection(
     picture_of: &PictureOf<'_>,
 ) -> Option<FlareReflection> {
     let own_map = rules.bitmap_override.and_then(|field| reflection.reference(field));
+    // Asked before a reflection without a picture is left out, so a flag the
+    // layout has is read on every reflection of a tag saved with it.
+    let asks_for_legacy = rules.bounds == FlareBounds::BeforeCurves && reflection.has_flag("flags", "use legacy H3 flares system");
     let curves = ReflectionCurves::read(reflection, rules)?;
     let (image, aspect) = picture_of(own_map.or(bitmap)?, reflection.int("bitmap index") as u16)?;
     let mut flags = read_flags(reflection, rules);
     flags.proximity_input &= !curves.by_bounds;
-    let asks_for_legacy = rules.bounds == FlareBounds::BeforeCurves && reflection.has_flag("flags", "use legacy H3 flares system");
     Some(FlareReflection {
         flags,
         pass: if asks_for_legacy || curves.by_bounds { FlarePass::Legacy } else { rules.pass },
@@ -161,7 +163,7 @@ fn kept_reflection(kept: &[Option<u16>], index: i64) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::effects::lens_flares::{LensFlareDefinition, OcclusionSize};
+    use crate::effects::lens_flares::{LensFlareDefinition, OcclusionOffset, OcclusionSize};
     use crate::tag_files::test_kits;
     use blam_tags::game::GameId;
 
@@ -205,5 +207,88 @@ mod tests {
         let Some(flare) = kit_flare(GameId::Halo4, path) else { return };
         assert_eq!(flare.reflections.len(), 2);
         assert!(matches!(flare.occlusion.size, OcclusionSize::Reflection(Some(at)) if at < 2), "{:?}", flare.occlusion);
+    }
+
+    /// Reach reads a reflection's curves and its inner scale as a number;
+    /// Halo 3 an old flare's bounds, drawn by the legacy pass, and its inner
+    /// scale as the `1/8` option. A Halo 3 flare made for the MCC has curves,
+    /// no bounds, and each reflection its own map, drawn upright.
+    #[test]
+    fn reach_flares_read_their_curves_and_halo_3s_their_bounds() {
+        let path = r"objects\props\human\unsc\light_fixture_telescoping\fx\wide_flare";
+        if let Some(flare) = kit_flare(GameId::HaloReach, path) {
+            assert!(matches!(flare.reflections[0].radius, FlareCurve::Function(_)), "{:?}", flare.reflections[0]);
+            assert_eq!(flare.occlusion.inner_scale, 0.075, "a number");
+        }
+        let path = r"objects\vehicles\warthog\fx\running\headlights";
+        if let Some(flare) = kit_flare(GameId::Halo3, path) {
+            assert!(matches!(flare.reflections[0].radius, FlareCurve::Bounds([0.15, 0.25])), "{:?}", flare.reflections[0]);
+            assert_eq!(flare.reflections[0].pass, FlarePass::Legacy);
+            assert_eq!(flare.occlusion.inner_scale, 0.125, "`1/8`, an option");
+        }
+        let path = r"levels\multi\s3d_sky_bridgenew\shaders\lighting\flare_projector_illum";
+        if let Some(flare) = kit_flare(GameId::Halo3, path) {
+            assert_eq!(flare.reflections.len(), 3);
+            let maps: Vec<_> = flare.reflections.iter().map(|reflection| reflection.bitmap.as_ref().map(|map| map.path.as_str())).collect();
+            assert_eq!(
+                maps,
+                [
+                    Some(r"levels\multi\s3d_sky_bridgenew\sky\bitmaps\flare_sun_02"),
+                    Some(r"levels\solo\s3d_tutorial\bitmaps\flare_star_09"),
+                    Some(r"levels\solo\s3d_tutorial\bitmaps\l_flare_01_12"),
+                ]
+            );
+            for reflection in &flare.reflections {
+                assert!(matches!(reflection.radius, FlareCurve::Function(_)), "{reflection:?}");
+                assert!(matches!(reflection.brightness, FlareCurve::Function(_)), "{reflection:?}");
+                assert_eq!(reflection.pass, FlarePass::Upright);
+            }
+        }
+    }
+
+    /// `occlusion offset direction` by its option's name: toward the viewer,
+    /// along the marker, or not moved.
+    #[test]
+    fn flares_read_their_occlusion_offset_direction() {
+        let kits = [
+            (
+                GameId::Halo3,
+                [
+                    r"fx\cinematics\010la_jungle_intro\01\hatch",
+                    r"levels\multi\s3d_sky_bridgenew\shaders\lighting\flare_projector_illum",
+                    r"levels\multi\s3d_avalanche\sky\shaders\flare_sun_ava_01",
+                ],
+            ),
+            (
+                GameId::HaloReach,
+                [
+                    r"cinematics\070lk_credits\fx\slipspace_anamorphic",
+                    r"objects\vehicles\human\warthog\fx\running\headlights",
+                    r"levels\dlc\cex_beaver_creek\fx\ca_beaver_rainbow",
+                ],
+            ),
+        ];
+        let directions = [OcclusionOffset::TowardViewer, OcclusionOffset::MarkerForward, OcclusionOffset::None];
+        for (game, paths) in kits {
+            for (path, direction) in paths.into_iter().zip(directions) {
+                let Some(flare) = kit_flare(game, path) else { break };
+                assert_eq!(flare.occlusion.direction, direction, "{path}");
+            }
+        }
+    }
+
+    /// With `BLAM_TEST_H4EK`: the storm Jackal's sniper eye keeps both its
+    /// reflections, the second on its own anamorphic map; its cutoff is 25
+    /// degrees, and its first reflection reads its place on screen.
+    #[test]
+    fn the_sniper_eye_reads_both_reflections_and_their_bitmaps() {
+        let Some(flare) = kit_flare(GameId::Halo4, r"objects\characters\storm_jackal\fx\sniper_eye") else { return };
+        assert_eq!(flare.reflections.len(), 2);
+        assert_eq!(flare.reflections[0].bitmap, None);
+        assert_eq!(flare.reflections[1].bitmap.as_ref().map(|map| map.path.as_str()), Some(r"fx\reach\bitmaps\lens_flares\anamorphic_flare"));
+        assert!(flare.reflections.iter().all(|reflection| reflection.image.is_some()), "{:?}", flare.reflections);
+        assert!((flare.cones[1] - 25f32.to_radians()).abs() < 1e-5, "{:?}", flare.cones);
+        assert!(flare.reflections[0].flags.proximity_input);
+        assert!(flare.flags.simple_occlusion_box);
     }
 }

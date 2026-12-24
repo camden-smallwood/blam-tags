@@ -120,10 +120,16 @@ pub struct Permutation {
     pub base_map_tint: f32,
     pub lightmap_tint: f32,
     /// `fade distance`'s rate, `c53.x` (`0xE979C4`): a decorator shrinks to
-    /// nothing between `2 / k` and `3 / k` from the eye. `None` for an option
-    /// the game does not know, which does not fade.
+    /// nothing between `2 / k` and `3 / k` from the eye. One of
+    /// [`FADE_RATES`]. `None` for an option the game does not know, which
+    /// does not fade.
     pub fade: Option<f32>,
 }
+
+/// The rates of `fade distance`'s close, medium and far, as MCC Halo 2
+/// Sapien's decorator draw (`0xAA92BB`) reads them from its table at
+/// `0xF6C72C` into `c53.x`: the first two one bit over 3/8 and 3/16.
+pub const FADE_RATES: [f32; 3] = [f32::from_bits(0x3EC0_0001), f32::from_bits(0x3E40_0001), 0.125];
 
 /// One `raw vertices` element.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

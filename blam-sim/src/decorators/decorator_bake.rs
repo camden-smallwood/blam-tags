@@ -1318,4 +1318,43 @@ mod tests {
         write_light(&mut bytes, light, InstanceEncoding::Reach);
         assert_eq!((bytes[4], bytes[6]), (9, 0));
     }
+
+    /// Flag bit 1 of a placement: Halo 3 Sapien's placement adjust
+    /// (`0x14041F240`) tests `[placement+0Fh] & 2` and, when set, copies
+    /// `original point` (+30h) over the position and `original normal`'s x
+    /// (+3Ch) over the scale; when clear it keeps the stored ones. ODST
+    /// Sapien's copy (`0x140484920`, called from the decorator build
+    /// `0x1404B2C10`) is the same instruction for instruction, with the same
+    /// offsets and the same 0.001 to 2 scale clamp. Read through each game's
+    /// own layout.
+    #[test]
+    fn a_flagged_placement_reads_its_original_point_and_scale() {
+        use blam_tags::{TagFieldData, TagFile};
+        for game in ["halo3_mcc", "halo3odst_mcc", "haloreach_mcc", "halo4_mcc"] {
+            let mut tag = TagFile::new(blam_tags::test_kits::definition(&format!("{game}/scenario.json"))).expect("a definition");
+            for path in ["decorators", "decorators[0]/sets", "decorators[0]/sets[0]/placements", "decorators[0]/sets[0]/placements"] {
+                tag.root_mut().field_path_mut(path).expect("a block").as_block_mut().expect("a block").add_element();
+            }
+            let mut set = |row: usize, name: &str, value: TagFieldData| {
+                let path = format!("decorators[0]/sets[0]/placements[{row}]/{name}");
+                tag.root_mut().field_path_mut(&path).expect("a field of the placement").set(value).expect("a value");
+            };
+            for row in 0..2 {
+                set(row, "position", TagFieldData::RealPoint3d(RealPoint3d { x: 5.0, y: 0.0, z: 0.0 }));
+                set(row, "scale", TagFieldData::Real(3.0));
+                set(row, "original point", TagFieldData::RealPoint3d(RealPoint3d { x: 1.0, y: 2.0, z: 3.0 }));
+                set(row, "original normal", TagFieldData::RealPoint3d(RealPoint3d { x: 0.5, y: 0.0, z: 0.0 }));
+            }
+            set(1, "flags", TagFieldData::ByteFlags { value: 2, names: Vec::new() });
+            let root = tag.root();
+            let block = root.field_path("decorators[0]/sets[0]/placements").and_then(|field| field.as_block()).expect("placements");
+            let rows = PlacementRows::of(&block);
+            for owner in [OwnerBspRule::First, OwnerBspRule::LowestRuntimeIndex] {
+                let plain = rows.read(0, owner);
+                assert_eq!((plain.position, plain.scale), ([5.0, 0.0, 0.0], 3.0), "{game}");
+                let flagged = rows.read(1, owner);
+                assert_eq!((flagged.position, flagged.scale), ([1.0, 2.0, 3.0], 0.5), "{game}");
+            }
+        }
+    }
 }

@@ -38,6 +38,31 @@ pub struct Layout {
     /// Reach's and Halo 4's level drawn whole while the fade is off, and by
     /// Solid and Textured: 0 the nearest (the Distance card).
     pub level: usize,
+    /// The types left out of the patch (the Types card): their placements
+    /// are neither packed nor drawn ([`shown_placements`]).
+    pub hidden: TypeSet,
+}
+
+/// Some of a decorator set's types, by index. A set holds at most 254
+/// (`global_decorator_type_block`, `BYTE_MAX-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TypeSet([u64; 4]);
+
+impl TypeSet {
+    /// Adds `index`; one past what a set holds is not kept.
+    pub fn insert(&mut self, index: usize) {
+        if let Some(word) = self.0.get_mut(index / 64) {
+            *word |= 1 << (index % 64);
+        }
+    }
+
+    pub fn contains(&self, index: usize) -> bool {
+        self.0.get(index / 64).is_some_and(|word| word & (1 << (index % 64)) != 0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == [0; 4]
+    }
 }
 
 impl Default for Layout {
@@ -50,6 +75,7 @@ impl Default for Layout {
             light: 1.0,
             sway: true,
             level: 0,
+            hidden: TypeSet::default(),
         }
     }
 }
@@ -96,6 +122,16 @@ impl Spacing {
             self.cells.entry((type_index, x, y)).or_default().push(spot);
         }
     }
+}
+
+/// The placements of [`scatter`] whose types `layout` shows. A hidden type
+/// still takes its draws, so the others keep their places.
+pub fn shown_placements(set: &DecoratorSetDefinition, layout: Layout) -> Vec<Placement> {
+    let mut placements = scatter(set, layout);
+    if !layout.hidden.is_empty() {
+        placements.retain(|placement| !layout.hidden.contains(placement.type_index));
+    }
+    placements
 }
 
 /// The placements `layout` asks for: each a type picked by its placement
@@ -339,6 +375,28 @@ mod tests {
         );
     }
 
+    /// A type hidden on the Types card is left out of the patch, and the
+    /// others stand where they stood. The control: nothing hidden is the
+    /// whole scatter.
+    #[test]
+    fn hidden_types_leave_the_patch_and_the_others_keep_their_places() {
+        use crate::decorators::decorator_tag_definitions::DecoratorType;
+        let kind = DecoratorType { scale: [1.0, 1.0], ..Default::default() };
+        let set = DecoratorSetDefinition::of_types(vec![kind.clone(), kind.clone(), kind]);
+        let layout = Layout { size: 10.0, count: 90, ..Default::default() };
+        let all = scatter(&set, layout);
+        assert_eq!(shown_placements(&set, layout), all, "control: nothing hidden");
+        let mut hidden = TypeSet::default();
+        hidden.insert(1);
+        let shown = shown_placements(&set, Layout { hidden, ..layout });
+        let kept: Vec<_> = all.iter().filter(|placement| placement.type_index != 1).copied().collect();
+        assert!(kept.len() < all.len() && !kept.is_empty());
+        assert_eq!(shown, kept);
+        assert!(hidden.contains(1) && !hidden.contains(0) && !hidden.contains(255));
+        hidden.insert(300);
+        assert!(!hidden.contains(300), "past what a set holds");
+    }
+
     /// Up turned onto a direction lands on it.
     #[test]
     fn up_turns_onto_any_direction() {
@@ -359,5 +417,64 @@ mod tests {
         }
         let down = rotate(up_to([0.0, 0.0, -1.0]), [0.0, 0.0, 1.0]);
         assert!((down[2] + 1.0).abs() < 1e-5);
+    }
+
+    /// `game`'s kit set at `path`, and the notes its read left.
+    fn kit_set_noted(game: blam_tags::game::GameId, path: &str) -> Option<(DecoratorSetDefinition, Vec<std::sync::Arc<str>>)> {
+        let kit = crate::tag_files::test_kits::kit(game)?;
+        let tags = kit.tags();
+        let set = tags.runtime::<DecoratorSetDefinition>((b"dctr", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        Some(((*set).clone(), tags.report().notes()))
+    }
+
+    fn kit_set(game: blam_tags::game::GameId, path: &str) -> Option<DecoratorSetDefinition> {
+        kit_set_noted(game, path).map(|(set, _)| set)
+    }
+
+    /// With `BLAM_TEST_H3EK`: the Isolation dead grass reads by its option
+    /// names, its four types each find their mesh, and the patch it lays
+    /// stands every decorator in its type's ranges, its grass two-sided.
+    #[test]
+    fn a_halo_3_set_lays_its_types_on_the_ground() {
+        let path = r"levels\shared\decorators\outskirts_tall_grass\isolation_deadgrass";
+        let Some((set, notes)) = kit_set_noted(blam_tags::game::GameId::Halo3, path) else { return };
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(set.two_sided);
+        assert_eq!(set.types.len(), 4);
+        assert!((0..set.types.len()).all(|kind| set.mesh(0, kind).is_some()), "every type finds its mesh: {:?}", set.type_meshes);
+        let placements = scatter(&set, Layout::default());
+        assert!(!placements.is_empty());
+        let within = |value: f32, [low, high]: [f32; 2]| value >= low.min(high) - 1e-5 && value <= low.max(high) + 1e-5;
+        for placement in &placements {
+            let kind = &set.types[placement.type_index];
+            assert!(within(placement.scale, kind.scale) && within(placement.motion, kind.wind));
+            assert!(within(placement.position[2], kind.hover));
+        }
+    }
+
+    /// With `BLAM_TEST_HREK`: Reach's dark rocks align at random, so even
+    /// untilted their placements' up points every way, and the arid grass,
+    /// which aligns to the ground's normal, stays upright within its tilt.
+    #[test]
+    fn reach_types_that_align_at_random_tumble() {
+        use blam_tags::game::GameId;
+        let lowest_up = |placements: &[Placement]| {
+            placements.iter().map(|placement| rotate(placement.rotation, [0.0, 0.0, 1.0])[2]).fold(1.0_f32, f32::min)
+        };
+        let Some(mut rocks) = kit_set(GameId::HaloReach, r"levels\multi\dlc\shared\decorators\dlc_dark_rocks\dlc_dark_rocks") else { return };
+        assert!(rocks.types.iter().all(|kind| kind.align_random));
+        // Their own tilt tumbles them too; with none, only the alignment can.
+        for kind in &mut rocks.types {
+            kind.tilt = [0.0; 2];
+        }
+        assert!(lowest_up(&scatter(&rocks, Layout::default())) < 0.0, "some rocks land upside down");
+        for kind in &mut rocks.types {
+            kind.align_random = false;
+        }
+        assert!(lowest_up(&scatter(&rocks, Layout::default())) > 0.999, "without it, untilted rocks stand upright");
+        let grass = kit_set(GameId::HaloReach, r"levels\shared\decorators\grass_arid\grass_arid").expect("the kit has its arid grass");
+        assert!(grass.types.iter().all(|kind| !kind.align_random));
+        let tilt = grass.types.iter().map(|kind| kind.tilt[1]).fold(0.0_f32, f32::max);
+        assert!(lowest_up(&scatter(&grass, Layout::default())) >= tilt.to_radians().cos() - 1e-4, "the grass keeps within its tilt");
     }
 }

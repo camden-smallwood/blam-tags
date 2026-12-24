@@ -318,7 +318,7 @@ impl GameLighting for ReachLighter {
             }
             None => (probe_particle_light(), [0.0; 3]),
         };
-        SurroundingLight { diffuse, ambient: light.ambient, probe: pack_probe_lighting(&light) }
+        SurroundingLight { diffuse, ambient: light.ambient, probe: pack_probe_lighting(&light), intensity: Some(light.intensity()), color: None }
     }
 }
 
@@ -767,5 +767,52 @@ mod tests {
         assert!((shown.terms[1][0] - LOBES[1][0]).abs() < 0.3, "{:?}", shown.terms);
         assert!(shown.analytical.is_some_and(|(_, color)| (color[0] - COLOR[0]).abs() < 0.3));
         assert!(sampled.toward(&sampled, 0.5).is_none());
+    }
+
+    /// forge_halo: an object lit by a ray onto the lightmapped structure
+    /// carries a bounce from the surface it hit (`c_geometry_sampler::sample`,
+    /// Sapien `0x14052A320`): along the surface's −normal as the test
+    /// interpolates it, not normalized, which for the ground
+    /// most of them stand on points down. Objects lit by anything else carry
+    /// none (the control).
+    #[test]
+    fn reach_ray_lit_objects_carry_a_bounce() {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::objects::object_states::ObjectStates;
+        use crate::scenario::scenario_zone_state::{LevelInputs, LoadedLevel};
+        let scenario = r"levels\multi\forge_halo\forge_halo";
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        if !tags.exists(("scenario", scenario)) {
+            eprintln!("skipping: the Reach kit has no {scenario}");
+            return;
+        }
+        let inputs = LevelInputs { scenario, selection: None, creation: Default::default(), previous: None, threads: 4 };
+        let loaded = LoadedLevel::load(&tags, &inputs).unwrap_or_else(|error| panic!("{scenario}: {error}"));
+        let mut states = ObjectStates::new(Arc::clone(&loaded.objects), &ObjectClips::new(&tags));
+        loaded.lighter.light_all(&mut states);
+        let (mut lit, mut down, mut others) = (0, 0, 0);
+        for (index, _) in loaded.objects.iter() {
+            let ObjectLight::Reach(light) = &states.row(index).light else { continue };
+            match (light.source, light.bounce) {
+                (ReachLightingSource::Ray, Some((direction, color))) if color.iter().any(|&c| c > 0.0) => {
+                    lit += 1;
+                    // The hit triangle's vertex normals interpolated and left
+                    // unnormalized (Ares `geometry_sampling.cpp:1076`, haloreach.dll
+                    // 0x18020C3B8): a blend of unit vectors, no longer than 1.
+                    let reach = length(direction);
+                    assert!(reach > 0.0 && reach <= 1.0 + 1e-3, "a surface normal: {direction:?}");
+                    down += usize::from(direction[2] < 0.0);
+                }
+                (ReachLightingSource::Ray, _) => {}
+                (source, bounce) => {
+                    others += 1;
+                    assert_eq!(bounce, None, "control: {source:?} carries no bounce");
+                }
+            }
+        }
+        eprintln!("forge_halo: {lit} ray-lit objects with a lit bounce, {down} of them from below; {others} others");
+        assert!(lit > 0, "some ray-lit object bounces");
+        assert!(down * 2 > lit, "most bounce off the ground: {down} of {lit}");
     }
 }

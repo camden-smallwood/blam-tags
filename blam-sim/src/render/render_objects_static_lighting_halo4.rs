@@ -51,7 +51,7 @@ use crate::objects::object_placement::{ObjectIndex, ObjectType};
 use crate::objects::object_states::ObjectLight;
 use crate::physics::collision_bsp::CollisionTestFlags;
 use crate::physics::havok_environment_halo4::LAYER_DECAL;
-use crate::render::render_exposure::effect_lighting_constants;
+use crate::render::render_exposure::{effect_lighting_constants, effect_probe_color, effect_probe_intensity};
 use crate::render::render_objects_static_lighting::{
     GameLighting, LightRay, LightSourceStep, LightingScene, Met, POINT_RAISE, RayPlan, Subject, Unlit, first_light, point_of, sideways_rays, turn,
 };
@@ -783,12 +783,32 @@ impl GameLighting for Halo4Lighter {
             Halo4SampleOutcome::Success if surface.is_some() => surface,
             _ => self.air_probes(start, POINT_AIR_PROBE_RADIUS).0.or(surface),
         };
-        let rows = effect_lighting_constants(sample.as_ref());
-        let [_, _, _, [r, g, b, _]] = rows;
-        let mut probe = [[0.0; 4]; 10];
-        probe[..4].copy_from_slice(&rows);
-        SurroundingLight { diffuse: sample.map_or([0.0; 3], |sample| sample.albedo), ambient: [r, g, b], probe }
+        point_light(sample.as_ref())
     }
+
+    /// An effect that is `lightprobe only sample airprobes` never samples the
+    /// lightmap: Sapien 0x1409B8622 reads bit 11 of its flags and samples the
+    /// air probes alone, in the same radius, from the same raised point
+    /// (0x1409B8825 and 0x1409B890D call 0x140599D90 in place of 0x14059B4B0;
+    /// Halo 2 Anniversary 0x1409B6C02 → 0x140597D40). A miss leaves the
+    /// probe as it was, which for one never sampled is the default sample.
+    fn air_point(&self, _level: &Level, at: [f32; 3]) -> SurroundingLight {
+        let start = point_of(plus(at, [0.0, 0.0, POINT_RAISE]));
+        point_light(self.air_probes(start, POINT_AIR_PROBE_RADIUS).0.as_ref())
+    }
+}
+
+/// What an effect's lightprobe keeps of `sample` (none: the default sample).
+fn point_light(sample: Option<&Halo4Sample>) -> SurroundingLight {
+    let rows = effect_lighting_constants(sample);
+    let [_, _, _, [r, g, b, _]] = rows;
+    let mut probe = [[0.0; 4]; 10];
+    probe[..4].copy_from_slice(&rows);
+    // `s_lightmap_sample::get_intensity` (Sapien 0x140C52360) reads the
+    // dual vMF, not this ambient: the two differ for a pure air-probe sample.
+    let intensity = Some(effect_probe_intensity(sample));
+    let color = Some(effect_probe_color(sample));
+    SurroundingLight { diffuse: sample.map_or([0.0; 3], |sample| sample.albedo), ambient: [r, g, b], probe, intensity, color }
 }
 
 /// What the rays of `subject` depend on.
@@ -1282,6 +1302,7 @@ fn default_irradiance(normal: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod default_lighting_tests {
     use super::*;
+    use blam_tags::game::GameId;
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3)
@@ -1366,5 +1387,48 @@ mod default_lighting_tests {
             h4_illum_scale(2.0) < h4_illum_scale(0.0),
             "it takes back what the scene's exposure adds"
         );
+    }
+
+    /// With the Halo 4 kit: `ca_gore_valley` places its objects and its sky,
+    /// and the objects take the samples of the level's lightmap: some are lit
+    /// by a sample rather than the default light. The control: the same level
+    /// with no lightmap lights every object by the default. (Ported from Baboon
+    /// `next/level/halo4_compose.rs`, whose material and sky draw stay with the
+    /// host.)
+    #[test]
+    fn gore_valley_places_lit_objects_and_its_sky() {
+        use std::sync::Arc;
+
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::objects::object_placement::{CreationOptions, ObjectOrigin};
+        use crate::objects::object_states::{ObjectLight, ObjectStates};
+        use crate::render::render_objects_static_lighting::ObjectLighter;
+        use crate::scenario::scenario_zone_state::{LevelInputs, LoadedLevel};
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let scenario = "levels\\multi\\ca_gore_valley\\ca_gore_valley";
+        let inputs = LevelInputs { scenario, selection: None, creation: CreationOptions::default(), previous: None, threads: 4 };
+        let loaded = LoadedLevel::load(&tags, &inputs).unwrap_or_else(|error| panic!("{scenario}: {error}"));
+        let objects = &loaded.objects;
+        let skies = objects.iter().filter(|(_, object)| matches!(object.origin, ObjectOrigin::Sky { .. })).count();
+        let sampled = |lighter: &ObjectLighter| -> usize {
+            let mut states = ObjectStates::new(Arc::clone(objects), &ObjectClips::new(&tags));
+            lighter.light_all(&mut states);
+            objects
+                .iter()
+                .filter(|(index, object)| object.parent.is_none() && matches!(&states.row(*index).light, ObjectLight::Halo4(light) if light.sample.is_some() && light.source != Halo4LightingSource::Sky))
+                .count()
+        };
+        let lit = sampled(&loaded.lighter);
+        eprintln!("ca_gore_valley: {} objects, {skies} skies, {lit} roots lit by a sample", objects.objects.len());
+        assert!(!objects.objects.is_empty(), "no object placed");
+        assert!(skies > 0, "the sky did not place");
+        assert!(lit > 0, "every object took the default light: the samples did not reach the objects");
+        let mut dark = loaded.level.clone();
+        for bsp in &mut dark.bsps {
+            Arc::make_mut(bsp).lightmap = None;
+        }
+        let unlit = ObjectLighter::new(&dark, Arc::clone(&dark.collision), &tags);
+        assert_eq!(sampled(&unlit), 0, "the control: no lightmap, every object default");
     }
 }

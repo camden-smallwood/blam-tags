@@ -257,4 +257,32 @@ mod tests {
         flare.occlusion.direction = OcclusionOffset::TowardViewer;
         assert_eq!(flare.patches(&input, &view_ahead())[0], Some(FlareSquare { center: [8.0, 0.0, 0.0], radius: 2.0, offset: 2.0 }));
     }
+
+    /// A reflection's curves run between their bounds by the flare's value
+    /// (here 0, which the submit's byte keeps whole), the corona takes the
+    /// flare's own stretch, and its highlight is 1 less its modulation.
+    #[test]
+    fn a_function_runs_a_reflection_between_its_bounds() {
+        let ranged = FlareReflection { radius: FlareCurve::Bounds([0.1, 0.3]), brightness: FlareCurve::Bounds([0.5, 1.0]), modulation: 0.25, ..FlareReflection::bare() };
+        let flare = LensFlareDefinition { corona_scale: [2.0, 3.0], ..LensFlareDefinition::bare(&FlareRules::HALO2, vec![ranged.clone(), ranged]) };
+        let sprites = drawn(&flare, &FlareInput { scale: 0.0, ..white_at([10.0, 0.0, 0.0]) }, 0.0, 1.0);
+        assert_eq!(sprites.len(), 2);
+        assert!((sprites[0].alpha - 0.5).abs() < 1e-5, "{sprites:?}");
+        assert!((sprites[0].extent[0] - 0.2).abs() < 1e-5 && (sprites[0].extent[1] - 0.3).abs() < 1e-5, "0.1, then the corona's stretch: {sprites:?}");
+        assert!((sprites[1].extent[0] - 0.1).abs() < 1e-5, "the others keep their radius: {sprites:?}");
+        assert_eq!(sprites[0].highlight, Some(0.75));
+    }
+
+    /// The light's color, or the attachment's change color, tints every
+    /// reflection but one that `ignore light color` keeps to its own.
+    #[test]
+    fn a_change_color_tints_unless_a_reflection_ignores_it() {
+        let own = FlareReflection { color: ReflectionColor::Constant([1.0, 0.5, 0.25]), ..FlareReflection::bare() };
+        let mut ignoring = own.clone();
+        ignoring.flags.ignore_light_color = true;
+        let flare = LensFlareDefinition::bare(&FlareRules::HALO2, vec![own, ignoring]);
+        let sprites = drawn(&flare, &FlareInput { color: [0.5; 3], ..white_at([10.0, 0.0, 0.0]) }, 0.0, 1.0);
+        assert_eq!(sprites[0].color, [0.5, 0.25, 0.125]);
+        assert_eq!(sprites[1].color, [1.0, 0.5, 0.25]);
+    }
 }

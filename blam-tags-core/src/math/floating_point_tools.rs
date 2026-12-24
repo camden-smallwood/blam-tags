@@ -232,4 +232,36 @@ mod tests {
         assert_eq!(half_to_f32(0x0001), scale);
         assert_eq!(half_to_f32(0x03FF), 1023.0 * scale);
     }
+
+    /// Exponent 31 is infinity with a zero mantissa and NaN with any other,
+    /// each keeping its sign.
+    #[test]
+    fn a_half_reads_its_infinities_and_nans_apart() {
+        assert_eq!(half_to_f32(0x7C00), f32::INFINITY);
+        assert_eq!(half_to_f32(0xFC00), f32::NEG_INFINITY);
+        assert!(half_to_f32(0x7E00).is_nan());
+        assert!(half_to_f32(0xFE00).is_nan());
+        // The payload is kept, not quieted.
+        assert_eq!(half_to_f32(0x7C01).to_bits(), 0x7F80_2000);
+        assert_eq!(half_to_f32(0x3C00), 1.0);
+    }
+
+    /// Halo 4 Sapien's decorator light write (`0x140BEB9CB`–`0x140BEBAF1`):
+    /// the largest channel clamped to 31.75 (`0x141DE5174`), × 8 (`0x141A79D8C`)
+    /// plus 1, floored, × 0.125 (`0x141A875D8`) is K; each channel `c·255/K`
+    /// clamped to 0..255 and truncated; the fourth byte `K·8`.
+    #[test]
+    fn rgbk_packs_as_halo_4_sapien_writes_it() {
+        // max 1: K = floor(9)/8 = 1.125, 255/1.125 = 226.7 and 113.3.
+        assert_eq!(encode_rgbk_halo4([1.0, 0.5, 0.0]), [226, 113, 0, 9]);
+        // max 20: K = floor(161)/8, the fourth byte 161; the ratio holds.
+        let bright = encode_rgbk_halo4([20.0, 10.0, 0.0]);
+        assert_eq!(bright[3], 161);
+        assert_eq!(bright[1], 126);
+        // Past 31.75 K stops at 31.875: the fourth byte is 255 and the
+        // channel saturates.
+        assert_eq!(encode_rgbk_halo4([100.0, 0.0, 0.0]), [255, 0, 0, 255]);
+        // Negative and zero: K = 1/8 and every channel 0.
+        assert_eq!(encode_rgbk_halo4([-1.0, 0.0, 0.0]), [0, 0, 0, 1]);
+    }
 }

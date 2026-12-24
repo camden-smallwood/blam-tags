@@ -7,12 +7,13 @@ mod tests;
 use std::sync::{Arc, LazyLock};
 
 use blam_shade::engine_constants::PassScope;
+use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::camera_fx_settings_halo4::{H4_FILMIC_CURVE, h4_filmic_params};
 use blam_sim::render_methods::material_submit_halo4::{H4HologramPost, H4ScreenMaterial};
 use blam_sim::render_methods::surface_shader::SurfaceShader;
 use blam_tags::math::real_math::BoundingSphere;
 
-use self::bounds::{HologramScreen, IDENTITY_CURVE, scaled_sphere, scissor_of, screen_of};
+use self::bounds::{HologramBounds, HologramScreen, IDENTITY_CURVE, scaled_sphere, scissor_of, screen_of, turned_scissor_of};
 use crate::main::preview_load::{LoadCx, LoadError};
 use crate::rasterizer::rasterizer_render_targets::DEPTH_FORMAT;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
@@ -24,7 +25,7 @@ use crate::render::render_instance::DrawableTags;
 use crate::render::render_object_model::PrtKind;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{
-    ClearValues, DrawOrder, DrawOverrides, DrawStage, OverrideValue, PassFilter, Select, StageDesc, StageParts,
+    ClearValues, DrawOrder, DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageParts,
     StageKind, StageView, TargetDesc, TargetRef, TargetSet, TargetSize, TextureSlot,
 };
 use crate::render::render_structure::LightKind;
@@ -47,6 +48,13 @@ const COMBINE: EntryName = EntryName("halo4_hologram_combine");
 const APPLY: EntryName = EntryName("halo4_hologram_apply");
 const PART_PASSES: [EntryName; 3] = [HOLOGRAM_OPAQUE, HOLOGRAM_BLEND, HOLOGRAM_POST_BLOOM];
 
+/// `rasterizer_globals`' `Hologram Camera FX`,
+/// `globals\defaults\hologram.camera_fx_settings`, as the tag stores it. Its
+/// highlight, inherent and self-illum bloom and its three colors are marked
+/// `use default (ignore these values)`, but the hologram bloom reads every
+/// value straight from the tag without looking at a flag (Halo 4 Sapien
+/// 0x140C8982C to 0x140C898B3, Halo 2 Anniversary Sapien 0x140C88127 to
+/// 0x140C881AE).
 const HOLOGRAM_BLOOM: BloomSettings = BloomSettings {
     point: 0.1,
     inherent: 0.0,
@@ -64,6 +72,10 @@ pub struct H4Holograms {
     meshes: Vec<(u32, Arc<[u16]>)>,
 }
 
+
+/// What a frame shows of the holograms: their screen, view and parts, and
+/// the object whose functions their combine and composite read.
+type VisibleHolograms = (HologramScreen, Arc<StageView>, Arc<StageParts>, Option<ObjectIndex>);
 impl H4Holograms {
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         let materials: Vec<_> = sink.scene.materials.iter().map(|material| {
@@ -115,9 +127,13 @@ impl H4Holograms {
         Ok(Some(Self { bloom, curve, combine, composite, meshes }))
     }
 
-    fn visible(&self, cx: &FrameContext<'_>) -> Option<(HologramScreen, Arc<StageView>, Arc<StageParts>)> {
+    /// Also the object whose functions the combine and the composite read:
+    /// the first gathered, as Sapien keeps it (`0x140C88740`) where no player
+    /// unit is a hologram.
+    fn visible(&self, cx: &FrameContext<'_>) -> Option<VisibleHolograms> {
         let view = cx.input.view;
-        let mut sphere: Option<BoundingSphere> = None;
+        // One sphere an object, as Sapien gathers its hologram objects.
+        let mut spheres: Vec<(Option<ObjectIndex>, BoundingSphere)> = Vec::new();
         let mut visible = Vec::new();
         let mut parts = Vec::new();
         for &(slot, fade) in &cx.visible.set.instances {
@@ -131,18 +147,18 @@ impl H4Holograms {
             if selected.is_empty() {
                 continue;
             }
-            let own = hologram_sphere(cx, slot).unwrap_or_else(|| cx.world.sphere(slot));
-            if screen_of(&view, own).is_none() {
-                continue;
+            let object = cx.world.instance(slot).object;
+            if object.is_none() || !spheres.iter().any(|(seen, _)| *seen == object) {
+                spheres.push((object, hologram_sphere(cx, slot).unwrap_or_else(|| cx.world.sphere(slot))));
             }
-            sphere = Some(sphere.map_or(own, |old| enclose(old, own)));
             parts.push((slot, selected));
             visible.push((slot, fade));
         }
-        let screen = screen_of(&view, sphere?)?;
+        let first = spheres.iter().find_map(|(object, _)| *object);
+        let screen = screen_of(&view, HologramBounds::of(spheres.into_iter().map(|(_, sphere)| sphere))?)?;
         parts.sort_by_key(|(slot, _)| *slot);
         let view = StageView { view, visible: Some(VisibleSet::new(visible, Vec::new())), viewport: None };
-        Some((screen, Arc::new(view), Arc::new(StageParts(parts))))
+        Some((screen, Arc::new(view), Arc::new(StageParts(parts)), first))
     }
 
     fn bloom_stages(&self, size: [u32; 2], scale: f32, out: &mut StageList<Halo4Game>) {
@@ -176,13 +192,17 @@ impl FrameFeature<Halo4Game> for H4Holograms {
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
-        let Some((screen, view, parts)) = self.visible(cx) else { return };
+        let Some((screen, view, parts, owner)) = self.visible(cx) else { return };
         let slot = Halo4Slot::Holograms;
         let size = cx.caps.size;
-        let scissor = Some(scissor_of(screen.crop, size[1]));
+        let scissor = Some(scissor_of(screen.crop));
         let clear = Some(ClearValues { color: Some([0.0; 4]), ..ClearValues::default() });
+        // A hologram's material passes `Load` the shadow mask as the other lit
+        // passes of the kit do (`ps_view_shadow_mask`), an engine texture the
+        // material's image list does not name: the stage declares it.
         let draw = |entry, clear| StageDesc {
             targets: TargetSet { color: vec![SURFACE], depth: Some(DEPTH), inputs: Vec::new() },
+            reads: vec![(TargetRef::Frame(TargetId::ShadowMask), Read::Sample)],
             view: Some(Arc::clone(&view)),
             scissor,
             clear,
@@ -202,12 +222,14 @@ impl FrameFeature<Halo4Game> for H4Holograms {
 
         let mut combine = self.combine.draw(
             StageId::Hologram, &cx.input.view, TargetSet { color: vec![COMBINED], ..TargetSet::default() },
-            &[SURFACE, BLOOM], combine_values(screen, size),
+            &[SURFACE, BLOOM], combine_values(screen, size, owner),
         );
         if let StageKind::Draw(draw) = &mut combine.kind {
             draw.state_override = Some(screen_state());
         }
-        out.push(slot, StageDesc { clear, scissor, ..combine });
+        // The combine writes its rows turned over (`turned_scissor_of`).
+        let turned = Some(turned_scissor_of(screen.crop, cx.input.view.size[1] as i32));
+        out.push(slot, StageDesc { clear, scissor: turned, ..combine });
         let filmic = if cx.input.studio.is_some() {
             H4_FILMIC_CURVE
         } else {
@@ -215,7 +237,7 @@ impl FrameFeature<Halo4Game> for H4Holograms {
         };
         let mut apply = self.composite.draw(
             StageId::Hologram, &cx.input.view, TargetSet { color: vec![TargetRef::Hdr], ..TargetSet::default() },
-            &[COMBINED], composite_values(filmic),
+            &[COMBINED], composite_values(filmic, owner),
         );
         if let StageKind::Draw(draw) = &mut apply.kind {
             draw.state_override = Some(composite_state());
@@ -223,6 +245,77 @@ impl FrameFeature<Halo4Game> for H4Holograms {
         out.push(slot, apply);
     }
 }
+
+/// The holograms' stages of a picture of `whole` pixels as a still's tile
+/// draws them: `drawn` (`[x, y, width, height]` in pixels of the whole
+/// picture from its bottom left). A still's recipe works its stages out on
+/// the whole picture's camera at the tile's pixel size (`recipes` sets the
+/// view's size to the drawn size), so their scissor and coverage
+/// ([`screen_of`]) are in pixels of a picture `width` by `height` that spans
+/// the whole view: they are first scaled to the whole picture's pixels (the
+/// scissor outward, to keep covering what it covered). The tile's camera sees
+/// each pixel of the whole picture shifted by the tile's corner, so they are
+/// then shifted with it and cut to the tile. Texture bounds are shares of the
+/// whole picture and need no scaling. The bloom scale stays the recipe's.
+pub(crate) fn place_in_tile(stages: &mut [StageDesc], whole: [u32; 2], drawn: [i32; 4]) {
+    let [left, bottom, width, height] = drawn;
+    if [left, bottom] == [0, 0] && [width, height] == whole.map(|side| side as i32) {
+        return;
+    }
+    let [tile_width, tile_height] = [width, height].map(|side| side.max(1) as f32);
+    let [whole_width, whole_height] = whole.map(|side| side.max(1) as f32);
+    let [scale_x, scale_y] = [whole_width / tile_width, whole_height / tile_height];
+    for stage in stages.iter_mut().filter(|stage| stage.id == StageId::Hologram) {
+        if let Some([x, y, w, h]) = stage.scissor {
+            // In GL's pixels (y up, as the target's rows) of the recipe's
+            // picture, whose height is the tile's: scaled to the whole
+            // picture's, then the tile's. The combine's rows are turned over
+            // in the recipe's picture and again in the tile.
+            let turned = stage.targets.color.contains(&COMBINED);
+            let [y0, y1] = if turned { [height - (y + h) as i32, height - y as i32] } else { [y as i32, (y + h) as i32] };
+            let gl = [x as f32, y0 as f32, (x + w) as f32, y1 as f32];
+            let scaled = [(gl[0] * scale_x).floor(), (gl[1] * scale_y).floor(), (gl[2] * scale_x).ceil(), (gl[3] * scale_y).ceil()].map(|side| side as i32);
+            let crop = [scaled[0] - left, scaled[1] - bottom, scaled[2] - left, scaled[3] - bottom];
+            let cut = [crop[0].clamp(0, width), crop[1].clamp(0, height), crop[2].clamp(0, width), crop[3].clamp(0, height)];
+            stage.scissor = Some(if turned { turned_scissor_of(cut, height) } else { scissor_of(cut) });
+        }
+        let StageKind::Draw(draw) = &mut stage.kind else { continue };
+        let Some(given) = draw.overrides.as_deref() else { continue };
+        if !given.values.iter().any(|(_, name, _)| *name == WINDOW_CONSTANTS) {
+            continue;
+        }
+        let mut overrides = given.clone();
+        for (_, name, value) in &mut overrides.values {
+            match (*name, value) {
+                (WINDOW_CONSTANTS, OverrideValue::Vec4(window)) => {
+                    *window = [tile_width, tile_height, tile_width.recip(), tile_height.recip()];
+                }
+                (SCREEN_PARAMETERS, OverrideValue::Rows(rows)) => {
+                    let mut shifted = rows.to_vec();
+                    if let [coverage, texcoords, ..] = &mut shifted[..] {
+                        *coverage = [coverage[0] * scale_x, coverage[1] * scale_y, coverage[2] * scale_x, coverage[3] * scale_y];
+                        coverage[0] -= left as f32;
+                        coverage[1] -= bottom as f32;
+                        let along = |t: f32, whole: f32, start: i32, side: f32| ((t * whole - start as f32) / side).clamp(0.0, 1.0);
+                        *texcoords = [
+                            along(texcoords[0], whole_width, left, tile_width),
+                            along(texcoords[1], whole_width, left, tile_width),
+                            along(texcoords[2], whole_height, bottom, tile_height),
+                            along(texcoords[3], whole_height, bottom, tile_height),
+                        ];
+                    }
+                    *rows = Arc::from(shifted);
+                }
+                _ => {}
+            }
+        }
+        draw.overrides = Some(Arc::new(overrides));
+    }
+}
+
+/// The combine's picture size and its hologram's coverage and texture bounds.
+const WINDOW_CONSTANTS: &str = "ps_player_window_constants";
+const SCREEN_PARAMETERS: &str = "ps_material_generic_parameters";
 
 fn screen_entry(entry: EntryName) -> [EntrySpec; 1] {
     [EntrySpec {
@@ -244,26 +337,34 @@ fn frame_texture(name: &'static str, target: TargetRef) -> (Option<u32>, Texture
     (None, TextureSlot::Name(name), MaterialTexture::frame(target, SamplerState::LINEAR_CLAMP))
 }
 
-fn combine_values(screen: HologramScreen, size: [u32; 2]) -> DrawOverrides {
+/// `owner`: the hologram object whose functions the material's functions read
+/// by name (`DrawOverrides::functions_of`), as for the composite.
+fn combine_values(screen: HologramScreen, size: [u32; 2], owner: Option<ObjectIndex>) -> DrawOverrides {
     let [width, height] = size.map(|side| side.max(1) as f32);
     DrawOverrides {
         values: vec![
-            (None, "ps_player_window_constants", OverrideValue::Vec4([width, height, width.recip(), height.recip()])),
-            (None, "ps_material_generic_parameters", OverrideValue::Rows(Arc::from([screen.coverage, screen.texcoords, [0.0; 4], [0.0; 4]]))),
+            (None, WINDOW_CONSTANTS, OverrideValue::Vec4([width, height, width.recip(), height.recip()])),
+            (None, SCREEN_PARAMETERS, OverrideValue::Rows(Arc::from([screen.coverage, screen.texcoords, [0.0; 4], [0.0; 4]]))),
             (None, "ps_filmic_tone_curve_params", filmic_values(IDENTITY_CURVE)),
         ],
         textures: vec![frame_texture("ps_surface_sampler_texture", SURFACE), frame_texture("ps_bloom_sampler_texture", BLOOM)],
+        functions_of: owner,
         ..DrawOverrides::default()
     }
 }
 
-fn composite_values(curve: [f32; 7]) -> DrawOverrides {
+/// `owner`: the hologram object whose functions `hologram_composite`'s
+/// `hologram_intensity`, `hologram_alpha` and `alpha_premultiply_intensity`
+/// read by name (Cortana's are 1, 1 and 0). On the clock, which is what a name
+/// reads without an object, they wrapped to 0 every second.
+fn composite_values(curve: [f32; 7], owner: Option<ObjectIndex>) -> DrawOverrides {
     DrawOverrides {
         values: vec![
             (None, "ps_filmic_tone_curve_params", filmic_values(h4_filmic_params(curve, true))),
             (None, "ps_material_blend_constant", OverrideValue::Vec4([0.0; 4])),
         ],
         textures: vec![frame_texture("source_samplerTexture", COMBINED)],
+        functions_of: owner,
         ..DrawOverrides::default()
     }
 }
@@ -271,20 +372,6 @@ fn composite_values(curve: [f32; 7]) -> DrawOverrides {
 fn composite_state() -> PassState {
     let over = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
     PassState { blend: [BlendKey::new(Some(wgpu::BlendState { color: over, alpha: over })); 4], ..screen_state() }
-}
-
-fn enclose(a: BoundingSphere, b: BoundingSphere) -> BoundingSphere {
-    let delta: [f32; 3] = std::array::from_fn(|axis| b.center[axis] - a.center[axis]);
-    let distance = delta.iter().map(|axis| axis * axis).sum::<f32>().sqrt();
-    if a.radius >= distance + b.radius {
-        return a;
-    }
-    if b.radius >= distance + a.radius {
-        return b;
-    }
-    let radius = (distance + a.radius + b.radius) * 0.5;
-    let along = (radius - a.radius) / distance;
-    BoundingSphere { center: std::array::from_fn(|axis| a.center[axis] + delta[axis] * along), radius }
 }
 
 fn hologram_sphere(cx: &FrameContext<'_>, slot: u32) -> Option<BoundingSphere> {

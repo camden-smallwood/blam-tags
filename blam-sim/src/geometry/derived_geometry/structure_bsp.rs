@@ -10,7 +10,7 @@ use blam_tags::math::RealMatrix4x3;
 use blam_tags::math::matrix_math::{frame, transform_point};
 use blam_tags::math::real_math::{Aabb, IDENTITY3, basis_apply};
 use blam_tags::render_geometry::{GeometryParams, IndexRange, RenderGeometry};
-use blam_tags::render_model::{GeometryPartType, RenderMeshPart};
+use blam_tags::render_model::RenderMeshPart;
 use blam_tags::{AssFile, Column, JmsFile, Reads, TagBlock, TagFile, TagHandle, TagLoadError, TagStruct, Want};
 use blam_tags_definitions::runtime::TagReference;
 
@@ -184,7 +184,7 @@ impl DrawnStructure {
     /// not-drawn and shadow-only types still draw. Halo CE's parts pass the
     /// first test and are held to the second.
     fn draws(&self, part: &RenderMeshPart) -> bool {
-        part.part_type != GeometryPartType::LightmapOnly && self.model.materials.get(usize::from(part.material_index)).is_some_and(names_shader)
+        !part.part_type.is_for_lightmapper(self.model.game) && self.model.materials.get(usize::from(part.material_index)).is_some_and(names_shader)
     }
 }
 
@@ -471,6 +471,7 @@ fn index(column: &Column<'_>, row: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags::render_model::GeometryPartType;
     use crate::geometry::derived_geometry::COLLISION_REGION;
     use crate::tag_files::test_kits::kit;
     use blam_tags::game::GameId;
@@ -590,5 +591,64 @@ mod tests {
         assert!(model.batches.iter().all(|batch| batch.region_name != RENDER_REGION));
         assert!(model.errors.is_empty());
         assert!(opened.error_reports.get().is_none());
+    }
+
+    /// A shipped Halo 3 BSP's drawn layer keeps what diffuse, normal mapping
+    /// and alpha test need: UVs, tangent frames and the materials' shaders,
+    /// whose slots find a base map and a bump map.
+    #[test]
+    fn a_real_bsps_render_layer_keeps_uvs_tangents_and_shader_paths() {
+        use crate::render_methods::material_resolve::slots::TextureSlot;
+        use crate::render_methods::surface_shader::surface_shader;
+        use blam_tags::TagReferenceAt;
+        let Some((tags, tag)) = kit_bsp(GameId::Halo3, r"levels\dlc\sidewinder\sidewinder") else { return };
+        let drawn = built(structure_bsp_geometry(&tag, true, &tags));
+        assert!(!drawn.vertices.is_empty());
+        let nonzero_uv = drawn.vertices.iter().filter(|vertex| vertex.texcoord[0].abs() > 0.001 || vertex.texcoord[1].abs() > 0.001).count();
+        assert!(nonzero_uv > drawn.vertices.len() / 4, "UVs: {nonzero_uv} of {}", drawn.vertices.len());
+        let with_tangent = drawn.vertices.iter().filter(|vertex| blam_tags::math::real_math::length(vertex.tangent) > 0.5).count();
+        assert!(with_tangent > drawn.vertices.len() / 4, "tangents: {with_tangent} of {}", drawn.vertices.len());
+        let named: Vec<&RenderModelMaterial> = drawn.materials.iter().filter(|material| !material.shader_path.is_empty()).collect();
+        assert!(!named.is_empty(), "the materials name their shaders");
+        let slots: Vec<_> = named
+            .iter()
+            .take(12)
+            .map(|material| surface_shader(&tags, Some(TagReferenceAt { group: material.shader_group, name: &material.shader_path })).slots())
+            .collect();
+        assert!(slots.iter().any(|slots| slots.get(TextureSlot::Base).is_some()), "no diffuse map");
+        assert!(slots.iter().any(|slots| slots.get(TextureSlot::Bump).is_some()), "no normal map");
+    }
+
+    /// A Halo CE BSP opened alone draws a batch per lightmap material, each
+    /// naming its `shader`, with the vertices' UVs, and every such shader makes
+    /// a Halo CE shader. The control: the collision layer's materials name no
+    /// shader.
+    #[test]
+    fn a_halo_ce_bsp_draws_its_lightmap_materials_shaders() {
+        use crate::render_methods::surface_shader::{SurfaceShader, surface_shader};
+        use blam_tags::TagReferenceAt;
+        for path in [r"levels\test\bloodgulch\bloodgulch", r"levels\a10\a10a", r"levels\c40\c40_a"] {
+            let Some((tags, tag)) = kit_bsp(GameId::HaloCe, path) else { return };
+            let model = built(structure_bsp_geometry(&tag, false, &tags));
+            let of_layer = |layer: RenderModelLayer| -> Vec<&RenderModelBatch> { model.batches.iter().filter(|batch| batch.layer == layer).collect() };
+            let render = of_layer(RenderModelLayer::Render);
+            assert!(render.len() > 1, "{path}: one render batch a lightmap material, not {}", render.len());
+            let corners: Vec<u32> = render
+                .iter()
+                .flat_map(|batch| &model.indices[batch.index_start as usize..][..batch.index_count as usize])
+                .copied()
+                .collect();
+            let textured = corners.iter().filter(|&&index| model.vertices[index as usize].texcoord != [0.0, 0.0]).count();
+            assert!(textured > corners.len() / 2, "{path}: the UVs did not survive");
+            for batch in &render {
+                let material = &model.materials[usize::from(batch.material_index)];
+                assert!(!material.shader_path.is_empty(), "{path}: a render batch names no shader");
+                let shader = surface_shader(&tags, Some(TagReferenceAt { group: material.shader_group, name: &material.shader_path }));
+                assert!(matches!(shader, SurfaceShader::Halo1(_)), "{path}: {}: {shader:?}", material.shader_path);
+            }
+            let collision = of_layer(RenderModelLayer::Collision);
+            assert!(!collision.is_empty(), "{path}: the collision layer is there");
+            assert!(collision.iter().all(|batch| model.materials[usize::from(batch.material_index)].shader_path.is_empty()));
+        }
     }
 }

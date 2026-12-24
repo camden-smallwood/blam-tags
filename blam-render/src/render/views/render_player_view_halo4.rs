@@ -46,7 +46,7 @@ use crate::decorators::decorator_layer::DecoratorLayer;
 use crate::decorators::decorators_halo4::H4DecoratorPass;
 use crate::effects::decals::DecalLayer;
 use crate::effects::decals_halo4::H4DecalRules;
-use crate::effects::effect_feed::EffectLayer;
+use crate::effects::effect_feed::{EffectLayer, effect_pvs_row};
 use crate::effects::effect_scenery::EffectFeatures;
 use crate::main::preview_load::{LoadCx, LoadError};
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
@@ -91,6 +91,7 @@ use crate::render::render_visibility::{VisibleLevel, VisibleSet, WalkLimit, cull
 use crate::render::render_water::WaterFeature;
 use crate::render::render_world::SimWorld;
 use crate::render::screen_picture_end::PictureEnd;
+use crate::render::studio_camouflage::show_backdrop_through;
 use crate::render::screen_postprocess_halo4::h2a_gbuffer_clears;
 use crate::render::views::game_views::{Halo4Game, Halo4View};
 use crate::render::views::render_plain_frame::plain_level_frame;
@@ -400,17 +401,27 @@ impl Halo4Frame {
         sort_effects_with_geometry(&mut stages);
         // With fog hidden there is no table producer. Transparent shaders
         // must use their empty extern in that case, even on a foggy BSP.
-        if !stages.iter().any(|stage| stage.id == StageId::FogTable) {
+        if stages.iter().any(|stage| stage.id == StageId::FogTable) {
+            // Blended sky and world materials sample the table through a view
+            // extern, whether or not the screen apply draws: the table is
+            // theirs too, as in Reach's frame.
+            for stage in stages.iter_mut().filter(|stage| matches!(stage.id, StageId::SkyTransparents | StageId::Transparents)) {
+                stage.reads.push((TargetRef::Frame(TargetId::FogTable), Read::Sample));
+            }
+        } else {
             targets.retain(|target| target.id != TargetId::FogTable);
         }
         read_earlier_pictures(&mut stages);
-        FrameDesc {
+        let mut frame = FrameDesc {
             targets,
             stages,
             shaders: Vec::new(),
-            hdr: HdrFormat::Packed,
+            hdr: if cx.input.studio.is_some() { HdrFormat::Wide } else { HdrFormat::Packed },
             occlusion: None,
-        }
+            coverage: cx.input.studio.is_some(),
+        };
+        show_backdrop_through(&mut frame, cx.world, &cx.visible.set);
+        frame
     }
 
     /// Imposters of instances, then of objects (tag_test `0x1408A2900`,
@@ -479,6 +490,10 @@ impl GameFrame for Halo4Frame {
             let mut camera_row = None;
             if let Some(level) = &self.level {
                 view.sky = self.sky(visible.start);
+                // `effect_update` marks an effect unseen when its location's
+                // cluster is not in the camera cluster's stored row (Halo 4
+                // Sapien 0x140653B2D, Halo 2 Anniversary 0x140651A0D).
+                view.effect_pvs = effect_pvs_row(&level.level.portals, visible.start, cx.input.all_clusters);
                 let start = || level.level.start.as_ref().and_then(|start| level.level.cluster_at(start.position));
                 camera_row = self.camera_effects_row(visible.start.or_else(start));
                 let rules = Differences::of(self.game).exposure;
@@ -521,7 +536,20 @@ impl GameFrame for Halo4Frame {
             feature.images(cx, images);
         }
         self.features.images(cx, images);
-        self.stages(cx, true)
+        if self.grading.all().next().is_none() {
+            return self.stages(cx, true);
+        }
+        // The view again, with every grading volume of the level: another
+        // cluster's camera may grade with one the opening camera does not.
+        let warm = ViewContext {
+            grain_frame: 0,
+            world: cx.world, sim: cx.sim, input: cx.input, time: f64::from(cx.time), dt: 0.0, visible: Some(cx.visible), exposure: cx.exposure,
+        };
+        let mut game = self.view(&warm, cx.visible, &mut self.new_view_state(), cx.exposure);
+        if let GameView::Halo4(view) = &mut game {
+            view.grading.warm = self.grading.all().cloned().collect();
+        }
+        self.stages(&FrameContext { game: &game, ..*cx }, true)
     }
 
     fn exposure_rule(&self) -> Option<Box<dyn ExposureRule>> {
@@ -831,6 +859,11 @@ impl Transparents {
             // Keep it read-only in the sky sort too, which warms fog passes.
             let mut stage = transparents_stage(id, lit_targets(), TRANSPARENT_ENTRY);
             stage.stencil_reference = SURFACE_REFERENCE;
+            // The kit's lit transparent passes `Load` `ps_view_shadow_mask` at
+            // their pixel, as the shadowed ones do. The material's image list
+            // does not name an engine texture, so the stage keeps the mask: on
+            // a page with no opaque part nothing else would.
+            stage.reads.push((SHADOW_MASK_TARGET, Read::Sample));
             if let StageKind::Draw(draw) = &mut stage.kind {
                 draw.select = Select { tags, pass: PassFilter::Transparent };
                 draw.stipple = stipple;

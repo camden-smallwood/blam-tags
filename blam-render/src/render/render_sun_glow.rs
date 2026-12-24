@@ -112,27 +112,20 @@ impl SunGlowRules {
     };
 
     pub const HALO2: Self = Self {
-        side: SunGlowSide::OfHeight(0.133_333_34),
+        // MCC Sapien `0xA6C823`: the height times `0x3E088889` (0xF69670),
+        // truncated, for both targets.
+        side: SunGlowSide::OfHeight(f32::from_bits(0x3E08_8889)),
         blur_weight: 127.0 / 255.0,
-        fade_degrees: [40.0, 35.0],
+        // MCC Sapien `0xAB12D0`; the cosine of the second at `0xAB1814`.
+        fade_degrees: [35.0, 45.0],
         sky_fog: true,
         weight: 1.505_882_5,
         before_bloom: false,
     };
 
-    /// `None`: the game draws no such glow.
+    /// The game's picture rules' glow. `None`: the game draws no such glow.
     pub fn of(game: GameId) -> Option<&'static Self> {
-        match game {
-            GameId::HaloCe => Some(&Self::HALO1),
-            GameId::Halo2 => Some(&Self::HALO2),
-            GameId::Halo2Amp
-            | GameId::Halo3
-            | GameId::Halo3Odst
-            | GameId::HaloReach
-            | GameId::Halo4
-            | GameId::CampaignEvolved
-            | GameId::Halo5 => None,
-        }
+        crate::render::render_rules::RenderRules::of(Some(game)).picture.sun_glow.as_ref()
     }
 }
 
@@ -449,6 +442,20 @@ impl SunGlow {
     }
 }
 
+impl SunGlow {
+    /// Every pass of the glow, whether or not the opening camera sees a sun:
+    /// turning toward it would otherwise wait for its pipelines. `counted`:
+    /// Halo CE's mask that reads the flare's count as well.
+    fn warm_stages_of(&self, cx: &FrameContext<'_>, counted: bool) -> Vec<StageDesc> {
+        let view = &cx.input.view;
+        let mut stages = self.frame_stages(view, false, [[0.0; 4]; 8]);
+        if counted {
+            stages.extend(self.frame_stages(view, true, [[0.0; 4]; 8]).into_iter().filter(|stage| stage.id == StageId::SunGlowMask));
+        }
+        stages
+    }
+}
+
 impl LayerOutput for SunGlow {
     fn rebase(&mut self, at: SceneBase) {
         let Slots { mask, counted_mask, copy, blurs, glow } = &mut self.slots;
@@ -464,13 +471,18 @@ impl FrameFeature<Halo1Game> for SunGlow {
     }
 
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
-        if sun_of(cx.game).is_some() {
+        // A warm frame (all clusters) asks for the glow wherever the sun is.
+        if cx.input.all_clusters || sun_of(cx.game).is_some() {
             out.extend(self.frame_targets(cx));
         }
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
         self.stages_of(cx).into_iter().for_each(|stage| out.push(Halo1Slot::SunGlow, stage));
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
+        self.warm_stages_of(cx, true).into_iter().for_each(|stage| out.push(Halo1Slot::SunGlow, stage));
     }
 }
 
@@ -481,13 +493,18 @@ impl FrameFeature<Halo2Game> for SunGlow {
     }
 
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
-        if sun_of(cx.game).is_some() {
+        // A warm frame (all clusters) asks for the glow wherever the sun is.
+        if cx.input.all_clusters || sun_of(cx.game).is_some() {
             out.extend(self.frame_targets(cx));
         }
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
         self.stages_of(cx).into_iter().for_each(|stage| out.push(Halo2Slot::SunGlow, stage));
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        self.warm_stages_of(cx, false).into_iter().for_each(|stage| out.push(Halo2Slot::SunGlow, stage));
     }
 }
 
@@ -913,6 +930,30 @@ mod tests {
         assert!((foggy.strength - 0.25).abs() < 1e-5);
     }
 
+    /// Halo 2 compares the picture's half fields of view with those 35 degrees
+    /// make (MCC Sapien `0xAB12D0`, `0x7FA7D7`), and a sun 45 degrees off the
+    /// middle has no glow (the cosine at `0xAB1814`). In a picture as wide as
+    /// that reference the sun counts as far off as it is, so 20 degrees off
+    /// the glow is `(cos 20° - cos 45°) / (1 - cos 45°)`.
+    #[test]
+    fn halo_2s_glow_fades_by_35_and_45_degrees() {
+        assert_eq!(SunGlowRules::HALO2.fade_degrees, [35.0, 45.0]);
+        let [_, up] = halo2_reference(35.0_f32.to_radians());
+        let forward = [1.0, 0.0, 0.0];
+        let reference = View {
+            view: look_along([0.0; 3], forward, [0.0, 0.0, 1.0]),
+            projection: reversed_projection(2.0 * up, USUAL_ASPECT, CameraRules::HALO2.near, CameraRules::HALO2.far),
+            size: [640, 480],
+            forward,
+            ..View::default()
+        };
+        let strength = |degrees: f32| halo2_sun(toward(degrees), 1.0, &reference, KEY).map_or(0.0, |sun| sun.strength);
+        let gone = 45.0_f32.to_radians().cos();
+        let expected = (20.0_f32.to_radians().cos() - gone) / (1.0 - gone);
+        assert!((strength(20.0) - expected).abs() < 1e-4, "{} {expected}", strength(20.0));
+        assert!((strength(0.0) - 1.0).abs() < 1e-5);
+    }
+
     #[test]
     fn a_glow_is_a_byte_with_the_fraction_dropped() {
         assert_eq!(glow_alpha(1.0, 0), 1.0);
@@ -938,6 +979,166 @@ mod tests {
             for (_, ty) in module.types.iter().filter(|(_, ty)| ty.name.as_deref() == Some("Sun")) {
                 assert!(matches!(&ty.inner, naga::TypeInner::Struct { span: 128, .. }));
             }
+        }
+    }
+
+    fn feature() -> SunGlow {
+        SunGlow {
+            rules: &SunGlowRules::HALO2,
+            suns: Suns::Halo2(Vec::new()),
+            slots: Slots { mask: 0, counted_mask: 1, copy: 2, blurs: [3, 4, 5], glow: 6 },
+        }
+    }
+
+    fn slot_of(stage: &StageDesc) -> u32 {
+        stage.view.as_ref().and_then(|own| own.visible.as_ref()).expect("a stage of its own instance").instances[0].0
+    }
+
+    fn reads_of(stage: &StageDesc) -> Vec<TargetRef> {
+        stage.reads.iter().map(|&(target, _)| target).collect()
+    }
+
+    /// Both games (Halo CE `0x850360`, Halo 2 `0x92E7C0`): the mask starts
+    /// cleared and tests the picture's depth; the copy fills both small
+    /// targets; the blur goes from the first to the second and back twice,
+    /// so the glow reads the first.
+    #[test]
+    fn the_mask_starts_cleared_and_the_blur_ping_pongs() {
+        let view = view(&CameraRules::HALO2);
+        for counted in [false, true] {
+            let stages = feature().frame_stages(&view, counted, [[0.0; 4]; 8]);
+            let ids: Vec<StageId> = stages.iter().map(|stage| stage.id).collect();
+            assert_eq!(
+                ids,
+                [StageId::SunGlowMask, StageId::SunGlowCopy, StageId::SunGlowBlur, StageId::SunGlowBlur, StageId::SunGlowBlur, StageId::SunGlowBlur, StageId::SunGlow]
+            );
+            let mask = &stages[0];
+            assert_eq!(mask.clear.and_then(|clear| clear.color), Some([0.0; 4]), "the mask starts cleared");
+            assert_eq!((mask.targets.color.as_slice(), mask.targets.depth, mask.depth_read_only), (&[MASK][..], Some(TargetRef::Depth), true));
+            assert_eq!(slot_of(mask), if counted { 1 } else { 0 });
+            assert_eq!(reads_of(mask), if counted { vec![COUNTS] } else { Vec::new() }, "only a counted mask reads the flare's count");
+            assert_eq!((stages[1].targets.color.as_slice(), reads_of(&stages[1])), (&[FIRST, SECOND][..], vec![MASK]));
+            let blurs = &stages[2..6];
+            assert_eq!(blurs.iter().map(|stage| stage.targets.color[0]).collect::<Vec<_>>(), [SECOND, FIRST, SECOND, FIRST]);
+            assert_eq!(blurs.iter().map(reads_of).collect::<Vec<_>>(), [vec![FIRST], vec![SECOND], vec![FIRST], vec![SECOND]]);
+            assert_eq!(blurs.iter().map(slot_of).collect::<Vec<_>>(), [3, 4, 5, 4]);
+            let glow = &stages[6];
+            assert_eq!((glow.targets.color.as_slice(), reads_of(glow), slot_of(glow)), (&[TargetRef::Ldr][..], vec![FIRST], 6));
+        }
+    }
+
+    /// On kit levels: a camera that looks at a sun gets the glow's chain
+    /// whole, Halo CE's after the lens flares and Halo 2's after the bloom,
+    /// and the glow brightens the picture, also with the sun off the middle.
+    /// The controls: the mask's draw left out (nothing passes the depth, as
+    /// behind a wall) changes nothing; turned away, there is no chain.
+    mod kit {
+        use std::sync::Arc;
+
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::game::game_rules::GameRules;
+        use blam_sim::scenario::scenario_zone_sets::BspSelection;
+        use blam_sim::structures::cluster_partitions::engine_point;
+        use blam_tags::game::GameId;
+
+        use super::super::SunGlowView;
+        use crate::harness::gates::compare;
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_frame_ids::StageId;
+        use crate::render::render_stages::StageView;
+        use crate::render::render_visibility::VisibleSet;
+        use crate::render::views::render_view_frame::{GameView, ViewInput};
+
+        const SIZE: [u32; 2] = [640, 360];
+        const LSB: f32 = 1.0 / 255.0;
+        const GLOW: [StageId; 4] = [StageId::SunGlowMask, StageId::SunGlowCopy, StageId::SunGlowBlur, StageId::SunGlow];
+
+        fn sun(game: &GameView) -> Option<&SunGlowView> {
+            match game {
+                GameView::Halo1(view) => view.flares.sun.as_ref(),
+                GameView::Halo2(view) => view.flares.sun.as_ref(),
+                GameView::Halo3(_) | GameView::Reach(_) | GameView::Halo4(_) => None,
+            }
+        }
+
+        fn input(shot: &WorldShot, game: GameId, position: [f32; 3], yaw: f32, pitch: f32) -> ViewInput {
+            let camera = FlyingCamera { position: engine_point(position), yaw, pitch, ..FlyingCamera::default() };
+            shot.input(camera.view(GameRules::of(Some(game)).camera, SIZE))
+        }
+
+        fn brightness(pixels: &[u8]) -> u64 {
+            pixels.as_chunks::<4>().0.iter().map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])).sum()
+        }
+
+        /// The heading and pitch from `position` straight at the first sun a
+        /// sweep of headings sees.
+        fn facing_the_sun(shot: &mut WorldShot, game: GameId, position: [f32; 3]) -> Option<(f32, f32)> {
+            for pitch in [0.2f32, 0.5, 0.8, 1.1, -0.1] {
+                for step in 0..16 {
+                    let yaw = step as f32 * std::f32::consts::TAU / 16.0;
+                    let looking = input(shot, game, position, yaw, pitch);
+                    let frame = shot.frame(&looking);
+                    if let Some(sun) = sun(&frame.game) {
+                        let [x, y, z] = sun.direction;
+                        return Some((y.atan2(x), z.atan2(x.hypot(y))));
+                    }
+                }
+            }
+            None
+        }
+
+        fn glow_gate(game: GameId, scenario: &str, selection: Option<BspSelection>, position: Option<[f32; 3]>) {
+            let Some(mut shot) = WorldShot::level(game, scenario, selection) else { return };
+            let position = position.unwrap_or_else(|| {
+                let at = shot.opening_camera().position;
+                [at.x, at.y, at.z]
+            });
+            let (yaw, pitch) = facing_the_sun(&mut shot, game, position).unwrap_or_else(|| panic!("{scenario}: no heading from {position:?} sees a sun"));
+            for (label, yaw, pitch) in [("at the sun", yaw, pitch), ("16° off", yaw + 0.288, pitch - 0.155)] {
+                let looking = input(&shot, game, position, yaw, pitch);
+                let with = shot.draw(&looking);
+                assert!(with.stats.pipelines_failed == 0 && with.stats.errors.is_empty(), "{scenario} {label}: {:?}", with.stats.errors);
+                let ids: Vec<StageId> = with.frame.stages.stages.iter().map(|stage| stage.id).collect();
+                let first = ids.iter().position(|id| GLOW.contains(id)).unwrap_or_else(|| panic!("{scenario} {label}: no sun glow stage in {ids:?}"));
+                let last = ids.iter().rposition(|id| GLOW.contains(id)).expect("the glow");
+                assert!(ids[first..=last].iter().all(|id| GLOW.contains(id)) && ids[first] == StageId::SunGlowMask && ids[last] == StageId::SunGlow, "{scenario} {label}: the chain is whole: {ids:?}");
+                let before = if game == GameId::HaloCe { StageId::Flares } else { StageId::BloomAdd };
+                assert!(ids[..first].contains(&before) && !ids[last..].contains(&before), "{scenario} {label}: the glow follows {before:?}: {ids:?}");
+
+                let without = shot.draw_changed(&looking, |frame| frame.stages.stages.retain(|stage| !GLOW.contains(&stage.id)));
+                let changed = compare(&with.ldr, &without.ldr, LSB).differing;
+                assert!(changed > 20, "{scenario} {label}: the glow changed {changed} pixels");
+                assert!(brightness(&with.ldr) > brightness(&without.ldr), "{scenario} {label}: the glow adds");
+
+                let hidden = shot.draw_changed(&looking, |frame| {
+                    for stage in frame.stages.stages.iter_mut().filter(|stage| stage.id == StageId::SunGlowMask) {
+                        if let Some(own) = stage.view.as_mut() {
+                            *own = Arc::new(StageView { view: own.view, visible: Some(VisibleSet::default()), viewport: own.viewport });
+                        }
+                    }
+                });
+                assert_eq!(compare(&hidden.ldr, &without.ldr, LSB).differing, 0, "{scenario} {label}: a sun nothing shows draws no glow");
+            }
+            let away = input(&shot, game, position, yaw + std::f32::consts::PI, -pitch);
+            assert!(!shot.frame(&away).stages.stages.iter().any(|stage| GLOW.contains(&stage.id)), "{scenario}: a sun behind the eye draws no glow");
+        }
+
+        /// a30's `skydusk0` carries `sky_a30\skydusk0\sun`, whose occlusion
+        /// radius of 50 makes it a sun. The first player start stands inside
+        /// `lifepod_crashed`, whose hull covers the sun as it does in the game,
+        /// so the eye stands at eye height 6 units from it toward the sun, on
+        /// the cliff's edge (ground 58.60): no structure, pod, tree or boulder
+        /// lies within 6 degrees of the way to the sun from there.
+        #[test]
+        fn ce_sun_glow_follows_the_flares() {
+            glow_gate(GameId::HaloCe, r"levels\a30\a30", None, Some([27.19, -107.47, 59.22]));
+        }
+
+        /// 03a's second BSP from the rooftop at (-514.99, -485.50, 56.09):
+        /// `bsp2.sky`'s light carries `sun_earthcity`, a sun.
+        #[test]
+        fn oldmombasa_03a_draws_its_sun_glow() {
+            glow_gate(GameId::Halo2, r"scenarios\solo\03a_oldmombasa\03a_oldmombasa", Some(BspSelection::SingleBsp(1)), Some([-514.99, -485.50, 56.09]));
         }
     }
 }

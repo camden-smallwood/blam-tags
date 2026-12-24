@@ -63,7 +63,7 @@ use crate::render::render_visibility::VisibleSet;
 use crate::render::views::game_views::{Halo4Game, Halo4View, Halo4ViewState};
 use crate::render_methods::gen3_entries::{EntrySpec, ShaderEntry, StateRule};
 use crate::render_methods::gen3_material::Gen3Material;
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, guarded_result};
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialId, VertexKind};
 use crate::sky_atm::atmosphere_fog_halo4::fog_layout;
 
@@ -103,7 +103,7 @@ fn definition(cx: &MaterialBuild<'_>, tag: &blam_tags_definitions::runtime::TagR
     let shader = embedded_shader(cx.tags, loaded.key(), &MethodPlace::Embedded(Arc::from("actual material?")));
     let SurfaceShader::Material(material) = &shader else { return Err("no light cone material".to_owned()) };
     let blend = material.material.alpha_blend_mode as u8;
-    let passes = Gen3Material::new(cx, &shader, &*CONE_ENTRIES, LightKind::None, PrtKind::None, SurfaceInputs::default())?;
+    let passes = guarded_result(cx.tags, Some(loaded.key()), || Gen3Material::new(cx, &shader, &*CONE_ENTRIES, LightKind::None, PrtKind::None, SurfaceInputs::default()))?;
     let material = sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false });
     Ok(Definition { material, fades, blend })
 }

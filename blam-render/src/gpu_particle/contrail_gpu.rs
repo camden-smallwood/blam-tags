@@ -42,7 +42,7 @@ pub(crate) struct StripFeed;
 impl EffectFeed for StripFeed {
     fn gather(&self, view: &EffectView<'_>, seen: &dyn Fn(&FeedPart) -> bool, out: &mut EffectRecords) {
         let trails = &view.sim.effects.trails;
-        let default_light = lighting_constants(&DEFAULT_PROBE);
+        let default_light = view.terms.studio_lighting.unwrap_or_else(|| lighting_constants(&DEFAULT_PROBE));
         let mut corners = Vec::new();
         for run in trails.parts() {
             let TrailDefinition::Strip(strip) = &**run.definition else { continue };
@@ -52,7 +52,8 @@ impl EffectFeed for StripFeed {
             };
             let part = FeedPart {
                 key: run.key,
-                cluster: run.cluster,
+                location: run.pvs_location(),
+                object: run.now.object,
                 look: DefinitionId::of(&strip.look.shader),
                 element: source.element(),
                 // H3 0x1406E3970 and ODST 0x140773170: contrails are queued
@@ -66,12 +67,26 @@ impl EffectFeed for StripFeed {
             if !seen(&part) {
                 continue;
             }
-            let lighting = run.now.object.filter(|object| object.at() < view.objects.len())
-                .and_then(|object| match &view.objects.row(object).light {
-                    ObjectLight::Halo3(light) => Some(&light.constants),
-                    ObjectLight::None | ObjectLight::Halo1(_) | ObjectLight::Halo2(_) | ObjectLight::Reach(_) | ObjectLight::Halo4(_) => None,
-                })
-                .unwrap_or(&default_light);
+            // Reach: a contrail tinted from the lightmap takes the light of its
+            // effect's lightprobe (Sapien 0x14092FFA3 and 0x140931390, through
+            // `effect_lightprobe_get_lightmap_tint_rgbe` 0x14092B0B0); a beam
+            // reads none (`blam_sim::effects::effect_lightprobe`).
+            let probe = match &strip.kind {
+                StripKind::Contrail(contrail) if contrail.tint_from_lightmap => view.sim.effects.effect_light(view.objects, run.key, part.center),
+                StripKind::Contrail(_) | StripKind::Beam(_) => None,
+            };
+            let lighting = match &probe {
+                Some(light) => &light.lighting,
+                None => run
+                    .now
+                    .object
+                    .filter(|object| object.at() < view.objects.len())
+                    .and_then(|object| match &view.objects.row(object).light {
+                        ObjectLight::Halo3(light) => Some(&light.constants),
+                        ObjectLight::None | ObjectLight::Halo1(_) | ObjectLight::Halo2(_) | ObjectLight::Reach(_) | ObjectLight::Halo4(_) => None,
+                    })
+                    .unwrap_or(&default_light),
+            };
             let draw = ParticleDraw { view: view.view, lighting, exposure: view.terms.exposure, fade: 1.0 };
             corners.clear();
             trails.vertices(part.key, &draw, &mut corners);
@@ -102,7 +117,8 @@ impl EffectFeed for LeavesFeed {
                 let Some(shader) = shader else { continue };
                 let part = FeedPart {
                     key: run.key,
-                    cluster: run.cluster,
+                    location: run.pvs_location(),
+                    object: run.now.object,
                     look: DefinitionId::of(shader),
                     element: TrailSource::Trail.element(),
                     bounds: Some(run.bounds),
@@ -141,7 +157,8 @@ impl EffectFeed for ClassicTrailFeed {
             };
             let mut part = FeedPart {
                 key: run.key,
-                cluster: run.cluster,
+                location: run.pvs_location(),
+                object: run.now.object,
                 look: DefinitionId::of(run.definition),
                 element: 0,
                 bounds,

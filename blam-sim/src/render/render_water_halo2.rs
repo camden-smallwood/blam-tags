@@ -3,8 +3,10 @@
 //! `render_water` M `0x6B77A0`, `render_water_update_mesh` M `0x6B84F0`).
 //! No Ares counterpart.
 //!
-//! Only `sbsp.water definitions[0]` draws, and only when its `fov` is not 0.
-//! Its `section` is a grid that follows the camera ([`water_grid`]): placed by
+//! Only `sbsp.water definitions[0]` is read. Every section draw of a `water`
+//! shader takes its rows whenever the active BSP has one (MCC Sapien
+//! `0xAA8213`, the count alone); the grid draws only when its `fov` is not 0
+//! ([`Halo2WaterDefinition::draws_grid`]). Its `section` is a grid that follows the camera ([`water_grid`]): placed by
 //! the camera's heading and scaled by `1.5 × max(1e-4, |camera z − height|)`,
 //! sideways also by how much the view is wider than `fov × aspect`
 //! ([`water_transform`]).
@@ -45,7 +47,8 @@ pub struct Halo2WaterDefinition {
 }
 
 impl Halo2WaterDefinition {
-    /// The drawn definition of an sbsp: element 0 when its `fov` is not 0.
+    /// The definition of an sbsp the game reads: element 0, whatever its
+    /// `fov` (the section rows need only the count, MCC Sapien `0xAA8213`).
     pub fn read(root: &TagStruct<'_>) -> Option<Halo2WaterDefinition> {
         let w = root.field("water definitions").and_then(|f| f.as_block()).and_then(|b| b.element(0))?;
         let real = |n: &str| w.real(n);
@@ -74,7 +77,13 @@ impl Halo2WaterDefinition {
             fog_far: real("fog far"),
             dynamic_height_bias: real("dynamic_height_bias"),
         };
-        (out.fov != 0.0).then_some(out)
+        Some(out)
+    }
+
+    /// Whether the grid that follows the camera draws: only with a `fov`
+    /// (MCC Sapien `0x811869`, `[definition+8Ch]` against 0 before the grid).
+    pub fn draws_grid(&self) -> bool {
+        self.fov != 0.0
     }
 }
 
@@ -215,6 +224,35 @@ mod tests {
 
     fn kit_like() -> Halo2WaterDefinition {
         Halo2WaterDefinition { fov: 1.1, aspect: 1.3333, farz: 256.0, height: 2.0, ..Halo2WaterDefinition::default() }
+    }
+
+    /// The grid needs a `fov` (MCC Sapien `0x811869`); the section rows do
+    /// not (`0xAA8213`), so a definition without one is still read whole.
+    #[test]
+    fn only_the_grid_needs_a_field_of_view() {
+        assert!(kit_like().draws_grid());
+        let flat = Halo2WaterDefinition { fov: 0.0, ..kit_like() };
+        assert!(!flat.draws_grid());
+        assert_eq!(flat.height, 2.0);
+    }
+
+    /// An sbsp whose first water definition has no `fov` still gives it to
+    /// the section rows (the control: no element, nothing).
+    #[test]
+    fn a_definition_without_a_field_of_view_is_still_read() {
+        use blam_tags::TagFile;
+        use blam_tags::game::GameId;
+        use blam_tags::test_kits::definition;
+
+        let path = definition(&format!("{}/scenario_structure_bsp.json", GameId::Halo2.as_str()));
+        let mut tag = TagFile::new(&path).expect("sbsp layout");
+        assert_eq!(Halo2WaterDefinition::read(&tag.root()), None);
+        let mut root = tag.root_mut();
+        let mut field = root.field_mut("water definitions").expect("water definitions");
+        field.as_block_mut().expect("water block").add_element();
+        let read = Halo2WaterDefinition::read(&tag.root()).expect("element 0 is read");
+        assert_eq!(read.fov, 0.0);
+        assert!(!read.draws_grid());
     }
 
     /// Rows of 29, the far row at `farz`, 168 indices a row pair (the

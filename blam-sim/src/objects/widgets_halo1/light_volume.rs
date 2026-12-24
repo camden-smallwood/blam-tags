@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use blam_tags::bitmap::BitmapHeader;
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
 use blam_tags::math::real_math::dot;
 use blam_tags::TagStruct;
@@ -74,15 +75,27 @@ pub(super) fn read_light_volume(cx: &BuildContext<'_>, root: TagStruct<'_>) -> O
         return None;
     }
     let marker = root.read_string("attachment marker").unwrap_or_default();
-    // `rasterizer_widget_set_texture`: no map is the globals' `glow`.
-    let (bitmap, image) = if let Some(bitmap) = reference(root, "map") {
-        let header = cx.noted(cx.runtime::<BitmapHeader>(&bitmap, &()))?;
-        let sequence = root.read_int_any("sequence index").unwrap_or(0).max(0) as usize;
-        let image = header.sequences.get(sequence).map_or(0, |sequence| sequence.first_bitmap_index as u16);
-        (bitmap, image)
-    } else {
-        let glow = crate::render::rasterizer_glow::read_glow(cx)?;
-        (glow.bitmap, glow.image as u16)
+    // Halo CE Sapien's light volume draw (0x738840) hands the map, or the
+    // globals' `glow` where it names none (0x738A62), and the stored
+    // `sequence index` (0x738A6F) to the texture batch. Its flush
+    // (0x61AD70) binds them through `rasterizer_set_texture` (0x61BAC0),
+    // which takes that number as an image, not a sequence: its remainder by
+    // the image count (signed, 0x61BB0A), an image under 0 binding nothing
+    // (0x57C6D0), so the volume does not draw (0x61AE16); a bitmap without
+    // images binds image 1 of the globals' `default 2D` (0x61BB60).
+    let bitmap = match reference(root, "map") {
+        Some(bitmap) => bitmap,
+        None => crate::render::rasterizer_glow::read_glow(cx)?.bitmap,
+    };
+    let header = cx.noted(cx.runtime::<BitmapHeader>(&bitmap, &()))?;
+    let index = root.read_int_any("sequence index").unwrap_or(0) as i16;
+    let (bitmap, image) = match light_volume_image(index, header.images.len()) {
+        VolumeImage::Image(image) => (bitmap, image),
+        VolumeImage::Default => (default_2d(cx)?, 1),
+        VolumeImage::Nothing => {
+            cx.note(format!("light volume: image {index} of {} is none, as the game binds it; not drawn", bitmap.path));
+            return None;
+        }
     };
     let real = |name: &str| root.read_real(name).unwrap_or(0.0);
     let mut brightness = [
@@ -107,6 +120,36 @@ pub(super) fn read_light_volume(cx: &BuildContext<'_>, root: TagStruct<'_>) -> O
         look: additive(bitmap, true),
         image,
     })
+}
+
+/// What `rasterizer_set_texture` binds for a light volume's stored number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeImage {
+    Image(u16),
+    /// The bitmap has no images: the globals' `default 2D`, image 1.
+    Default,
+    /// An image under 0: nothing is bound and the volume does not draw.
+    Nothing,
+}
+
+/// Halo CE Sapien 0x61BAC0: `index` as an image of a bitmap of `images`, its
+/// remainder by the count as C takes it (sign of `index`).
+pub fn light_volume_image(index: i16, images: usize) -> VolumeImage {
+    if images == 0 {
+        return VolumeImage::Default;
+    }
+    let image = i32::from(index) % images as i32;
+    match u16::try_from(image) {
+        Ok(image) => VolumeImage::Image(image),
+        Err(_) => VolumeImage::Nothing,
+    }
+}
+
+/// `default 2D` of the globals' `rasterizer data`.
+fn default_2d(cx: &BuildContext<'_>) -> Option<TagReference> {
+    let globals = cx.noted(cx.tag((b"matg", r"globals\globals")))?;
+    let data = globals.root().elements("rasterizer data").into_iter().next()?;
+    reference(data, "default 2D")
 }
 
 impl CeLightVolumeDefinition {
@@ -206,5 +249,54 @@ impl CeLightVolumeDefinition {
                         corner(1.0, 0.0),
                     ], [rgb[0], rgb[1], rgb[2], alpha.clamp(0.0, 1.0)])
             }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VolumeImage, light_volume_image};
+
+    /// Halo CE Sapien 0x61BAC0: a light volume's `sequence index` is an image,
+    /// its remainder by the image count as C takes it (0x61BB0A); under 0 it
+    /// binds nothing (0x57C6D0), and a bitmap without images binds the
+    /// globals' `default 2D` (0x61BB60).
+    #[test]
+    fn a_ce_light_volume_takes_its_index_as_an_image() {
+        assert_eq!(light_volume_image(0, 4), VolumeImage::Image(0));
+        assert_eq!(light_volume_image(3, 4), VolumeImage::Image(3));
+        assert_eq!(light_volume_image(5, 4), VolumeImage::Image(1));
+        assert_eq!(light_volume_image(-1, 4), VolumeImage::Nothing);
+        assert_eq!(light_volume_image(-5, 4), VolumeImage::Nothing);
+        // -1 by 1 leaves no remainder.
+        assert_eq!(light_volume_image(-1, 1), VolumeImage::Image(0));
+        assert_eq!(light_volume_image(2, 0), VolumeImage::Default);
+    }
+
+    /// With `BLAM_TEST_HCEEK`: the number is an image, not a sequence.
+    /// `d_dusk_too` stores 3 images and 4 sequences, its fourth empty (first
+    /// image -1, which a read by sequence took as image 65535). The game's
+    /// bitmap postprocess deletes that empty last sequence at load
+    /// (0x57C298-0x57C2BB), so the loaded bitmap has 3; number 3 is image 0
+    /// either way. The plasma cannon's volume names image 0 of its own map.
+    #[test]
+    fn kit_ce_light_volume_takes_its_index_as_an_image() {
+        use blam_tags::bitmap::{BitmapHeader, PixelId};
+        use blam_tags::game::GameId;
+        use crate::objects::widgets_halo1::WidgetDefinition;
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::HaloCe) else { return };
+        let tags = kit.tags();
+        let name = (b"bitm", r"digsite\levels\dusk\_dig\d_dusk_too");
+        let stored = BitmapHeader::read(&tags.skim(name).unwrap().root(), PixelId(0)).unwrap();
+        assert_eq!((stored.images.len(), stored.sequences.len()), (3, 4));
+        assert_eq!(stored.sequences[3].first_bitmap_index, -1);
+        let dusk = tags.runtime::<BitmapHeader>(name, &()).unwrap();
+        assert_eq!((dusk.images.len(), dusk.sequences.len()), (3, 3));
+        assert_eq!(light_volume_image(3, dusk.images.len()), VolumeImage::Image(0));
+        let volume = tags
+            .runtime::<WidgetDefinition>((b"mgs2", r"weapons\plasma_cannon\plasma_cannon"), &())
+            .unwrap();
+        let WidgetDefinition::LightVolume(volume) = &*volume else { panic!("not a light volume: {volume:?}") };
+        assert_eq!(volume.image, 0);
+        assert_eq!(volume.count, 15);
     }
 }

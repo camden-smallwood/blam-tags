@@ -21,20 +21,21 @@ use blam_tags::math::real_math::{Aabb, BoundingSphere, length, minus};
 use crate::effects::contrails_common::{ClassicTrail, ClassicTrailDefinition, ContrailStep, LineMarker};
 use crate::effects::contrails_halo1::read_contrail_halo1;
 use crate::effects::contrails_halo2::read_contrail_halo2;
-use crate::effects::effect_world::{CarriedNow, PartKey, RunningPart, WorldStep};
+use crate::effects::effect_world::{CarriedNow, PartKey, PartLocation, RunningPart, WorldStep, started_by};
 use crate::effects::effects::definition::EffectPartKind;
+use crate::effects::effect_lightprobe::{effect_light, halo3_effect_tint};
 use crate::effects::effects::started::EffectHost;
 use crate::effects::particles::shader::{ParticleCorner, ParticleDraw};
 use crate::effects::strips::field::{RunningStrip, StripMoment};
-use crate::effects::strips::load::{H2BeamDefinition, StripDefinition, read_strips};
+use crate::effects::strips::load::{H2BeamDefinition, StripDefinition, StripKind, read_strips};
 use crate::game::game_clock::{SimClock, StepPolicy};
 use crate::math::random_math::Random;
 use crate::objects::object_attachments::{Carried, CarriedSource, CarriedThings, Scales};
 use crate::objects::object_functions::names::{FunctionName, FunctionValue, FunctionsAt};
 use crate::objects::object_markers::MarkerAt;
 use crate::objects::object_placement::ObjectIndex;
+use crate::render::render_exposure::probe_of_lighting;
 use crate::render::render_view::View;
-use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// A `contrail`, a `contrail_system` or a `beam_system`.
@@ -201,8 +202,31 @@ struct TrailRun {
     /// What drove it is gone: it lets nothing go any more, and what is left of
     /// it fades.
     lost: bool,
-    cluster: Option<ClusterReference>,
+    location: PartLocation,
     bounds: BoundingSphere,
+    /// Its effect can be seen through walls.
+    through_walls: bool,
+    /// The first lightmap tint sampled for it, by [`halo3_effect_tint`].
+    sampled_tint: Option<[f32; 3]>,
+}
+
+/// The tint a contrail tinted from the lightmap gives the profiles it lays
+/// down now, its effect lightprobe's: Halo 3 Sapien 0x1406E20F5 to 0x1406E2126
+/// and ODST 0x140771945 to 0x140771976 ([`halo3_effect_tint`]); Reach's rgbe
+/// tint (`effect_lightprobe_get_lightmap_tint_rgbe`, Sapien 0x14092B0B0, stored
+/// per profile at 0x14092FFA3 and 0x140931390; a part no effect started reads
+/// the default sample). None for any other trail.
+fn contrail_tint(cx: &WorldStep<'_>, key: PartKey, run: &mut TrailRun) -> Option<[f32; 3]> {
+    let TrailDefinition::Strip(strip) = &*run.definition else { return None };
+    let StripKind::Contrail(contrail) = &strip.kind else { return None };
+    if !contrail.tint_from_lightmap {
+        return None;
+    }
+    let started = started_by(cx.started, key);
+    if !strip.look.own_terms {
+        return Some(halo3_effect_tint(cx.states, cx.around, started, run.held.object, run.held.place(), &mut run.sampled_tint));
+    }
+    effect_light(cx.states, cx.around, started, run.held.place()).map(|light| probe_of_lighting(&light.lighting).lightmap_tint())
 }
 
 impl TrailRun {
@@ -223,8 +247,10 @@ impl TrailRun {
             progress: None,
             end: None,
             lost: false,
-            cluster: None,
+            location: PartLocation::Unknown,
             bounds: BoundingSphere::default(),
+            through_walls: false,
+            sampled_tint: None,
         }
     }
 
@@ -232,8 +258,9 @@ impl TrailRun {
         StripMoment { now: self.held.now(), progress: self.progress, end: self.end }
     }
 
-    /// Brings it to the time of `cx`, as `held` and `progress` say.
-    fn step(&mut self, cx: &WorldStep<'_>) {
+    /// Brings it to the time of `cx`, as `held` and `progress` say; a
+    /// contrail's new profiles keep `tint` ([`contrail_tint`]).
+    fn step(&mut self, cx: &WorldStep<'_>, tint: Option<[f32; 3]>) {
         let time = cx.moment.time;
         self.held.time = time;
         let Self { definition, source, seed, running, clock, held, progress, end, bounds, .. } = self;
@@ -276,7 +303,7 @@ impl TrailRun {
                     &StepPolicy::PerFrame,
                     0.0,
                     &mut || **shared.borrow_mut() = RunningStrip::new(strip, *seed),
-                    &mut |_, dt| shared.borrow_mut().step(strip, &moment, dt),
+                    &mut |_, dt| shared.borrow_mut().step(strip, &moment, tint, dt),
                 );
                 *bounds = running.bounds(strip, &moment);
             }
@@ -374,6 +401,16 @@ impl TrailWorld {
         self.hang(&carried.trails);
     }
 
+    /// What `family` hangs on itself is now `trails`: it draws other
+    /// permutations. What its effects and particles made stays.
+    pub(crate) fn rehang(&mut self, family: &[ObjectIndex], trails: &[Carried<TrailDefinition>]) {
+        self.runs.retain(|_, run| match &run.source {
+            Source::Attachment { first, .. } => !family.contains(&first.at.object),
+            Source::Event | Source::Particle => true,
+        });
+        self.hang(trails);
+    }
+
     fn hang(&mut self, trails: &[Carried<TrailDefinition>]) {
         let mut slots: BTreeMap<ObjectIndex, u32> = BTreeMap::new();
         let mut last: Option<PartKey> = None;
@@ -443,10 +480,10 @@ impl TrailWorld {
             let mut held = Held::of(&cx.started.now(&part, cx.states), part.run.scales);
             held.frame = part.left.unwrap_or(held.frame);
             let end = part.end.map(|end| place_of(&cx.started.frame(part.run, &end, cx.states)));
-            let cluster = match &part.run.host {
-                EffectHost::Object(at) => cx.states.row(at.object).cluster,
-                EffectHost::World { cluster, .. } => cluster.or_else(|| cx.around.cluster(held.place())),
-                EffectHost::Flight { .. } => cx.around.cluster(held.place()),
+            let location = match &part.run.host {
+                EffectHost::Object(at) => cx.states.effect_location(at.object),
+                EffectHost::World { cluster: Some(cluster), .. } => PartLocation::Cluster(*cluster),
+                EffectHost::World { cluster: None, .. } | EffectHost::Flight { .. } => PartLocation::found(cx.around.cluster(held.place())),
             };
             for (element, definition) in (0..).zip(TrailDefinition::elements(definition)) {
                 let key = element_key(part.key, element);
@@ -458,7 +495,8 @@ impl TrailWorld {
                     }
                     Entry::Vacant(_) => continue,
                 };
-                (run.held, run.progress, run.end, run.cluster) = (held, progress, end, cluster);
+                (run.held, run.progress, run.end, run.location) = (held, progress, end, location);
+                run.through_walls = part.run.definition.flags.through_walls;
                 run.lost = part.run.ended.is_some_and(|ended| ended <= time);
             }
         }
@@ -466,18 +504,19 @@ impl TrailWorld {
 
     pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
         self.hear(cx);
-        self.runs.retain(|_, run| {
+        self.runs.retain(|key, run| {
             match &run.source {
                 Source::Attachment { first, .. } => {
                     let row = cx.states.row(first.at.object);
                     run.held = Held::of(&cx.states.now(first), first.scales);
                     run.progress = row.shown.then_some(0.0);
-                    run.cluster = row.cluster;
+                    run.location = PartLocation::known(row.cluster);
                 }
                 Source::Event => {}
-                Source::Particle => run.cluster = cx.around.cluster(run.held.place()),
+                Source::Particle => run.location = PartLocation::found(cx.around.cluster(run.held.place())),
             }
-            run.step(cx);
+            let tint = contrail_tint(cx, *key, run);
+            run.step(cx, tint);
             !run.is_over()
         });
     }
@@ -493,8 +532,9 @@ impl TrailWorld {
             key: *key,
             definition: &run.definition,
             now: run.held.now(),
-            cluster: run.cluster,
+            location: run.location,
             bounds: run.bounds,
+            through_walls: run.through_walls,
         })
     }
 
@@ -516,5 +556,90 @@ impl TrailWorld {
         } else if let TrailDefinition::Halo2Beam(beam) = &*run.definition {
             out.extend(beam.quad(&run.moment(), view));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::animations::clip_poses::ObjectClips;
+    use crate::effects::effects::started::StartedEffects;
+    use crate::effects::particles::collision_heap::ParticleHeap;
+    use crate::effects::surroundings::GridSurroundings;
+    use crate::game::world_clock::WorldClock;
+    use crate::objects::object_states::{ObjectMoment, ObjectStates};
+    use crate::render::rasterizer_performance_throttles::LevelThrottles;
+    use crate::tag_files::test_kits;
+
+    /// With `BLAM_TEST_H3EK`: a contrail a particle carries (the battle rifle
+    /// bullet's) lays itself along where its particle went, is still there
+    /// once the particle is gone, and is dropped when nothing of it is left.
+    #[test]
+    fn a_carried_contrail_trails_its_particle_and_fades_after_it_dies() {
+        let Some(kit) = test_kits::kit(GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let path = r"objects\weapons\rifle\battle_rifle\fx\projectile";
+        let contrail = tags.runtime::<TrailDefinition>((b"cntl", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let trails = [contrail];
+        let states = ObjectStates::new(Arc::default(), &ObjectClips::new(&tags));
+        let started = StartedEffects::default();
+        let around = GridSurroundings { floor: -1.0e6 };
+        let (throttles, heap) = (LevelThrottles::default(), ParticleHeap::default());
+        let mut clock = WorldClock::for_game(GameId::Halo3);
+        let mut world = TrailWorld::default();
+        let system = PartKey { run: 0, slot: 0 };
+        let mut step = |world: &mut TrailWorld, place: Option<[f32; 3]>| {
+            world.follow(place.map(|place| TrailCarrier { system, particle: 7, trails: &trails, place }).into_iter());
+            let step = clock.advance_ticks(1);
+            let moment = ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &[] };
+            world.step(&WorldStep { states: &states, started: &started, around: &around, moment, throttles: &throttles, heap: &heap });
+        };
+        for tick in 0..30 {
+            step(&mut world, Some([tick as f32 * 0.5, 0.0, 1.0]));
+        }
+        let shown = |world: &TrailWorld| world.parts().map(|part| part.bounds).collect::<Vec<_>>();
+        let along = shown(&world);
+        assert_eq!(along.len(), 1, "a moving particle leaves a trail");
+        assert!(along[0].radius > 0.5, "along where it went: {:?}", along[0]);
+        step(&mut world, None);
+        assert_eq!(shown(&world).len(), 1, "it outlives its particle");
+        for _ in 0..30 * 60 {
+            step(&mut world, None);
+        }
+        assert!(shown(&world).is_empty(), "it fades");
+        assert!(world.runs.is_empty(), "nothing is left to run");
+    }
+
+    /// With `BLAM_TEST_H3EK`: an object's own trails are listed before the
+    /// ones its particles carry, whichever came first: creation order, the
+    /// only order the game has for exact ties. Control: what was hung and
+    /// what followed are both there.
+    #[test]
+    fn kit_h3_object_lists_its_own_strips_before_the_carried_ones() {
+        use crate::objects::object_definitions::AttachmentPolicy;
+        use crate::objects::object_markers::Follow;
+        use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+
+        let Some(kit) = test_kits::kit(GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let path = r"objects\weapons\rifle\battle_rifle\fx\projectile";
+        let contrail = tags.runtime::<TrailDefinition>((b"cntl", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let trails = [Arc::clone(&contrail)];
+        let mut world = TrailWorld::default();
+        // The particle's first.
+        world.follow(std::iter::once(TrailCarrier { system: PartKey { run: 0, slot: 0 }, particle: 7, trails: &trails, place: [0.0; 3] }));
+        let own = Carried {
+            definition: contrail,
+            at: MarkerAt { object: ObjectIndex(5), marker: None, node: 0, local: IDENTITY_TRANSFORM, follow: Follow::Node },
+            scales: Scales { primary: FunctionName::NONE, secondary: FunctionName::NONE },
+            change_color: None,
+            source: CarriedSource::Attachment { index: 0 },
+            policy: AttachmentPolicy::default(),
+        };
+        world.hang(std::slice::from_ref(&own));
+        let kinds: Vec<bool> = world.runs.values().map(|run| matches!(run.source, Source::Particle)).collect();
+        let first_carried = kinds.iter().position(|&carried| carried).unwrap_or(kinds.len());
+        assert!(first_carried > 0 && first_carried < kinds.len(), "both kinds: {kinds:?}");
+        assert!(kinds[first_carried..].iter().all(|&carried| carried), "an own trail after a carried one: {kinds:?}");
     }
 }

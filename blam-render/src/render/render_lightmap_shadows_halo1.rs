@@ -10,13 +10,12 @@ use blam_tags::math::color_math::rgb_brightness_halo1;
 use blam_tags::math::real_math::{Aabb, BoundingSphere, dot, plus_scaled};
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
-use crate::rasterizer::rasterizer_states::{CompareKey, CullKey, PassState};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo1Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_lights_halo1::receivers::{CeReceiverKind, CeReceiverMaterial};
-use crate::render::render_mesh::{MeshPart, PartKind};
+use crate::render::render_mesh::MeshPart;
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_shadow_pass::{CasterRules, CasterSet, CasterShape, SHADOW_GENERATE, ShadowDraw, ShadowGenerate, ShadowKeys, ShadowMode, ShadowPass, shadow_stages};
@@ -31,17 +30,23 @@ const MAP: TargetRef = TargetRef::Frame(TargetId::ShadowMap);
 const BLUR: TargetRef = TargetRef::Frame(TargetId::ShadowMapBlur);
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// A part casts by its material's own [`SHADOW_GENERATE`], `model_shadow.psh`
+/// over its base map (MCC Sapien 0x6828F0): only an object's `shader_model`
+/// that is not a decal has one (0x682963, 0x581EE5), and its holes are holes in
+/// the shadow. Every part is drawn so, those a load stood in for and those an
+/// edit added alike.
 struct CeCasterRules;
 
 impl CasterRules for CeCasterRules {
-    fn shape(&self, material: &MaterialEntry, part: &MeshPart, _layer: DrawableTags) -> Option<CasterShape> {
-        if part.kind != PartKind::Opaque {
-            return None;
-        }
-        let mut cutout = false;
-        material.passes.passes(&mut |entry, _, pass| cutout |= entry == SHADOW_GENERATE && pass.fragment.is_some());
-        Some(if cutout { CasterShape::Cutout } else { CasterShape::Solid })
+    fn shape(&self, material: &MaterialEntry, _part: &MeshPart, _layer: DrawableTags) -> Option<CasterShape> {
+        casts(material).then_some(CasterShape::Cutout)
     }
+}
+
+fn casts(material: &MaterialEntry) -> bool {
+    let mut own = false;
+    material.passes.passes(&mut |entry, _, _| own |= entry == SHADOW_GENERATE);
+    own
 }
 
 pub struct Halo1Shadows {
@@ -159,7 +164,8 @@ impl FrameFeature<Halo1Game> for Halo1Shadows {
     }
 
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
-        if cx.game.halo1().is_some_and(|view| !view.shadows.draws.is_empty()) {
+        // A warm frame (all clusters) asks for the passes of every shadow.
+        if cx.input.all_clusters || cx.game.halo1().is_some_and(|view| !view.shadows.draws.is_empty()) {
             for id in [TargetId::ShadowMap, TargetId::ShadowMapBlur] {
                 out.push(TargetDesc::sized(id, FORMAT, [HALO1_SHADOW_MAP_SIZE; 2]));
             }
@@ -197,13 +203,7 @@ impl FrameFeature<Halo1Game> for Halo1Shadows {
         };
         let pass = ShadowPass {
             map: TargetId::ShadowMap, format: FORMAT,
-            generate: ShadowGenerate {
-                entry: SHADOW_GENERATE,
-                state: PassState {
-                    depth_write: false, depth_compare: CompareKey::new(wgpu::CompareFunction::Always), cull: CullKey::NONE, ..PassState::opaque()
-                },
-                clear: ClearValues { color: Some([0.0; 4]), ..ClearValues::default() },
-            },
+            generate: ShadowGenerate { entry: SHADOW_GENERATE, state: None, clear: MAP_CLEAR },
             blur: &|draw| {
                 let mut blur = self.blur.draw(StageId::ShadowBlurAcross, &[MAP], BLUR, &[]);
                 blur.keep = Some(super::render_lightmap_shadows_halo2::projected_key(cx, draw));
@@ -214,10 +214,54 @@ impl FrameFeature<Halo1Game> for Halo1Shadows {
         shadow_stages(cx, &pass, &view.shadows.draws, &ShadowKeys::default(), Halo1Slot::Shadows, out);
     }
 
+    /// The opening camera may see no shadow, and the first to fall in view
+    /// would wait for its pipelines: one map of every caster in the level, its
+    /// blur, and the receiver over every opaque surface.
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
+        let Some(runs) = cx.game.halo1().and_then(|view| view.surfaces.as_ref()) else { return };
+        if !cx.visible.set.instances.iter().any(|&(slot, _)| cx.world.instance(slot).tags.intersects(DrawableTags::SHADOW_CASTER)) {
+            return;
+        }
+        out.push(Halo1Slot::Shadows, StageDesc {
+            targets: TargetSet { color: vec![MAP], ..TargetSet::default() },
+            clear: Some(MAP_CLEAR),
+            ..StageDesc::draw(StageId::ShadowMap, DrawStage {
+                entry: SHADOW_GENERATE,
+                select: Select { tags: DrawableTags::SHADOW_CASTER, pass: PassFilter::All },
+                ..DrawStage::default()
+            })
+        });
+        out.push(Halo1Slot::Shadows, self.blur.draw(StageId::ShadowBlurAcross, &[MAP], BLUR, &[]));
+        let material = CeReceiverMaterial { kind: CeReceiverKind::Shadow, spot: false };
+        let overrides = material.draw([[0.0; 4]; 5], [1.0; 4], None);
+        out.push(Halo1Slot::Shadows, StageDesc {
+            targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+            reads: vec![(BLUR, Read::Sample)],
+            depth_read_only: true,
+            ..StageDesc::draw(StageId::ShadowApply, DrawStage {
+                entry: material.entry(),
+                select: Select { tags: DrawableTags::STRUCTURE, pass: PassFilter::Opaque },
+                indices: Some(runs.indices(crate::render_methods::render_method_submit_halo1::LIGHTMAP)),
+                overrides: Some(Arc::new(overrides)),
+                ..DrawStage::default()
+            })
+        });
+    }
+
     fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
         self.casters.edited(cx.world.instances, edit);
     }
 }
+
+/// The map starts clear: no caster, no shadow.
+const MAP_CLEAR: ClearValues = ClearValues { color: Some([0.0; 4]), depth: None, stencil: None };
+
+// Casters draw by their own pass's state (`render_method_submit_halo1::
+// shadow`): no depth, red, green and blue written (0x6822E0), the back faces
+// culled unless the shader is two-sided (0x6829AA). The map's camera is the
+// game's own c13 to c16 (`Halo1ShadowMatrix::map_constants`, no mirror), drawn
+// through the object stage and its y turn as the view's objects are, whose
+// back cull is the game's counter-clockwise one: the same faces are culled.
 
 impl LayerOutput for Halo1Shadows {
     fn rebase(&mut self, _at: SceneBase) {}
@@ -254,11 +298,149 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 mod tests {
     use super::*;
 
+    /// Sapien 0x6828F0 draws a part by its shader's own pass: one whose
+    /// material has a [`SHADOW_GENERATE`] casts through it, holes and all, and
+    /// one without (an environment, a decal, a transparent part) casts nothing,
+    /// whatever its kind.
+    #[test]
+    fn a_part_casts_by_its_own_shadow_pass_alone() {
+        use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
+        use crate::render::render_mesh::PartKind;
+        use crate::render::render_shadow_pass::solid_caster_pass;
+        use crate::render_methods::render_method_submit::{MaterialId, MaterialPasses};
+        use blam_tags::game::GameId;
+
+        let layout = position_layout().id();
+        let entry = |pass: Arc<dyn MaterialPasses>| MaterialEntry { passes: pass, origin: None, wants_scope_camera: false };
+        let own = entry(solid_caster_pass(Some(GameId::HaloCe), layout, false).build().expect("the pass"));
+        let opaque = crate::render_methods::render_method_submit_halo1::OPAQUE;
+        let other = entry(solid_caster_pass(Some(GameId::HaloCe), layout, false).entry(opaque).build().expect("the pass"));
+        let part = MeshPart::new(0, 3, MaterialId(0));
+        let transparent = MeshPart { kind: PartKind::Transparent, ..part.clone() };
+        assert_eq!(CeCasterRules.shape(&own, &part, DrawableTags::OBJECT), Some(CasterShape::Cutout));
+        assert_eq!(CeCasterRules.shape(&other, &part, DrawableTags::OBJECT), None, "no shadow pass, no shadow");
+        assert_eq!(CeCasterRules.shape(&own, &transparent, DrawableTags::OBJECT), Some(CasterShape::Cutout), "the material decides");
+    }
+
     #[test]
     fn shadows_fade_by_projected_size_and_baked_darkness() {
         assert_eq!(shadow_fade(30.0, [0.0; 3]), 0.0);
         assert_eq!(shadow_fade(37.5, [0.0; 3]), 0.5);
         assert_eq!(shadow_fade(45.0, [0.85; 3]), 0.0);
         assert_eq!(shadow_fade(45.0, [0.0; 3]), 1.0);
+    }
+
+    /// Kit levels: a caster darkens the ground it falls on, and a caster the
+    /// view does not render casts nothing.
+    mod kit {
+        use std::sync::Arc;
+
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::game::game_rules::GameRules;
+        use blam_sim::objects::object_states::ObjectLight;
+        use blam_sim::structures::cluster_partitions::engine_point;
+        use blam_tags::game::GameId;
+
+        use crate::harness::gates::compare;
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_frame_ids::StageId;
+        use crate::render::render_stages::StageView;
+        use crate::render::render_visibility::VisibleSet;
+        use crate::render::views::render_view_frame::{ViewFrame, ViewInput};
+
+        const SIZE: [u32; 2] = [640, 360];
+        const LSB: f32 = 1.0 / 255.0;
+        const SHADOW: [StageId; 3] = [StageId::ShadowMap, StageId::ShadowBlurAcross, StageId::ShadowApply];
+
+        fn input(shot: &WorldShot, position: [f32; 3], yaw: f32, pitch: f32) -> ViewInput {
+            let camera = FlyingCamera { position: engine_point(position), yaw, pitch, ..FlyingCamera::default() };
+            shot.input(camera.view(GameRules::of(Some(GameId::HaloCe)).camera, SIZE))
+        }
+
+        fn brightness(pixels: &[u8]) -> u64 {
+            pixels.as_chunks::<4>().0.iter().map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])).sum()
+        }
+
+        fn shadows_of(frame: &ViewFrame) -> usize {
+            frame.game.halo1().map_or(0, |view| view.shadows.draws.len())
+        }
+
+        /// Blood Gulch's vehicles cast (`0x82FDE0`): from above a caster, a
+        /// frame stages its map, blur and apply, and the picture is darker
+        /// with them than without. The control: the map's draw left out (the
+        /// map stays clear) changes nothing.
+        #[test]
+        fn ce_object_shadows_darken_the_structure() {
+            let scenario = r"levels\test\bloodgulch\bloodgulch";
+            let Some(mut shot) = WorldShot::level(GameId::HaloCe, scenario, None) else { return };
+            let casters: Vec<([f32; 3], f32)> = {
+                let states = &shot.preview.world.objects;
+                states.objects().iter().filter_map(|(object, _)| match &states.row(object).light {
+                    ObjectLight::Halo1(light) if light.casts_shadow && light.sphere.1 > 0.0 => Some(light.sphere),
+                    _ => None,
+                }).take(8).collect()
+            };
+            assert!(!casters.is_empty(), "{scenario}: no object casts a shadow");
+            let mut drawn = false;
+            'casters: for (center, radius) in casters {
+                for step in 0..4 {
+                    let yaw = step as f32 * std::f32::consts::FRAC_PI_2;
+                    let back = 3.0 * radius.max(0.5);
+                    let position = [center[0] - back * yaw.cos(), center[1] - back * yaw.sin(), center[2] + back];
+                    let looking = input(&shot, position, yaw, -std::f32::consts::FRAC_PI_4);
+                    if shadows_of(&shot.frame(&looking)) == 0 {
+                        continue;
+                    }
+                    let with = shot.draw(&looking);
+                    assert!(with.stats.pipelines_failed == 0 && with.stats.errors.is_empty(), "{scenario}: {:?}", with.stats.errors);
+                    let ids: Vec<StageId> = with.frame.stages.stages.iter().map(|stage| stage.id).collect();
+                    let first = ids.iter().position(|id| *id == StageId::ShadowMap).expect("a shadow map");
+                    assert_eq!(ids[first..first + 3], SHADOW, "{scenario}: {ids:?}");
+                    // Casters cull by their own pass, as the game's shader
+                    // does (0x6829AA): no state in its place.
+                    let map = &with.frame.stages.stages[first];
+                    let crate::render::render_stages::StageKind::Draw(draw) = &map.kind else { panic!("the map is a draw") };
+                    assert!(draw.state_override.is_none(), "{scenario}: the map overrides its casters' state");
+                    let without = shot.draw_changed(&looking, |frame| frame.stages.stages.retain(|stage| !SHADOW.contains(&stage.id)));
+                    if compare(&with.ldr, &without.ldr, LSB).differing <= 30 {
+                        continue;
+                    }
+                    assert!(brightness(&with.ldr) < brightness(&without.ldr), "{scenario}: a shadow darkens");
+                    let unmapped = shot.draw_changed(&looking, |frame| {
+                        for stage in frame.stages.stages.iter_mut().filter(|stage| SHADOW.contains(&stage.id)) {
+                            // Drawn anew, not the map kept from the picture before.
+                            stage.keep = None;
+                        }
+                        for stage in frame.stages.stages.iter_mut().filter(|stage| stage.id == StageId::ShadowMap) {
+                            if let Some(own) = stage.view.as_mut() {
+                                *own = Arc::new(StageView { view: own.view, visible: Some(VisibleSet::default()), viewport: own.viewport });
+                            }
+                        }
+                    });
+                    assert_eq!(compare(&unmapped.ldr, &without.ldr, LSB).differing, 0, "{scenario}: an empty shadow map darkens nothing");
+                    drawn = true;
+                    break 'casters;
+                }
+            }
+            assert!(drawn, "{scenario}: no caster's shadow darkened the picture");
+        }
+
+        /// The game shadows only the objects its walk renders: from a10's
+        /// corridor at (−36.59, −12.40, 0.90) no caster casts, though casters
+        /// stand in the frustum beyond the walls. The control: Blood Gulch's
+        /// warthog by the red base, seen from (22, −95, 4), keeps its shadow.
+        #[test]
+        fn a10_casts_no_shadow_of_an_object_it_does_not_render() {
+            if let Some(mut shot) = WorldShot::level(GameId::HaloCe, r"levels\a10\a10", None) {
+                let corridor = input(&shot, [-36.59, -12.40, 0.90], 4.71, -0.3);
+                let frame = shot.frame(&corridor);
+                assert_eq!(shadows_of(&frame), 0, "a10: the corridor renders no caster");
+                assert!(!frame.stages.stages.iter().any(|stage| stage.id == StageId::ShadowApply));
+            }
+            if let Some(mut shot) = WorldShot::level(GameId::HaloCe, r"levels\test\bloodgulch\bloodgulch", None) {
+                let base = input(&shot, [22.0, -95.0, 4.0], 0.9, -0.45);
+                assert!(shadows_of(&shot.frame(&base)) > 0, "bloodgulch: a caster in plain view casts");
+            }
+        }
     }
 }

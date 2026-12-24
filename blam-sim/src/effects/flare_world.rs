@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use blam_tags::math::periodic_functions::transition_function_evaluate;
+use blam_tags::math::periodic_functions_halo2::transition_function_evaluate as halo2_transition;
 use blam_tags::math::real_math::{length, unit_unless_tiny};
 
 use crate::effects::effect_world::{CarriedNow, PartKey, WorldStep};
@@ -188,7 +189,9 @@ fn light_flare(light: &RunningLight, lights: &LightWorld, cx: &WorldStep<'_>) ->
             input_at(&now, color, scale, 0.0)
         }
         LitLight::Halo3(lit) => input_at_light(lit.position, lit.forward, lit.up, lit.color, now.age),
-        LitLight::Reach(lit) => input_at_light(lit.origin, lit.forward, lit.up, lit.color, now.age),
+        // At the marker (Reach Sapien 0x1410A2C56 takes the marker's own place),
+        // not at a frustum's tip, which lies behind it.
+        LitLight::Reach(lit) => input_at_light(lit.position, lit.forward, lit.up, lit.color, now.age),
         LitLight::Halo4(lit) => input_at_light(lit.position, lit.forward, lit.up, lit.color, now.age),
     };
     Some(RunningFlare {
@@ -220,7 +223,10 @@ fn effect_flare(
         .filter(|(applies, _)| *applies)
         .map(|(_, scale)| scale.or_zero())
         .product::<f32>();
-    if definition.flags.autofades && part.run.times.duration(part.event).is_some_and(|duration| duration > 0.0) {
+    let duration = part.run.times.duration(part.event);
+    if definition.rules.math == FlareMath::Halo2 {
+        scale *= halo2_event_dimming(definition.falloff, duration, progress);
+    } else if definition.flags.autofades && duration.is_some_and(|duration| duration > 0.0) {
         // Halo 3 0x1404F66B0: a running effect uses the part's age, and
         // reduces its scale by the tag's falloff over the event.
         scale *= 1.0 - transition_function_evaluate(definition.falloff, progress);
@@ -248,6 +254,21 @@ fn effect_flare(
         source: if flight_age.is_some() { FlareSourceKind::Projectile } else { FlareSourceKind::Effect },
         first_person_only: definition.flags.first_person_only,
     })
+}
+
+/// An event Halo 2 fades a flare over whatever its age: one longer than this.
+const SHORTEST_FADING_EVENT: f32 = 0.033_433_337;
+
+/// What Halo 2 keeps of an effect's lens flare `progress` through an event of
+/// `duration` seconds (H2 MCC Sapien 0x6FCDD0, from 0x6FD045): an event
+/// longer than [`SHORTEST_FADING_EVENT`], or one that is through, fades from
+/// 1 to 0 as it ages, a shorter one stays at 1; the flare keeps 1 less its
+/// `falloff function` of 1 less that fade (0x6FD0C8, by
+/// `transition_function_evaluate` 0x6D6890). One of no duration keeps all.
+fn halo2_event_dimming(falloff: u8, duration: Option<f32>, progress: f32) -> f32 {
+    let Some(duration) = duration.filter(|duration| *duration != 0.0) else { return 1.0 };
+    let fade = if duration > SHORTEST_FADING_EVENT || progress >= 1.0 { (1.0 - progress).clamp(0.0, 1.0) } else { 1.0 };
+    1.0 - halo2_transition(falloff, 1.0 - fade)
 }
 
 fn input_at(now: &CarriedNow<'_>, color: [f32; 3], scale: f32, age: f32) -> FlareInput {
@@ -294,5 +315,325 @@ mod tests {
         assert_eq!(attachment.up, input.up);
         assert_eq!(attachment.color, [0.5, 0.75, 1.0]);
         assert_eq!((attachment.light_scale, attachment.scale, attachment.age), (7.0, 0.375, 0.0));
+    }
+
+    /// H2 MCC Sapien 0x6FCDD0: an effect's lens flare keeps 1 less its
+    /// falloff of how far its event has gone, over an event longer than a
+    /// tick; a shorter one stays whole until it is through, and one of no
+    /// duration isn't dimmed. Falloff 0 is the age itself.
+    #[test]
+    fn a_halo2_effect_flare_dims_over_its_event() {
+        assert_eq!(halo2_event_dimming(0, Some(2.0), 0.0), 1.0);
+        assert_eq!(halo2_event_dimming(0, Some(2.0), 0.25), 0.75);
+        assert_eq!(halo2_event_dimming(0, Some(2.0), 1.0), 0.0);
+        assert_eq!(halo2_event_dimming(0, Some(0.02), 0.5), 1.0, "a tick's event is not faded while it runs");
+        assert_eq!(halo2_event_dimming(0, Some(0.02), 1.0), 0.0, "but is once it is through");
+        assert_eq!(halo2_event_dimming(0, Some(0.0), 0.5), 1.0);
+        assert_eq!(halo2_event_dimming(0, None, 0.5), 1.0);
+        // Another falloff bends the same fade.
+        let bent = halo2_event_dimming(3, Some(2.0), 0.25);
+        assert_eq!(bent, 1.0 - halo2_transition(3, 0.25));
+    }
+
+    use blam_tags::game::GameId;
+    use blam_tags::math::matrix_math::translation;
+    use blam_tags_definitions::runtime::TagReference;
+
+    use crate::animations::clip_poses::ObjectClips;
+    use crate::effects::effects::definition::{EffectDefinition, EffectTrigger};
+    use crate::effects::effects::started::{EffectHost, PlacedEffect, StartedEffects};
+    use crate::effects::lens_flares::{FlareCurve, FlareReflection, FlareRules, view_ahead};
+    use crate::effects::particles::collision_heap::ParticleHeap;
+    use crate::effects::surroundings::{GridSurroundings, SurfaceHit, SurfaceTest, SurroundingLight, Surroundings, WindUse};
+    use crate::game::world_clock::WorldClock;
+    use crate::objects::light_locations::{LightListing, LightSearch};
+    use crate::objects::object_attachments::{CarriedSource, CarriedThings, Scales};
+    use crate::objects::object_definitions::AttachmentPolicy;
+    use crate::objects::object_functions::names::FunctionName;
+    use crate::objects::object_markers::{Follow, MarkerAt};
+    use crate::objects::object_placement::{LevelObject, LevelObjects, test_placed_object};
+    use crate::objects::object_states::{ObjectMoment, ObjectStates};
+    use crate::physics::point_physics::Medium;
+    use crate::render::rasterizer_performance_throttles::LevelThrottles;
+    use crate::structures::structure_bsp_constants::ClusterReference;
+    use crate::tag_files::object_load::{ObjectLoadSettings, load_object};
+    use crate::tag_files::test_kits;
+
+    const UNSCALED: Scales = Scales { primary: FunctionName::NONE, secondary: FunctionName::NONE };
+
+    fn cluster(cluster: u16) -> ClusterReference {
+        ClusterReference { bsp: 0, cluster }
+    }
+
+    /// Objects of Halo 3 at `places`, each the root of its own family.
+    fn objects_at(places: &[[f32; 3]]) -> ObjectStates {
+        let kit = test_kits::documents(GameId::Halo3, Vec::new());
+        let objects = (0..).zip(places)
+            .map(|(at, place)| LevelObject { root: ObjectIndex(at), ..test_placed_object(at, "", translation(*place)) })
+            .collect();
+        ObjectStates::new(Arc::new(LevelObjects { game: GameId::Halo3, objects, ..LevelObjects::default() }), &ObjectClips::new(&kit.tags()))
+    }
+
+    /// A Halo 3 flare on the origin of `object`.
+    fn hung(object: u32) -> Carried<LensFlareDefinition> {
+        Carried {
+            definition: Arc::new(LensFlareDefinition::bare(&FlareRules::HALO3, vec![FlareReflection::bare()])),
+            at: MarkerAt { object: ObjectIndex(object), marker: None, node: 0, local: translation([0.0; 3]), follow: Follow::Node },
+            scales: UNSCALED,
+            change_color: None,
+            source: CarriedSource::Attachment { index: 0 },
+            policy: AttachmentPolicy::default(),
+        }
+    }
+
+    /// One tick on from where `clock` is.
+    fn tick(clock: &mut WorldClock) -> ObjectMoment<'static> {
+        let step = clock.advance_ticks(1);
+        ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &[] }
+    }
+
+    fn step_flares(world: &mut FlareWorld, states: &ObjectStates, started: &StartedEffects, around: &dyn Surroundings, moment: ObjectMoment<'_>) {
+        let (throttles, heap) = (LevelThrottles::default(), ParticleHeap::default());
+        let cx = WorldStep { states, started, around, moment, throttles: &throttles, heap: &heap };
+        world.step(&cx, &LightWorld::default(), &ProjectileWorld::default());
+    }
+
+    /// Each attachment flare's object, place and cluster after a step.
+    fn listed(world: &mut FlareWorld, states: &ObjectStates, clock: &mut WorldClock) -> Vec<(Option<ObjectIndex>, [f32; 3], Option<ClusterReference>)> {
+        step_flares(world, states, &StartedEffects::default(), &GridSurroundings::default(), tick(clock));
+        world.iter().map(|flare| (flare.object, flare.input.position, flare.cluster)).collect()
+    }
+
+    /// An object's edit takes its flares along: moved into cluster 1 they are
+    /// listed there at its new place, and an object that is gone lists none.
+    /// The control: an object left alone keeps its place and cluster.
+    #[test]
+    fn an_edited_objects_flares_are_collected_where_it_went() {
+        let mut states = objects_at(&[[3.0, 0.0, 0.0], [3.0, 1.0, 0.0], [3.0, 2.0, 0.0]]);
+        for object in 0..3 {
+            states.set_cluster(ObjectIndex(object), Some(cluster(0)));
+        }
+        let mut world = FlareWorld::new(vec![hung(0), hung(1), hung(1), hung(2)]);
+        let mut clock = WorldClock::for_game(GameId::Halo3);
+        let before = listed(&mut world, &states, &mut clock);
+        assert_eq!(before.len(), 4);
+        assert!(before.iter().all(|(_, _, at)| *at == Some(cluster(0))), "{before:?}");
+
+        states.set_transform(ObjectIndex(1), translation([8.0, 1.0, 0.0]));
+        states.set_cluster(ObjectIndex(1), Some(cluster(1)));
+        states.set_shown(ObjectIndex(2), false);
+        let after = listed(&mut world, &states, &mut clock);
+        let zero = Some(ObjectIndex(0));
+        let one = Some(ObjectIndex(1));
+        assert_eq!(
+            after,
+            [
+                (zero, [3.0, 0.0, 0.0], Some(cluster(0))),
+                (one, [8.0, 1.0, 0.0], Some(cluster(1))),
+                (one, [8.0, 1.0, 0.0], Some(cluster(1))),
+            ]
+        );
+    }
+
+    /// The flares of an object built again join those the level has, in a
+    /// level that had some and in one that had none; what it carried before
+    /// goes.
+    #[test]
+    fn a_rebuilt_objects_flares_join_the_levels() {
+        let states = objects_at(&[[3.0, 0.0, 0.0], [9.0, 0.0, 0.0]]);
+        for loaded in [vec![], vec![hung(0), hung(1)]] {
+            let mut world = FlareWorld::new(loaded.clone());
+            world.replace(&[ObjectIndex(1)], vec![hung(1), hung(1), hung(1)]);
+            let mut clock = WorldClock::for_game(GameId::Halo3);
+            let objects: Vec<_> = listed(&mut world, &states, &mut clock).into_iter().map(|(object, ..)| object).collect();
+            let level = if loaded.is_empty() { vec![] } else { vec![Some(ObjectIndex(0))] };
+            assert_eq!(objects, [level, vec![Some(ObjectIndex(1)); 3]].concat());
+        }
+    }
+
+    /// An object's flare follows the object, which has no mesh at all: moved
+    /// 200 units it is drawn 200 units on, and hidden it is not listed.
+    #[test]
+    fn an_object_flare_follows_its_object_not_the_objects_mesh() {
+        let mut states = objects_at(&[[10.0, 2.0, 1.0]]);
+        let mut world = FlareWorld::new(vec![hung(0)]);
+        let mut clock = WorldClock::for_game(GameId::Halo3);
+        let drawn = |world: &FlareWorld| {
+            let mut out = Vec::new();
+            for flare in world.iter() {
+                flare.sprites(FunctionsAt::EMPTY, &view_ahead(), 0.0, 1.0, &mut out);
+            }
+            out.iter().map(|sprite| sprite.center).collect::<Vec<_>>()
+        };
+        let near = |drawn: &[[f32; 3]], at: [f32; 3]| drawn.len() == 1 && (0..3).all(|axis| (drawn[0][axis] - at[axis]).abs() < 1e-3);
+        listed(&mut world, &states, &mut clock);
+        let start = drawn(&world);
+        assert!(near(&start, [10.0, 2.0, 1.0]), "{start:?}");
+        states.set_transform(ObjectIndex(0), translation([210.0, 2.0, 1.0]));
+        listed(&mut world, &states, &mut clock);
+        let moved = drawn(&world);
+        assert!(near(&moved, [210.0, 2.0, 1.0]), "{moved:?}");
+        states.set_shown(ObjectIndex(0), false);
+        assert!(listed(&mut world, &states, &mut clock).is_empty());
+    }
+
+    /// Halo 2 hands a light's flare its light's place without the marker's
+    /// scale, which an attachment's flare takes: with `scale by marker` a
+    /// reflection of radius 3 is 3 on a light whose marker is scaled 2, and 6
+    /// on an attachment.
+    #[test]
+    fn a_halo_2_lights_flare_ignores_its_markers_scale() {
+        let now = CarriedNow {
+            object: None,
+            frame: [-2.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 2.0, 10.0, 0.0, 0.0],
+            functions: FunctionsAt::EMPTY,
+            change_color: None,
+            scales: [FunctionValue::ON; 2],
+            time: 0.0,
+            age: 0.0,
+            made_by_effect: false,
+        };
+        let growing = FlareReflection { radius: FlareCurve::Bounds([1.0, 3.0]), ..FlareReflection::bare() };
+        let mut flare = LensFlareDefinition::bare(&FlareRules::HALO2, vec![growing]);
+        flare.flags.scale_by_marker = true;
+        let extent = |input: &FlareInput| {
+            let mut out = Vec::new();
+            flare.sprites(input, FunctionsAt::EMPTY, &view_ahead(), 0.0, 1.0, &mut out);
+            out[0].extent
+        };
+        let light = input_at(&now, [1.0; 3], 1.0, 0.0);
+        assert_eq!(light.light_scale, 1.0);
+        assert_eq!(extent(&light), [3.0; 2]);
+        assert_eq!(extent(&attachment_input(&now, FlareMath::Halo2)), [6.0; 2], "the control: an attachment's");
+    }
+
+    /// The grid, in cluster 2 past x 50.
+    #[derive(Debug, Default)]
+    struct Clustered(GridSurroundings);
+
+    impl Surroundings for Clustered {
+        fn first_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit> {
+            self.0.first_hit(from, step, test)
+        }
+        fn medium(&self, at: [f32; 3]) -> Medium {
+            self.0.medium(at)
+        }
+        fn current(&self, at: [f32; 3]) -> [f32; 3] {
+            self.0.current(at)
+        }
+        fn wind(&self, at: [f32; 3], time: f64, use_: WindUse) -> [f32; 3] {
+            self.0.wind(at, time, use_)
+        }
+        fn cluster(&self, at: [f32; 3]) -> Option<ClusterReference> {
+            (at[0] > 50.0).then(|| cluster(2))
+        }
+        fn light(&self, at: [f32; 3]) -> SurroundingLight {
+            self.0.light(at)
+        }
+        fn sheltered(&self, at: [f32; 3]) -> bool {
+            self.0.sheltered(at)
+        }
+        fn light_listing(&self, search: &LightSearch) -> Option<LightListing> {
+            self.0.light_listing(search)
+        }
+    }
+
+    /// Halo 3's Covenant cruiser `running` effect: one event of 3 to 8
+    /// seconds with two lens flare parts (`engines`, which does not autofade).
+    const CRUISER: &str = r"objects\levels\dlc\midship\cov_cruiser\fx\running";
+
+    /// With `BLAM_TEST_H3EK`: the effect flares of the cruiser's effect,
+    /// placed in the level at x 100 in cluster 1 and played on an object at x
+    /// 20 whose functions `prepare` sets, a tick after both began; `played`
+    /// takes the scales it is played with. The object's states come back too.
+    fn kit_effect_flares(around: &dyn Surroundings, played: Scales, prepare: impl FnOnce(&mut ObjectStates)) -> Option<(Vec<RunningFlare>, ObjectStates)> {
+        let tags = test_kits::kit(GameId::Halo3)?.tags();
+        let effect = TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: CRUISER.to_owned() };
+        if !tags.exists(&effect) {
+            eprintln!("skipping: the Halo 3 kit has no {CRUISER}");
+            return None;
+        }
+        let object = LevelObject { root: ObjectIndex(0), ..test_placed_object(0, "", translation([20.0, 0.0, 0.0])) };
+        let objects = LevelObjects { game: GameId::Halo3, objects: vec![object], ..LevelObjects::default() };
+        let placed = PlacedEffect { effect: effect.clone(), frame: translation([100.0, 0.0, 0.0]), cluster: Some(cluster(1)), placement: 0 };
+        let mut started = StartedEffects::new(&objects, &CarriedThings::default(), &[placed], &tags);
+        let mut states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&tags));
+        states.set_cluster(ObjectIndex(0), Some(cluster(3)));
+        prepare(&mut states);
+        let mut clock = WorldClock::for_game(GameId::Halo3);
+        let first = tick(&mut clock);
+        started.step(&states, &first);
+        let host = EffectHost::Object(MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: translation([0.0; 3]), follow: Follow::Node });
+        // Within the next step, after the last.
+        started.play(&effect, host, EffectTrigger::Named, played, first.time + 0.01).expect("the cruiser's effect plays");
+        let next = tick(&mut clock);
+        started.step(&states, &next);
+        let mut world = FlareWorld::default();
+        step_flares(&mut world, &states, &started, around, next);
+        Some((world.iter().cloned().collect(), states))
+    }
+
+    /// The level's own effect's flare is listed in the cluster its point is
+    /// in, else in the one it was placed in; one on an object, in its object's.
+    #[test]
+    fn effects_are_listed_where_they_are_located() {
+        let Some((flares, _)) = kit_effect_flares(&GridSurroundings::default(), UNSCALED, |_| {}) else { return };
+        let of = |flares: &[RunningFlare], object: Option<ObjectIndex>| -> Vec<Option<ClusterReference>> {
+            flares.iter().filter(|flare| flare.source == FlareSourceKind::Effect && flare.object == object).map(|flare| flare.cluster).collect()
+        };
+        assert_eq!(of(&flares, None), [Some(cluster(1)); 2], "placed in cluster 1, and in none by its point");
+        assert_eq!(of(&flares, Some(ObjectIndex(0))), [Some(cluster(3)); 2], "its object's");
+        let Some((flares, _)) = kit_effect_flares(&Clustered::default(), UNSCALED, |_| {}) else { return };
+        assert_eq!(of(&flares, None), [Some(cluster(2)); 2], "its point's, not where it was placed");
+    }
+
+    /// A part that its effect's scale does not touch (`type-specific scale`
+    /// off) burns whole while it runs, whatever the function its effect was
+    /// played with reads.
+    #[test]
+    fn an_effects_flare_burns_whole_while_its_function_is_on() {
+        let name = FunctionName::of("test flare scale");
+        let played = Scales { primary: name, secondary: FunctionName::NONE };
+        let Some((flares, states)) = kit_effect_flares(&GridSurroundings::default(), played, |states| {
+            states.watch(ObjectIndex(0), &[name]);
+            states.set_input(ObjectIndex(0), name, Some(0.25));
+        }) else {
+            return;
+        };
+        assert_eq!(states.function(ObjectIndex(0), name), FunctionValue { value: 0.25, on: true }, "the control: the function reads 0.25");
+        let on_object: Vec<f32> = flares.iter().filter(|flare| flare.object == Some(ObjectIndex(0))).map(|flare| flare.input.scale).collect();
+        assert_eq!(on_object, [1.0; 2]);
+    }
+
+    /// With `BLAM_TEST_H2EK`: the energy sword's `blade_aged` effect has a
+    /// lens flare part, and the flak bolt's armed effect light volume parts.
+    #[test]
+    fn halo_2_effects_bring_their_lens_flares_and_light_volumes() {
+        let Some(kit) = test_kits::kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let has = |path: &str, kind: fn(&EffectPartKind) -> bool| {
+            let effect = tags.runtime::<EffectDefinition>((b"effe", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+            effect.events.iter().flat_map(|event| &event.parts).any(|part| kind(&part.kind))
+        };
+        let sword = r"effects\objects\weapons\melee\energy_blade\blade_aged";
+        assert!(has(sword, |kind| matches!(kind, EffectPartKind::Flare(_))), "the sword's lens flare");
+        let bolt = r"effects\objects\weapons\support_high\flak_cannon\flak_bolt_armed";
+        assert!(has(bolt, |kind| matches!(kind, EffectPartKind::Volume(_))), "the armed bolt's light volume");
+    }
+
+    /// With `BLAM_TEST_H3EK` and `BLAM_TEST_ODSTEK`: the Covenant portable
+    /// light's light names its own lens flare, which comes with it.
+    #[test]
+    fn a_lights_own_lens_flare_comes_with_it() {
+        let path = r"objects\levels\solo\070_waste\cov_portable_light\cov_portable_light";
+        for game in [GameId::Halo3, GameId::Halo3Odst] {
+            let Some(kit) = test_kits::kit(game) else { continue };
+            let tags = kit.tags();
+            let tag = TagReference { group: Some(u32::from_be_bytes(*b"mach")), path: path.to_owned() };
+            let settings = ObjectLoadSettings { game_shaders: true, ..ObjectLoadSettings::default() };
+            let loaded = load_object(&tag, &settings, &tags).unwrap_or_else(|error| panic!("{game:?}: {path}: {error}"));
+            let flares: Vec<&str> = loaded.carried.lights.iter().filter_map(|light| light.definition.flare()).map(|flare| flare.tag.path.as_str()).collect();
+            assert_eq!(flares, [r"objects\levels\solo\070_waste\cov_portable_light\cov_light"], "{game:?}");
+        }
     }
 }

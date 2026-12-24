@@ -118,11 +118,11 @@ fn lamp_map(cx: &FrameContext<'_>, light: &RerenderLight, view: View, rules: &Re
     let generate = ShadowGenerate {
         entry: SHADOW_GENERATE,
         // The material's kit PCF uses step(receiver, stored).
-        state: PassState {
+        state: Some(PassState {
             depth_compare: CompareKey::new(wgpu::CompareFunction::LessEqual),
             bias: DepthBiasKey::new(0, bias.slope),
             ..bias.state()
-        },
+        }),
         clear: ClearValues { depth: Some(1.0), ..ClearValues::default() },
     };
     let view = View { projection: with_depth_moved(lamp_depth(view.projection), bias.constant), ..view };
@@ -285,5 +285,45 @@ mod tests {
         assert!((depth(&sample, -10.0) - 1.0).abs() < 1e-6);
         assert!(depth(&stored, -3.0) < depth(&sample, -5.0));
         assert!(depth(&stored, -3.0) > depth(&sample, -2.0));
+    }
+
+    /// A Reach light drawn again over its receivers is light 0 of one, with its
+    /// own rows, its own shadow matrix and the switch of its map: on with a
+    /// map, off without.
+    #[test]
+    fn a_reach_light_drawn_again_is_light_0_of_one() {
+        let constants = std::array::from_fn(|row| [row as f32 + 1.0; 4]);
+        let light = RerenderLight {
+            light: 3,
+            color: [1.0; 3],
+            volume: LightVolume::Sphere { center: [0.0, 0.0, 3.0], reach: 5.0 },
+            scissor: [0, 0, 64, 64],
+            receivers: Arc::default(),
+            pattern: None,
+            shadow: Some(0),
+            constants,
+        };
+        let view = View { size: [64, 64], ..View::default() };
+        let lamp = View { projection: reversed_projection(1.0, 1.0, 0.1, Some(10.0)), ..view };
+        let value = |draw: &DrawOverrides, name: &str| draw.values.iter().find(|(_, known, _)| *known == name).map(|(.., value)| value.clone());
+
+        let mapped = uniforms(&light, &view, Some(lamp), Some(TargetRef::Frame(TargetId::RerenderShadowMap)), false);
+        for name in ["simple_light_count", "v_simple_light_count"] {
+            assert_eq!(value(&mapped, name), Some(OverrideValue::Int(1)), "{name}");
+        }
+        let Some(OverrideValue::Rows(rows)) = value(&mapped, "simple_lights") else { panic!("the light's rows") };
+        assert_eq!(rows.len(), 40);
+        assert_eq!(rows[..5], constants, "the light is light 0");
+        assert!(rows[5..].iter().all(|row| *row == [0.0; 4]));
+        assert_eq!(value(&mapped, "dynamic_light_shadowing"), Some(OverrideValue::Int(1)));
+        let Some(OverrideValue::Matrix(projection)) = value(&mapped, "Shadow_Projection") else { panic!("its shadow matrix") };
+        let sampled = sampled_projection(lamp);
+        assert_eq!(projection, std::array::from_fn(|i| sampled[i / 4][i % 4]));
+        assert!(mapped.textures.iter().any(|(_, slot, _)| matches!(slot, TextureSlot::Name("shadow_depth_map_1"))));
+
+        let unmapped = uniforms(&light, &view, None, None, false);
+        assert_eq!(value(&unmapped, "dynamic_light_shadowing"), Some(OverrideValue::Int(0)));
+        assert_eq!(value(&unmapped, "Shadow_Projection"), Some(OverrideValue::Matrix(std::array::from_fn(|i| MAT4_IDENTITY[i / 4][i % 4]))));
+        assert!(unmapped.textures.is_empty());
     }
 }

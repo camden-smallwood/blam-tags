@@ -6,14 +6,17 @@ use std::sync::Arc;
 
 use blam_tags::math::real_math::{length, minus};
 
-use crate::effects::effect_world::{PartKey, RunningPart, WorldStep};
+use crate::effects::effect_lightprobe::effect_light;
+use crate::effects::effect_world::{PartKey, RunningPart, WorldStep, started_by};
 use crate::effects::effects::definition::EffectPartKind;
 use crate::effects::light_volumes::{VolumeLocation, attachment_key, origin};
+use crate::effects::tracer_properties_halo4::TINT_FROM_LIGHTMAP;
 #[cfg(test)]
 use crate::effects::tracer_properties_halo4::TracerState;
 use crate::math::random_math::Random;
 use crate::objects::object_attachments::{Carried, CarriedThings};
 use crate::objects::object_placement::ObjectIndex;
+use crate::render::render_exposure::{effect_probe_color, lightmap_tint_rgbe};
 use crate::render::render_view::View;
 
 pub mod tracer_definitions;
@@ -76,6 +79,14 @@ impl TracerWorld {
         self.runs.retain(|_, run| run.location.now().object.is_none_or(|object| !family.contains(&object)));
     }
 
+    /// What `family` hangs on itself is now `tracers`: it draws other
+    /// permutations. What its effects made stays.
+    pub(crate) fn rehang(&mut self, family: &[ObjectIndex], tracers: Vec<Carried<TracerDefinition>>) {
+        self.attached.retain(|item| !family.contains(&item.at.object));
+        self.attached.extend(tracers);
+        self.runs.retain(|key, _| !family.iter().any(|object| key.run == attachment_key(*object, 0).run));
+    }
+
     pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
         for run in self.runs.values_mut() {
             run.live = false;
@@ -103,7 +114,7 @@ impl TracerWorld {
         }
         let mut spawned = 0;
         let eye = cx.moment.eyes.first().map(|view| view.position);
-        self.runs.retain(|_, run| {
+        self.runs.retain(|key, run| {
             if run.definition.point_to_point {
                 return run.live;
             }
@@ -111,6 +122,14 @@ impl TracerWorld {
             let now = run.location.now();
             let at = origin(&now.frame);
             let distance = eye.map_or(0.0, |eye| length(minus(eye, at)));
+            // The rgbe tint of the effect's lightprobe now, for the elements
+            // tinted from the lightmap (Halo 4 Sapien 0x1409BCAA9); a part no
+            // effect started reads the default sample.
+            let tinted = run.live && run.definition.tracers.iter().any(|element| element.appearance & TINT_FROM_LIGHTMAP != 0);
+            let tint = tinted
+                .then(|| effect_light(cx.states, cx.around, started_by(cx.started, *key), at))
+                .flatten()
+                .map(|light| lightmap_tint_rgbe(light.color.unwrap_or_else(|| effect_probe_color(None))));
             for (element, running) in run.definition.tracers.iter().zip(&mut run.elements) {
                 if element.most_profiles <= 0 { continue; }
                 let trail = &mut running.trail;
@@ -122,6 +141,7 @@ impl TracerWorld {
                 }
                 let state = element.state(&now, running.seeds, run.progress, distance, trail.speed, trail.length);
                 if run.live {
+                    trail.tint = tint.filter(|_| element.appearance & TINT_FROM_LIGHTMAP != 0);
                     trail.place_to(element, &state, at, &mut spawned);
                 }
                 trail.update(element, &state, dt);

@@ -15,6 +15,7 @@ pub mod structure_prefabs_halo4;
 pub mod structure_runtime_decals;
 pub mod structure_runtime_decals_reach;
 pub mod structure_seams;
+pub mod structure_super_nodes_reach;
 // Ares names the file after its folder (`structures/structures.cpp`).
 #[allow(clippy::module_inception)]
 pub mod structures;

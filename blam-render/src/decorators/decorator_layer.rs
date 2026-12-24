@@ -37,7 +37,7 @@ use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{DrawOverrides, DrawStage, OverrideValue, StageDesc, StageKind, StageView, StippleDraw, StippleMode, TextureSlot};
 use crate::render::render_visibility::VisibleSet;
 use crate::render::views::game_views::{Halo3Game, Halo3View, Halo3ViewState, Halo4Game, Halo4View, Halo4ViewState, ReachGame, ReachView, ReachViewState, SunLight, WindView};
-use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::material_build::{MaterialBuild, guarded_material};
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId, MaterialTexture};
 
 use super::decorator_instances::{instance_layout, mesh_layout, placement_ranges, write_vertex};
@@ -90,8 +90,18 @@ struct PlantDraw {
     prefix: Option<Arc<[u32]>>,
 }
 
-type ClusterSuns = BTreeMap<(BspIndex, u16), SunLight>;
+pub type ClusterSuns = BTreeMap<(BspIndex, u16), SunLight>;
 type BspSuns = BTreeMap<BspIndex, ([f32; 4], [f32; 4])>;
+
+/// Halo 3's and ODST's skies and what each cluster sees, for the sun the
+/// decorators take as the frame walks its clusters ([`decorator_suns`]).
+#[derive(Default)]
+struct SkySuns {
+    /// Each scenario sky's sun, `None` for a sky without `sky lights`.
+    skies: Vec<Option<SunLight>>,
+    /// The sky index each cluster sees, as the zone set stores it.
+    clusters: BTreeMap<(BspIndex, u16), i16>,
+}
 
 pub struct DecoratorLayer<P: DecoratorPass> {
     pub sets: Vec<DecoratorSetBuffers>,
@@ -100,7 +110,7 @@ pub struct DecoratorLayer<P: DecoratorPass> {
     wind: DecoratorWind,
     level_wind: Option<Arc<LevelWind>>,
     preview_wind: Option<Arc<Wind>>,
-    suns: ClusterSuns,
+    skies: SkySuns,
     bsp_suns: BspSuns,
 }
 
@@ -162,9 +172,9 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
             Some(wind) => (DecoratorWind::load(cx, wind, rules.wind_rule), None),
             None => DecoratorWind::preview(cx, rules.wind_rule),
         };
-        let (suns, bsp_suns) = suns(cx);
+        let (skies, bsp_suns) = suns(cx);
         let throttle = cx.level.and_then(|level| level.throttles.set.decorator_fade_scale).unwrap_or(1.0);
-        Ok(Self { sets, builder, throttle, wind, level_wind, preview_wind, suns, bsp_suns })
+        Ok(Self { sets, builder, throttle, wind, level_wind, preview_wind, skies, bsp_suns })
     }
 
     pub fn sets_builder(&self) -> Arc<dyn DecoratorSets> {
@@ -211,6 +221,12 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
             game.overrides(&mut batch.overrides, page.map_or(1.0, |page| page.sway));
         }
         let clusters: BTreeSet<_> = cx.visible.clusters.iter().map(|cluster| (cluster.bsp, cluster.cluster)).collect();
+        let cluster_suns = if matches!(game, ViewLook::Halo3(_)) && !lit && (warm || draw_decorators) {
+            let drawn: BTreeSet<_> = self.sets.iter().flat_map(|set| &set.clusters).filter_map(|listed| listed.first()).map(|cluster| (cluster.bsp, cluster.cluster)).collect();
+            decorator_suns(&cx.visible.clusters, &drawn, &self.skies.clusters, &self.skies.skies)
+        } else {
+            ClusterSuns::new()
+        };
         if warm || draw_decorators {
             for set in &self.sets {
                 let Some(definition) = &set.definition else { continue };
@@ -223,7 +239,9 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
                     let reach_x = (distance - sphere.radius).max(0.0) * reach_scale;
                     let lod_view = LodView { fov, throttle: self.throttle, h4_scale, reach_x };
                     let selected = page.and_then(|page| page.level).map(|level| usize::from(level).min(definition.levels.len().saturating_sub(1)));
-                    let choice = selected.or((lit && rule == DecoratorLodRule::Halo3Fade).then_some(0)).map_or_else(
+                    // A page with the fade on asks for no level: Halo 3 and
+                    // ODST then fade by the set's distances as the game does.
+                    let choice = selected.map_or_else(
                         || choose(rule, definition, &lods, distance, sphere.radius, lod_view),
                         |level| Some((level, 1.0, false)),
                     );
@@ -232,7 +250,7 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
                         Some(Decimation::Halo4 { speed, start_distance, floor }) => halo4_decimation_shares(speed, start_distance, floor, distance, h4_scale, pixel_scale),
                         None => (1.0, 1.0),
                     };
-                    let sun = self.sun(set.bsp, listed.first().copied(), game, lit);
+                    let sun = self.sun(set.bsp, listed.first().copied(), &cluster_suns, game, lit);
                     for draw in &block.draws {
                         let slot = set.slots.start + draw.slot;
                         let choices = if warm {
@@ -272,12 +290,8 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
                             match rule {
                                 DecoratorLodRule::Halo3Fade => {
                                     let lod = definition.levels[0].lod;
-                                    let fade = if lit || warm {
-                                        [0.0, fade, 0.0, 0.0]
-                                    } else {
-                                        let slope = 0.7 / (self.throttle / fov * (lod.start - lod.end)).min(-1e-4);
-                                        [slope, 1.0 - self.throttle / fov * lod.start * slope, 0.0, 0.0]
-                                    };
+                                    let whole = (warm || selected.is_some()).then_some(fade);
+                                    let fade = halo3_lod_constants(lod.start, lod.end, self.throttle / fov, whole);
                                     batch.overrides.values.extend([
                                         row(slot, "sun_direction", sun.0), row(slot, "sun_color", sun.1), row(slot, "LOD_constants", fade),
                                     ]);
@@ -312,12 +326,12 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
         })
     }
 
-    fn sun(&self, bsp: BspIndex, cluster: Option<ClusterReference>, game: ViewLook<'_>, page: bool) -> ([f32; 4], [f32; 4]) {
+    fn sun(&self, bsp: BspIndex, cluster: Option<ClusterReference>, suns: &ClusterSuns, game: ViewLook<'_>, page: bool) -> ([f32; 4], [f32; 4]) {
         if page {
             return ([0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 0.0]);
         }
         let sun = match game {
-            ViewLook::Halo3(_) => cluster.and_then(|cluster| self.suns.get(&(cluster.bsp, cluster.cluster))).copied().unwrap_or_default(),
+            ViewLook::Halo3(_) => cluster.and_then(|cluster| suns.get(&(cluster.bsp, cluster.cluster))).copied().unwrap_or(FRAME_START_SUN),
             ViewLook::Reach(view) => {
                 let (direction, mut intensity) = self.bsp_suns.get(&bsp).copied().unwrap_or(([0.0, 0.0, 1.0, 1.0], [0.0; 4]));
                 for channel in &mut intensity[..3] {
@@ -416,7 +430,17 @@ enum ViewLook<'a> {
 impl ViewLook<'_> {
     fn overrides(self, out: &mut DrawOverrides, sway: f32) {
         let wind = match self {
-            Self::Halo3(view) => &view.wind,
+            Self::Halo3(view) => {
+                // The view's simple lights go to the decorators' own block just
+                // before they draw (Halo 3 Sapien 0x1407EB7E0); its count is a
+                // float4.
+                let simple = &view.lights.simple;
+                out.values.extend([
+                    (None, "v_simple_light_count", OverrideValue::Vec4([simple.count as f32, 0.0, 0.0, 0.0])),
+                    (None, "v_simple_lights", OverrideValue::Rows(Arc::from(simple.rows))),
+                ]);
+                &view.wind
+            }
             Self::Reach(view) => {
                 cloud(view, out);
                 wetness(view, out);
@@ -532,25 +556,19 @@ fn reach_lod_scales(view: &View, throttle: f32) -> Option<(f32, f32)> {
     Some((projection_scale, projection_scale * 1.718_672_9 / throttle))
 }
 
-fn suns(cx: &LoadCx<'_>) -> (ClusterSuns, BspSuns) {
+fn suns(cx: &LoadCx<'_>) -> (SkySuns, BspSuns) {
     let Some(level) = cx.level else { return Default::default() };
-    let sky = |index: usize| {
-        let (intensity, toward) = level.assembly.skies.get(index)?.sun?;
-        Some(SunLight { intensity, toward })
-    };
-    let first = (0..level.assembly.skies.len()).find_map(sky);
+    let skies = level.assembly.skies.iter().map(|sky| sky.sun.map(|(intensity, toward)| SunLight { intensity, toward })).collect();
     let mut clusters = BTreeMap::new();
     let mut bsps = BTreeMap::new();
     for bsp in &level.assembly.bsps {
-        let mut last = first.unwrap_or_default();
         if let Some(portals) = level.portals.bsp(bsp.index) {
             for (index, _) in portals.clusters.iter().enumerate() {
                 let Ok(cluster) = u16::try_from(index) else { break };
                 let cluster = ClusterReference { bsp: bsp.index, cluster };
-                if let Some(sun) = level.portals.visible_sky(cluster).and_then(|index| usize::try_from(index).ok()).and_then(sky) {
-                    last = sun;
+                if let Some(sky) = level.portals.visible_sky(cluster) {
+                    clusters.insert((cluster.bsp, cluster.cluster), sky);
                 }
-                clusters.insert((cluster.bsp, cluster.cluster), last);
             }
         }
         let sun = if let Some(reach) = level.assembly.reach() {
@@ -568,15 +586,57 @@ fn suns(cx: &LoadCx<'_>) -> (ClusterSuns, BspSuns) {
         };
         bsps.insert(bsp.index, sun);
     }
-    (clusters, bsps)
+    (SkySuns { skies, clusters }, bsps)
 }
 
-/// Halo 3 0x1407F42EC, ODST 0x14087E2C0: a skyless cluster retains the sun
-/// set by the last sky in its BSP, with the first lit sky as the initial sun.
-pub fn decorator_sun_of(cluster: ClusterReference, suns: &[(ClusterReference, Option<SunLight>)], first: Option<SunLight>) -> SunLight {
-    suns.iter().filter(|(other, _)| other.bsp == cluster.bsp && other.cluster <= cluster.cluster)
-        .filter_map(|(other, sun)| sun.map(|sun| (other.cluster, sun)))
-        .max_by_key(|&(cluster, _)| cluster).map(|(_, sun)| sun).or(first).unwrap_or_default()
+/// The sun each frame starts its decorators with: Halo 3 Sapien 0x1407F43B4
+/// stores `(0, 0, 1)` and white (0x14100EFA0, 0x140E97B60) before the walk.
+pub const FRAME_START_SUN: SunLight = SunLight { intensity: [1.0; 3], toward: [0.0, 0.0, 1.0] };
+
+/// The sun of a sky without `sky lights`, or of an index past the skies:
+/// Halo 3 0x14068DB70 (ODST 0x1406C8E90) writes white and `(0, 0, -1)`
+/// (0x140E46B64) before it looks for the sky's last light.
+pub const UNLIT_SKY_SUN: SunLight = SunLight { intensity: [1.0; 3], toward: [0.0, 0.0, -1.0] };
+
+/// The sun of each cluster's decorators in one frame. Halo 3 0x1407F4250
+/// (ODST 0x14087E2C0) walks the visible clusters in order; a cluster with
+/// decorators (`drawn`) asks for its visible sky (`cluster_skies`). An index
+/// of -1, or none, keeps the sun bound before, from the cluster drawn before
+/// it; another sky than the last asked for binds that sky's sun, white straight
+/// down where it has no light ([`UNLIT_SKY_SUN`]).
+pub fn decorator_suns(
+    order: &[ClusterReference],
+    drawn: &BTreeSet<(BspIndex, u16)>,
+    cluster_skies: &BTreeMap<(BspIndex, u16), i16>,
+    skies: &[Option<SunLight>],
+) -> ClusterSuns {
+    let mut out = ClusterSuns::new();
+    let (mut sun, mut last) = (FRAME_START_SUN, None);
+    for cluster in order {
+        let key = (cluster.bsp, cluster.cluster);
+        if !drawn.contains(&key) {
+            continue;
+        }
+        if let Some(sky) = cluster_skies.get(&key).copied().filter(|&sky| sky != -1)
+            && last != Some(sky)
+        {
+            sun = usize::try_from(sky).ok().and_then(|sky| skies.get(sky).copied().flatten()).unwrap_or(UNLIT_SKY_SUN);
+            last = Some(sky);
+        }
+        out.entry(key).or_insert(sun);
+    }
+    out
+}
+
+/// Halo 3's and ODST's `LOD_constants` as `(slope, offset)`: `whole` holds
+/// the level at that fade; otherwise the set fades from `start` to `end`,
+/// scaled by the throttle over the lens (`scale`).
+fn halo3_lod_constants(start: f32, end: f32, scale: f32, whole: Option<f32>) -> [f32; 4] {
+    if let Some(fade) = whole {
+        return [0.0, fade, 0.0, 0.0];
+    }
+    let slope = 0.7 / (scale * (start - end)).min(-1e-4);
+    [slope, 1.0 - scale * start * slope, 0.0, 0.0]
 }
 
 impl<P: DecoratorPass> DecoratorSets for SetBuilder<P> {
@@ -674,7 +734,8 @@ fn prepare(pass: &impl DecoratorPass, cx: &MaterialBuild<'_>, set: &Arc<Decorato
                 });
                 plants.push(plant);
             }
-            Ok(pass.material(cx, set, index).map(|material| (material, plants)))
+            let named = cx.tags.key(model).ok();
+            Ok(guarded_material(cx.tags, named.as_ref(), || pass.material(cx, set, index)).map(|material| (material, plants)))
         })();
         match built {
             Ok(level) => levels.push(level),
@@ -899,6 +960,23 @@ mod tests {
         assert!(unlit.contains(&(None, "v_simple_lights", OverrideValue::Rows(Arc::from([[0.0; 4]; 40])))));
     }
 
+    /// Halo 3 Sapien 0x140840C90 gives the decorator shader the count as a
+    /// float4 (150028h) and the view's 8 lights of 5 rows (150000h).
+    #[test]
+    fn halo3_decorators_take_the_views_simple_lights() {
+        let row = [3.0, 1.5, 0.5, 1.0];
+        let mut view = Halo3View::default();
+        view.lights.simple.count = 1;
+        view.lights.simple.rows[2] = row;
+        let mut out = DrawOverrides::default();
+        ViewLook::Halo3(&view).overrides(&mut out, 1.0);
+        assert!(out.values.contains(&(None, "v_simple_light_count", OverrideValue::Vec4([1.0, 0.0, 0.0, 0.0]))));
+        let Some((None, _, OverrideValue::Rows(rows))) = out.values.iter().find(|(_, name, _)| *name == "v_simple_lights") else {
+            panic!("no light rows for the decorators");
+        };
+        assert_eq!((rows.len(), rows[2]), (40, row));
+    }
+
     #[test]
     fn strip_restarts_and_degenerates_keep_their_places() {
         let strip = DecoratorStrips { subparts: vec![Box::from([7, 8, 9, 9, 6, u32::MAX, 4, 5, 6, 7])] };
@@ -977,14 +1055,54 @@ mod tests {
         assert_eq!(reach_decimation_shares(0.125, 0.0, 8.0, 0.25), (1.0, 1.0));
     }
 
+    /// Halo 3 0x1407F4250 and 0x14068DB70: a cluster that sees a sky without
+    /// lights gets white straight down, not the sun of the cluster before it;
+    /// a cluster that sees none (-1) keeps the sun bound before it in the
+    /// walk; the frame starts white straight up. The control: a lit sky gives
+    /// its own light.
     #[test]
-    fn skyless_clusters_keep_the_last_sun_of_their_bsp() {
-        let first = SunLight { toward: [0.0, 0.0, 1.0], intensity: [0.5; 3] };
-        let later = SunLight { toward: [1.0, 0.0, 0.0], intensity: [0.2; 3] };
-        let cluster = |bsp, cluster| ClusterReference { bsp, cluster };
-        let suns = [(cluster(1, 4), Some(later)), (cluster(1, 1), Some(first)), (cluster(2, 5), Some(first)), (cluster(1, 6), None)];
-        assert_eq!(decorator_sun_of(cluster(1, 6), &suns, Some(first)), later);
-        assert_eq!(decorator_sun_of(cluster(0, 7), &suns, Some(first)), first);
-        assert_eq!(decorator_sun_of(cluster(0, 7), &suns, None).intensity, [0.0; 3]);
+    fn a_sky_without_lights_gives_the_games_white_sun_straight_down() {
+        let lit = SunLight { toward: [0.3, 0.4, 0.866], intensity: [0.5, 0.4, 0.3] };
+        let skies = [Some(lit), None];
+        let cluster = |cluster| ClusterReference { bsp: 0, cluster };
+        let order = [cluster(4), cluster(1), cluster(2), cluster(3), cluster(5), cluster(6)];
+        let drawn: BTreeSet<_> = [1, 2, 3, 4, 5].map(|cluster| (0, cluster)).into_iter().collect();
+        let seen = BTreeMap::from([((0, 1), 0), ((0, 2), 1), ((0, 3), -1), ((0, 5), 9)]);
+        let suns = decorator_suns(&order, &drawn, &seen, &skies);
+        assert_eq!(suns[&(0, 4)], FRAME_START_SUN, "no sky before any: the frame's start");
+        assert_eq!(suns[&(0, 1)], lit, "control: a lit sky gives its light");
+        assert_eq!(suns[&(0, 2)], UNLIT_SKY_SUN, "an unlit sky: white, straight down");
+        assert_eq!(suns[&(0, 3)], UNLIT_SKY_SUN, "no sky keeps the sun of the cluster drawn before");
+        assert_eq!(suns[&(0, 5)], UNLIT_SKY_SUN, "a sky index past the skies");
+        assert!(!suns.contains_key(&(0, 6)), "a cluster without decorators asks nothing");
+        assert_eq!(UNLIT_SKY_SUN, SunLight { intensity: [1.0; 3], toward: [0.0, 0.0, -1.0] });
+    }
+
+    /// The Distance card's fade on asks for no level: Halo 3's constants then
+    /// fade from the set's start to its end; held, the level draws whole.
+    #[test]
+    fn halo3_fade_runs_from_start_to_end_unless_a_level_is_held() {
+        let [slope, offset, ..] = halo3_lod_constants(10.0, 20.0, 1.0, None);
+        assert!((10.0 * slope + offset - 1.0).abs() < 1e-5, "whole at the start");
+        assert!((20.0 * slope + offset - 0.3).abs() < 1e-5, "0.7 gone at the end");
+        assert_eq!(halo3_lod_constants(10.0, 20.0, 1.0, Some(1.0)), [0.0, 1.0, 0.0, 0.0], "control: a held level is whole");
+    }
+
+    /// The decorators draw in the wind of the frame: its gusts as they are,
+    /// its bend scaled by the page's Sway, and its time while anything sways.
+    /// Sway off holds the wind still, its time at 0.
+    #[test]
+    fn the_wind_of_the_frame_follows_the_pages_sway() {
+        let mut view = Halo3View::default();
+        view.wind.constants = [[0.25, 0.5, 0.125, 0.0], [0.5, -1.0, 2.0, 2.5]];
+        let wind = |sway| {
+            let mut out = DrawOverrides::default();
+            ViewLook::Halo3(&view).overrides(&mut out, sway);
+            let value = |name| out.values.iter().find(|(slot, held, _)| slot.is_none() && *held == name).map(|(_, _, value)| value.clone());
+            (value("wind_data"), value("wind_data2"))
+        };
+        assert_eq!(wind(1.0), (Some(OverrideValue::Vec4([0.25, 0.5, 0.125, 0.0])), Some(OverrideValue::Vec4([0.5, -1.0, 2.0, 2.5]))));
+        assert_eq!(wind(0.5).1, Some(OverrideValue::Vec4([0.25, -0.5, 1.0, 2.5])), "half the bend, the same time");
+        assert_eq!(wind(0.0), (Some(OverrideValue::Vec4([0.25, 0.5, 0.125, 0.0])), Some(OverrideValue::Vec4([0.0; 4]))), "Sway off holds it");
     }
 }

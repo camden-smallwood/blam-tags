@@ -327,4 +327,95 @@ mod tests {
         assert!(near(translucency(0.0), [4.0 / 9.0, 4.0 / 9.0, 1.0 / 9.0, 0.0]));
         assert!(near(translucency(0.5), [0.48, 0.24, 0.28, 0.5]));
     }
+
+    /// With `game`'s kit: every decorator set reads, or says why it cannot,
+    /// and none has a render shader that is no option of the game.
+    fn every_set_reads(game: GameId) {
+        use crate::tag_files::test_kits::{kit, kit_root, tags_under};
+        let (Some(root), Some(kit)) = (kit_root(game), kit(game)) else { return };
+        let mut failures = Vec::new();
+        let mut read = 0;
+        for path in tags_under(&root, &root, "decorator_set") {
+            let tags = kit.tags();
+            match tags.runtime::<DecoratorSetDefinition>((b"dctr", path.as_str()), &()) {
+                Ok(_) => read += 1,
+                Err(error) => eprintln!("{path}: {error}"),
+            }
+            let notes = tags.report().notes();
+            if notes.iter().any(|note| note.contains("render shader")) {
+                failures.push(format!("{path}: {notes:?}"));
+            } else if !notes.is_empty() {
+                eprintln!("{path}: {notes:?}");
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(read > 0, "no {game:?} decorator set read");
+    }
+
+    #[test]
+    fn every_halo_3_set_reads() {
+        every_set_reads(GameId::Halo3);
+    }
+
+    #[test]
+    fn every_reach_set_reads() {
+        every_set_reads(GameId::HaloReach);
+    }
+
+    #[test]
+    fn every_halo_4_set_reads() {
+        every_set_reads(GameId::Halo4);
+    }
+
+    /// With `BLAM_TEST_H4EK`: Halo 4's juniper names all four levels, each
+    /// range as the tag has it (the load step keeps ranges that are in
+    /// order). Its `decimation speed` is 0, so Halo 4 draws it whole (Sapien
+    /// 0x140BEDE2E raises the share to the speed) and it has no decimation;
+    /// `bush_a` asks for decimation at speed 1 from 12 and thins by Halo 4's
+    /// terms.
+    #[test]
+    fn halo_4_levels_read_as_the_tag_has_them() {
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let path = r"levels\multi\ca_gore_valley\decorators\ca_longbow_juniper_bush\ca_longbow_juniper_bush";
+        let set = tags.runtime::<DecoratorSetDefinition>((b"dctr", path), &()).expect("the juniper reads");
+        let ranges: Vec<[f32; 2]> = set.levels.iter().map(|level| [level.lod.start, level.lod.end]).collect();
+        assert_eq!(ranges, [[4.0, 5.0], [8.0, 9.0], [12.0, 13.0], [15.0, 16.0]], "{:?}", tags.report().notes());
+        assert_eq!(set.levels.iter().map(|level| level.model).collect::<Vec<_>>(), [Some(0), Some(1), Some(2), Some(3)]);
+        assert!(set.decimation.is_none(), "the juniper's speed is 0: {:?}", set.decimation);
+        let path = r"environments\shared\decorators\bush_a\bush_a";
+        let set = tags.runtime::<DecoratorSetDefinition>((b"dctr", path), &()).expect("bush_a reads");
+        assert!(
+            matches!(set.decimation, Some(Decimation::Halo4 { speed, start_distance, floor }) if speed == 1.0 && start_distance == 12.0 && floor == 0.0),
+            "{:?}",
+            set.decimation
+        );
+    }
+
+    /// With `BLAM_TEST_H2AEK`: Halo 2 Anniversary's sets name their models in
+    /// `Base` to `Lod4`, as Halo 4's do, so each that names one opens; and its
+    /// draw keeps the first level alone, whole at any distance (Sapien
+    /// 0x140BEC5C0).
+    #[test]
+    fn a_halo_2_anniversary_set_opens_through_its_level_slots() {
+        use crate::tag_files::test_kits::{kit, kit_root, tags_under};
+        let game = GameId::Halo2Amp;
+        let (Some(root), Some(kit)) = (kit_root(game), kit(game)) else { return };
+        let tags = kit.tags();
+        let mut opened = 0;
+        for path in tags_under(&root, &root, "decorator_set").into_iter().take(8) {
+            let tag = tags.tag((b"dctr", path.as_str())).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let root = tag.root();
+            let names_a_model = ["Base", "Lod2", "Lod3", "Lod4"].iter().any(|field| reference(&root, field).is_some());
+            match tags.runtime::<DecoratorSetDefinition>((b"dctr", path.as_str()), &()) {
+                Ok(set) => {
+                    assert_eq!(set.levels.len(), 1, "{path}");
+                    assert_eq!(set.levels[0].lod, DecoratorLod::WHOLE, "{path}");
+                    opened += 1;
+                }
+                Err(error) => assert!(!names_a_model || !error.to_string().contains("names no render model"), "{path}: {error}"),
+            }
+        }
+        assert!(opened > 0, "no Halo 2 Anniversary set opened");
+    }
 }

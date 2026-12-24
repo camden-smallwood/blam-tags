@@ -903,4 +903,240 @@ mod tests {
         assert_eq!(shield_quantities(false, FunctionsAt::fixed(&over), 3.0), Some([3.0, 127.0 / 255.0, 127.0 * 5.0 / 255.0, 0.0]));
         assert_eq!(shield_quantities(true, FunctionsAt::EMPTY, 0.0), None);
     }
+
+    const DROP_SHIELD: &str = "objects\\equipment\\drop_shield\\drop_shield_shield\\drop_shield_shield";
+    const CHIEF: &str = "objects\\characters\\storm_masterchief\\storm_masterchief";
+
+    /// The `shield_impact` a kit object shows in third person, through its
+    /// `model` tag as the draw finds it.
+    fn kit_impact(tags: &crate::tag_files::Tags, group: [u8; 4], path: &str) -> Option<std::sync::Arc<ShieldImpactDefinition>> {
+        let group = &group;
+        let object = tags.tag((group, path)).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let model = tags.tag(object.root().holder_of("model")?.reference("model")?).unwrap_or_else(|error| panic!("{path}'s model: {error}"));
+        let impact = shield_impact_of(&model.root(), GameId::Halo4)?;
+        Some(tags.runtime::<ShieldImpactDefinition>(&impact, &()).unwrap_or_else(|error| panic!("{}: {error}", impact.path)))
+    }
+
+    /// With the Halo 4 kit: the drop shield's bubble takes its live section's
+    /// `fx\reach\shield_impacts\drop_shield`, marked `render always`, which
+    /// glows with no damage taken. Its edge glow reads the bubble's own
+    /// `shield_strength` and `activation`, so the moment carries the placed
+    /// bubble's functions; with none of them (every input 0) the edge is
+    /// black and the center's `shield_intensity` color is too. The control:
+    /// the Chief's shield is not marked, so it shows only from damage.
+    /// (Ported from Baboon `next/games/halo4/level_shield.rs`.)
+    #[test]
+    fn a_halo4_render_always_shield_shows_at_rest() {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::objects::object_placement::{ObjectIndex, ObjectPicks, opened_object};
+        use crate::objects::object_states::ObjectStates;
+
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let bubble = kit_impact(&tags, *b"eqip", DROP_SHIELD).expect("the bubble's shield");
+        assert!(bubble.tag.path.eq_ignore_ascii_case("fx\\reach\\shield_impacts\\drop_shield"), "{}", bubble.tag.path);
+        assert!(bubble.render_always);
+        let definition = TagReference { group: Some(u32::from_be_bytes(*b"eqip")), path: DROP_SHIELD.to_owned() };
+        let objects = Arc::new(opened_object(&definition, &ObjectPicks::default(), &tags).unwrap_or_else(|error| panic!("{error}")));
+        let states = ObjectStates::new(objects, &ObjectClips::new(&tags));
+        let functions = states.functions(ObjectIndex(0));
+        let rest = ShieldMoment { recent: 0.0, current: 0.0, intensity: 0.0, vitality: 1.0, event_time: 0.0, time: 0.0, functions };
+        assert!(bubble.values(&rest, [0.0; 3]).glows(), "the bubble glows at rest");
+        let bare = ShieldMoment { functions: FunctionsAt::EMPTY, ..rest };
+        assert!(!bubble.values(&bare, [0.0; 3]).glows(), "control: without its functions the bubble's colors are black");
+        let chief = kit_impact(&tags, *b"bipd", CHIEF).expect("the Chief's shield");
+        assert!(!chief.render_always, "control: the Chief's shield shows only from damage");
+    }
+
+    /// With the Halo 4 kit: a drop shield bubble made at rest, alive and
+    /// undamaged, draws its own shield (`shield_values`); the control, the
+    /// Chief at rest, draws none. (Ported from Baboon
+    /// `next/games/halo4/level_shield.rs`; the placing on ca_warhouse and the
+    /// pass are the host's.)
+    #[test]
+    fn a_placed_halo4_drop_shield_draws_its_shield() {
+        use std::sync::Arc;
+
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::objects::object_placement::{ObjectIndex, ObjectPicks, opened_object};
+        use crate::objects::object_states::ObjectStates;
+
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let at_rest = |group: &[u8; 4], path: &str| -> Option<ShieldValues> {
+            let impact = kit_impact(&tags, *group, path)?;
+            let definition = TagReference { group: Some(u32::from_be_bytes(*group)), path: path.to_owned() };
+            let objects = Arc::new(opened_object(&definition, &ObjectPicks::default(), &tags).unwrap_or_else(|error| panic!("{error}")));
+            let states = ObjectStates::new(objects, &ObjectClips::new(&tags));
+            shield_values(&impact, states.row(ObjectIndex(0)), states.functions(ObjectIndex(0)), 0.0)
+        };
+        assert!(at_rest(b"eqip", DROP_SHIELD).is_some(), "the bubble draws its shield at rest");
+        assert!(at_rest(b"bipd", CHIEF).is_none(), "control: the Chief at rest draws none");
+    }
+
+    fn kit_tags(game: GameId) -> Option<crate::tag_files::Tags> {
+        Some(crate::tag_files::test_kits::kit(game)?.tags())
+    }
+
+    fn impact(tags: &crate::tag_files::Tags, path: &str) -> Arc<ShieldImpactDefinition> {
+        tags.runtime::<ShieldImpactDefinition>((b"shit", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"))
+    }
+
+    fn model_shield(tags: &crate::tag_files::Tags, path: &str, game: GameId) -> Option<String> {
+        let model = tags.tag((b"hlmt", path)).unwrap_or_else(|error| panic!("{path}: {error}"));
+        shield_impact_of(&model.root(), game).map(|tag| tag.path)
+    }
+
+    /// The Reach kit's m52 club hologram effect shield (`m52_club_holo_shield1`:
+    /// recent 0.4, current 0.6, hit time 1) as `render_effect_object_callback`
+    /// draws it: damage intensities summing to 1, the hit at the effect's
+    /// point with alpha 1, shown third person. The control:
+    /// `hologram_spawn_1p` is flagged `dont render third person` and draws none.
+    #[test]
+    fn an_effect_shield_draws_at_its_events_age() {
+        let Some(tags) = kit_tags(GameId::HaloReach) else { return };
+        let holo = impact(&tags, r"objects\levels\solo\m52\m52_club_hologram\fx\m52_club_holo_shield1");
+        assert!(holo.third_person);
+        assert!((holo.inverse_hit_time - 1.0).abs() < 1e-6);
+        assert!((holo.recent_intensity + holo.current_intensity - 1.0).abs() < 1e-6);
+        let effect = EffectShield { age: 0.25, vitality: 1.0, point: [1.0, 2.0, 3.0] };
+        let values = effect_shield_values(&holo, &effect, FunctionsAt::EMPTY, 3.0).expect("the hologram's shield glows");
+        assert_eq!(values.0[IMPACT_PARAMS][..3], [1.0, 2.0, 3.0]);
+        assert_eq!(values.0[IMPACT_COLOR][3], 1.0);
+        let first_person = impact(&tags, r"fx\shield_impacts\hologram_spawn_1p");
+        assert!(!first_person.third_person, "control: dont render third person");
+        assert_eq!(effect_shield_values(&first_person, &effect, FunctionsAt::EMPTY, 3.0), None);
+    }
+
+    /// The Reach kit's `spartan_3p` after the load step: edge radii 0.65,
+    /// 0.25, 0 and plasma radii 1, 0.75, 0.5 as lines, tiling 1.75, edge and
+    /// center sharpness 5 and 60, depth fades 0.5 and 0.15 inverted; recent
+    /// 0.5 and current 1 damage intensity; four noise maps; not `render
+    /// always`, so nothing shows at rest.
+    #[test]
+    fn spartan_3p_postprocesses_as_the_game_does() {
+        let Some(tags) = kit_tags(GameId::HaloReach) else { return };
+        let spartan = impact(&tags, r"fx\shield_impacts\spartan_3p");
+        let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        assert!(close(spartan.edge_scales, [2.5, -4.0, 4.0, -4.0]), "{:?}", spartan.edge_scales);
+        assert!(close(spartan.edge_offsets, [-0.875, 4.0, 0.0, 2.0]), "{:?}", spartan.edge_offsets);
+        assert!(close(spartan.plasma_scales, [1.75, 1.75, -55.0, 60.0]), "{:?}", spartan.plasma_scales);
+        assert!(close(spartan.depth_fade_params, [2.0, 6.667, 0.0, 0.0]), "{:?}", spartan.depth_fade_params);
+        assert!((spartan.recent_intensity - 0.5).abs() < 1e-6 && (spartan.current_intensity - 1.0).abs() < 1e-6);
+        assert_eq!(spartan.textures.len(), 4);
+        assert!(!spartan.render_always);
+    }
+
+    /// Each shield noise map binds under the shader's name with the pass's
+    /// sampler, over the levels its bitmap stores (kit tags): Reach's
+    /// `spartan_3p` plasma 512² with 9 past the top, oscillation 256² with 8;
+    /// Halo 4's incineration `ground_3p` `plasma_energy_03` stops at 3 past
+    /// its 512² top; Halo 3's global settings `cloud_1` and `cloud_2` 8 each.
+    #[test]
+    fn shield_noise_takes_the_stored_levels_and_the_pass_sampler() {
+        use blam_tags::bitmap::BitmapHeader;
+        let read = |tags: &crate::tag_files::Tags, path: &str| -> Vec<(&'static str, usize)> {
+            let definition = impact(tags, path);
+            assert!(definition.textures.iter().all(|(_, _, sampler)| *sampler == NOISE_SAMPLER), "{path}");
+            definition
+                .textures
+                .iter()
+                .map(|(name, image, _)| {
+                    let header = tags.runtime::<BitmapHeader>(&image.bitmap, &()).unwrap_or_else(|error| panic!("{}: {error}", image.bitmap.path));
+                    (*name, header.levels(image.image).len().saturating_sub(1))
+                })
+                .collect()
+        };
+        if let Some(tags) = kit_tags(GameId::HaloReach) {
+            let levels = read(&tags, r"fx\shield_impacts\spartan_3p");
+            assert_eq!(levels, [(PLASMA[0], 9), (PLASMA[1], 9), (OSCILLATION[0], 8), (OSCILLATION[1], 8)]);
+        }
+        if let Some(tags) = kit_tags(GameId::Halo4) {
+            let levels = read(&tags, r"objects\weapons\support_high\storm_forerunner_incineration_launcher\fx\parts\ground_3p");
+            let names = render_shield_halo4::TEXTURES;
+            assert_eq!(levels, [(names[0], 9), (names[1], 3), (names[2], 8), (names[3], 8)]);
+        }
+        if let Some(tags) = kit_tags(GameId::Halo3) {
+            let levels = read(&tags, GLOBAL_SHIELD_IMPACT);
+            assert_eq!(levels, [("shield_impact_noise_texture1", 8), ("shield_impact_noise_texture2", 8)]);
+        }
+    }
+
+    /// `object_get_active_shield_render_parameters` over the Reach kit's
+    /// models: the Spartan and the Elite take their `shield` sections, past
+    /// the armor lock and engineer sections that start inactive; the Grunt's
+    /// only shield sections start inactive, so it takes none.
+    #[test]
+    fn the_kits_bipeds_take_their_live_shield() {
+        let Some(tags) = kit_tags(GameId::HaloReach) else { return };
+        let game = GameId::HaloReach;
+        assert_eq!(model_shield(&tags, r"objects\characters\spartans\spartans", game).as_deref(), Some(r"fx\shield_impacts\spartan_3p"));
+        assert_eq!(model_shield(&tags, r"objects\characters\elite\elite", game).as_deref(), Some(r"fx\shield_impacts\elite_3p"));
+        assert_eq!(model_shield(&tags, r"objects\characters\grunt\grunt", game), None);
+    }
+
+    /// The same in the Halo 4 kit: the Chief's and the Elite's live `shield`
+    /// sections, past the Elite's armor lock and engineer sections; a Grunt
+    /// without a shield section takes none. Hit, the Chief's `spartan_3p`
+    /// glows at its edge.
+    #[test]
+    fn the_halo_4_kits_bipeds_take_their_live_shield() {
+        let Some(tags) = kit_tags(GameId::Halo4) else { return };
+        let game = GameId::Halo4;
+        let chief = model_shield(&tags, CHIEF, game);
+        assert_eq!(chief.as_deref(), Some(r"fx\reach\shield_impacts\spartan_3p"));
+        assert_eq!(model_shield(&tags, r"objects\characters\storm_elite_ai\storm_elite_ai", game).as_deref(), Some(r"fx\reach\shield_impacts\elite_3p"));
+        assert_eq!(model_shield(&tags, r"objects\characters\storm_grunt\storm_grunt", game), None);
+        let shield = impact(&tags, r"fx\reach\shield_impacts\spartan_3p");
+        assert_eq!(shield.textures.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(), render_shield_halo4::TEXTURES);
+        let damage = 0.5;
+        let hit = ShieldMoment {
+            recent: damage,
+            current: damage,
+            intensity: shield.recent_intensity * damage + shield.current_intensity * damage,
+            vitality: 1.0,
+            event_time: 0.0,
+            time: 1.0,
+            functions: FunctionsAt::EMPTY,
+        };
+        let edge_glow = shield.values(&hit, [0.0; 3]).0[EDGE_GLOW];
+        assert!(edge_glow[..3].iter().any(|channel| *channel > 0.0), "{edge_glow:?}");
+    }
+
+    /// With the Reach kit: the drop shield's bubble takes its live
+    /// `base_shield` section's `fx\shield_impacts\drop_shield`, marked `render
+    /// always`, and made at rest, alive and undamaged, draws it. Controls, as
+    /// `object_get_active_shield_render_parameters` (MCC `0x18049DFE4`) walks
+    /// the sections: `generator_x_large`'s render-always shield sits on an
+    /// `overshield` section that starts inactive, past the live one, so at
+    /// rest it draws none; the Spartan's shows only from damage.
+    #[test]
+    fn a_render_always_shield_shows_on_its_object_at_rest() {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::objects::object_placement::{ObjectIndex, ObjectPicks, opened_object};
+        use crate::objects::object_states::ObjectStates;
+
+        let Some(tags) = kit_tags(GameId::HaloReach) else { return };
+        let game = GameId::HaloReach;
+        let model_of = |group: &[u8; 4], path: &str| {
+            let object = tags.tag((group, path)).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let model = object.root().holder_of("model").and_then(|holder| holder.reference("model")).unwrap_or_else(|| panic!("{path} has a model"));
+            model.name.to_owned()
+        };
+        let at_rest = |group: &[u8; 4], path: &str| -> Option<ShieldValues> {
+            let shield = model_shield(&tags, &model_of(group, path), game)?;
+            let impact = impact(&tags, &shield);
+            let definition = TagReference { group: Some(u32::from_be_bytes(*group)), path: path.to_owned() };
+            let objects = Arc::new(opened_object(&definition, &ObjectPicks::default(), &tags).unwrap_or_else(|error| panic!("{error}")));
+            let states = ObjectStates::new(objects, &ObjectClips::new(&tags));
+            shield_values(&impact, states.row(ObjectIndex(0)), states.functions(ObjectIndex(0)), 0.0)
+        };
+        let bubble = r"objects\equipment\drop_shield\drop_shield_shield\drop_shield_shield";
+        assert_eq!(model_shield(&tags, &model_of(b"eqip", bubble), game).as_deref(), Some(r"fx\shield_impacts\drop_shield"));
+        assert!(impact(&tags, r"fx\shield_impacts\drop_shield").render_always);
+        assert!(at_rest(b"eqip", bubble).is_some(), "the bubble draws its shield at rest");
+        assert!(impact(&tags, r"fx\shield_impacts\generator_x_large").render_always, "control: the overshield's tag renders always");
+        assert!(at_rest(b"mach", r"objects\props\human\unsc\generator_x_large\generator_x_large").is_none(), "control: its section starts inactive");
+        assert!(at_rest(b"bipd", r"objects\characters\spartans\spartans").is_none(), "control: the Spartan's shield shows only from damage");
+    }
 }

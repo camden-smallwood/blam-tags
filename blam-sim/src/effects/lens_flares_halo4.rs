@@ -229,8 +229,10 @@ fn on_plane(position: [f32; 3], w: f32, to: [f32; 2], camera: &FlareCamera) -> [
 /// `lens_flare_render_occlusion` (Halo 3 0x140836330, ODST 0x1408C3900, Reach
 /// 0x140B93860, Halo 4 X360 0x83AE82E0): a square as large as the occlusion
 /// reflection, or as the inner share of it, moved along the offset direction.
-/// Between the two it goes by the square's size on screen: a small flare tests
-/// the whole, one over [`OCCLUSION_PIXELS`] the inner share.
+/// Between the two it goes by how large a flare of radius 1 would be there: far
+/// away the whole is tested, over [`OCCLUSION_PIXELS`] the inner share. The
+/// flare's own radius takes no part (Halo 3 0x140836BB0, Reach 0x140B93F27,
+/// Halo 4 0x140C2C79D), and half the view caps only the expected count.
 ///
 /// It is made without the clock, so a flare that only its `time brightness` has
 /// put out is still tested.
@@ -260,16 +262,9 @@ pub(crate) fn square(flare: &LensFlareDefinition, input: &FlareInput, camera: &F
     radius *= if flare.flags.simple_occlusion_box {
         inner
     } else {
-        let sides = 2.0 * (half[0] + half[1]) * if rule.by_own_radius { radius } else { 1.0 };
+        let sides = 2.0 * (half[0] + half[1]);
         inner + (1.0 - inner) * (1.0 - (sides / OCCLUSION_PIXELS).clamp(0.0, 1.0))
     };
-    if rule.capped {
-        for (half, size) in half.into_iter().zip(camera.size) {
-            if half * radius > 0.5 * size {
-                radius = 0.5 * size / half;
-            }
-        }
-    }
     let direction = match flare.occlusion.direction {
         OcclusionOffset::TowardViewer => unit_unless_under_micro(camera.to(input.position).map(|axis| -axis)),
         OcclusionOffset::MarkerForward => input.forward,
@@ -367,6 +362,27 @@ mod tests {
         assert_eq!(alphas(&FlareRules::HALO4, true), [eased(1), eased(1)]);
     }
 
+    /// ODST and Reach ease the share seen once a step, as Halo 4 does; ODST
+    /// draws only the first reflection. A falloff function of 0 takes no table:
+    /// the share is the opacity. Row 4 of the table is the game's (`halo3.dll`
+    /// `0x1808A0E70`): 10 of 255 at entry 460.
+    #[test]
+    fn a_half_hidden_flare_follows_its_falloff_table() {
+        let hidden = transition_function_evaluate(4, 460.0 / 1023.0);
+        assert!((hidden - 10.0 / 255.0).abs() < 0.01, "{hidden}");
+        let alphas = |rules, falloff, share| {
+            let flare = LensFlareDefinition { falloff, ..LensFlareDefinition::bare(rules, vec![FlareReflection::bare(); 2]) };
+            drawn(&flare, &white_at([10.0, 0.0, 0.0]), share).iter().map(|sprite| sprite.alpha).collect::<Vec<_>>()
+        };
+        let eased = |times: usize| (0..times).fold(0.75, |opacity, _| transition_function_evaluate(4, opacity));
+        assert_eq!(alphas(&FlareRules::ODST, 4, 0.75), [eased(1)]);
+        assert_eq!(alphas(&FlareRules::REACH, 4, 0.75), [eased(1), eased(2)]);
+        for rules in [&FlareRules::ODST, &FlareRules::REACH] {
+            assert_eq!(alphas(rules, 0, 0.5)[0], 0.5, "linear takes no table: {rules:?}");
+            assert_eq!(alphas(rules, 4, 1.0)[0], 1.0, "a flare seen whole is not eased: {rules:?}");
+        }
+    }
+
     /// Halo 3 0x140836BB0: small on screen a flare tests its whole radius, over
     /// 600 pixels the inner share alone. Reach measures it with the
     /// projection's scale, ODST always tests the inner share.
@@ -386,6 +402,16 @@ mod tests {
         assert!((radius(&FlareRules::HALO3, [1.5, 0.0, 0.0]) - 0.25).abs() < 1e-4);
         assert!((radius(&FlareRules::ODST, [10.0, 0.0, 0.0]) - 0.25).abs() < 1e-4);
         assert!(radius(&BY_SCREEN, [10.0, 0.0, 0.0]) < share(112.0));
+        // Half as large a flare tests half as large a square: its own radius
+        // does not choose the share.
+        for rules in [&FlareRules::HALO3, &FlareRules::REACH, &FlareRules::HALO4] {
+            let tested = |light_scale| {
+                let mut flare = LensFlareDefinition::bare(rules, vec![FlareReflection::bare()]);
+                flare.occlusion = FlareOcclusion { inner_scale: 0.25, ..flare.occlusion };
+                flare.patches(&FlareInput { light_scale, ..white_at([4.0, 0.0, 0.0]) }, &view_ahead())[0].unwrap().radius
+            };
+            assert!((tested(0.5) - 0.5 * tested(1.0)).abs() < 1e-5, "{rules:?}");
+        }
     }
 
     /// The square lies the offset away from the flare, and there is none for a
@@ -418,5 +444,41 @@ mod tests {
         let behind = FlareInput { forward: [1.0, 0.0, 0.0], ..white_at([10.0, 0.0, 0.0]) };
         assert!(!LensFlareDefinition { cones: [0.5, 1.0], ..bare.clone() }.accepts(&behind, &view));
         assert!(!bare.accepts(&FlareInput { scale: 0.0, ..behind }, &view));
+    }
+
+    /// The square of a flare whose radius grows with its distance is as wide
+    /// as the reflection it draws: half a unit times its 10 units of depth.
+    #[test]
+    fn an_occlusion_patch_is_as_wide_as_the_flare_it_gates() {
+        for rules in [&FlareRules::HALO3, &FlareRules::ODST, &FlareRules::REACH, &FlareRules::HALO4] {
+            let mut reflection = FlareReflection { radius: FlareCurve::Bounds([0.5; 2]), ..FlareReflection::bare() };
+            reflection.flags.radius_by_distance = true;
+            let mut flare = LensFlareDefinition::bare(rules, vec![reflection]);
+            flare.flags.simple_occlusion_box = rules.occlusion_box.always_simple;
+            let input = white_at([10.0, 0.0, 0.0]);
+            let square = flare.patches(&input, &view_ahead())[0].expect("a square");
+            assert!((square.radius - 5.0).abs() < 1e-4, "the radius times the distance: {rules:?}: {}", square.radius);
+            let sprites = drawn(&flare, &input, 1.0);
+            assert_eq!(sprites.len(), 1, "{rules:?}");
+            assert!(sprites[0].extent.iter().all(|half| (half - square.radius).abs() < 1e-4), "{rules:?}: {:?}", sprites[0].extent);
+        }
+    }
+
+    /// With `BLAM_TEST_H4EK`: the storm Jackal's sniper eye has `use simple
+    /// occlusion box test`, so near or far its square is the inner share of its
+    /// occlusion reflection's radius.
+    #[test]
+    fn a_simple_box_occludes_against_its_inner_share() {
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo4) else { return };
+        let path = r"objects\characters\storm_jackal\fx\sniper_eye";
+        let flare = kit.tags().runtime::<LensFlareDefinition>((b"lens", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert!(flare.flags.simple_occlusion_box);
+        assert_eq!(flare.occlusion.inner_scale, 0.05);
+        let reflection = &flare.reflections[0];
+        let whole = reflection.radius.evaluate(1.0, 0.0) * flare.rules.occluded_radius(transition_function_evaluate(flare.falloff, 1.0));
+        for distance in [2.0, 40.0] {
+            let square = flare.patches(&white_at([distance, 0.0, 0.0]), &view_ahead())[0].expect("a square");
+            assert!((square.radius - whole * 0.05).abs() < 1e-5, "at {distance}: {} against {whole} times 0.05", square.radius);
+        }
     }
 }

@@ -154,4 +154,20 @@ mod tests {
         assert_eq!(periodic_evaluate(PeriodicFunction::One, 3.0), 1.0);
         assert!(periodic_evaluate(PeriodicFunction::Cosine, f32::INFINITY).is_finite());
     }
+
+    /// `one` and `zero` hold, a cosine starts at its peak and a slide at
+    /// nothing, and every table stays inside 0 to 1, a slide's wrap too.
+    #[test]
+    fn periodic_functions_keep_their_shape_and_range() {
+        assert_eq!(periodic_evaluate(PeriodicFunction::One, 0.3), 1.0);
+        assert_eq!(periodic_evaluate(PeriodicFunction::Zero, 0.3), 0.0);
+        assert!(periodic_evaluate(PeriodicFunction::Cosine, 0.0) > 0.99);
+        assert!(periodic_evaluate(PeriodicFunction::Slide, 0.0) < 0.01);
+        for (function, _) in &PeriodicFunction::NAMED[2..] {
+            for step in 0..4096 {
+                let value = periodic_evaluate(*function, f64::from(step) * 0.037);
+                assert!((0.0..=1.0).contains(&value), "{function:?} gave {value}");
+            }
+        }
+    }
 }

@@ -173,6 +173,29 @@ impl FrameFeature<Halo1Game> for Halo1Lights {
             }
         }
     }
+
+    /// Every receiver entry over every opaque surface of the level: the opening
+    /// camera may see no light, and the first to come into view would wait for
+    /// its pipelines.
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
+        let Some(runs) = cx.game.halo1().and_then(|view| view.surfaces.as_ref()).filter(|_| self.walls.is_some()) else { return };
+        let indices = runs.indices(crate::render_methods::render_method_submit_halo1::LIGHTMAP);
+        for (slot, id, material) in [
+            (Halo1Slot::DynamicLights, StageId::DynamicLights, CeReceiverMaterial { kind: CeReceiverKind::Diffuse, spot: false }),
+            (Halo1Slot::ReflectionMask, StageId::SpecularLights, CeReceiverMaterial { kind: CeReceiverKind::Specular, spot: false }),
+            (Halo1Slot::ReflectionMask, StageId::SpecularLights, CeReceiverMaterial { kind: CeReceiverKind::Specular, spot: true }),
+        ] {
+            let overrides = material.draw([[0.0; 4]; 5], [0.0; 4], None);
+            out.push(slot, StageDesc {
+                targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+                depth_read_only: true,
+                ..StageDesc::draw(id, DrawStage {
+                    entry: material.entry(), select: Select { tags: DrawableTags::STRUCTURE, pass: PassFilter::Opaque },
+                    indices: Some(Arc::clone(&indices)), overrides: Some(Arc::new(overrides)), ..DrawStage::default()
+                })
+            });
+        }
+    }
 }
 
 impl LayerOutput for Halo1Lights {

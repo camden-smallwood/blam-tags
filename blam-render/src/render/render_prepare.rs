@@ -68,7 +68,7 @@ use crate::render::views::render_view_frame::{FramePacket, ViewFrame};
 use crate::render_methods::dressed::Dressed;
 use crate::render_methods::dx9_material::{CeCarryState, CeCarryWrites};
 use crate::render_methods::engine_rows::{object_row_stamp, view_variants, write_object_row, write_view_row};
-use crate::render_methods::gen3_entries::{DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY};
+use crate::render_methods::gen3_entries::{DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY, TRANSPARENT_WITHOUT_TRANSFER};
 use crate::render_methods::render_method_submit::{
     DrawContext, EntryName, MaterialPasses, MaterialTexture, ObjectRows, Pass, Sharing, StorageData, ViewVariant,
 };
@@ -1012,6 +1012,9 @@ struct BoundKey {
 struct Stamp {
     object: u64,
     row: u64,
+    /// On an object page whose light is set: the light and the eye's forward,
+    /// which a Halo 4 hologram's rig turns by (`studio_turned_node`).
+    studio: Option<[u32; 6]>,
 }
 
 /// What a texture place shows.
@@ -2065,10 +2068,14 @@ impl DrawStore {
             if kept.call != work.call {
                 kept.call = work.call;
                 let stamp = match scope {
-                    Scope::Stage => Stamp { object: 0, row: 0 },
+                    Scope::Stage => Stamp { object: 0, row: 0, studio: None },
                     Scope::Object(_) | Scope::Draw { .. } => {
                         let object = work.world.instance(slot).object.filter(|object| object.at() < work.world.objects.len());
-                        Stamp { object: object.map_or(0, |object| work.world.objects.revision(object)), row: work.world.instances.row_revision(slot) }
+                        let studio = work.frame.studio_light.map(|[x, y, z]| {
+                            let [a, b, c] = work.frame.view.forward;
+                            [x, y, z, a, b, c].map(f32::to_bits)
+                        });
+                        Stamp { object: object.map_or(0, |object| work.world.objects.revision(object)), row: work.world.instances.row_revision(slot), studio }
                     }
                 };
                 let keeps = ce_bank_draw.is_none() && planned.effect.is_none() && !facts.animates && facts.sharing != Sharing::Draw
@@ -2087,7 +2094,7 @@ impl DrawStore {
                     problems.add(work, stage, planned, &too_large(size, gpu));
                     continue;
                 };
-                let reach_inline = rows.family == ConstantFamily::Reach && pass.entry == TRANSPARENT_ENTRY
+                let reach_inline = rows.family == ConstantFamily::Reach && [TRANSPARENT_ENTRY, TRANSPARENT_WITHOUT_TRANSFER].contains(&pass.entry)
                     && desc.parts.get(usize::from(planned.part)).is_some_and(|part| part.kind == PartKind::Transparent);
                 let key = ObjectKey { slot, mesh: planned.mesh, family: rows.family, rows: rows.object, size, stage: over.map(|_| stage), reach_inline };
                 let at = last_object.get(&key).unwrap_or_else(|| {

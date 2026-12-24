@@ -14,17 +14,8 @@ pub(super) struct LightRows {
 
 impl LightRows {
     pub(super) fn new(light: &RenderLighting) -> Self {
-        let color = |index: usize| {
-            if index < usize::from(light.distant_light_count) { light.distant[index].color } else { [0.0; 3] }
-        };
-        let vector = |[x, y, z]: [f32; 3]| [x, y, z, 0.0];
-        Self {
-            direct: vector(light.distant[0].direction),
-            rows: [
-                vector(light.ambient), vector(light.distant[0].direction), vector(color(0)),
-                vector(light.distant[1].direction), vector(color(1)),
-            ],
-        }
+        let rows = light.vertex_rows();
+        Self { direct: rows[0], rows }
     }
 
     pub(super) fn write(self, out: &mut DrawOverrides, slot: Option<u32>, texture_rows: Option<&[[f32; 4]]>, fog: Option<[f32; 4]>) {
@@ -35,7 +26,7 @@ impl LightRows {
         if let Some(rows) = texture_rows {
             let mut rows = rows.to_vec();
             if let Some(light) = rows.get_mut(4..8) {
-                let [ambient, _, first, second_direction, second] = self.rows;
+                let [_, first, second_direction, second, ambient] = self.rows;
                 light.copy_from_slice(&[ambient, first, second_direction, second]);
                 if let (Some(fog), Some(row)) = (fog, rows.get_mut(9)) {
                     *row = fog;

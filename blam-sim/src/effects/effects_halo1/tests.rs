@@ -1,5 +1,5 @@
-use crate::bitmaps::bitmap_group_halo1::CeSpriteSheet;
-use crate::effects::classic_effects::{CeSpriteLook, StreamKey};
+use crate::bitmaps::bitmap_group_halo1::{CeSpriteFrame, CeSpriteSheet};
+use crate::effects::classic_effects::{BigSprites, CeSpriteLook, Screen, StreamKey, settle_groups};
 use crate::effects::effect_rules::EffectRules;
 use crate::effects::effect_world::PartKey;
 use crate::effects::effects::definition::{CreateIn, PartConditions, PartRun};
@@ -11,7 +11,8 @@ use crate::effects::effects_halo1::sim::{MOST_PARTICLES, ParticlePool};
 use crate::game::game_clock::SimClock;
 use crate::physics::point_physics::Medium;
 use crate::render::render_blend_halo1::FramebufferBlend;
-use crate::render::render_view::ViewFrame;
+use crate::render::render_view::{View, ViewFrame, look_along, reversed_projection};
+use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::tag_options_halo1::{FadeMode, ParticleOrientation};
 use blam_tags::math::real_math::dot;
 use blam_tags_definitions::runtime::TagReference;
@@ -92,10 +93,12 @@ fn effect_creation_conditions_use_the_location_medium() {
     assert!(!runs(CreateIn::SpaceOnly, &air) && !runs(CreateIn::SpaceOnly, &water));
 }
 
-#[test]
-fn the_level_pool_refuses_a_new_particle_without_replacing_an_old_one() {
+/// A `particle` of one sprite, a unit wide and high.
+fn definition() -> Arc<CeParticleDefinition> {
     let tag = TagReference { group: None, path: String::new() };
-    let definition = Arc::new(CeParticleDefinition {
+    let frame = CeSpriteFrame { rect: [0.0, 1.0, 0.0, 1.0], registration: [0.5, 0.5], image: 0 };
+    let sheet = CeSpriteSheet { bitmap: tag.clone(), sizes: vec![[1.0; 2]], sequences: vec![vec![frame]], image_widths: vec![1.0] };
+    Arc::new(CeParticleDefinition {
         tag: tag.clone(),
         flags: Default::default(),
         physics: None,
@@ -111,7 +114,7 @@ fn the_level_pool_refuses_a_new_particle_without_replacing_an_old_one() {
         sequence_counts: [0, 1, 0],
         orientation: ParticleOrientation::default(),
         sprite_scale: 1.0,
-        sheet: Arc::new(CeSpriteSheet { bitmap: tag.clone(), sizes: Vec::new(), sequences: Vec::new(), image_widths: Vec::new() }),
+        sheet: Arc::new(sheet),
         look: Arc::new(CeSpriteLook {
             bitmap: tag,
             blend: FramebufferBlend::Add,
@@ -124,36 +127,91 @@ fn the_level_pool_refuses_a_new_particle_without_replacing_an_old_one() {
         }),
         collision_effect: None,
         death_effect: None,
-    });
-    let pose = Pose { place: [0.0; 3], direction: [1.0, 0.0, 0.0], rotation: 0.0 };
+    })
+}
+
+fn particle(definition: &Arc<CeParticleDefinition>, key: PartKey, place: [f32; 3]) -> CeParticle {
+    let pose = Pose { place, direction: [1.0, 0.0, 0.0], rotation: 0.0 };
+    CeParticle {
+        definition: Arc::clone(definition),
+        key,
+        stream: StreamKey { object: None, deterministic: false },
+        depth: 0,
+        ride: None,
+        frame: [0.0; 12],
+        pose,
+        before: pose,
+        velocity: [0.0; 3],
+        age: 0.0,
+        lifespan: 1.0,
+        frame_time: 0.0,
+        frame_span: 1.0,
+        sequence: 0,
+        sprite: 0,
+        phase: 2,
+        angular_velocity: 0.0,
+        radius: 1.0,
+        color: [1.0; 4],
+        flags: 0,
+        undrawn: 0,
+        cluster: None,
+    }
+}
+
+#[test]
+fn the_level_pool_refuses_a_new_particle_without_replacing_an_old_one() {
+    let definition = definition();
     let mut pool = ParticlePool::default();
     for slot in 0..=MOST_PARTICLES {
-        pool.add(CeParticle {
-            definition: Arc::clone(&definition),
-            key: PartKey { run: (slot % 2) as u32, slot: slot as u32 },
-            stream: StreamKey { object: None, deterministic: false },
-            depth: 0,
-            ride: None,
-            frame: [0.0; 12],
-            pose,
-            before: pose,
-            velocity: [0.0; 3],
-            age: 0.0,
-            lifespan: 1.0,
-            frame_time: 0.0,
-            frame_span: 1.0,
-            sequence: 0,
-            sprite: 0,
-            phase: 2,
-            angular_velocity: 0.0,
-            radius: 1.0,
-            color: [1.0; 4],
-            flags: 0,
-            undrawn: 0,
-            cluster: None,
-        });
+        pool.add(particle(&definition, PartKey { run: (slot % 2) as u32, slot: slot as u32 }, [0.0; 3]));
     }
     assert_eq!(pool.count(), MOST_PARTICLES);
     assert!(pool.is_full());
     assert!(pool.0.iter().enumerate().all(|(slot, particle)| particle.key.slot as usize == slot));
+}
+
+/// Two effects that let go of one `particle` in one cluster are one group
+/// (Halo CE Sapien 0x673CD4 to 0x673CEE): their sprites sort from one point,
+/// the mean of all their places (0x672330), and take one radius. Controls: the
+/// same particle in another cluster, and another particle in the same one.
+#[test]
+fn two_effects_of_one_particle_sort_together() {
+    let (one, other) = (definition(), definition());
+    let mut pool = ParticlePool::default();
+    let mut add = |definition, run, x, radius, cluster| {
+        let cluster = Some(ClusterReference { bsp: 0, cluster });
+        pool.add(CeParticle { radius, cluster, ..particle(definition, PartKey { run, slot: 0 }, [x, 0.0, 0.0]) });
+    };
+    // In turns, as the two effects run at once.
+    add(&one, 1, 8.0, 1.0, 5);
+    add(&other, 1, 30.0, 0.5, 5);
+    add(&one, 2, 10.0, 2.0, 5);
+    add(&one, 1, 12.0, 3.0, 5);
+    add(&one, 2, 20.0, 7.0, 2);
+    add(&one, 2, 14.0, 2.0, 5);
+
+    let view = View {
+        view: look_along([0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        projection: reversed_projection(std::f32::consts::FRAC_PI_2, 1.0, 0.01, None),
+        size: [200, 200],
+        forward: [1.0, 0.0, 0.0],
+        ..View::default()
+    };
+    let mut sprites = Vec::new();
+    pool.sprites(&Screen::of(&view), 1.0, &mut sprites);
+    settle_groups(&view, &mut sprites, &mut BigSprites::default());
+    let mut settled: Vec<_> = sprites
+        .iter()
+        .map(|sprite| (sprite.center[0], sprite.shader.map(|shader| shader.radius), sprite.key.run))
+        .collect();
+    settled.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+    let expected = [
+        (11.0, Some(2.0), 1),
+        (11.0, Some(2.0), 1),
+        (11.0, Some(2.0), 2),
+        (11.0, Some(2.0), 2),
+        (20.0, Some(2.0), 2),
+        (30.0, Some(0.5), 1),
+    ];
+    assert_eq!(settled, expected);
 }

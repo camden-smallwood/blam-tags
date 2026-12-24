@@ -9,7 +9,7 @@
 use super::{
     ChannelMask, ComponentMask, Dx9ParameterValue, Dx9Pass, Dx9PassTexture, Dx9VertexConstant, ParameterKind, RegisterBank,
 };
-use crate::render::parameter_animation::Dx9Animation;
+use crate::render::parameter_animation::{Dx9Animation, Dx9AnimationKind};
 use crate::render::render_blend_dx9::{Dx9Blend, Dx9BlendEquation, Dx9BlendFactor};
 use crate::render_methods::render_state_dx9::{Dx9Address, Dx9Compare, Dx9Cull, Dx9Depth, Dx9DepthBias};
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
@@ -326,8 +326,8 @@ impl H2ShaderPass {
             .iter()
             .filter(|(name, _)| !self.externs.contains_key(*name))
             .filter_map(|(name, default)| {
-                let level = shader.get(name).filter(|level| level.kind == default.kind && !level.animations.is_empty())?;
-                Some((name.clone(), level.animations.clone()))
+                let level = shader.get(name).filter(|level| !level.animations.is_empty())?;
+                Some((name.clone(), animations_for(level, default.kind?)?))
             })
             .collect();
         let textures = implementation
@@ -371,6 +371,20 @@ impl H2ShaderPass {
     pub fn without_shader(&self, path: &str, index: usize) -> Option<Dx9Pass> {
         self.with_parameters(path, index, &Parameters::new(), &Parameters::new())
     }
+}
+
+/// `level`'s animations as a pass reads them through a parameter of `kind`.
+/// The game joins the two by the name alone (Sapien 0x8391A5, 0x8392B5). A
+/// `#const` line of the pass asks a color parameter for `rgb` and a value for
+/// one channel (0x83DDD7, 0x83DE4D), and the draw runs the function as that
+/// (0xA7CC41), whichever of the two the shader's parameter is.
+fn animations_for(level: &ParameterLevel, kind: ParameterKind) -> Option<Vec<Dx9Animation>> {
+    let as_kind = match (level.kind?, kind) {
+        (ParameterKind::Value | ParameterKind::Color, ParameterKind::Value) => Dx9AnimationKind::Value,
+        (ParameterKind::Value | ParameterKind::Color, ParameterKind::Color) => Dx9AnimationKind::Color,
+        (own, wanted) => return (own == wanted).then(|| level.animations.clone()),
+    };
+    Some(level.animations.iter().map(|animation| animation.run_as(as_kind)).collect())
 }
 
 impl RuntimeTag for H2ShaderPass {

@@ -297,6 +297,15 @@ impl TexelReader {
     }
 }
 
+#[cfg(test)]
+impl TexelReader {
+    /// Stored bytes as a linear picture fetched as from Halo 2 on: what a test
+    /// reads without a bitmap tag.
+    pub(crate) fn of_rgba8(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self { width, height, texels: ImageTexels::Linear, fetch: Fetch::Floor, rgba }
+    }
+}
+
 /// Halo CE's texel of `size` at a coordinate: a mask where the size is a power
 /// of two, else a remainder brought up from below zero.
 fn wrapped_halo1(coordinate: f32, size: u32) -> u32 {

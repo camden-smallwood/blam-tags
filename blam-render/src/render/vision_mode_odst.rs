@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
+use blam_shade::uniform_writer::UniformValue;
 use blam_sim::camera::camera_rules::CameraRules;
 use blam_sim::models::models::LoadedObject;
 use blam_sim::objects::object_placement::ObjectIndex;
@@ -33,6 +34,7 @@ use blam_tags::game::GameId;
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::main::screenshot::picture_window;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::{BlendKey, PassState, StencilKey};
 use crate::rasterizer::rasterizer_stencil_modes::{OdstStencilMode, stencil_mode};
@@ -42,14 +44,15 @@ use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, Vi
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_stages::{ClearValues, DrawStage, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
+use crate::render::render_stages::{ClearValues, DrawStage, OverrideValue, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
 use crate::render::render_view_features::{FeatureGame, VisrView};
 use crate::render::render_visibility::VisibleSet;
 use crate::render::screen_postprocess::{SCREEN_QUAD, ScreenQuad, quad_pass, quad_values, screen_state};
 use crate::render::views::game_views::{Halo3Game, Halo3View, Halo3ViewState};
 use crate::render_methods::gen3_entries::ALBEDO;
 use crate::render_methods::material_build::request_ahead;
-use crate::render_methods::render_method_submit::MaterialTexture;
+use crate::render_methods::render_method_submit::{DrawContext, MaterialTexture};
+use crate::render_methods::shader_pass::DrawSlots;
 
 /// The stencil a view starts with: structure, scenery, whatever is no object of
 /// a class of its own.
@@ -89,7 +92,8 @@ impl Visr {
             Classes::Level(_) => own_class_only(),
             Classes::Lone(_) => StencilKey::NONE,
         };
-        let pass = quad_pass("odst visr", ROWS, &[TextureKind::D2, TextureKind::D2], VISR_TEXT)
+        let pass = quad_pass("odst visr", SHADER_ROWS, &[TextureKind::D2, TextureKind::D2], VISR_TEXT)
+            .draw_values(&["rows"], Arc::new(write_rows))
             .entry(SCREEN_QUAD)
             .state(visr_state(stencil))
             .texture("depth", MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()))
@@ -314,6 +318,27 @@ impl Ping {
 /// falloff, the ping, and the two colors of the class.
 const ROWS: usize = 9;
 
+/// The shader's rows: the stage's, then the part of the whole picture the draw
+/// is ([`picture_window`]).
+const SHADER_ROWS: usize = ROWS + 1;
+
+/// The stage's rows as the draw needs them: from (pixel, depth) by the camera
+/// it draws with, which a still's tile has of its own, and the window by which
+/// the mask lies over the whole picture rather than over each tile.
+fn write_rows(draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
+    let Some((_, _, OverrideValue::Rows(rows))) = draw.overrides.and_then(|overrides| overrides.values.first()) else { return };
+    let Ok(rows) = <[[f32; 4]; ROWS]>::try_from(&rows[..]) else { return };
+    slots.set(0, UniformValue::Rows(&drawn_rows(rows, draw.view, picture_window(draw.overrides))));
+}
+
+fn drawn_rows(mut rows: [[f32; 4]; ROWS], view: &View, window: [f32; 4]) -> [[f32; 4]; SHADER_ROWS] {
+    rows[..4].copy_from_slice(&view.relative_world());
+    let mut drawn = [[0.0; 4]; SHADER_ROWS];
+    drawn[..ROWS].copy_from_slice(&rows);
+    drawn[ROWS] = window;
+    drawn
+}
+
 fn visr_rows(view: &View, constants: &VisrConstants, class: usize) -> Vec<[f32; 4]> {
     let rules = CameraRules::ODST;
     let [a, b, c, d] = view.relative_world();
@@ -350,7 +375,9 @@ fn game_depth(at: vec2<i32>) -> f32 {
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let at = vec2<i32>(frag.xy);
-    let place = frag.xy / vec2<f32>(textureDimensions(depth));
+    // Where the pixel is in the whole picture: a still's tile is a part of it.
+    let window = rows[9];
+    let place = window.xy + frag.xy / vec2<f32>(textureDimensions(depth)) * window.zw;
     let stored = stored_depth(at);
     var cover = textureSampleLevel(mask, mask_sampler, vec2<f32>(place.x, 1.0 - place.y), 0.0).r;
     let middle = game_depth(at);
@@ -385,8 +412,26 @@ mod tests {
 
     #[test]
     fn the_text_is_valid() {
-        assert_quad_wgsl(ROWS, VISR_TEXT);
+        assert_quad_wgsl(SHADER_ROWS, VISR_TEXT);
         assert_eq!(visr_rows(&View::default(), &VisrConstants::read(&VisionMode::default(), VisrCamera::Flying, 0.0, 1.0), 9).len(), ROWS);
+    }
+
+    /// The mask lies over the whole picture: a still's tile reads its own part
+    /// of it (the row after the stage's), and the rows from (pixel, depth) are
+    /// the tile's camera's. On screen the window is the whole picture.
+    #[test]
+    fn a_tile_reads_its_part_of_the_mask() {
+        let constants = VisrConstants::read(&VisionMode::default(), VisrCamera::Flying, 0.0, 1.0);
+        let whole = View { size: [200, 100], ..View::default() };
+        let rows = <[[f32; 4]; ROWS]>::try_from(&visr_rows(&whole, &constants, 0)[..]).unwrap();
+        assert_eq!(drawn_rows(rows, &whole, picture_window(None))[..ROWS], rows, "on screen the rows are the stage's");
+        assert_eq!(drawn_rows(rows, &whole, picture_window(None))[ROWS], [0.0, 0.0, 1.0, 1.0]);
+        let tile = View { size: [100, 50], ..whole };
+        let window = [0.5, 0.5, 0.5, 0.5];
+        let drawn = drawn_rows(rows, &tile, window);
+        assert_eq!(drawn[ROWS], window);
+        assert_eq!(drawn[..4], tile.relative_world(), "the tile's own camera");
+        assert_eq!(drawn[4..ROWS], rows[4..], "the rest as the stage has them");
     }
 
     /// The stencil of a class reads as that class.
@@ -418,5 +463,40 @@ mod tests {
         assert_eq!(a.visr_ping.seconds(105.1), 0.0);
         assert_eq!(b.visr_ping.seconds(105.25), 5.0);
         assert_eq!(b.visr_ping.seconds(103.0), 0.0, "clock rewound");
+    }
+
+    /// With `BLAM_TEST_ODSTEK` and a GPU: VISR over ODST's Rookie on its page,
+    /// switched on as the page's switch does: the outline adds light at the
+    /// biped's edges and darkens nothing (every class of the kit's vision mode
+    /// has alpha 0). The control: off draws the plain picture, the same before
+    /// and after VISR was on.
+    #[test]
+    fn visr_outlines_an_odst_object_only_while_on() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::game::game_rules::GameRules;
+        use blam_tags::game::GameId;
+
+        let game = GameId::Halo3Odst;
+        let Some(mut shot) = WorldShot::object(game, (b"bipd", r"objects\characters\odst\odst")) else { return };
+        shot.advance_to(3.0);
+        let view = shot.opening_camera().view(GameRules::of(Some(game)).camera, [320, 240]);
+        let off_input = shot.input(view);
+        let mut on_input = shot.input(view);
+        Arc::make_mut(on_input.studio.as_mut().expect("an object's page")).switches.visr = true;
+        let off = shot.draw(&off_input);
+        let visr = shot.draw(&on_input);
+        assert!(visr.stats.errors.is_empty(), "{:?}", visr.stats.errors);
+        assert!(visr.frame.stages.stages.iter().any(|stage| stage.id == StageId::Visr), "VISR has its stage while on");
+        let again = shot.draw(&off_input);
+        assert!(!again.frame.stages.stages.iter().any(|stage| stage.id == StageId::Visr), "control: no VISR stage while off");
+        assert!(off.ldr == again.ldr, "off draws the plain picture after VISR was on");
+        let mut changed = 0;
+        for (before, after) in off.ldr.as_chunks::<4>().0.iter().zip(visr.ldr.as_chunks::<4>().0) {
+            if before[..3] != after[..3] {
+                changed += 1;
+                assert!((0..3).all(|k| after[k] >= before[k]), "VISR darkened {before:?} to {after:?}");
+            }
+        }
+        assert!(changed > 200, "VISR outlined {changed} pixels");
     }
 }

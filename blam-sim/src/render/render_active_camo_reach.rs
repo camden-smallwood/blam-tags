@@ -217,4 +217,16 @@ mod tests {
         assert_eq!(camo("carried", "").evaluate(1.0, 1.0, functions), (128, 0));
         assert_eq!(CamoEffectDefinition { children: true, active: None, shadow: None }.evaluate(1.0, 1.0, functions), (0, 0));
     }
+
+    /// With the Reach kit: `globals`' active camo curves read, and full camo
+    /// distorts; below a fifth both curves read at 0, as no camo does.
+    #[test]
+    fn the_kits_camo_curves_read() {
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::HaloReach) else { return };
+        let camo = kit.tags().runtime::<ReachCamo>((b"matg", r"globals\globals"), &()).expect("globals' active camo");
+        let full = camo.draw(1.0);
+        assert!(full.factor[1] > 0.0, "it distorts: {full:?}");
+        assert!((full.factor[2] * 36.0 + full.factor[1] * 64.0).abs() < 1e-4, "Y turned over: {full:?}");
+        assert_eq!(camo.draw(0.2), camo.draw(0.0), "below a fifth the curves read at 0");
+    }
 }

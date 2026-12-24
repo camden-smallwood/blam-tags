@@ -48,10 +48,15 @@ struct Halo2CasterRules;
 
 impl CasterRules for Halo2CasterRules {
     fn shape(&self, material: &MaterialEntry, part: &MeshPart, _layer: DrawableTags) -> Option<CasterShape> {
-        if part.kind != PartKind::Opaque {
+        // Only a part whose template has a `shadow generate` pass is drawn
+        // into the map.
+        if part.kind != PartKind::Opaque || super::render_lightmap_shadows_dx9::generates_shadow(material.passes.as_ref()) == Some(false) {
             return None;
         }
-        let mut cutout = false;
+        // A part whose levels of detail differ casts by the one it is drawn at
+        // (Sapien 0x82CBE7): through its own caster, which asks
+        // (`ShadowEntries`).
+        let mut cutout = super::render_lightmap_shadows_dx9::generates_by_level(material.passes.as_ref());
         material.passes.passes(&mut |entry, _, pass| {
             cutout |= entry == crate::render::render_shadow_pass::SHADOW_GENERATE && pass.fragment.is_some();
         });
@@ -176,8 +181,14 @@ pub(super) fn projected_key(cx: &FrameContext<'_>, draw: &ShadowDraw) -> u64 {
     // A level-of-detail choice can change the stand-in's picture without
     // changing any of the world rows from which the caster key was made.
     for &slot in &draw.casters {
-        let source = caster_source(cx.world.instance(slot), slot);
+        let row = cx.world.instance(slot);
+        let source = caster_source(row, slot);
         cx.visible.set.parts_of(source).hash(&mut key);
+        // So can the level a shader is drawn at, by whether it casts there.
+        for (at, part) in cx.world.mesh(row.mesh).desc.parts.iter().enumerate().filter(|(_, part)| part.index_count > 0) {
+            let passes = cx.world.material(part.material).passes.as_ref();
+            super::render_lightmap_shadows_dx9::drawn_in_generate(passes, cx.world, &cx.input.view, source, at as u32).hash(&mut key);
+        }
     }
     key.finish()
 }
@@ -259,7 +270,7 @@ impl FrameFeature<Halo2Game> for Halo2Shadows {
             format: CLASSIC_FORMAT,
             generate: ShadowGenerate {
                 entry: crate::render::render_shadow_pass::SHADOW_GENERATE,
-                state: generate_state(),
+                state: Some(generate_state()),
                 clear: ClearValues { color: Some([1.0; 4]), ..ClearValues::default() },
             },
             blur: &|draw| self.blur(draw.side, Some(projected_key(cx, draw))),
@@ -320,5 +331,92 @@ pub fn generate_state() -> PassState {
         cull: CullKey::NONE,
         write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4],
         ..PassState::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 06a's placed Marines, Elites and vehicles cast: from 5 units off a
+    /// caster and 3 up, looking at it four ways, a frame stages the map, the
+    /// two blurs and the apply right before self-illumination, and the
+    /// shadow only darkens. The control: the map's draw left out (a white
+    /// map) changes nothing.
+    mod kit {
+        use std::sync::Arc;
+
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::game::game_rules::GameRules;
+        use blam_sim::objects::object_states::ObjectLight;
+        use blam_sim::structures::cluster_partitions::engine_point;
+        use blam_tags::game::GameId;
+
+        use crate::harness::gates::compare;
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_frame_ids::StageId;
+        use crate::render::render_stages::StageView;
+        use crate::render::render_visibility::VisibleSet;
+
+        const SIZE: [u32; 2] = [640, 360];
+        const LSB: f32 = 1.0 / 255.0;
+        const SHADOW: [StageId; 4] = [StageId::ShadowMap, StageId::ShadowBlurAcross, StageId::ShadowBlurDown, StageId::ShadowApply];
+
+        #[test]
+        fn sentinelwalls_06a_draws_its_lightmap_shadows() {
+            let game = GameId::Halo2;
+            let scenario = r"scenarios\solo\06a_sentinelwalls\06a_sentinelwalls";
+            let Some(mut shot) = WorldShot::level(game, scenario, None) else { return };
+            let casters: Vec<[f32; 3]> = {
+                let states = &shot.preview.world.objects;
+                states.objects().iter().filter_map(|(object, row)| {
+                    let state = states.row(object);
+                    (row.casts_shadow && row.parent.is_none() && matches!(state.light, ObjectLight::Halo2(_))).then_some(state.sphere.center)
+                }).take(16).collect()
+            };
+            assert!(!casters.is_empty(), "{scenario}: no object casts a lightmap shadow");
+            let rules = GameRules::of(Some(game)).camera;
+            let mut drawn = false;
+            'casters: for centre in casters {
+                for step in 0..4 {
+                    let yaw = step as f32 * std::f32::consts::FRAC_PI_2;
+                    let position = [centre[0] - 5.0 * yaw.cos(), centre[1] - 5.0 * yaw.sin(), centre[2] + 3.0];
+                    let camera = FlyingCamera { position: engine_point(position), yaw, pitch: -(3.5f32 / 5.0).atan(), ..FlyingCamera::default() };
+                    let input = shot.input(camera.view(rules, SIZE));
+                    if !shot.frame(&input).stages.stages.iter().any(|stage| stage.id == StageId::ShadowApply) {
+                        continue;
+                    }
+                    let with = shot.draw(&input);
+                    assert!(with.stats.pipelines_failed == 0 && with.stats.errors.is_empty(), "{scenario}: {:?}", with.stats.errors);
+                    let without = shot.draw_changed(&input, |frame| frame.stages.stages.retain(|stage| !SHADOW.contains(&stage.id)));
+                    if compare(&with.ldr, &without.ldr, LSB).differing == 0 {
+                        continue;
+                    }
+                    let brighter = with.ldr.as_chunks::<4>().0.iter().zip(without.ldr.as_chunks::<4>().0)
+                        .filter(|(shadowed, bare)| shadowed[..3].iter().zip(&bare[..3]).any(|(a, b)| *a > b.saturating_add(2)))
+                        .count();
+                    assert_eq!(brighter, 0, "{scenario}: a shadow brightened {brighter} pixels");
+                    let ids: Vec<StageId> = with.frame.stages.stages.iter().map(|stage| stage.id).collect();
+                    let first = ids.iter().position(|id| *id == StageId::ShadowMap).expect("a shadow map");
+                    assert_eq!(ids[first..first + 4], SHADOW, "{scenario}: {ids:?}");
+                    let last = ids.iter().rposition(|id| SHADOW.contains(id)).expect("a shadow stage");
+                    let self_illumination = ids.iter().position(|id| *id == StageId::SelfIllumination).expect("self-illumination");
+                    assert!(ids[first..=last].iter().all(|id| SHADOW.contains(id)) && last < self_illumination, "{scenario}: the shadows come together before self-illumination: {ids:?}");
+                    let white = shot.draw_changed(&input, |frame| {
+                        for stage in frame.stages.stages.iter_mut().filter(|stage| SHADOW.contains(&stage.id)) {
+                            // Drawn anew, not the map kept from the picture before.
+                            stage.keep = None;
+                        }
+                        for stage in frame.stages.stages.iter_mut().filter(|stage| stage.id == StageId::ShadowMap) {
+                            if let Some(own) = stage.view.as_mut() {
+                                *own = Arc::new(StageView { view: own.view, visible: Some(VisibleSet::default()), viewport: own.viewport });
+                            }
+                        }
+                    });
+                    assert_eq!(compare(&white.ldr, &without.ldr, LSB).differing, 0, "{scenario}: a white shadow map changed the picture");
+                    drawn = true;
+                    break 'casters;
+                }
+            }
+            assert!(drawn, "{scenario}: no caster's shadow changed the picture");
+        }
     }
 }

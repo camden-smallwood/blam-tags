@@ -211,4 +211,83 @@ mod tests {
         assert_eq!(sprite_index(4, false, 1.0), 0, "wraps");
         assert_eq!(sprite_index(4, true, 1.0), 3, "one shot stops at the last");
     }
+
+    /// With `BLAM_TEST_H4EK`: the sprint pickup's icon. Its tag sets no flag
+    /// and lists no attachment, so the runtime words are no attachments
+    /// (main 0x40), depth fade alone among the appearance bits, and a static
+    /// frame; it draws the whole sprite, `add_src_times_srcalpha`, screen
+    /// facing, and the unit quad for every custom set, as its bitmap has no
+    /// tight bounds.
+    #[test]
+    fn the_equipment_icon_reads_its_draw() {
+        use crate::effects::particles::look::ParticleLook;
+        use crate::tag_files::test_kits::kit;
+        use blam_tags::game::GameId;
+        let Some(kit) = kit(GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let look = tags.runtime::<ParticleLook>((b"prt3", r"objects\equipment\sprint\fx\particles\equipment_icon"), &())
+            .expect("the equipment icon reads");
+        let native = look.halo4.as_ref().expect("Halo 4's own draw");
+        assert_eq!(native.flags, [NO_ATTACHMENTS, DEPTH_FADE, STATIC_FRAME]);
+        assert_eq!(native.flags[1] & LIGHTMAP_LIT, 0);
+        assert_eq!(look.shader.blend, AlphaBlendMode::AddSrcTimesSrcAlpha);
+        assert_eq!(native.sprite, [-1.0, -1.0, 2.0, 2.0]);
+        assert_eq!(native.sprites, vec![[0.0, 0.0, 1.0, 1.0]]);
+        assert_eq!(native.custom_verts, [UNIT_QUAD; 5]);
+        assert_eq!(native.billboard, 0);
+    }
+
+    fn close(left: [f32; 4], right: [f32; 4]) -> bool {
+        left.iter().zip(right).all(|(left, right)| (left - right).abs() < 1e-5)
+    }
+
+    /// A sprite as a frame keeps it: left, top, width and height.
+    fn frame([left, right, top, bottom]: [f32; 4]) -> [f32; 4] {
+        [left, top, right - left, bottom - top]
+    }
+
+    /// With `BLAM_TEST_H4EK`: Halo 4's placement is the starting sprite's
+    /// quad, moved by the centre offset, with the frames of the sequence after
+    /// it (the manual sequences in place of the others where there are any).
+    #[test]
+    fn h4_sprite_placement_reads_the_starting_sprite_and_next_sequence() {
+        use crate::tag_files::test_kits::kit;
+        use blam_tags::game::GameId;
+        let Some(kit) = kit(GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let plate = |path: &str| tags.runtime::<BitmapHeader>((b"bitm", path), &()).expect(path);
+
+        // One sequence of twelve on a square plate: sprite round(12 · 0.1) = 1.
+        let tumbleweed = plate(r"fx\bitmaps\3d\plant\tumbleweed_3d");
+        let placement = sprite_placement(Some(&*tumbleweed), 0, 0.1, false, true, [0.01, 0.02]);
+        assert!(placement.animated);
+        assert_eq!(placement.sprites.len(), 12);
+        assert_eq!(
+            placement.sprites[..2],
+            [frame([0.476_562_5, 0.693_359_4, 0.0, 0.236_328_13]), frame([0.695_312_5, 0.931_640_6, 0.0, 0.236_328_13])]
+        );
+        // Sprite 1, square: `2 · registration / size - 1` from its middle.
+        let size = 0.931_640_6_f32 - 0.695_312_5;
+        let cx = 2.0 * (0.125 + 0.01) / size - 1.0;
+        let cy = 2.0 * (0.132_812_5 - 0.02) / size - 1.0;
+        assert!(close(placement.offset_and_scale, [-1.0 - cx, -1.0 - cy, 2.0, 2.0]), "{:?}", placement.offset_and_scale);
+        assert!(!sprite_placement(Some(&*tumbleweed), 0, 0.1, false, false, [0.01, 0.02]).animated);
+
+        // A plate twice as wide as it is tall, its sprite half as wide as tall:
+        // a square quad, and the frames of sequence 2.
+        let skulls = plate(r"ui\chud\bitmaps\skulls");
+        let placement = sprite_placement(Some(&*skulls), 1, 0.0, false, true, [0.0; 2]);
+        assert!(!placement.animated);
+        assert_eq!(placement.sprites, [frame([0.312_5, 0.468_75, 0.0, 0.312_5])]);
+        assert!(close(placement.offset_and_scale, [-1.0, -1.0, 2.0, 2.0]));
+
+        // No sequence but a manual one: its eight frames.
+        let plasma = plate(r"fx\bitmaps\plasma\plasma_clouds_256_a");
+        let placement = sprite_placement(Some(&*plasma), 0, 0.0, false, true, [0.0; 2]);
+        assert_eq!(placement.sprites.len(), 8);
+        assert_eq!(
+            placement.sprites[0],
+            frame([0.252_979_28, 1.252_979_3, 0.357_060_64, 1.357_061])
+        );
+    }
 }

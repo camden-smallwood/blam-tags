@@ -41,9 +41,18 @@ pub struct EffectRules {
     /// `effect_should_skip_event` 0x82EB75A0; Halo 4 Sapien 0x1406523B0).
     pub rolls_event_times: bool,
     /// Whether the load turns an event's duration that can be 0 into one tick,
-    /// both bounds 1/30 s (Halo 2 0x6C56E0: lower <= 0 <= upper; Reach
-    /// `s_effect_scrubber::build_flags` 0x83082A30; Halo 4 Sapien 0x1406B4E90;
-    /// Halo 2 Anniversary 0x1406B47D0).
+    /// both bounds (Halo 2 0x6C56E0, 1/30 s: lower <= 0 <= upper; Halo 4
+    /// Sapien 0x1406B4E90 and Halo 2 Anniversary 0x1406B47D0, 1/60 s).
+    ///
+    /// MCC Halo 3, ODST and Reach Sapien do not: their effect postprocess
+    /// walks the events and changes nothing (Halo 3 0x1405BFE0D, Reach
+    /// 0x14063EF19..0x14063EF37; only the 360 cache build's scrubber bakes,
+    /// Reach `s_effect_scrubber::build_flags` 0x83082A30). Their
+    /// `effect_start_event` rolls the duration as authored (Halo 3
+    /// 0x1404FAF61, ODST 0x140562B91, Reach 0x1405C4621), and
+    /// `event_update_time` (Halo 3 0x1405027E0, ODST 0x14056A0D0, Reach
+    /// 0x1405CCD60) passes an event of 0 within the update that reached it:
+    /// it generates its parts, and the next event starts at the same moment.
     pub bakes_event_durations: bool,
     /// Whether the load deletes events, parts and particle systems marked
     /// `disabled for debugging`, so that they take no draw from the seed
@@ -82,12 +91,13 @@ pub struct EffectRules {
     /// effect older than its `object falloff` is multiplied by a function that
     /// nothing fills in, so it does not show.
     pub screen_object_falloff: bool,
-    /// The bits of a start's random number that make the effect's seed: Halo 3
-    /// and ODST start from 0 to 65,535.
+    /// The bits of a start's random number that make the effect's seed. From
+    /// Halo 3 on an effect keeps the number's 16 high bits, 0 to 65,535 (Halo 3
+    /// 0x1404FAC70, ODST 0x140562890, Reach 0x1405C42F6, Halo 4 0x1406521CC,
+    /// Halo 2 Anniversary 0x1406500AC). Halo CE's and Halo 2's effects have no
+    /// seed of their own but draw from one shared stream (0x4D3A70, 0x6FE1D0),
+    /// whose whole 32-bit state ours stands in for.
     pub seed_mask: u32,
-    /// Whether an effect has a second seed, from the first with its lowest bit
-    /// turned over (Halo 4 and Halo 2 Anniversary `effect_seed`).
-    pub second_seed: bool,
     /// Whether an effect that a particle starts runs. Reach works out its place
     /// (Sapien 0x14092A2B0) and hands it to a function that does nothing
     /// (0x1405C1420).
@@ -126,7 +136,6 @@ impl EffectRules {
         light_volume_terms: false,
         screen_object_falloff: false,
         seed_mask: u32::MAX,
-        second_seed: false,
         particles_run_effects: true,
         deepest: 8,
         screen_starts: ScreenStarts::Overlap,
@@ -143,6 +152,7 @@ impl EffectRules {
     pub const HALO3: Self = Self {
         vectors: true,
         vectors_at_origin: true,
+        bakes_event_durations: false,
         scrubs_disabled: true,
         draws_by_product: true,
         deterministic_groups: &[*b"jpt!", *b"obje", *b"char"],
@@ -158,7 +168,6 @@ impl EffectRules {
         strip_terms: true,
         screen_terms: true,
         light_volume_terms: true,
-        seed_mask: u32::MAX,
         particles_run_effects: false,
         screen_starts: ScreenStarts::OnePerObject,
         ..Self::HALO3
@@ -167,10 +176,9 @@ impl EffectRules {
     pub const HALO4: Self = Self {
         vector_up_in_world: true,
         parts_play_effects: true,
+        bakes_event_durations: true,
         relocates_unplaced_parts: true,
         deterministic_groups: &[*b"jpt!", *b"obje", *b"char", *b"airs"],
-        seed_mask: u32::MAX,
-        second_seed: true,
         screen_starts: ScreenStarts::OnePerObject,
         ..Self::HALO3
     };
@@ -179,4 +187,23 @@ impl EffectRules {
 
     /// A game whose effects were not read: Halo CE's, which add nothing.
     pub const PLAIN: Self = Self::HALO1;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::game::game_rules::GameRules;
+    use blam_tags::game::GameId;
+
+    /// Halo 3, ODST, Reach and Halo 4 make their effect draws as MCC does, the
+    /// high bits times the `f32` 1/65535 (halo3.dll 0x18014EAC0, ODST
+    /// 0x140498030, haloreach.dll 0x18011A850, Halo 4 Sapien 0x140242730).
+    /// Control: Halo 2, whose map is not traced, keeps the quotient.
+    #[test]
+    fn gen3_effect_draws_multiply_by_the_inverse_of_65535() {
+        let by_product = |game| GameRules::of(Some(game)).effects.draws_by_product;
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            assert!(by_product(game), "{game:?}");
+        }
+        assert!(!by_product(GameId::Halo2), "the control: Halo 2's is untraced");
+    }
 }

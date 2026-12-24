@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use blam_tags::math::real_math::{dot, length};
-use blam_tags::tag_function::{BlobFunction, FunctionType};
+use blam_tags::tag_function::{BlobFunction, ColorGraphType, FunctionType};
 use blam_tags::{TagFieldData, TagFunction, TagStruct};
 
 use crate::effects::particles::rules::{POSTPROCESS_EPSILON, SEEDS, SYSTEM_SEEDS};
@@ -151,6 +151,13 @@ pub fn lod_amount(lod: Option<[f32; 4]>, distance: f32) -> f32 {
     lod_amount_with(lod, distance, |gap, feather| gap / feather)
 }
 
+/// A gap times the inverse a postprocess bakes for its feather: 1 for a
+/// feather under [`POSTPROCESS_EPSILON`].
+fn baked_inverse_fade(gap: f32, feather: f32) -> f32 {
+    let inverse = if feather.abs() < POSTPROCESS_EPSILON { 1.0 } else { feather.recip() };
+    gap * inverse
+}
+
 fn lod_amount_with(lod: Option<[f32; 4]>, distance: f32, fade: impl Fn(f32, f32) -> f32) -> f32 {
     let Some([near, far, near_feather, far_feather]) = lod else {
         return 1.0;
@@ -185,6 +192,14 @@ pub enum LodScaling {
     /// `c_particle_system__evaluate_lod_fade` 0x180225298, halo3_sapien
     /// `sub_1406CC9F0`). The same as [`Self::Distance`] where `LOD in` is 0.
     Band,
+    /// Halo 2: the distance as it comes, times the view's observer scale and
+    /// nothing else, with no throttle and no `lod same in splitscreen`
+    /// (Sapien 0x786B4E passes `distance · dword_13C24B4`, 0x7F020F
+    /// `distance · view+0x50`, to 0x783150); each gap multiplied by the
+    /// inverse the postprocess baked (0x782F90 at 0x783100..0x783141: 1 for a
+    /// feather under 1e-4) where the later games divide (0x783150 at 0x783192
+    /// and 0x7831B7).
+    DistanceBakedInverse,
 }
 
 impl LodScaling {
@@ -194,12 +209,10 @@ impl LodScaling {
     pub fn lod_amount(self, lod: Option<[f32; 4]>, distance: f32, scale: f32, unscaled: bool) -> f32 {
         match self {
             Self::Distance => lod_amount(lod, if unscaled { distance } else { distance * scale }),
-            Self::ScaledDistance => lod_amount_with(lod, distance * scale, |gap, feather| {
-                // ODST postprocess stores 1 as the inverse of a tiny
-                // feather, without changing the distance used for the gate.
-                let inverse = if feather.abs() < POSTPROCESS_EPSILON { 1.0 } else { feather.recip() };
-                gap * inverse
-            }),
+            // ODST postprocess stores 1 as the inverse of a tiny feather,
+            // without changing the distance used for the gate.
+            Self::ScaledDistance => lod_amount_with(lod, distance * scale, baked_inverse_fade),
+            Self::DistanceBakedInverse => lod_amount_with(lod, distance, baked_inverse_fade),
             Self::Band => {
                 let band = lod.map(|[near, far, near_feather, far_feather]| {
                     [near, near + (far - near) / scale, near_feather / scale, far_feather / scale]
@@ -374,6 +387,15 @@ impl<I: PropertyInput> EditableProperty<I> {
         })
     }
 
+    /// A constant colour (`argb`), for a test: [`Self::fixed`]'s function
+    /// has a colour graph of zero stops, so it reads black as a colour.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixed_color(argb: u32) -> Option<Self> {
+        use blam_tags::tag_function::{FunctionEncoding, H2Function};
+        let function = H2Function::new_constant_color(argb);
+        Some(Self { function: Arc::new(TagFunction::parse_encoded(FunctionEncoding::H2, &function.to_bytes()).ok()?), ..Self::fixed(1.0)? })
+    }
+
     pub fn scalar(&self, state: &I::State) -> f32 {
         self.unscaled(state) * self.scale
     }
@@ -403,24 +425,13 @@ impl<I: PropertyInput> EditableProperty<I> {
         slerped(self.ends, self.scalar(state))
     }
 
-    /// The function at 17 points across its input, at both ends of its
-    /// range.
-    fn samples(&self) -> impl Iterator<Item = f32> + '_ {
-        (0..=16).flat_map(|at| {
-            let t = at as f32 / 16.0;
-            [self.function.evaluate(t, 0.0), self.function.evaluate(t, 1.0)]
-        })
-    }
-
-    /// `c_editable_property_base::get_max`, sampled.
-    pub fn most(&self) -> f32 {
-        self.samples().fold(f32::MIN, f32::max)
-    }
-
     /// The two ends of its function's range as the header stores them (its +4
-    /// and +8), without the property's own scale.
+    /// and +8), without the property's own scale. A colour function has none:
+    /// Halo 3 MCC Sapien's readers give it 0 and 1 (0x140473A60, 0x1404739F0),
+    /// as Halo 2's do.
     fn range_ends(&self) -> [f32; 2] {
         match &*self.function {
+            TagFunction::Blob(blob) if blob.header().color_graph_type != ColorGraphType::Scalar => [0.0, 1.0],
             TagFunction::Blob(blob) => [blob.header().clamp_range_min(), blob.header().clamp_range_max()],
             TagFunction::H2(h2) => [h2.clamp_range_min(), h2.clamp_range_max()],
         }
@@ -475,18 +486,15 @@ impl<I: PropertyInput> EditableProperty<I> {
         Self { function: Arc::new(TagFunction::from(BlobFunction::new_constant(1.0))), ..self }
     }
 
-    /// `get_max` over the mean of `get_min` and it, sampled. 1, no peak,
-    /// for a function whose mean is nothing (0 everywhere, say), whose ratio
-    /// would otherwise be NaN and carry into every profile's alpha.
+    /// `get_max` over the mean of `get_min` and it: the ends of the function's
+    /// range, not the values its curve reaches. Halo 3 MCC Sapien's light
+    /// volume postprocess (0x1405BE778 to 0x1405BE7E0, `get_max` 0x140741EA0,
+    /// `get_min` 0x140741F00) and Halo 4's (0x1406D6B12 to 0x1406D6B72,
+    /// 0x140A56480, 0x140A564E0) divide with no guard, so a range of 0 to 0
+    /// gives the NaN of 0 / 0, as the game stores it.
     pub fn peak_over_mean(&self) -> f32 {
-        let (least, most) = self
-            .samples()
-            .fold((f32::MAX, f32::MIN), |(least, most), value| (least.min(value), most.max(value)));
-        let mean = (least + most) * 0.5;
-        if mean.abs() < f32::EPSILON {
-            return 1.0;
-        }
-        most / mean
+        let (least, most) = (self.range_least(), self.range_most());
+        most / ((least + most) * 0.5)
     }
 }
 
@@ -535,15 +543,6 @@ impl ParticleProperty {
             0
         };
         self.input.state_bit() | range | modifier
-    }
-
-    /// A constant colour (`argb`), for a test: [`Self::fixed`]'s function
-    /// has a colour graph of zero stops, so it reads black as a colour.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fixed_color(argb: u32) -> Option<Self> {
-        use blam_tags::tag_function::{FunctionEncoding, H2Function};
-        let function = H2Function::new_constant_color(argb);
-        Some(Self { function: Arc::new(TagFunction::parse_encoded(FunctionEncoding::H2, &function.to_bytes()).ok()?), ..Self::fixed(1.0)? })
     }
 
     pub fn fixed_vector(vector: [f32; 3]) -> Option<Self> {
@@ -639,6 +638,49 @@ mod tests {
         assert_eq!(LodScaling::ScaledDistance.lod_amount(Some(lod), delta / 2.0, 1.0, false), delta / 2.0);
     }
 
+    /// Halo 2 multiplies each gap by the inverse its postprocess baked
+    /// (Sapien 0x783150 at 0x783192, the inverse from 0x782F90): a feather
+    /// under 1e-4 has the inverse 1, so its band fades by the gap alone; a
+    /// wider one divides as before.
+    #[test]
+    fn halo_2_multiplies_by_the_baked_inverse_of_its_feather() {
+        use crate::game::game_rules::GameRules;
+        use blam_tags::game::GameId;
+
+        let scaling = GameRules::of(Some(GameId::Halo2)).particles.lod_scaling;
+        assert_eq!(scaling, LodScaling::DistanceBakedInverse);
+        let delta = 0.000_05;
+        let tiny = Some([0.0, 30.0, delta, 10.0]);
+        assert_eq!(scaling.lod_amount(tiny, delta / 2.0, 1.0, false), delta / 2.0, "the gap times 1");
+        assert_eq!(LodScaling::Distance.lod_amount(tiny, delta / 2.0, 1.0, false), 0.5, "the control divides");
+        let wide = Some([2.0, 30.0, 4.0, 10.0]);
+        assert_eq!(scaling.lod_amount(wide, 3.0, 1.0, false), 0.25);
+        assert_eq!(scaling.lod_amount(wide, 25.0, 1.0, false), 0.5);
+        assert_eq!(scaling.lod_amount(wide, 2.0, 1.0, false), 0.0);
+        assert_eq!(scaling.lod_amount(wide, 30.0, 1.0, false), 0.0);
+    }
+
+    /// Halo 2 scales a system's distance by the observer alone: a throttle's
+    /// `x_distance_lod_scale` changes nothing (Sapien 0x786B4E and 0x7F020F
+    /// multiply the distance by the view's observer scale before 0x783150).
+    /// The control: the later games' [`LodScaling::Distance`] fades the same
+    /// system out under a throttle of 3.
+    #[test]
+    fn halo_2_takes_no_throttle_scale() {
+        use crate::game::game_rules::GameRules;
+        use blam_tags::game::GameId;
+
+        let scaling = GameRules::of(Some(GameId::Halo2)).particles.lod_scaling;
+        let lod = Some([2.0, 30.0, 4.0, 10.0]);
+        for scale in [1.0, 3.0, 1.0 / 3.0] {
+            for unscaled in [false, true] {
+                assert_eq!(scaling.lod_amount(lod, 12.0, scale, unscaled), 1.0, "a throttle of {scale}");
+                assert_eq!(scaling.lod_amount(lod, 25.0, scale, unscaled), 0.5, "a throttle of {scale}");
+            }
+        }
+        assert_eq!(LodScaling::Distance.lod_amount(lod, 12.0, 3.0, false), 0.0, "the control: 36 is past the far end");
+    }
+
     fn near(left: [f32; 3], right: [f32; 3]) -> bool {
         left.iter().zip(right).all(|(left, right)| (left - right).abs() < 0.01)
     }
@@ -704,5 +746,115 @@ mod tests {
         let half = || property(BlobFunction::new_constant(0.5));
         assert_eq!(read(half().one_where_empty()), 0.5);
         assert_eq!(read(half().one_where_nothing()), 0.5);
+    }
+
+    /// The light volumes' `brightness ratio` where the tag gives none: how
+    /// far the function peaks over its mean, and NaN for a function that is
+    /// 0 everywhere (Halo 3 MCC Sapien 0x1405BE7A3, 0x1405BE7D1).
+    #[test]
+    fn a_ratio_nothing_gave_comes_from_how_far_a_function_peaks() {
+        use blam_tags::tag_function::{FunctionEncoding, H2Function};
+        let ranged = |low: f32, high: f32| {
+            let mut function = H2Function::new(FunctionType::Identity);
+            function.set_clamp_range(low, high).expect("a clamp range");
+            let function = TagFunction::parse_encoded(FunctionEncoding::H2, &function.to_bytes()).expect("a function");
+            ParticleProperty { function: Arc::new(function), ..ParticleProperty::fixed(0.0).expect("a constant") }
+        };
+        assert_eq!(ranged(0.5, 0.5).peak_over_mean(), 1.0);
+        assert_eq!(ranged(0.0, 1.0).peak_over_mean(), 2.0);
+        assert!(ranged(0.0, 0.0).peak_over_mean().is_nan(), "a function at 0 everywhere: 0 / 0, which the game does not guard");
+        // A curve that keeps to the top half of its range of 0 to 1: `get_max`
+        // and `get_min` read the range's ends (0x140741EA0, 0x140741F00), so 2,
+        // where the values the curve reaches would give 1 / 0.75.
+        let curve = |low: f32, high: f32| {
+            let mut function = H2Function::new(FunctionType::Exponent);
+            function.set_clamp_range(0.0, 1.0).expect("a clamp range");
+            function.set_amplitude_range(0, low, high).expect("an amplitude");
+            let function = TagFunction::parse_encoded(FunctionEncoding::H2, &function.to_bytes()).expect("a function");
+            ParticleProperty { function: Arc::new(function), ..ParticleProperty::fixed(0.0).expect("a constant") }
+        };
+        assert_eq!(curve(0.5, 1.0).peak_over_mean(), 2.0);
+        // A system's LOD takes each emitter's rate the same way (0x1406CC6FB):
+        // 1 for a curve that only reaches 0.5.
+        assert_eq!(curve(0.0, 0.5).range_most(), 1.0);
+    }
+
+    /// An older tag's names (Halo 2's `emitter ...`, `system lod`) read as
+    /// the same inputs; a name no game has reads 0.
+    #[test]
+    fn an_older_tags_names_read_as_the_same_inputs() {
+        assert_eq!(ParticleInput::named("emitter age"), ParticleInput::SystemAge);
+        assert_eq!(ParticleInput::named("emitter random"), ParticleInput::SystemRandom);
+        assert_eq!(ParticleInput::named("emitter correlation 2"), ParticleInput::SystemSeed(1));
+        assert_eq!(ParticleInput::named("system lod"), ParticleInput::Lod);
+        assert_eq!(ParticleInput::named("no such input"), ParticleInput::Other);
+    }
+
+    #[test]
+    fn a_scale_multiplies_what_a_property_reads() {
+        let state = ParticleState::default();
+        let rate = ParticleProperty::fixed(2.0).expect("a constant");
+        assert_eq!(rate.scalar(&state), 2.0);
+        assert_eq!(rate.scaled(30.0).scalar(&state), 60.0);
+    }
+
+    /// Inputs read by either spelling, as the tag's option gives them.
+    #[test]
+    fn inputs_read_by_either_of_their_names() {
+        assert_eq!(ParticleInput::named("system age"), ParticleInput::SystemAge);
+        assert_eq!(ParticleInput::named("emitter age"), ParticleInput::SystemAge);
+        assert_eq!(ParticleInput::named("particle correlation 3"), ParticleInput::Seed(2));
+        assert_eq!(ParticleInput::named("particle random 3"), ParticleInput::Seed(2));
+        assert_eq!(ParticleInput::named("no such state"), ParticleInput::Other);
+    }
+
+    /// `particle_state_list.hlsl`'s state 20 is a tenth of the speed, read by
+    /// name only in Reach's schema; 17 to 19 have no writer.
+    #[test]
+    fn reach_reads_a_tenth_of_the_speed_as_particle_velocity() {
+        use crate::effects::particles::sim::Particle;
+        assert_eq!(ParticleInput::named("particle velocity"), ParticleInput::Velocity);
+        for unwritten in ["distance from emitter", "particle simulation a", "particle simulation b"] {
+            assert_eq!(ParticleInput::named(unwritten), ParticleInput::Other, "{unwritten}");
+        }
+        let particle = Particle { velocity: [3.0, 0.0, 4.0], ..Particle::default() };
+        let state = particle.state(ParticleState::default());
+        assert_eq!(ParticleInput::Velocity.of(&state), 0.5);
+        assert_eq!(ParticleInput::Velocity.of(&ParticleState::default()), 0.0, "nothing at a spawn");
+    }
+
+    /// With `BLAM_TEST_H3EK`: s3d_turf's vent steam pushes itself between
+    /// opposite ends, which the load moves apart, so its self-acceleration is
+    /// finite at every input (the regression took the cosine of the ends below
+    /// -1, and every particle was NaN from its first frame).
+    #[test]
+    fn s3d_turf_steam_probe() {
+        use crate::effects::particles::system::ParticleSystemDefinition;
+        use crate::tag_files::test_kits::kit;
+        use blam_tags::game::GameId;
+        let Some(kit) = kit(GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let tag = tags.tag((b"effe", r"levels\multi\s3d_turf\fx\steam_slow_heavy_large\steam_slow_heavy_large")).expect("the steam effect");
+        let mut opposite = 0;
+        for event in tag.root().elements("events") {
+            for system in event.elements("particle systems") {
+                let system = ParticleSystemDefinition::read(system, event, 1.0, &tags).expect("a particle system that reads");
+                for emitter in &system.emitters {
+                    let [start, end] = emitter.acceleration.ends;
+                    let unit = |v: [f32; 3]| { let l = length(v); if l > 0.0 { v.map(|a| a / l) } else { v } };
+                    if dot(unit(start), unit(end)) < -0.999 {
+                        opposite += 1;
+                        assert_ne!(end, start.map(|a| -a), "opposite ends are moved apart");
+                    }
+                    for at in 0..=64 {
+                        let t = at as f32 / 64.0;
+                        let state = ParticleState { age: t, system_age: t, seeds: [t; SEEDS], system_seeds: [t; SYSTEM_SEEDS], emission_time: t, lod: t, ..ParticleState::default() };
+                        let push = emitter.acceleration.around(&state);
+                        assert!(push.iter().all(|axis| axis.is_finite()), "{push:?} at {t}");
+                    }
+                }
+            }
+        }
+        assert!(opposite > 0, "the steam pushes between opposite ends");
     }
 }

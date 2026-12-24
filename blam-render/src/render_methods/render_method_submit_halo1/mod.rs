@@ -15,6 +15,7 @@ mod environment;
 mod fog_screen;
 mod glass;
 mod model;
+mod shadow;
 mod special;
 mod transparent;
 
@@ -90,7 +91,10 @@ pub(crate) fn halo1_passes(shader: &Halo1Shader, permutation: i16, place: Dx9Pla
     };
     match place {
         Dx9Place::Structure | Dx9Place::Decal | Dx9Place::Effect | Dx9Place::Hud => {}
-        Dx9Place::Object => passes.extend(camo::camouflage_passes(shader, image)),
+        Dx9Place::Object => {
+            passes.extend(camo::camouflage_passes(shader, image));
+            passes.extend(shadow::shadow_pass(shader, image));
+        }
         Dx9Place::Sky => passes.iter_mut().for_each(draw_in_sky),
     }
     if !passes.is_empty() {

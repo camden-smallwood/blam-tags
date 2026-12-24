@@ -3,6 +3,7 @@
 //! place a material stands in adds to it.
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use blam_shade::engine_constants::EngineConstant;
@@ -11,6 +12,7 @@ use blam_shade::shader_library::{PassRequest, PassResult, ShaderFault, ShaderFau
 use blam_shade::stage::{ShaderId, ShaderStage};
 use blam_sim::bitmaps::bitmap_images::{Sampler, mcc_sampler_filter};
 use blam_sim::render_methods::render_method_forms::BitmapUse;
+use blam_sim::render_methods::surface_shader::{SurfaceShader, made_stand_in, made_stand_in_name};
 use blam_sim::scenario::scenario_lightmap_halo4::Halo4BspLighting;
 use blam_sim::tag_files::Tags;
 use blam_tags::TagKey;
@@ -19,7 +21,7 @@ use blam_tags::game::GameId;
 use blam_tags::render_method::{BitmapAddressMode, BitmapFilterMode};
 
 use crate::cache::texture_table::TextureTable;
-use crate::main::load_pool::{LoadPool, RequestSink};
+use crate::main::load_pool::{LoadPool, RequestSink, panic_detail};
 use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
 use crate::rasterizer::rasterizer_states::{PassState, VertexLayoutId};
 use crate::render_methods::engine_rows::ExternTexture;
@@ -58,6 +60,78 @@ impl<'a> MaterialBuild<'a> {
             Some(pool) if requests.len() > 1 => pool.map(requests, pass),
             Some(_) | None => requests.iter().map(pass).collect(),
         }
+    }
+}
+
+/// What `make` makes for the parts that draw with `shader`. A panic in it costs
+/// those parts alone: it becomes a note that names the shader, and the rest of
+/// the load goes on.
+pub(crate) fn guarded_material<T: Default>(tags: &Tags, shader: Option<&TagKey>, make: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(make)).unwrap_or_else(|panic| {
+        tags.note(crashed(tags, shader, panic.as_ref()));
+        T::default()
+    })
+}
+
+/// [`guarded_material`] for a maker that answers with an error: a panic in it
+/// becomes that error, which names the shader, and the caller notes it as it
+/// notes any other.
+pub(crate) fn guarded_result<T>(tags: &Tags, shader: Option<&TagKey>, make: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(make)).unwrap_or_else(|panic| Err(crashed(tags, shader, panic.as_ref())))
+}
+
+fn crashed(tags: &Tags, shader: Option<&TagKey>, panic: &(dyn std::any::Any + Send)) -> String {
+    format!("{}: making its material crashed: {}", shader_name(tags, shader), panic_detail(panic))
+}
+
+/// Why [`made_or_stand_in`]'s maker made nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unmade {
+    /// The shader draws nothing here, as in the game: no stand-in.
+    Nothing,
+    /// We could not make it (its note is made).
+    Failed,
+}
+
+/// What `make` makes of `shader`, the shader of `key` on a model or a
+/// structure. Where we fail to make it ([`Unmade::Failed`]), the game's
+/// stand-in for the shader's group is made in its place, with a note: a
+/// material we fail to make stands as the game's stand-in, the same way a tag
+/// that can't be read does ([`made_stand_in`]). Halo CE has none and keeps the
+/// part undrawn. A shader that is [`SurfaceShader::Failed`] already had its
+/// stand-in tried when it loaded.
+pub(crate) fn made_or_stand_in<T>(
+    cx: &MaterialBuild<'_>,
+    key: Option<&TagKey>,
+    shader: &SurfaceShader,
+    make: impl Fn(&SurfaceShader) -> Result<T, Unmade>,
+) -> Option<T> {
+    if matches!(shader, SurfaceShader::Failed { .. }) {
+        return None;
+    }
+    match make(shader) {
+        Ok(made) => return Some(made),
+        Err(Unmade::Nothing) => return None,
+        Err(Unmade::Failed) => {}
+    }
+    let stand_in = made_stand_in(cx.tags, key?)?;
+    let made = make(&stand_in).ok()?;
+    cx.tags.note(format!(
+        "{}: drawn as {} where its material could not be made",
+        shader_name(cx.tags, key),
+        key.and_then(|key| made_stand_in_name(cx.tags, key.group)).unwrap_or_default(),
+    ));
+    Some(made)
+}
+
+/// The shader of a surface, as a note names it.
+pub(crate) fn shader_name(tags: &Tags, shader: Option<&TagKey>) -> String {
+    match shader {
+        None => "a material without a shader".to_owned(),
+        Some(shader) => match tags.group_name(shader.group) {
+            Some(group) => format!("{}.{group}", shader.name),
+            None => shader.name.to_string(),
+        },
     }
 }
 
@@ -404,4 +478,39 @@ pub(crate) fn sharpen_falloff(cx: &MaterialBuild<'_>) -> Option<MaterialTexture>
     let path = textures.first()?.reference("material textures")?;
     let key = cx.tags.noted(cx.tags.key(path))?;
     lightmap_image(cx, &key, TextureKind::D2, SamplerState::bilinear_clamp())
+}
+
+#[cfg(test)]
+mod tests {
+    use blam_sim::tag_files::test_kits::documents;
+
+    use super::*;
+
+    /// A crash while one material is made costs that material alone: it
+    /// becomes a note, and the next one is made.
+    #[test]
+    fn a_crash_while_a_material_is_made_costs_only_that_material() {
+        let tags = documents(GameId::Halo3, Vec::new()).tags();
+        let made: Vec<Option<u32>> = [true, false].into_iter().map(|crashes| {
+            guarded_material(&tags, None, || {
+                assert!(!crashes, "a bad register");
+                Some(7)
+            })
+        }).collect();
+        assert_eq!(made, [None, Some(7)]);
+        let notes = tags.report().notes();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("making its material crashed: a bad register"), "{notes:?}");
+    }
+
+    /// A maker that answers with an error gets the crash as that error, for
+    /// the caller to note as it notes the others.
+    #[test]
+    fn a_crash_becomes_the_makers_error() {
+        let tags = documents(GameId::Halo3, Vec::new()).tags();
+        let crashed: Result<u32, String> = guarded_result(&tags, None, || panic!("a bad register"));
+        assert!(crashed.is_err_and(|why| why.contains("making its material crashed: a bad register")));
+        assert_eq!(guarded_result(&tags, None, || Ok::<_, String>(7)), Ok(7));
+        assert!(tags.report().notes().is_empty(), "the caller notes it");
+    }
 }

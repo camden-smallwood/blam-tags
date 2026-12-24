@@ -538,4 +538,193 @@ mod tests {
         assert_eq!(decoded.len(), 6);
         assert_eq!(decoded_copies(&array, 1).unwrap().1.len(), 3);
     }
+
+    /// Fetches every texel of a subresource: the instance index names the
+    /// layer (high bits) and level (low four bits).
+    const FETCH_WGSL: &str = r"
+@group(0) @binding(0) var t: texture_2d_array<f32>;
+struct Out { @builtin(position) position: vec4<f32>, @location(0) @interpolate(flat) at: u32 }
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) at: u32) -> Out {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return Out(vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0), at);
+}
+@fragment fn fs(o: Out) -> @location(0) vec4<f32> {
+    return textureLoad(t, vec2<i32>(o.position.xy), i32(o.at >> 4u), i32(o.at & 15u));
+}
+";
+
+    /// Every texel of every layer and level of `texture` (a 2D array),
+    /// fetched into `Rgba32Float`: `[layer][level]`.
+    fn fetch_all(gpu: &Gpu, texture: &GpuTexture) -> Vec<Vec<Vec<f32>>> {
+        let device = &gpu.device;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("fetch"), source: wgpu::ShaderSource::Wgsl(FETCH_WGSL.into()) });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fetch"),
+            layout: None,
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba32Float, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let view = texture.texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fetch"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+        });
+        let [width, height, layers] = texture.size;
+        (0..layers)
+            .map(|layer| {
+                (0..texture.mips)
+                    .map(|level| {
+                        let target = device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("fetched"),
+                            size: wgpu::Extent3d { width: mip_extent(width, level), height: mip_extent(height, level), depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba32Float,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                        });
+                        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+                        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("fetch") });
+                        {
+                            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("fetch"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &target_view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                            pass.set_pipeline(&pipeline);
+                            pass.set_bind_group(0, &group, &[]);
+                            let at = layer << 4 | level;
+                            pass.draw(0..3, at..at + 1);
+                        }
+                        gpu.queue.submit([encoder.finish()]);
+                        let bytes = crate::rasterizer::rasterizer_readback::read_back(gpu, &target, wgpu::TextureAspect::All, 0, 0).expect("the texels read back");
+                        bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// What the GPU should fetch: the CPU decode as floats, except that BC5
+    /// has no blue (the decoder rebuilds Z) and its signed form is -1..1
+    /// (the decoder biases it to bytes).
+    fn expected_texels(format: BitmapFormat, width: u32, height: u32, stored: &[u8]) -> Vec<f32> {
+        let rgba = decode_to_rgba8(format, width, height, stored, P8Palette::Halo2).expect("a CPU decode");
+        rgba.as_chunks::<4>().0.iter()
+            .flat_map(|p| match format {
+                BitmapFormat::Dxn => [f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, 0.0, 1.0],
+                BitmapFormat::DxnSnorm => {
+                    let signed = |b: u8| ((i32::from(b) - 128) as f32 / 127.0).max(-1.0);
+                    [signed(p[0]), signed(p[1]), 0.0, 1.0]
+                }
+                _ => [p[0], p[1], p[2], p[3]].map(|c| f32::from(c) / 255.0),
+            })
+            .collect()
+    }
+
+    /// `bytes` as `layers` stored chains of `stored`, each layer's levels
+    /// together, made as `format`: the texture, and how many texels differ
+    /// from the CPU decode of `reference` by more than `tol`.
+    fn uploaded_differences(gpu: &Gpu, stored: BitmapFormat, format: wgpu::TextureFormat, [width, height, layers, mips]: [u32; 4], bytes: &[u8], reference: &[u8], tol: f32) -> (GpuTexture, usize) {
+        let mut parts = Vec::new();
+        let mut at = 0;
+        for _ in 0..layers {
+            for level in 0..mips {
+                let one = stored.level_bytes(mip_extent(width, level), mip_extent(height, level)) as usize;
+                parts.push(at..at + one);
+                at += one;
+            }
+        }
+        assert_eq!(at, bytes.len());
+        let levels = TextureLevels { format, shape: TextureShape::D2Array, width, height, layers, mips, bytes: TextureBytes::Owned(bytes.to_vec()), parts: parts.clone() };
+        let texture = create_texture(gpu, &levels).unwrap_or_else(|fault| panic!("{stored:?}: {fault:?}"));
+        let mut differing = 0;
+        for (layer, fetched) in fetch_all(gpu, &texture).into_iter().enumerate() {
+            for (level, texels) in fetched.into_iter().enumerate() {
+                let (w, h) = (mip_extent(width, level as u32), mip_extent(height, level as u32));
+                let part = parts[layer * mips as usize + level].clone();
+                let expected = expected_texels(stored, w, h, &reference[part]);
+                differing += crate::harness::gates::compare_f32(&texels, &expected, 4, tol).differing;
+            }
+        }
+        (texture, differing)
+    }
+
+    /// BC1/BC2/BC3/BC5 (both signs)/BC7 go up with no CPU decode where the
+    /// device has BC, as 2D arrays of 3 layers × 7 levels, and the fetched
+    /// texels equal the CPU decode within the hardware's interpolation; a
+    /// base not a multiple of 4 is decoded on the CPU and matches exactly. A
+    /// flipped payload byte is caught in every format.
+    #[test]
+    fn bc_uploads_match_the_cpu_decode() {
+        let Some(gpu) = crate::harness::device::gpu_for("bc_uploads_match_the_cpu_decode") else { return };
+        let mut seed = 0x5eed_u64;
+        let mut bytes = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    (seed >> 33) as u8
+                })
+                .collect()
+        };
+        let native = gpu.has(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let step = 2.0 / 255.0 + 1e-4;
+        let cases: [(BitmapFormat, f32, wgpu::TextureFormat); 6] = [
+            (BitmapFormat::Dxt1, step, wgpu::TextureFormat::Bc1RgbaUnorm),
+            (BitmapFormat::Dxt3, step, wgpu::TextureFormat::Bc2RgbaUnorm),
+            (BitmapFormat::Dxt5, step, wgpu::TextureFormat::Bc3RgbaUnorm),
+            // Apple's BC5 interpolation weights are 6-bit (37/64 for the
+            // spec's 4/7), so it differs from the CPU decode by up to 2.2
+            // steps.
+            (BitmapFormat::Dxn, 3.0 / 255.0 + 1e-4, wgpu::TextureFormat::Bc5RgUnorm),
+            (BitmapFormat::DxnSnorm, 3.0 / 127.0 + 1e-4, wgpu::TextureFormat::Bc5RgSnorm),
+            (BitmapFormat::Bc7, 1e-4, wgpu::TextureFormat::Bc7RgbaUnorm),
+        ];
+        for (stored, tol, format) in cases {
+            let size = [64, 64, 3, 7];
+            let mut payload = bytes(stored.surface_bytes(64, 64, 7) as usize * 3);
+            if stored == BitmapFormat::Bc7 {
+                // A BC7 block whose first byte is 0 names no mode, and
+                // decoders differ on it. No encoder writes one.
+                for block in payload.as_chunks_mut::<16>().0 {
+                    block[0] |= u8::from(block[0] == 0);
+                }
+            }
+            let (texture, differing) = uploaded_differences(gpu, stored, format, size, &payload, &payload, tol);
+            assert_eq!(texture.format == format, native, "{stored:?} went up as {:?}", texture.format);
+            assert_eq!(differing, 0, "{stored:?}");
+
+            // The control: one payload byte flipped in layer 1's base.
+            let mut flipped = payload.clone();
+            flipped[stored.surface_bytes(64, 64, 7) as usize + 5] ^= 0xff;
+            let (_, caught) = uploaded_differences(gpu, stored, format, size, &flipped, &payload, tol);
+            assert!(caught > 0, "{stored:?}: a flipped byte went unseen");
+        }
+
+        // A BC base not a multiple of 4 is decoded on the CPU, exactly.
+        let payload = bytes(BitmapFormat::Dxt1.surface_bytes(18, 10, 3) as usize);
+        let (texture, differing) = uploaded_differences(gpu, BitmapFormat::Dxt1, wgpu::TextureFormat::Bc1RgbaUnorm, [18, 10, 1, 3], &payload, &payload, 1e-4);
+        assert_eq!(texture.format, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(differing, 0);
+    }
 }

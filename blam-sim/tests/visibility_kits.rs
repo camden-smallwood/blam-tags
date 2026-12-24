@@ -14,6 +14,8 @@
 //!   BSPs, which the load makes again;
 //! - Halo CE's walk keeps inside the camera cluster's PVS row, and a row
 //!   with a bit cleared drops that cluster.
+//! - Reach: a sphere on every two-way portal reaches the far cluster
+//!   through the BSP's super node tree.
 //!
 //! `BLAM_VIS_LEVELS` caps the levels per kit in the sweep (default: all,
 //! Halo 4: 40).
@@ -27,6 +29,7 @@ use blam_sim::physics::collisions::LeafLocator;
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_pvs::{PvsValidity, ZoneSetPvs, audio_clusters_agree, rebuild_audio_clusters, zone_set_pvs_validity};
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
+use blam_sim::structures::cluster_partitions::structure_clusters_in_super_nodes;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_seams::SeamMap;
 use blam_sim::visibility::structure_visibility::{StructureVisibility, portal_graph};
@@ -585,4 +588,137 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
     assert!(checked > 0);
     assert!(outside.is_empty(), "{outside:#?}");
     assert!(foreign > 0, "every walk fits the row of any cluster: the check cannot fail");
+}
+
+/// Reach (`BLAM_TEST_HREK`): a sphere a quarter unit across at the middle of
+/// a two-way portal reaches the far cluster from either side through the
+/// BSP's super node tree wherever the place of the tree it lies in lists the
+/// portal. An object at a portal joins both clusters only if the tree lists
+/// the portal where the box about it reaches (Reach Sapien `0x1407984C0`,
+/// `0x140798AA0`, `0x14079BD20`); a miss is a portal our read of the tree, or
+/// of the walk, does not find.
+///
+/// Every portal a place of the tree lists crosses that place's box, so the
+/// read of the splits, their axes and the geometry bits is the tool's. The
+/// tool leaves some portals out of places they cross: the kit's
+/// cex_headlong portal 5, condemned 4, ff_unearthed 17 and trainingpreserve
+/// 21 are listed elsewhere in their trees, not in the place their middle lies
+/// in (cex_headlong's middle at (-25, -0.43, 45.1) lies in supernode 108's
+/// split 10, whose geometry 211 lists portals 0, 6, 8, 57, 60 and 62), and
+/// the game's walk, which reads the same lists, does not cross them there
+/// either. Those are counted apart; a portal listed nowhere is a miss.
+#[test]
+fn reach_super_node_trees_reach_across_every_portal_from_a_sphere_on_it() {
+    use blam_sim::physics::bsp3d::SUPER_NODE_UNUSED_CHILD;
+    use blam_sim::structures::structure_super_nodes_reach::StructureSuperNodes;
+    use blam_tags::math::RealBounds;
+
+    /// Each place of the tree with geometry: its portals and its box.
+    fn places(tree: &StructureSuperNodes) -> Vec<(&[i16], [RealBounds; 3])> {
+        let everywhere = [RealBounds { lower: f32::NEG_INFINITY, upper: f32::INFINITY }; 3];
+        let mut out = Vec::new();
+        let mut stack = vec![(0usize, 0usize, everywhere, 0usize)];
+        while let Some((super_node, node, region, hops)) = stack.pop() {
+            let Some(s) = tree.super_nodes.get(super_node) else { continue };
+            if let Some(geometry) = tree.traversal_geometry(super_node, node) {
+                out.push((geometry.portal_indices.as_slice(), region));
+                continue;
+            }
+            if node >= 15 {
+                let child = s.child(node - 15);
+                if child == SUPER_NODE_UNUSED_CHILD || (child as u32) & 0xC000_0000 != 0 || hops > tree.super_nodes.len() {
+                    continue;
+                }
+                stack.push((child as usize, 0, region, hops + 1));
+                continue;
+            }
+            let (axis, split) = (s.axis(node), s.planes[node]);
+            let (mut below, mut above) = (region, region);
+            below[axis].upper = below[axis].upper.min(split);
+            above[axis].lower = above[axis].lower.max(split);
+            stack.push((super_node, 2 * node + 1, below, hops));
+            stack.push((super_node, 2 * node + 2, above, hops));
+        }
+        out
+    }
+
+    /// Whether a polygon's box meets `region`, a thousandth of a unit aside.
+    fn crosses(vertices: &[RealPoint3d], region: &[RealBounds; 3]) -> bool {
+        (0..3).all(|k| {
+            let (lower, upper) = vertices.iter().map(|v| [v.x, v.y, v.z][k]).fold((f32::INFINITY, f32::NEG_INFINITY), |(lower, upper), v| (lower.min(v), upper.max(v)));
+            lower <= region[k].upper + 1e-3 && upper >= region[k].lower - 1e-3
+        })
+    }
+
+    let Some(kit) = kit(GameId::HaloReach) else {
+        eprintln!("skipping: no Reach kit set");
+        return;
+    };
+    let levels = sweep_levels(GameId::HaloReach, &scenarios(&kit));
+    let (mut trees, mut tested, mut listed_entries) = (0usize, 0usize, 0usize);
+    let (mut missed, mut stray, mut elsewhere) = (Vec::new(), Vec::new(), Vec::new());
+    for path in levels.iter().take(10) {
+        let Some(set) = BspSet::load(&kit.tags(), path, 0) else { continue };
+        let g = graph_of(&set, None);
+        for b in &g.bsps {
+            let Some(tree) = b.super_nodes.as_deref() else { continue };
+            trees += 1;
+            let mut listed = vec![false; b.portals.len()];
+            for (portals, region) in places(tree) {
+                for &p in portals {
+                    listed_entries += 1;
+                    let Some((at, portal)) = usize::try_from(p).ok().and_then(|at| Some((at, b.portals.get(at)?))) else {
+                        stray.push(format!("{path} bsp {} lists portal {p}, which it lacks", b.index));
+                        continue;
+                    };
+                    listed[at] = true;
+                    if !crosses(&portal.vertices, &region) {
+                        stray.push(format!("{path} bsp {} portal {at} listed where it does not cross", b.index));
+                    }
+                }
+            }
+            for (pi, p) in b.portals.iter().enumerate() {
+                if p.flags.one_way || p.flags.one_way_reversed || p.flags.no_way || p.vertices.len() < 3 {
+                    continue;
+                }
+                for (here, there) in [(p.back, p.front), (p.front, p.back)] {
+                    let side = format!("{path} bsp {} portal {pi} {here}->{there}", b.index);
+                    if !listed[pi] {
+                        missed.push(format!("{side}: listed nowhere in the tree"));
+                        continue;
+                    }
+                    let Some(bounds) = b.clusters.get(usize::from(here)).and_then(|cluster| cluster.bounds) else { continue };
+                    let r = 0.25;
+                    let c = p.centroid;
+                    let cube = [
+                        RealBounds { lower: c.x - r, upper: c.x + r },
+                        RealBounds { lower: c.y - r, upper: c.y + r },
+                        RealBounds { lower: c.z - r, upper: c.z + r },
+                    ];
+                    let region: [RealBounds; 3] = std::array::from_fn(|k| RealBounds { lower: bounds[k].lower.max(cube[k].lower), upper: bounds[k].upper.min(cube[k].upper) });
+                    let lists_here = region.iter().all(|k| k.lower <= k.upper)
+                        && tree.reached_geometry(&region).iter().any(|geometry| geometry.portal_indices.iter().any(|&at| usize::try_from(at) == Ok(pi)));
+                    if !lists_here {
+                        elsewhere.push(side);
+                        continue;
+                    }
+                    tested += 1;
+                    let start = ClusterReference { bsp: b.index, cluster: here };
+                    let reached = structure_clusters_in_super_nodes(&g, start, c, r);
+                    if !reached.contains(&ClusterReference { bsp: b.index, cluster: there }) {
+                        missed.push(side);
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "Reach: {trees} super node trees, {listed_entries} listed portals, {tested} portal sides tested, {} missed; {} sides whose middle lies where the tree does not list them: {:?}",
+        missed.len(),
+        elsewhere.len(),
+        elsewhere.iter().take(8).collect::<Vec<_>>()
+    );
+    assert!(trees > 0 && tested > 0 && listed_entries > 0, "no Reach super node tree or portal was read");
+    assert!(stray.is_empty(), "{} listed portals do not cross their place: {:?}", stray.len(), stray.iter().take(8).collect::<Vec<_>>());
+    assert!(missed.is_empty(), "{} of {tested} portal sides not reached: {:?}", missed.len(), missed.iter().take(8).collect::<Vec<_>>());
 }

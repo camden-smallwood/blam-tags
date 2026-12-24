@@ -133,6 +133,18 @@ impl LevelCubes {
         own.map(|cube| &cube.texture).or(self.default.as_ref())
     }
 
+    /// What the cube that [`Self::texture`] gives does to a material's blend row
+    /// (`environment_blend` of [`Gen3Rules`]). `None`: the default cube.
+    pub fn choice(&self, bsp: BspIndex, image: Option<u16>) -> Option<CubeChoice> {
+        image.and_then(|image| self.images(bsp).get(usize::from(image))?.as_ref()).map(|cube| cube.choice)
+    }
+
+    /// Whether one of the cubes is an image of `tag`.
+    pub fn uses_bitmap(&self, tag: &blam_tags::TagKey) -> bool {
+        let images = self.bsps.iter().flat_map(|(_, images)| images.iter().flatten()).map(|cube| &cube.texture);
+        images.chain(&self.default).any(|texture| texture.key.tag() == Some(tag))
+    }
+
     /// `image` as a row of `bsp` keeps it: `None` where the BSP has no such
     /// cube.
     pub fn number(&self, bsp: BspIndex, image: Option<u16>) -> Option<u16> {

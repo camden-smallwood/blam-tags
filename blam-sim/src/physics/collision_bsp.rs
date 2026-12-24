@@ -1152,7 +1152,7 @@ fn read_planes(bsp: &TagStruct<'_>) -> Result<Vec<RealPlane3d>, CollisionError> 
 }
 
 /// The kd supernodes; `None` for a layout without the block.
-fn read_supernodes(bsp: &TagStruct<'_>) -> Option<Vec<KdSupernode>> {
+pub(crate) fn read_supernodes(bsp: &TagStruct<'_>) -> Option<Vec<KdSupernode>> {
     let rows = bsp.field("bsp3d supernodes").and_then(|f| f.as_block())?;
     let columns = columns::<SupernodeFields, 32>(&rows);
     let (splits, rest) = columns.split_at(15);

@@ -62,7 +62,7 @@ use crate::render::render_visibility::VisibleSet;
 use crate::render::views::game_views::{Halo3Game, ReachGame};
 use crate::render_methods::gen3_entries::{DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY, EntrySpec, HALO3_DECAL, REACH_DECAL};
 use crate::render_methods::gen3_material::Gen3Material;
-use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::material_build::{MaterialBuild, guarded_material};
 use crate::render_methods::material_refresh::MaterialOrigin;
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialId, MaterialPasses, VertexKind};
 
@@ -552,7 +552,7 @@ fn decal_materials<R: DecalRules>(
     let made = cx.map(&wanted, |&(system, decal, image)| {
         let Some((tag, Some(definition))) = placed.systems.get(usize::from(system)) else { return Ok(None) };
         let Some(key) = cx.tags.noted(cx.tags.key(tag)) else { return Ok(None) };
-        Ok(rules.material(build, &key, definition, decal, image))
+        Ok(guarded_material(build.tags, Some(&key), || rules.material(build, &key, definition, decal, image)))
     })?;
     Ok(wanted
         .into_iter()
@@ -773,6 +773,32 @@ mod tests {
         assert_eq!(decal_tags(DecalPass::PostStaticLighting, has(true, false, false)), Some(DrawableTags::DECAL));
         assert_eq!(decal_tags(DecalPass::PostAlbedo, has(false, false, true)), Some(DrawableTags::DECAL_LIT));
         assert_eq!(decal_tags(DecalPass::PostAlbedo, has(false, false, false)), None);
+    }
+
+    /// Each decal stage draws what its pass tags, through its entry, into its
+    /// targets, in the level's order: the albedo and the relief into the
+    /// albedo and normal targets before the lights, the lit ones over the
+    /// picture.
+    #[test]
+    fn decals_land_in_their_pass_and_cluster() {
+        let layer = layer(false);
+        let view = Arc::new(StageView { view: Default::default(), visible: Some(walked(&[(0, 1.0)])), viewport: None });
+        for (stage, id, tags, entry) in [
+            (DecalStage::Albedo, StageId::DecalsAlbedo, DrawableTags::DECAL, DECAL_ALBEDO_ENTRY),
+            (DecalStage::Bump, StageId::DecalsBump, DrawableTags::DECAL_BUMP, DECAL_BUMP_ENTRY),
+            (DecalStage::Lit, StageId::DecalsLit, DrawableTags::DECAL_LIT, DECAL_LIT_ENTRY),
+        ] {
+            let desc = layer.stage(stage, Arc::clone(&view));
+            assert_eq!(desc.id, id);
+            assert_eq!(desc.targets.color, Halo3DecalRules { odst: false }.targets(stage), "{stage:?}");
+            assert_eq!(desc.targets.depth, Some(TargetRef::Depth));
+            let crate::render::render_stages::StageKind::Draw(draw) = &desc.kind else { panic!("{stage:?} draws") };
+            assert_eq!((draw.select.tags, draw.entry, draw.order), (tags, entry, DrawOrder::AsListed), "{stage:?}");
+        }
+        let early = [TargetRef::Frame(TargetId::Albedo), TargetRef::Frame(TargetId::Normal)];
+        assert_eq!(Halo3DecalRules { odst: false }.targets(DecalStage::Albedo), early);
+        assert_eq!(Halo3DecalRules { odst: false }.targets(DecalStage::Bump), early);
+        assert_eq!(Halo3DecalRules { odst: false }.targets(DecalStage::Lit), [TargetRef::Hdr, TargetRef::Frame(TargetId::Dark)]);
     }
 
     #[test]

@@ -246,7 +246,7 @@ impl H4SunShadows {
                 .filter(|&slot| warm || sphere_test(&planes, &cx.world.sphere(slot)) != SphereTest::Outside).collect();
             let state = PassState { depth_write: true, cull: CullKey::NONE, bias: DepthBiasKey::new(0, -SLOPE_BIAS),
                 write_mask: [0; 4], ..PassState::default() };
-            let generate = ShadowGenerate { entry: SHADOW_GENERATE, state: state.clone(),
+            let generate = ShadowGenerate { entry: SHADOW_GENERATE, state: Some(state.clone()),
                 clear: ClearValues { depth: Some(DEPTH_CLEAR), ..ClearValues::default() } };
             let map = CasterMap { id: StageId::SunShadowMap, map: TargetId::SunShadowMap, format: DEPTH_FORMAT,
                 generate: &generate, view, side: cascades.side, casters: &meshes };

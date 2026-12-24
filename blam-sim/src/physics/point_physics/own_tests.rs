@@ -60,7 +60,7 @@ impl Surroundings for Plane {
         None
     }
     fn light(&self, _: [f32; 3]) -> SurroundingLight {
-        SurroundingLight { diffuse: [1.0; 3], ambient: [1.0; 3], probe: [[0.0; 4]; 10] }
+        SurroundingLight { diffuse: [1.0; 3], ambient: [1.0; 3], probe: [[0.0; 4]; 10], intensity: None, color: None }
     }
     fn sheltered(&self, _: [f32; 3]) -> bool {
         false
@@ -197,4 +197,23 @@ fn a_blend_keeps_the_first_ones_flags() {
     assert!((half.mass_over_radius_cubed / loaded(2.0, 0.0, 0.0).mass_over_radius_cubed - 1.0).abs() < 1e-5);
     assert!((half.water_friction - 3000.0).abs() < 0.1);
     assert!(!half.collides_with_structure);
+}
+
+/// What is lighter than the air around it rises, what is heavier falls, and a
+/// tag flagged `no gravity` neither rises nor falls: the buoyancy
+/// `point_physics_postprocess` makes of the density.
+#[test]
+fn smoke_lighter_than_air_rises_and_what_is_heavier_falls() {
+    let rise = |density: f32, no_gravity: bool| {
+        let mut physics = PointPhysicsDefinition { no_gravity, collides_with_structure: false, ..bouncy() };
+        physics.point_physics_postprocess(density, &CE);
+        let (mut place, mut velocity) = ([0.0; 3], [0.0; 3]);
+        for _ in 0..30 {
+            physics.update(&mut place, &mut velocity, 0.05, Medium::Air, [0.0; 3], &Plane::floor(-100.0), &CE, 1.0 / 30.0);
+        }
+        place[2]
+    };
+    assert!(rise(CE.air_density * 0.5, false) > 0.0);
+    assert!(rise(1.0, false) < 0.0);
+    assert_eq!(rise(CE.air_density * 0.5, true), 0.0);
 }

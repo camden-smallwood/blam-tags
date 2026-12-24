@@ -6,7 +6,7 @@
 //! the one of the earlier layer draws first.
 
 use blam_sim::decorators::decorator_bake::{PlacedDecorators, PlacedSet, baked_light, decorator_patch_bake};
-use blam_sim::decorators::decorator_placement_reach::scatter;
+use blam_sim::decorators::decorator_placement_reach::shown_placements;
 use blam_sim::decorators::decorator_set_patch::DECORATOR_SET_GROUP;
 use blam_sim::decorators::decorator_tag_definitions::DecoratorSetDefinition;
 use blam_tags_definitions::runtime::TagReference;
@@ -181,7 +181,7 @@ fn opened_decorator_set(cx: &LoadCx<'_>) -> Option<TagReference> {
 /// and a level draw it alike.
 fn decorator_patch(cx: &LoadCx<'_>, tag: TagReference) -> PlacedDecorators {
     let definition = cx.tags.noted(cx.tags.runtime::<DecoratorSetDefinition>(&tag, &()));
-    let placements = definition.as_deref().map(|set| scatter(set, *cx.decorators)).unwrap_or_default();
+    let placements = definition.as_deref().map(|set| shown_placements(set, *cx.decorators)).unwrap_or_default();
     let light = baked_light().map(|channel| channel * cx.decorators.light);
     decorator_patch_bake(PlacedSet { tag: Some(tag), definition }, &placements, cx.tags.rules().decorators, light)
 }

@@ -140,14 +140,29 @@ pub enum GeometryPartType {
     #[strum(serialize = "opaque non shadowing")] OpaqueNonShadowing = 3,
     #[strum(serialize = "transparent")] Transparent = 4,
     #[strum(serialize = "lightmap only")] LightmapOnly = 5,
+    /// ODST's second kind of part made for the lightmapper alone: the
+    /// `light_blocker` slabs that keep a level's light out of the bake. The
+    /// name is ours.
+    #[strum(serialize = "light blocker")] LightBlocker = 6,
 }
 
 impl GeometryPartType {
     /// Decode the raw `char_integer`. Out-of-spec values (Halo only ever
-    /// emits 0..=5) fall back to `OpaqueNotDrawn` — the safe "has geometry
+    /// emits 0..=5, ODST 6 too) fall back to `OpaqueNotDrawn` — the safe "has geometry
     /// but don't draw in the opaque passes" default.
     pub fn from_raw(v: i8) -> Self {
         <Self as num_traits::FromPrimitive>::from_i8(v).unwrap_or(Self::OpaqueNotDrawn)
+    }
+
+    /// Whether `game` keeps the part for its lightmapper and never draws it.
+    /// Halo 3 Sapien 0x14082D410 refuses type 5; ODST Sapien 0x1408BA090
+    /// refuses 5 and 6.
+    pub fn is_for_lightmapper(self, game: crate::game::GameId) -> bool {
+        match self {
+            Self::LightmapOnly => true,
+            Self::LightBlocker => game == crate::game::GameId::Halo3Odst,
+            _ => false,
+        }
     }
 }
 
@@ -2021,6 +2036,21 @@ impl H2SectionSkin {
             found[0] = (i32::from(self.rigid_node.unwrap_or(0)), 1.0);
         }
         found
+    }
+
+    /// A raw vertex's four `(global node, weight)` slots as Halo 2's vertex
+    /// buffer holds them (Halo 2 MCC Sapien 0x61B0F0, the fill that also
+    /// rounds the weights through 0xA94610): in their stored order, each
+    /// weight as stored, and a NONE index read as the section's first node,
+    /// local index 0 (the fill writes byte 0 for it and asserts, fatally,
+    /// `point->node_weights[node_num]==0.0f`). A rigid section's vertex is the
+    /// rigid node at full weight.
+    pub(crate) fn slots(&self, stored: [(i32, f32); 4]) -> [(i32, f32); 4] {
+        if self.rigid {
+            const UNUSED: (i32, f32) = (-1, 0.0);
+            return [(i32::from(self.rigid_node.unwrap_or(0)), 1.0), UNUSED, UNUSED, UNUSED];
+        }
+        stored.map(|(index, weight)| (self.global_node(if index == -1 { 0 } else { index }), weight))
     }
 
     /// A stored index as a node of the model, -1 for one outside the section's
@@ -4120,6 +4150,25 @@ mod mesh_parts_tests {
         assert_eq!(skin.whole_node(), None);
         let rigid = H2SectionSkin { rigid: true, ..skin };
         assert_eq!((rigid.resolve(stored)[0], rigid.whole_node()), ((5, 1.0), Some(5)));
+    }
+
+    /// The vertex buffer keeps the stored slots in their order, and a NONE
+    /// index reads the section's first node with its weight as stored (Halo 2
+    /// MCC Sapien 0x61B0F0), so a NONE first slot takes what the others leave.
+    #[test]
+    fn a_halo2_none_index_reads_the_sections_first_node_in_its_own_slot() {
+        let skin = H2SectionSkin { rigid: false, rigid_node: Some(5), node_map: vec![7, 8, 9] };
+        let stored = [(-1, 0.0), (2, 0.25), (-1, 0.0), (1, 0.25)];
+        assert_eq!(skin.slots(stored), [(7, 0.0), (9, 0.25), (7, 0.0), (8, 0.25)]);
+        // A node outside the map stays outside it.
+        assert_eq!(skin.slots([(40, 1.0), (-1, 0.0), (-1, 0.0), (-1, 0.0)])[0], (-1, 1.0));
+        // Drawn: the NONE first slot is node 7 with what slot 1 leaves.
+        let mut vertex = VertexIn::default();
+        crate::render_geometry::convert::halo2_skin(&mut vertex, &skin, [(-1, 0.0), (2, 0.25), (-1, 0.0), (-1, 0.0)]);
+        assert_eq!(vertex.nodes, [7, 9, 7, 7]);
+        assert_eq!(vertex.weights, [191.0, 64.0, 0.0, 0.0].map(|byte| byte / 255.0));
+        let rigid = H2SectionSkin { rigid: true, ..skin };
+        assert_eq!(rigid.slots(stored)[0], (5, 1.0));
     }
 }
 

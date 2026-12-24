@@ -736,4 +736,167 @@ mod tests {
         assert_eq!([5.0, 10.0, 15.0, 20.0, 30.0].map(|distance| fading.camera_fade(distance)), [1.0, 1.0, 0.5, 0.0, 0.0]);
         assert_eq!(H4LightDefinition { fade: [0.0; 2], ..fading }.camera_fade(1e6), 1.0);
     }
+
+    fn lit_light(physical: bool, spot: bool) -> H4LitLight {
+        H4LitLight {
+            physical,
+            spot,
+            specular: 0.0,
+            diffuse: 1.0,
+            position: [1.0, 2.0, 3.0],
+            forward: [0.0, 0.0, -1.0],
+            up: [1.0, 0.0, 0.0],
+            color: [2.0, 1.0, 0.5],
+            start: 1.0,
+            end: 5.0,
+            outer: 60f32.to_radians(),
+            inner: 30f32.to_radians(),
+            gobo: None,
+        }
+    }
+
+    const IDENTITY: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+    /// An artistic light whose start is at its end still hands the shader
+    /// finite constants, rather than infinities that turn to NaN there.
+    #[test]
+    fn an_artistic_light_with_no_ramp_has_finite_constants() {
+        let light = H4LitLight { start: 5.0, end: 5.0, ..lit_light(false, true) };
+        let c = light.constants(&IDENTITY, [0.0; 3], 0.5);
+        assert!(c.iter().flatten().all(|value| value.is_finite()), "{c:?}");
+    }
+
+    /// The artistic falloff `saturate(c5.x + d*c5.y)` is 1 at the start and 0
+    /// at the end; a spot's `saturate(dot*c5.w + c5.z)` is 1 inside the inner
+    /// cone and 0 at the outer.
+    #[test]
+    fn an_artistic_light_falls_off_from_its_start_to_its_end_and_across_its_cone() {
+        let c = lit_light(false, true).constants(&IDENTITY, [0.0; 3], 0.5);
+        let falloff = |d: f32| (c[5][0] + d * c[5][1]).clamp(0.0, 1.0);
+        assert!((falloff(1.0) - 1.0).abs() < 1e-5 && falloff(5.0).abs() < 1e-5 && (falloff(3.0) - 0.5).abs() < 1e-5);
+        let cone = |angle: f32| (angle.to_radians().cos() * c[5][3] + c[5][2]).clamp(0.0, 1.0);
+        assert!((cone(15.0) - 1.0).abs() < 1e-4 && cone(30.0).abs() < 1e-4, "{} {}", cone(15.0), cone(30.0));
+        assert_eq!(&c[4], &[1.0, 0.5, 0.25, SPOT_POWER], "the color takes the exposure");
+        assert_eq!(&c[6][..3], &[1.0, 2.0, 3.0], "camera to light");
+        assert_eq!(&c[9][..3], &[0.0, 0.0, -1.0], "a spot shines along its marker");
+        assert_eq!(c[13], [1.0, 0.0, 0.0, 1.0 / PI]);
+    }
+
+    /// Shader 204 ends where `sqrt(max|rgb| / pi)` says, and its color takes a
+    /// further `1/pi`; a point has no cone, whatever its tag's angles.
+    #[test]
+    fn a_physically_correct_point_ends_at_its_physical_radius() {
+        let light = lit_light(true, false);
+        let c = light.constants(&IDENTITY, [0.0; 3], 0.5);
+        assert!((c[5][0] - (2.0 / PI).sqrt()).abs() < 1e-6);
+        assert!((c[4][0] - 1.0 / PI).abs() < 1e-6);
+        assert_eq!((c[5][2], c[5][3]), (0.0, f32::MAX), "no cutoff");
+        assert_eq!(&c[9][..3], &[1.0, 0.0, 0.0], "the world's forward");
+    }
+
+    /// The pixel-to-world matrix goes in as columns, as `mul(clip, M)` reads
+    /// its rows of `c0..c3`.
+    #[test]
+    fn the_pixel_to_world_registers_are_its_columns() {
+        let mut matrix = IDENTITY;
+        matrix[0][3] = 7.0;
+        let c = lit_light(false, false).constants(&matrix, [0.0; 3], 1.0);
+        assert_eq!(c[3], [7.0, 0.0, 0.0, 1.0]);
+        assert_eq!(c[0], [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// A white artistic point of intensity 1 that ends at 5, its cone wide open.
+    fn white_point() -> H4LightDefinition {
+        H4LightDefinition {
+            kind: H4LightKind::Point,
+            color: [1.0; 3],
+            target_color: [1.0; 3],
+            intensity: function(Some(1.0)),
+            end: function(Some(5.0)),
+            inner: 90.0,
+            outer: function(Some(180.0)),
+            fade: [0.0; 2],
+            specular: 0.0,
+            gobo: None,
+            spin: None,
+            ..light(Some(1.0))
+        }
+    }
+
+    /// Where an attached light is looked for: a point's bounds are its reach
+    /// about its place, a spot's those of its inner cone as long as its end
+    /// and start (Halo 4 Sapien 0x1412FC250); last, its end past the center of
+    /// those bounds (0x1412FB0C0). The order of the search is checked in
+    /// `light_locations`.
+    #[test]
+    fn an_attached_light_is_looked_for_on_its_object_and_at_its_end() {
+        let at_origin = CarriedNow { frame: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], ..now(FunctionsAt::EMPTY, false) };
+        let point = white_point();
+        let bounds = point.reach(&at_origin);
+        assert_eq!(bounds, BoundingSphere { center: [0.0; 3], radius: 5.0 });
+        assert_eq!(point.beyond(&at_origin, &bounds), [5.0, 0.0, 0.0]);
+        let spot = H4LightDefinition { kind: H4LightKind::Spot, inner: 60.0, shadow_casting: true, ..white_point() };
+        let bounds = spot.reach(&at_origin);
+        let rim = 3.0 / 30f32.to_radians().cos();
+        assert!((bounds.radius - rim).abs() < 1e-4 && (bounds.center[0] - rim).abs() < 1e-4, "{bounds:?}");
+        assert!((spot.beyond(&at_origin, &bounds)[0] - rim - 5.0).abs() < 1e-4);
+    }
+
+    /// `AddDatumLightToDrawList` asks whether the datum's color is too dark
+    /// before the color interpolation mixes in the target color: a light
+    /// tinted black by its change color gives none even though a full
+    /// interpolation would hand it the target. The control: a white change
+    /// color, which the interpolation turns wholly to the target.
+    #[test]
+    fn an_interpolation_cannot_light_a_dark_light() {
+        let light = H4LightDefinition { target_color: [0.0, 0.0, 1.0], interpolation: Some(function(Some(1.0))), ..white_point() };
+        let black = CarriedNow { change_color: Some([0.0; 3]), ..now(FunctionsAt::EMPTY, false) };
+        assert!(light.lit(&black).is_none(), "black before the target");
+        let white = CarriedNow { change_color: Some([1.0; 3]), ..now(FunctionsAt::EMPTY, false) };
+        let lit = light.lit(&white).expect("the control: a white light");
+        assert_eq!(lit.color, [0.0, 0.0, 1.0], "wholly the target");
+    }
+
+    fn kit_light(tags: &crate::tag_files::Tags, path: &str) -> H4LightDefinition {
+        let light = tags.runtime::<crate::objects::light_definitions::LightDefinition>((b"ligh", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let crate::objects::light_definitions::LightDefinition::Halo4(light) = &*light else { panic!("{path}: not a light of Halo 4") };
+        light.clone()
+    }
+
+    /// With `BLAM_TEST_H4EK`: the forge's white light is a physically correct
+    /// point that gives light at rest; the Marines' monocle light, color 0 in
+    /// the kit, never does. Neither is `always on for weapon`.
+    #[test]
+    fn the_forge_light_draws_and_the_monocle_light_does_not() {
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let attached = CarriedNow { scales: [FunctionValue::ON; 2], change_color: None, ..now(FunctionsAt::EMPTY, false) };
+        let forge = kit_light(&tags, r"objects\levels\forge\ff_light_white\ff_light_white");
+        assert!(forge.physical && forge.kind == H4LightKind::Point);
+        assert!(!forge.always_on_for_weapon);
+        assert!(forge.lit(&attached).is_some(), "the forge light");
+        let monocle = kit_light(&tags, r"objects\characters\marine\fx\monocle_light");
+        assert!(monocle.lit(&attached).is_none());
+    }
+
+    /// With `BLAM_TEST_H4EK`: the Jackal's sniper-eye cheap light runs on its
+    /// attachment's scales (`function input` scale A), dark while they
+    /// multiply to 0, and starts falling off at its `Falloff Begin Ratio`
+    /// (0.66 in the tag) of the way out.
+    #[test]
+    fn the_jackal_eye_light_runs_on_its_scale() {
+        use crate::objects::light_definitions::LitLight;
+        use crate::objects::object_lights_reach::CheapLightDefinition;
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let path = r"objects\characters\storm_jackal\fx\sniper_eye";
+        let light = tags.runtime::<CheapLightDefinition>((b"gldf", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert!(!light.on_time);
+        let off = CarriedNow { scales: [FunctionValue::OFF, FunctionValue::ON], ..now(FunctionsAt::EMPTY, false) };
+        assert!(light.lit(&off).is_none(), "a scale that reads 0");
+        let on = CarriedNow { scales: [FunctionValue::ON; 2], change_color: None, ..now(FunctionsAt::EMPTY, false) };
+        let Some(LitLight::Halo4(lit)) = light.lit(&on) else { panic!("lit while its scale is on") };
+        assert!(!lit.physical && lit.diffuse == 1.0 && lit.specular == 0.0);
+        assert!((lit.start - lit.end * 0.66).abs() < 1e-5, "{} {}", lit.start, lit.end);
+    }
 }

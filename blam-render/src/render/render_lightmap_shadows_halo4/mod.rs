@@ -12,7 +12,7 @@ use blam_sim::objects::object_placement::{ObjectIndex, ObjectType};
 use blam_sim::objects::object_states::{ObjectLight, ObjectStates};
 use blam_sim::objects::placed_state::Life;
 use blam_sim::render::rasterizer_performance_throttles::{DistanceRange, LevelThrottles};
-use blam_sim::render::render_lightmap_shadows::{ShadowBox, ShadowCandidate, choose_shadows, shadow_direction, shadow_radii};
+use blam_sim::render::render_lightmap_shadows::{CasterCamo, ShadowBox, ShadowCandidate, choose_shadows, shadow_direction, shadow_radii};
 use blam_sim::render::render_lightmap_shadows_halo4::{FADE, MOST_PIXELS, SHADOW_APPLY_SHADERS, VSM, knockout, object_shadow_resolution, shadow_box};
 use blam_sim::tag_files::Tags;
 use blam_tags::game::GameId;
@@ -244,7 +244,7 @@ impl Receiver {
         let pass = ShadowPass {
             map: self.targets.depth,
             format: DEPTH_FORMAT,
-            generate: ShadowGenerate { entry: SHADOW_GENERATE, state: bias.state(), clear: ClearValues { depth: Some(DEPTH_CLEAR), ..ClearValues::default() } },
+            generate: ShadowGenerate { entry: SHADOW_GENERATE, state: Some(bias.state()), clear: ClearValues { depth: Some(DEPTH_CLEAR), ..ClearValues::default() } },
             blur: &|draw| {
                 let blur = |pass: &ScreenQuad, id, source, target| {
                     let cleared_side = draw.side.next_multiple_of(8);
@@ -276,7 +276,8 @@ impl Receiver {
                 let (way, target, explicit) = match draw.mode {
                     ShadowMode::Compare(ShadowFilter::Point) | ShadowMode::Projected => (0, map, SHADOW_APPLY_SHADERS[0]),
                     ShadowMode::Compare(ShadowFilter::Faster | ShadowFilter::Bilinear) => (0, map, SHADOW_APPLY_SHADERS[1]),
-                    ShadowMode::Compare(ShadowFilter::Fancy) => (0, map, SHADOW_APPLY_SHADERS[3]),
+                    // Halo 4's modes give no `HighQuality`, which is Reach's.
+                    ShadowMode::Compare(ShadowFilter::Fancy | ShadowFilter::HighQuality) => (0, map, SHADOW_APPLY_SHADERS[3]),
                     ShadowMode::Variance { blob: true, .. } => (1, variance, SHADOW_APPLY_SHADERS[10]),
                     ShadowMode::Variance { blob: false, bounds_test: true } => (1, variance, SHADOW_APPLY_SHADERS[9]),
                     ShadowMode::Variance { blob: false, bounds_test: false } => (1, variance, SHADOW_APPLY_SHADERS[8]),
@@ -492,7 +493,8 @@ impl FrameFeature<Halo4Game> for H4ObjectShadows {
         for (object, placed) in objects.iter() {
             let row = states.row(object);
             let wide = BoundingSphere { radius: row.sphere.radius * rules.sphere_scale, ..row.sphere };
-            let visibility_alpha = state.objects.choice.get(object.at()).map_or(1.0, |lod| lod.near.max(lod.far));
+            let seen = state.objects.choice.get(object.at()).map_or([1.0, 0.0], |lod| [lod.near, lod.far]);
+            let visibility_alpha = seen[0].max(seen[1]);
             let in_cluster = match (walk, row.cluster) {
                 (Some(walk), Some(cluster)) => walk.region.clusters.iter().any(|reached| reached.cluster == cluster),
                 (None, _) | (_, None) => true,
@@ -526,18 +528,24 @@ impl FrameFeature<Halo4Game> for H4ObjectShadows {
                 ObjectDistances::None | ObjectDistances::Pixels { .. } | ObjectDistances::Halo2 { .. } | ObjectDistances::Halo3 { .. } => 0.0,
             };
             candidates.push(ShadowCandidate { object, sphere: row.sphere, bounds, fade: DistanceRange { start, end: 0.0 }, contrast: 1.0,
-                dead: row.placed.life == Life::PlacedDead, blob });
-            meshes.push((casters, flags.bounds_test, visibility_alpha));
+                dead: row.placed.life == Life::PlacedDead, blob,
+                // The object's own camo scales its shadow byte, then its
+                // effects' camo parts add to it (Halo 4 Sapien 0x140ADFA2C,
+                // 0x140648552; H2A 0x140ADE15D, 0x140646442).
+                camo: CasterCamo { own: cx.input.camouflage(row), shadow: cx.sim.effects.camo_bytes(object)[1] },
+                // Its fade caps the shadow before the camouflage and the
+                // effects (0x140ADEA7A).
+                seen });
+            meshes.push((casters, flags.bounds_test));
         }
         let bias = ShadowRules::HALO4.apply.caster;
         let mut draws = Vec::new();
         for chosen in choose_shadows(eye, &candidates, &rules, &throttles, &mut state.light.shadow_budget, cx.dt) {
             let candidate = &candidates[chosen.candidate as usize];
-            let (casters, bounds_test, visibility_alpha) = &mut meshes[chosen.candidate as usize];
+            let (casters, bounds_test) = &mut meshes[chosen.candidate as usize];
             let (mode, _, side) = object_shadow_mode(eye.sphere_pixels(&candidate.sphere), throttles.shadow_quality, candidate.blob, *bounds_test, false);
-            let alpha = chosen.alpha.min(*visibility_alpha);
             draws.push(ShadowDraw { object: Some(candidate.object), slot: 0, view: bias.camera(candidate.bounds.camera(side)), side, bounds: candidate.bounds,
-                alpha, mode, casters: std::mem::take(casters) });
+                alpha: chosen.alpha, mode, casters: std::mem::take(casters) });
         }
         state.light.shadows.choose(cx.world, &mut draws);
         out.shadows.objects = draws;

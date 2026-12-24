@@ -19,6 +19,7 @@ use crate::effects::particles_halo2::read_h2_system_parts;
 use crate::effects::sort_bias::SortBias;
 use crate::effects::trail_world::TrailDefinition;
 use crate::render::render_view::View;
+use crate::effects::effect_world::PartLocation;
 use crate::tag_files::Tags;
 
 /// A `particle system` of an effect's event, or one of Halo 2's `attached
@@ -42,6 +43,10 @@ pub struct ParticleSystemDefinition {
     /// (`Self::near_fade`).
     pub near_range: f32,
     pub near_cutoff: f32,
+    /// `camera offset` (Halo 4 and Halo 2 Anniversary): how far each particle
+    /// is drawn from its place, away from the camera; negative is toward it
+    /// (`particle.fxh`, `ProcessVertexAndState`).
+    pub camera_offset: f32,
     /// `far fade range` and `far fade cutoff` (`far_fade`).
     pub far_fade: [f32; 2],
     /// In, out, feather in, feather out; none where its level of detail is 1
@@ -54,7 +59,7 @@ pub struct ParticleSystemDefinition {
     /// What it does off the screen.
     pub offscreen: Offscreen,
     /// `expensive visibility`: drawn wherever the view sees it, not by its
-    /// cluster (Halo 2, `sub_815E80`).
+    /// cluster (Halo 2, [`Self::walk_location`]).
     pub expensive_visibility: bool,
     /// Its particles drawn newest first ([`ParticleRules::draws_newest_first`]
     /// without `render in spawn order`).
@@ -126,8 +131,11 @@ impl ChildPlay {
                     let [lower, upper] = event.bounds(name);
                     (lower + upper) * 0.5
                 };
-                let duration = middle("duration bounds");
-                [middle("delay bounds"), if duration > 0.0 { duration } else { ONE_TICK }]
+                // The load baked one that can be 0 where the game does (Halo 2,
+                // Halo 4); Halo 3's and ODST's pass in no time
+                // (`EffectRules::bakes_event_durations`), and `age` sees one
+                // that came and went within the step.
+                [middle("delay bounds"), middle("duration bounds").max(0.0)]
             })
             .collect();
         let whole = lengths.iter().map(|[delay, duration]| delay + duration);
@@ -282,7 +290,10 @@ impl ParticleSystemDefinition {
         let lod = (rules.halo2_layout || !flagged(&LOD_ALWAYS_ONE)).then(|| {
             let raw = ["LOD in distance", "LOD out distance", "LOD feather in delta", "LOD feather out delta"].map(|field| system.real(field));
             let any_camera = system.option("camera mode") == "independent of camera mode";
-            rules.lod_defaults.baked(raw, any_camera, emitters.iter().map(|emitter| emitter.rate.most()))
+            // Each emitter's rate by the game's own end of its range
+            // (`LodRate`).
+            let rate = rules.lod_defaults.rate;
+            rules.lod_defaults.baked(raw, any_camera, emitters.iter().map(|emitter| rate.of(&emitter.rate)))
         });
         let near_range = system.real("near fade range");
         Some(Self {
@@ -298,6 +309,7 @@ impl ParticleSystemDefinition {
             // nothing fades over a hair.
             near_range: if rules.later_look { near_range.max(POSTPROCESS_EPSILON) } else { near_range }.recip(),
             near_cutoff: system.real(if flagged(&["override near fade (use with caution)"]) { "near fade override" } else { "near fade cutoff" }),
+            camera_offset: system.real("camera offset"),
             far_fade: far_fade(system.real("far fade range"), system.real("far fade cutoff")),
             lod,
             lod_scaling: rules.lod_scaling,
@@ -391,6 +403,14 @@ impl ParticleSystemDefinition {
         all
     }
 
+    /// Where a view's portals test a part of it that stands at `location`.
+    /// Nothing for an `expensive visibility` system: Halo 2's Sapien
+    /// (0x786680) tests its sphere against the whole view (0x7F07D0), not
+    /// against its cluster's region (0x6737D0, 0x790190).
+    pub fn walk_location(&self, location: PartLocation) -> PartLocation {
+        if self.expensive_visibility { PartLocation::Unknown } else { location }
+    }
+
     /// Whether all its particles are moved by the card in the game.
     pub fn runs_on_gpu(&self) -> bool {
         self.emitters.iter().all(|emitter| emitter.update == ParticleUpdate::Gpu)
@@ -457,6 +477,7 @@ impl ParticleSystemDefinition {
             reach_resolution: None,
             near_range: 1.0,
             near_cutoff: 0.0,
+            camera_offset: 0.0,
             far_fade: far_fade(0.0, 0.0),
             lod: None,
             lod_scaling: rules.lod_scaling,
@@ -494,4 +515,23 @@ mod reach_resolution_tests {
 }
 
 #[cfg(test)]
+mod expensive_visibility_tests {
+    use super::*;
+    use crate::structures::structure_bsp_constants::ClusterReference;
+
+    #[test]
+    fn an_expensive_system_leaves_the_cluster_test() {
+        let cluster = PartLocation::Cluster(ClusterReference { bsp: 0, cluster: 7 });
+        let plain = ParticleSystemDefinition::for_test(&ParticleRules::HALO2, vec![Emitter::for_test()]);
+        assert_eq!(plain.walk_location(cluster), cluster);
+        assert_eq!(plain.walk_location(PartLocation::Outside), PartLocation::Outside);
+        let expensive = ParticleSystemDefinition { expensive_visibility: true, ..plain };
+        assert_eq!(expensive.walk_location(cluster), PartLocation::Unknown);
+    }
+}
+
+#[cfg(test)]
 mod odst_lod_tests;
+
+#[cfg(test)]
+mod kit_tests;

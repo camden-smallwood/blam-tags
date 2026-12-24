@@ -26,6 +26,9 @@ pub struct WeaponDefinition {
     pub label: String,
     pub class: String,
     pub extension_of_parent: bool,
+    /// Its `multiplayer weapon type` is any but `none`: a flag, a ball or
+    /// another objective.
+    pub multiplayer_objective: bool,
     pub hud: Option<TagReference>,
     pub triggers: Vec<WeaponTrigger>,
     pub magazine: [u16; 2],
@@ -47,6 +50,9 @@ pub struct WeaponTrigger {
     pub ejection_fall: Option<f32>,
     pub heat_per_round: f32,
     pub random: bool,
+    /// Halo CE `does not repeat automatically`: in a player's hands it fires
+    /// once for each press (Sapien 0x5EBB92).
+    pub once_per_press: bool,
     pub effects: Vec<([i16; 2], Option<TagReference>)>,
 }
 
@@ -68,7 +74,10 @@ impl WeaponDefinition {
             GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => "hud screen reference",
         };
         let triggers = if ce {
-            holder.elements("triggers").into_iter().map(|row| WeaponTrigger::read(row, tick_rate, halo4)).collect()
+            holder.elements("triggers").into_iter().map(|row| WeaponTrigger {
+                once_per_press: row.has_flag("flags", "does not repeat automatically"),
+                ..WeaponTrigger::read(row, tick_rate, halo4)
+            }).collect()
         } else {
             let barrels = holder.elements("barrels");
             holder.elements("new triggers").iter().filter_map(|trigger| {
@@ -81,6 +90,7 @@ impl WeaponDefinition {
             label,
             class,
             extension_of_parent: object.holder_of("bounding radius").is_some_and(|base| base.has_flag("flags", "extension of parent")),
+            multiplayer_objective: holder.read_enum_name("multiplayer weapon type").is_some_and(|name| name != "none"),
             hud: object.holder_of(hud_field).and_then(|holder| reference(&holder, hud_field)),
             triggers,
             magazine,
@@ -173,6 +183,7 @@ impl WeaponTrigger {
             ejection_fall: recovery("ejection port recovery time").filter(|_| !row.has_flag("flags", "ejects during chamber")),
             heat_per_round: row.real("heat generated per round"),
             random: row.has_flag("flags", "random firing effects"),
+            once_per_press: false,
             effects,
         }
     }
@@ -345,11 +356,11 @@ mod tests {
     fn sequential_effects_advance_before_the_first_pick_and_keep_their_shot_count() {
         let effect = |number: usize| Some(TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: number.to_string() });
         let weapon = WeaponDefinition {
-            label: String::new(), class: String::new(), extension_of_parent: false, hud: None, magazine: [60, 0],
+            label: String::new(), class: String::new(), extension_of_parent: false, multiplayer_objective: false, hud: None, magazine: [60, 0],
             triggers: vec![WeaponTrigger {
                 rounds_per_second: [1.0; 2], acceleration: 0.0, deceleration: 2.0,
                 illumination_fall: Some(1.0 / 3.0), ejection_fall: None, heat_per_round: 0.3,
-                random: false, effects: vec![([1, 1], effect(0)), ([2, 2], effect(1)), ([1, 1], effect(2))],
+                random: false, once_per_press: false, effects: vec![([1, 1], effect(0)), ([2, 2], effect(1)), ([1, 1], effect(2))],
             }],
             grip: String::new(), magazine_capacity: [120, 0],
             heat_limit: 0.8, heat_fall: 0.01, heat_illumination: 0.0, tick_rate: HALO1_TICK_RATE,
@@ -362,5 +373,95 @@ mod tests {
         let illumination = FunctionName::of("illumination");
         assert_eq!(shots.input(&weapon, illumination, 5.0), Some(1.0));
         assert_eq!(shots.input(&weapon, illumination, 5.12), None);
+    }
+
+    /// A Halo CE weapon of one trigger whose firing effects are named by
+    /// their index, as an actor holds it (heat stops at its threshold).
+    fn ce_rifle(effects: Vec<[i16; 2]>, random: bool) -> WeaponDefinition {
+        let effects = effects.into_iter().enumerate().map(|(index, bounds)| {
+            (bounds, Some(TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: index.to_string() }))
+        }).collect();
+        WeaponDefinition {
+            label: String::new(), class: String::new(), extension_of_parent: false, multiplayer_objective: false, hud: None, magazine: [0, 0],
+            triggers: vec![WeaponTrigger {
+                rounds_per_second: [1.0; 2], acceleration: 0.0, deceleration: 2.0,
+                illumination_fall: None, ejection_fall: None, heat_per_round: 0.0, random, once_per_press: false, effects,
+            }],
+            grip: String::new(), magazine_capacity: [0, 0],
+            heat_limit: 1.0, heat_fall: 0.0, heat_illumination: 0.0, tick_rate: HALO1_TICK_RATE,
+        }
+    }
+
+    fn picks(weapon: &WeaponDefinition, shots: usize) -> Vec<usize> {
+        let (mut fired, mut random) = (WeaponShots::default(), CeRandom::default());
+        (0..shots).map(|shot| {
+            let effect = fired.fire(weapon, 0, 1.0, shot as f64, &mut random).expect("an effect");
+            effect.path.parse().unwrap()
+        }).collect()
+    }
+
+    /// The game's block holds at most 8 firing effects
+    /// (`MAXIMUM_FIRING_EFFECTS_PER_TRIGGER`), and CE Sapien 0x5ECFAC builds
+    /// its used-effects mask from the whole count. A trigger edited past 16
+    /// effects neither overflows the 16-bit word nor picks past the 16th.
+    #[test]
+    fn a_trigger_with_more_than_sixteen_effects_picks_among_the_first_sixteen() {
+        let weapon = ce_rifle(vec![[1, 1]; 17], false);
+        let picks = picks(&weapon, 40);
+        assert!(picks.iter().all(|&pick| pick < 16), "{picks:?}");
+        assert!(picks.contains(&15) && picks.contains(&0), "{picks:?}");
+    }
+
+    /// Picked at random, a trigger past 16 effects still uses each of the
+    /// first 16 once before any again.
+    #[test]
+    fn random_picks_past_sixteen_effects_use_each_of_the_first_sixteen_in_turn() {
+        let weapon = ce_rifle(vec![[1, 1]; 17], true);
+        let picks = picks(&weapon, 48);
+        for round in picks.chunks(16) {
+            let mut sorted = round.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..16).collect::<Vec<_>>(), "{picks:?}");
+        }
+    }
+
+    /// Shot-count bounds further apart than an `i16` holds halfway still give
+    /// a count inside them.
+    #[test]
+    fn wide_shot_count_bounds_give_a_count_inside_them() {
+        let weapon = ce_rifle(vec![[-30000, 30000], [1, 1]], true);
+        let (mut shots, mut random) = (WeaponShots::default(), CeRandom::default());
+        for shot in 0..20 {
+            shots.fire(&weapon, 0, 1.0, f64::from(shot), &mut random);
+            let left = shots.triggers[0].left;
+            // One below the lower bound, for the shot just taken.
+            assert!((-30001..30000).contains(&left), "{left}");
+        }
+    }
+
+    /// CE Sapien 0x5ED443 adds the trigger's heat per round, and for a weapon
+    /// no player holds 0x5ED46A..0x5ED47F stops it at the overheated
+    /// threshold. Heat cools a tick at a time between shots.
+    #[test]
+    fn heat_stops_at_the_overheated_threshold() {
+        let mut weapon = ce_rifle(vec![], false);
+        weapon.triggers[0].heat_per_round = 0.3;
+        weapon.heat_limit = 0.8;
+        weapon.heat_fall = 0.01;
+        let tick = |ticks: f64| ticks / f64::from(HALO1_TICK_RATE);
+        let (mut shots, mut random) = (WeaponShots::default(), CeRandom::default());
+        let heat = FunctionName::of("heat");
+        // Each shot a quarter into its tick, each read halfway into one.
+        shots.fire(&weapon, 0, 1.0, tick(0.25), &mut random);
+        assert_eq!(shots.input(&weapon, heat, tick(0.5)), Some(0.3));
+        shots.fire(&weapon, 0, 1.0, tick(10.25), &mut random);
+        let after = shots.input(&weapon, heat, tick(10.5)).unwrap();
+        assert!((after - (0.3 - 0.1 + 0.3)).abs() < 1e-5, "{after}");
+        for shot in 11..20 {
+            shots.fire(&weapon, 0, 1.0, tick(f64::from(shot) + 0.25), &mut random);
+        }
+        assert_eq!(shots.input(&weapon, heat, tick(19.5)), Some(0.8));
+        let cooled = shots.input(&weapon, heat, tick(29.5)).unwrap();
+        assert!((cooled - 0.7).abs() < 1e-5, "{cooled}");
     }
 }

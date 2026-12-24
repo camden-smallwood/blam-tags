@@ -55,6 +55,7 @@ use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, St
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_light_patterns::{LightImage, LightPattern, REACH_RERENDER_MAP_SIDE, RerenderLight, RerenderRules, rerender_stages, rerender_with_casters};
+use crate::render::render_lights::light_scale;
 use crate::render::render_lights_screen::{InlineLights, LightBounds, LightVolume, ScreenLight, light_bounds};
 use crate::render::render_mesh::PartKind;
 use crate::render::render_receivers::{DrawAgain, ReceiverKinds, ReceiverQuery, draw_again};
@@ -63,6 +64,7 @@ use crate::render::render_stages::TargetDesc;
 use crate::render::render_view_features::ReachLightsView;
 use crate::render::render_volume_meshes::{cube_mesh, light_sphere_mesh};
 use crate::render::render_world::SimWorld;
+use crate::render::screen_picture_end::screen_sample;
 use crate::render::views::game_views::{ReachGame, ReachView, ReachViewState};
 use crate::render_methods::gen3_entries::DYNAMIC_LIGHT;
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -388,12 +390,19 @@ impl Shining<'_> {
     /// As constants of a lit shader. The distance fades of a light do not reach
     /// them: a light of the structure is there up to its fade out distance, and
     /// whole (`0x140B956D0`).
-    fn rows(self) -> [[f32; 4]; 5] {
-        match self {
+    fn rows(self, scale: f32) -> [[f32; 4]; 5] {
+        let mut rows = match self {
             Self::Structure(light) => light.rows,
             Self::Running(_, lit) => lit.simple_light_rows(),
-        }
+        };
+        scaled(&mut rows[2], scale);
+        rows
     }
+}
+
+/// `row`'s color, not what its fourth value holds.
+fn scaled(row: &mut [f32; 4], scale: f32) {
+    row[..3].iter_mut().for_each(|channel| *channel *= scale);
 }
 
 /// What `form` can light.
@@ -425,12 +434,15 @@ struct OverPicture<'a> {
     spheres: usize,
     frusta: usize,
     shadowed: usize,
+    /// [`light_scale`].
+    scale: f32,
 }
 
 impl OverPicture<'_> {
     fn add(&mut self, light: u32, form: &ReachScreenLight, fade: f32, gel: Option<u32>, shadow: Option<LampShadow>, moves: bool) {
         let Some(bounds) = light_volume(form).and_then(|volume| light_bounds(self.view, &volume)) else { return };
         let mut record = LightRecord { rows: form.rows(), gel, shadow, moves, scissor: bounds.scissor };
+        scaled(&mut record.rows[4], self.scale);
         // A frustum too wide for a camera has no map (`0x140B99580`).
         let with_map = self.lights.shadowed.filter(|_| record.camera().is_some()).and_then(|pool| pool.slot(self.shadowed));
         let instance = match with_map {
@@ -462,6 +474,8 @@ impl FrameFeature<ReachGame> for ReachLights {
     fn view(&self, cx: &ViewContext<'_>, _state: &mut ReachViewState, out: &mut ReachView) {
         let view = &cx.input.view;
         let eye = view.position;
+        // Under the stops of the screen effects too (Sapien 0x140B75F37).
+        let scale = light_scale(cx.exposure.stops + screen_sample(cx).settings.stops(), &out.camera_effects);
         let first = self.structure.len() as u32;
         let running: Vec<&RunningLight> = cx.sim.effects.lights.iter().collect();
         let objects = cx.world.objects.objects();
@@ -493,14 +507,14 @@ impl FrameFeature<ReachGame> for ReachLights {
         let mut simple = SimpleLightRows::default();
         let mut records = InlineLights::default();
         for (_, light) in by_priority(Way::Inline, self.caps.inline, &|_| true).into_iter().take(SIMPLE_LIGHT_SLOTS) {
-            let (at, rows) = (simple.count as usize * 5, light.rows());
+            let (at, rows) = (simple.count as usize * 5, light.rows(scale));
             simple.rows[at..at + 5].copy_from_slice(&rows);
             simple.count += 1;
             records.rows.push(rows);
         }
-        self.light_transparents(cx, &find, &mut records);
+        self.light_transparents(cx, &find, scale, &mut records);
 
-        let mut over = OverPicture { lights: self, view, screen: Vec::new(), records, spheres: 0, frusta: 0, shadowed: 0 };
+        let mut over = OverPicture { lights: self, view, screen: Vec::new(), records, spheres: 0, frusta: 0, shadowed: 0, scale };
         if self.caps.screen > 0 {
             let markers = cx.visible.into_iter().flat_map(|visible| &visible.clusters).filter_map(|cluster| {
                 Some(self.structure_cheap.get(&cluster.bsp)?.shining(cluster.cluster, cx.time))
@@ -536,7 +550,7 @@ impl FrameFeature<ReachGame> for ReachLights {
         records.by_slot.sort_unstable();
 
         let redrawn = if self.caps.redrawn > 0 { by_priority(Way::DrawnAgain, self.caps.redrawn, &|_| true) } else { Vec::new() };
-        let redrawn: Vec<RerenderLight> = redrawn.into_iter().filter_map(|(number, light)| self.draw_again(cx, number, light)).collect();
+        let redrawn: Vec<RerenderLight> = redrawn.into_iter().filter_map(|(number, light)| self.draw_again(cx, number, light, scale)).collect();
         out.lights = ReachLightsView { simple, screen, rerender: redrawn.into(), inline: Arc::new(records) };
     }
 
@@ -571,15 +585,19 @@ impl FrameFeature<ReachGame> for ReachLights {
         if let Some(instance) = self.shadowed.and_then(|pool| pool.slot(0)) {
             out.push(ReachSlot::ShadowedLights, light_stage(&cx.input.view, &[light(instance, Some(0))], true));
         }
-        // Any material may be lit by a light that draws again.
+        // Any material may be lit by a light that draws again: any of the
+        // kinds a light's receivers are taken from ([`Self::draw_again`]), and
+        // nothing else (no sky, effect or flare quad).
         if self.draws_again {
             let Some(rules) = self.redraw_rules() else { return };
+            let want = ReceiverKinds { structure: true, instances: true, objects: true, transparents: false };
+            let receivers = cx.visible.set.instances.iter().copied().filter(|&(slot, _)| want.take(cx.world.instance(slot))).collect();
             let everything = RerenderLight {
                 light: 0,
                 color: [0.0; 3],
                 volume: LightVolume::Cone { apex: cx.input.view.position, axis: cx.input.view.forward, reach: 1.0, half_angle: 0.5 },
                 scissor: bounds.scissor,
-                receivers: Arc::new(DrawAgain { instances: cx.visible.set.instances.clone(), parts: Arc::default() }),
+                receivers: Arc::new(DrawAgain { instances: receivers, parts: Arc::default() }),
                 pattern: None,
                 shadow: self.caps.shadows.then_some(0),
                 constants: [[0.0; 4]; 5],
@@ -607,7 +625,7 @@ impl ReachLights {
     /// the view's own constants (`0x140BB1DF0`, `0x1409E76C0`, `0x140B96A00`).
     /// Inline lights are among the view's already, whether they took a place or
     /// not, and cheap ones are in no cluster.
-    fn light_transparents<'a>(&self, cx: &ViewContext<'_>, find: &dyn Fn(u32) -> Option<Shining<'a>>, records: &mut InlineLights) {
+    fn light_transparents<'a>(&self, cx: &ViewContext<'_>, find: &dyn Fn(u32) -> Option<Shining<'a>>, scale: f32, records: &mut InlineLights) {
         let own = records.rows.clone();
         let room = SIMPLE_LIGHT_SLOTS - own.len();
         let Some(visible) = cx.visible.filter(|_| room > 0) else { return };
@@ -628,7 +646,7 @@ impl ReachLights {
                 let lights = found.iter().filter_map(|&number| find(number)).filter(|light| {
                     light.way().is_some_and(|way| way != Way::Inline) && touch(&light.place().bounds, &sphere)
                 });
-                last = Some((object, lights.take(room).map(Shining::rows).collect()));
+                last = Some((object, lights.take(room).map(|light| light.rows(scale)).collect()));
             }
             let Some((_, near)) = last.as_ref().filter(|(_, near)| !near.is_empty()) else { continue };
             let first = records.rows.len() as u32;
@@ -640,7 +658,7 @@ impl ReachLights {
     /// A light under which what it reaches is drawn again, wherever the camera
     /// looks: its map needs what stands behind the camera, too. `None`: it
     /// covers no pixel.
-    fn draw_again(&self, cx: &ViewContext<'_>, number: u32, light: Shining<'_>) -> Option<RerenderLight> {
+    fn draw_again(&self, cx: &ViewContext<'_>, number: u32, light: Shining<'_>, scale: f32) -> Option<RerenderLight> {
         let (form, gel) = match light {
             Shining::Structure(light) => (light.screen.clone(), light.gel),
             Shining::Running(light, lit) => (self.screen_form(light, lit), self.gel_of(lit)),
@@ -665,13 +683,13 @@ impl ReachLights {
         let shadow = casts && self.caps.shadows && form.frustum.is_some() && cx.input.layers.shown(Layer::Shadows);
         Some(RerenderLight {
             light: number,
-            color: form.color,
+            color: form.color.map(|channel| channel * scale),
             volume,
             scissor,
             receivers: Arc::new(receivers),
             pattern,
             shadow: shadow.then_some(0),
-            constants: light.rows(),
+            constants: light.rows(scale),
         })
     }
 
@@ -751,5 +769,43 @@ mod tests {
     #[test]
     fn a_cube_gel_turns_with_the_light() {
         assert_eq!(at(&gel_rows(&frustum(None)), [5.0, 4.0, 4.0]), [1.0, 2.0, 4.0]);
+    }
+
+    /// Only inlined lights go to the static pass; the others are drawn over the
+    /// picture, again, or not at all. Of nine lights above the bar a throttle
+    /// of six takes the six of highest priority, and the shader's slots hold
+    /// that many.
+    #[test]
+    fn only_inline_lights_reach_the_static_pass_and_no_more_than_the_throttle() {
+        use blam_sim::objects::light_priority::LightPriority;
+        use blam_sim::render::render_lights_reach::TakenLight;
+
+        let way = |kind: MaxLightKind| {
+            let light = StructureLight {
+                kind,
+                screen: frustum(None),
+                rows: [[0.0; 4]; 5],
+                place: ReachLightPlace { bounds: BoundingSphere { center: [0.0; 3], radius: 1.0 }, rank: ReachLightRank::Preplaced },
+                fade: [0.0; 2],
+                gel: None,
+            };
+            Shining::Structure(&light).way()
+        };
+        let inline = [MaxLightKind::ScreenSpace, MaxLightKind::Inlined, MaxLightKind::Rerender, MaxLightKind::BakeOnly, MaxLightKind::Uber]
+            .map(|kind| way(kind) == Some(Way::Inline));
+        assert_eq!(inline, [false, true, false, false, false]);
+
+        let view = View::default();
+        let listed: Vec<(u32, TakenLight)> = (0..9u32).map(|number| {
+            let priority = LightPriority { near: 1.0, far: 0.5 + number as f32 * 0.01, power: 1.0 };
+            let bounds = BoundingSphere { center: [10.0, 0.0, 0.0], radius: 1.0 };
+            let place = ReachLightPlace { bounds, rank: ReachLightRank::Tag(Some(priority)) };
+            (number, place.taken(&view).expect("above the bar"))
+        }).collect();
+        let throttle = 6;
+        let mut drawn = highest_priority_lights(listed, throttle);
+        drawn.sort_unstable();
+        assert_eq!(drawn, [3, 4, 5, 6, 7, 8]);
+        assert!(throttle <= SIMPLE_LIGHT_SLOTS);
     }
 }

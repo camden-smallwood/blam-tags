@@ -10,7 +10,7 @@ use blam_sim::render_methods::render_method_definitions_halo2::{Dx9Pass, H2Exter
 use blam_sim::render_methods::surface_shader::SurfaceShader;
 use blam_tags::{StoreId, TagKey};
 
-use super::dx9_material::{CeCarryState, CeCarryWrites, Dx9Material, Dx9Part, Dx9Place, Dx9Rules, animated_pixel, ce_phase, compile_rows, descriptions, halo2_part_pixels, layer_entry, sampler};
+use super::dx9_material::{CeCarryState, CeCarryWrites, Dx9Material, Dx9Part, Dx9Place, Dx9Rules, animated_pixel, ce_phase, compile_rows, descriptions, halo2_part_pixels, layer_entry, sampler, water_rows};
 use super::render_method_submit_dx9::{Dx9Address, Dx9Depth, Dx9DrawPass, Dx9DrawTexture, Dx9Target, Dx9TextureSource};
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 
@@ -192,7 +192,7 @@ fn halo2_turns_stay_in_template_order_at_each_lod() {
     let level = |max_pixels, passes: &[&str]| {
         let mut layers: [Box<[Dx9Pass]>; blam_sim::render::render_layers_dx9::DX9_LAYER_COUNT] = std::array::from_fn(|_| Box::default());
         layers[Dx9Layer::Transparent as usize] = passes.iter().map(|&path| Dx9Pass { path: path.to_owned(), ..Dx9Pass::default() }).collect();
-        Halo2ShaderLevel { max_pixels, layers }
+        Halo2ShaderLevel { max_pixels, layers, available_layers: 0 }
     };
     let shader = SurfaceShader::Halo2(Arc::new(Halo2Shader {
         template: TagKey::kit_file(StoreId::of(Path::new("dx9 material"), None, None), "test"),
@@ -247,7 +247,7 @@ fn halo2_sky_uses_only_layer_fifteen_even_when_the_shader_has_camouflage() {
         let pass = |path: &str| Dx9Pass { path: path.to_owned(), ..Dx9Pass::default() };
         layers[Dx9Layer::ActiveCamo as usize] = Box::new([pass("camo")]);
         layers[Dx9Layer::Transparent as usize] = Box::new([pass(sky)]);
-        Halo2ShaderLevel { max_pixels, layers }
+        Halo2ShaderLevel { max_pixels, layers, available_layers: 0 }
     };
     let shader = SurfaceShader::Halo2(Arc::new(Halo2Shader {
         template: TagKey::kit_file(StoreId::of(Path::new("dx9 material"), None, None), "test"),
@@ -278,7 +278,7 @@ fn halo2_studio_lights_keep_the_authored_diffuse_and_specular_passes() {
     let shader = SurfaceShader::Halo2(Arc::new(Halo2Shader {
         template: TagKey::kit_file(StoreId::of(Path::new("dx9 material"), None, None), "test"),
         lighting: H2ShaderLighting { specular_brightness: 1.0, ambient_bias: 0.0 },
-        levels: Box::new([Halo2ShaderLevel { max_pixels: f32::INFINITY, layers }]),
+        levels: Box::new([Halo2ShaderLevel { max_pixels: f32::INFINITY, layers, available_layers: 0 }]),
         flags: 0, group: 0, sort_layer: 0, available_layers: 0, missing: Box::default(),
     }));
     let part = Dx9Part::default();
@@ -292,4 +292,165 @@ fn halo2_studio_lights_keep_the_authored_diffuse_and_specular_passes() {
         assert_eq!(passes(specular), [(0, "specular")]);
         assert!(structure.iter().all(|(_, pass)| pass.entry != diffuse && pass.entry != specular));
     }
+}
+
+/// An object's lit layers also answer the self shadow's entries, the same
+/// passes drawn again where the shadow falls: its object lightmap as
+/// `h2 lightmap shadowed`, its radiance transfer as `h2 prt shadowed`. Layer 17
+/// answers the bloom's entry. The controls: a level surface has no shadow on
+/// itself, and an object without radiance transfer has no transfer pass.
+#[test]
+fn halo2_objects_answer_the_self_shadow_and_bloom_entries() {
+    use crate::render::render_object_model::PrtKind;
+    use crate::render::views::render_player_view_halo2::entries;
+
+    let mut layers: [Box<[Dx9Pass]>; blam_sim::render::render_layers_dx9::DX9_LAYER_COUNT] = std::array::from_fn(|_| Box::default());
+    for (layer, path) in [(Dx9Layer::ObjectLightmap, "object lightmap"), (Dx9Layer::Prt, "prt"), (Dx9Layer::Bloom, "bloom")] {
+        layers[layer as usize] = Box::new([Dx9Pass { path: path.to_owned(), ..Dx9Pass::default() }]);
+    }
+    let shader = SurfaceShader::Halo2(Arc::new(Halo2Shader {
+        template: TagKey::kit_file(StoreId::of(Path::new("dx9 material"), None, None), "test"),
+        lighting: H2ShaderLighting { specular_brightness: 1.0, ambient_bias: 0.0 },
+        levels: Box::new([Halo2ShaderLevel { max_pixels: f32::INFINITY, layers, available_layers: 0 }]),
+        flags: 0, group: 0, sort_layer: 0, available_layers: 0, missing: Box::default(),
+    }));
+    let paths = |passes: &[(u16, Dx9DrawPass)], entry| passes.iter().filter(|(_, pass)| pass.entry == entry)
+        .map(|(_, pass)| pass.template.as_ref().unwrap().path.clone())
+        .collect::<Vec<_>>();
+    let object = descriptions(&shader, Dx9Place::Object, &Dx9Part { prt: PrtKind::Halo2, ..Dx9Part::default() });
+    assert_eq!(paths(&object, entries::OBJECT_LIGHTMAP), ["object lightmap"]);
+    assert_eq!(paths(&object, entries::LIGHTMAP_SHADOWED), ["object lightmap"]);
+    assert_eq!(paths(&object, entries::PRT), ["prt"]);
+    assert_eq!(paths(&object, entries::PRT_SHADOWED), ["prt"]);
+    assert_eq!(paths(&object, entries::SELFIBLOOMINATION), ["bloom"]);
+
+    let without_transfer = descriptions(&shader, Dx9Place::Object, &Dx9Part::default());
+    assert!(paths(&without_transfer, entries::PRT).is_empty() && paths(&without_transfer, entries::PRT_SHADOWED).is_empty());
+    let structure = descriptions(&shader, Dx9Place::Structure, &Dx9Part::default());
+    assert!(structure.iter().all(|(_, pass)| pass.entry != entries::LIGHTMAP_SHADOWED && pass.entry != entries::PRT_SHADOWED));
+}
+
+/// A pass translated with `block` as both its material and its draw block.
+fn translated_with(block: UniformBlock) -> TranslatedPass {
+    TranslatedPass {
+        vertex: ShaderStage::wgsl("test", "", "main"),
+        fragment: None,
+        interface: Arc::new(WgpuInterface { blocks: [None, Some(block.clone()), None, Some(block)], ..WgpuInterface::default() }),
+        family: ConstantFamily::Dx9,
+        scope: PassScope::Surface,
+        unknown: Box::default(),
+        registers: Box::default(),
+        samplers: Box::default(),
+    }
+}
+
+fn halo2_lightmap_draw() -> Dx9DrawPass {
+    let request = PassRequest::Halo2 {
+        vertex: Halo2Vertex::World, file: ShaderFile::Kit("test.psh".to_owned()), cases: Box::default(), alpha_test: None,
+        og_xbox_mip_slots: 0,
+    };
+    Dx9DrawPass::new(layer_entry(Dx9Layer::Lightmap), Dx9Layer::Lightmap, request, Dx9Depth::default())
+}
+
+/// Row `at` of a block of rows of four.
+fn row_at(bytes: &[u8], at: usize) -> [f32; 4] {
+    std::array::from_fn(|lane| f32::from_ne_bytes(bytes[at * 16 + lane * 4..at * 16 + lane * 4 + 4].try_into().unwrap()))
+}
+
+/// `Vn10` to `Vn15` all reach the stage's six tint rows: in the material
+/// block where nothing changes them, per draw where an extern fills one.
+#[test]
+fn halo2_vn10_to_vn15_reach_the_stage() {
+    let member = UniformMember { name: "u_tints".to_owned(), ty: ValueType::Vec4, offset: 0, stride: 16, count: 6 };
+    let shader = translated_with(UniformBlock { members: vec![member], size: 96 });
+    let mut draw = halo2_lightmap_draw();
+    for (register, value) in draw.tints.values.iter_mut().enumerate() {
+        *value = [register as f32 + 1.0; 4];
+    }
+    draw.externs = vec![(Dx9Target::Tint { register: 5, component: 0 }, H2Extern::SpecularColor)];
+    let (fixed, changing) = compile_rows(&draw, &shader);
+    for register in 0..5 {
+        assert_eq!(row_at(&fixed, register), [register as f32 + 1.0; 4], "Vn{}", register + 10);
+    }
+    assert_eq!(row_at(&fixed, 5), [0.0; 4]);
+    assert_eq!(changing.len(), 1);
+    assert_eq!((changing[0].lifetime, changing[0].member.offset), (BlockLifetime::Draw, 80));
+}
+
+/// A Halo 2 kit vertex stage reads Halo 2's bank (MCC Sapien `0xA6E660`,
+/// `0xA7ED5A`, `0xA7ECAB`); a Halo CE one keeps Halo CE's.
+#[test]
+fn halo2_kit_vertex_banks_have_halo2s_layout_and_halo_ce_keeps_its_own() {
+    let member = UniformMember { name: "vertex_c".to_owned(), ty: ValueType::Vec4, offset: 0, stride: 16, count: 208 };
+    let shader = translated_with(UniformBlock { members: vec![member], size: 208 * 16 });
+    let mut draw = halo2_lightmap_draw();
+    draw.texture_rows[0] = [2.0, 3.0, 4.0, 5.0];
+    draw.tints.values[3] = [0.25; 4];
+    let (fixed, changing) = compile_rows(&draw, &shader);
+    assert_eq!(row_at(&fixed, 18), [2.0, 3.0, 4.0, 5.0]);
+    assert_eq!(row_at(&fixed, 10), [0.0; 4]);
+    assert_eq!(row_at(&fixed, 172), [1.0, 1.0, 0.0, 0.0]);
+    assert_eq!(row_at(&fixed, 170), [1.0, 1.0, 1.0, 0.0]);
+    assert_eq!(row_at(&fixed, 205), [0.25; 4]);
+    let drawn: Vec<u32> = changing.iter().map(|row| row.member.offset / 16).collect();
+    assert_eq!(drawn, (0..8).collect::<Vec<u32>>());
+
+    draw.request = PassRequest::Halo1 {
+        vertex: blam_shade::shader_library::Halo1Vertex::Kit("environment_lightmap.vsh".to_owned()),
+        file: "test.psh".to_owned(), entry: "main".to_owned(), alpha_reference: None,
+    };
+    let (fixed, changing) = compile_rows(&draw, &shader);
+    assert_eq!(row_at(&fixed, 10), [2.0, 3.0, 4.0, 5.0]);
+    assert_eq!(row_at(&fixed, 18), [0.0; 4]);
+    assert_eq!(row_at(&fixed, 172), [0.0; 4]);
+    // Halo CE's view upload writes c0 to c5, the eye rows c4 and c5 among
+    // them (MCC Sapien `0x4C2990`, `0x4C2AC3`), and the fog rows c6 to c9.
+    let drawn: Vec<u32> = changing.iter().map(|row| row.member.offset / 16).collect();
+    assert_eq!(drawn, (0..10).collect::<Vec<u32>>());
+}
+
+/// The view's water rows reach the sections of a `water` shader only (MCC
+/// Sapien `0xAA7CF2`), through a member the draw fills.
+#[test]
+fn halo2_water_rows_reach_only_a_water_shader() {
+    let shader = |flags| SurfaceShader::Halo2(Arc::new(Halo2Shader {
+        template: TagKey::kit_file(StoreId::of(Path::new("dx9 material"), None, None), "test"),
+        lighting: H2ShaderLighting { specular_brightness: 1.0, ambient_bias: 0.0 },
+        levels: Box::new([]),
+        flags, group: 0, sort_layer: 0, available_layers: 0, missing: Box::default(),
+    }));
+    // `water` is the first of the shader's flags.
+    let (water, plain) = (shader(1), shader(0));
+    let rows = [[1.0, -1.0, -1.0, 0.5], [2.0; 4], [3.0; 4], [4.0; 4], [5.0; 4]];
+    let view = crate::render::views::game_views::Halo2View { water_vertex_rows: Some(rows), ..Default::default() };
+    assert_eq!(water_rows(&water, Some(&view)), Some(rows));
+    assert_eq!(water_rows(&plain, Some(&view)), None);
+    assert_eq!(water_rows(&water, Some(&Default::default())), None);
+    assert_eq!(water_rows(&water, None), None);
+
+    let member = UniformMember { name: "u_water_rows".to_owned(), ty: ValueType::Vec4, offset: 0, stride: 16, count: 5 };
+    let (fixed, changing) = compile_rows(&halo2_lightmap_draw(), &translated_with(UniformBlock { members: vec![member], size: 80 }));
+    assert!(fixed.iter().all(|byte| *byte == 0));
+    assert_eq!(changing.len(), 1);
+    assert_eq!(changing[0].lifetime, BlockLifetime::Draw);
+}
+
+/// Every pass of a `water` shader takes pixel c0 to c2 per draw, over its
+/// own values, whatever the grid does (MCC Sapien `0xAA8208` → `0x812340`);
+/// c3 and the passes of other shaders keep their own.
+#[test]
+fn halo2_water_sections_take_c0_to_c2_every_draw() {
+    let member = UniformMember { name: "c".to_owned(), ty: ValueType::Vec4, offset: 0, stride: 16, count: 4 };
+    let shader = translated_with(UniformBlock { members: vec![member], size: 64 });
+    let mut draw = halo2_lightmap_draw();
+    draw.constants = (0..4).map(|register| (register, [register as f32 + 1.0; 4])).collect();
+    let (fixed, changing) = compile_rows(&draw, &shader);
+    assert!(changing.is_empty());
+    assert_eq!(row_at(&fixed, 3), [4.0; 4]);
+
+    draw.water_section = true;
+    let (fixed, changing) = compile_rows(&draw, &shader);
+    let drawn: Vec<(BlockLifetime, u32)> = changing.iter().map(|row| (row.lifetime, row.member.offset / 16)).collect();
+    assert_eq!(drawn, [(BlockLifetime::Draw, 0), (BlockLifetime::Draw, 1), (BlockLifetime::Draw, 2)]);
+    assert_eq!(row_at(&fixed, 3), [4.0; 4]);
 }

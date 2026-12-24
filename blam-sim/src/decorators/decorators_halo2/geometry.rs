@@ -87,12 +87,26 @@ pub fn placement_color(permutation: &Permutation, record: &Record, light: f32) -
     })
 }
 
-/// A color as a vertex's `D3DCOLOR` holds it (`sub_4B7E50`): each channel
-/// cut to a byte, and no alpha. A tint over 1 holds at the brightest byte
-/// rather than wrapping round to a dark one.
+/// A color as a vertex's `D3DCOLOR` holds it, as MCC Halo 2 Sapien's cache
+/// build (`0x8067C0`, after the placement color `0x80C320`) packs it with
+/// `real_rgb_color_to_pixel32` (`0x5C7E40`): each channel times 255 on the
+/// x87 stack, stored by `fistp` in the default rounding (to nearest, ties to
+/// even), and its low byte kept (`and 0FFh`); no alpha. A channel past 0 to 1
+/// (which the function's `assert_valid_real_rgb_color` complains of) wraps
+/// round rather than holding at the end.
 pub fn vertex_color(color: [f32; 3]) -> [f32; 4] {
-    let [r, g, b] = color.map(|channel| f32::from((channel * 255.0) as u8) / 255.0);
+    let [r, g, b] = color.map(|channel| f32::from(pixel_byte(channel)) / 255.0);
     [r, g, b, 0.0]
+}
+
+/// One channel of `real_rgb_color_to_pixel32`: `fistp` of `channel · 255`
+/// (exact in the x87's precision, so in an `f64`), whose low byte is kept. A
+/// product past what an `i32` holds is stored as the integer indefinite,
+/// 0x80000000, whose low byte is 0.
+fn pixel_byte(channel: f32) -> u8 {
+    let scaled = (f64::from(channel) * 255.0).round_ties_even();
+    let stored = if (-2_147_483_648.0..2_147_483_648.0).contains(&scaled) { scaled as i32 } else { i32::MIN };
+    stored as u8
 }
 
 /// `set`'s records as a model: a region and a batch per permutation, each drawn
@@ -419,7 +433,7 @@ fn decal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decorators::decorator_tag_definitions_halo2::Class;
+    use crate::decorators::decorator_tag_definitions_halo2::{Class, FADE_RATES};
 
     /// All of a permutation's placements are one batch, with a stream vertex
     /// for each vertex; a type without a shader is a region with nothing in it.
@@ -435,5 +449,96 @@ mod tests {
         assert_eq!((model.vertices.len(), model.decorator_stream.len()), (3 * 8, 3 * 8));
         assert_eq!((model.batches[0].index_start, model.batches[0].index_count), (0, 3 * 24));
         assert!(model.indices.iter().all(|&index| (index as usize) < model.vertices.len()));
+    }
+
+    /// `real_rgb_color_to_pixel32` (MCC Halo 2 Sapien `0x5C7E40`) rounds
+    /// each channel to the nearest byte, ties to even (0.5 is 127.5, so 128),
+    /// and keeps the low byte, so a tint over 1 wraps round to a dark one
+    /// (1.5 is 382.5, so 382, so 126) and one under 0 to a bright one (-0.5
+    /// is -127.5, so -128, so 128). No alpha.
+    #[test]
+    fn a_vertex_colour_rounds_to_the_nearest_byte_and_wraps_past_one() {
+        let [r, g, b, a] = vertex_color([1.5, -0.5, 0.5]);
+        assert_eq!(r, 126.0 / 255.0);
+        assert_eq!(g, 128.0 / 255.0);
+        assert_eq!(b, 128.0 / 255.0);
+        assert_eq!(a, 0.0);
+        assert_eq!(vertex_color([1.0, 0.0, 0.3])[..3], [1.0, 0.0, 77.0 / 255.0], "0.3 as an f32 is a hair over, 76.500003, so 77 (in f32 the product would round to the tie 76.5 and so to 76)");
+    }
+
+    /// The Halo 2 kit's set at `path`, laid out by the default layout.
+    fn kit_set(path: &str) -> Option<Halo2Set> {
+        use crate::decorators::decorator_placement_reach::Layout;
+        use crate::decorators::decorators_halo2::placement::scatter_halo_2;
+        let kit = crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo2)?;
+        let tags = kit.tags();
+        let set = tags.runtime::<Halo2Set>((b"DECR", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let records = scatter_halo_2(&set, Layout::default());
+        Some(Halo2Set { records, ..(*set).clone() })
+    }
+
+    /// With `BLAM_TEST_H2EK`: Delta Halo's ground cover reads its models and
+    /// sprite permutations, lays its patch, and builds batches each drawn
+    /// with one of its own shaders.
+    #[test]
+    fn a_halo_2_set_builds_its_models_and_sprites() {
+        let Some(set) = kit_set(r"scenarios\decorators\dcr_ground\dcr_ground") else { return };
+        assert_eq!(set.models.len(), 15);
+        assert!(set.classes.iter().any(|class| class.kind == Some(ClassKind::Model)));
+        assert!(!set.records.is_empty());
+        let model = bake_halo_2(&set, 1.0);
+        assert_eq!(model.regions.len(), set.types().count());
+        assert!(!model.batches.is_empty());
+        // A batch names a (shader, slot) material, of which there can be more
+        // than there are shaders, and each material draws one of the set's.
+        assert!(model.batches.iter().all(|batch| usize::from(batch.material_index) < model.materials.len()));
+        assert!(model.materials.iter().all(|material| set.shaders.contains(&material.shader_path)));
+        assert!(model.materials.iter().all(|material| material.shader_group == u32::from_be_bytes(*b"shad")));
+    }
+
+    /// With `BLAM_TEST_H2EK`: each permutation of a grass field fades at one
+    /// of the three rates, and the Lighting card's level brightens or darkens
+    /// the colour a placement's shader reads.
+    #[test]
+    fn a_halo_2_bake_keeps_fades_and_follows_the_light() {
+        let Some(set) = kit_set(r"scenarios\decorators\grass\grass_field\grass_field") else { return };
+        for class in &set.classes {
+            for permutation in class.permutations.iter().filter(|permutation| permutation.shader.is_some()) {
+                assert!(permutation.fade.is_some_and(|rate| FADE_RATES.contains(&rate)), "{}: {:?}", permutation.name, permutation.fade);
+            }
+        }
+        let brightness = |model: &LoadedRenderModel| model.decorator_stream.iter().map(|vertex| vertex.color[0]).sum::<f32>();
+        let (lit, dim) = (bake_halo_2(&set, 1.0), bake_halo_2(&set, 0.5));
+        assert!(!lit.batches.is_empty());
+        assert!(brightness(&dim) < brightness(&lit));
+    }
+
+    /// With `BLAM_TEST_H2EK`: every kit set reads, lays out and bakes without
+    /// a panic or a note, and knows every class's type by name.
+    #[test]
+    fn every_halo_2_set_reads() {
+        use crate::decorators::decorator_placement_reach::Layout;
+        use crate::decorators::decorators_halo2::placement::scatter_halo_2;
+        use crate::tag_files::test_kits::{kit, kit_root, tags_under};
+        let game = blam_tags::game::GameId::Halo2;
+        let (Some(root), Some(kit)) = (kit_root(game), kit(game)) else { return };
+        let tags = kit.tags();
+        let mut read = 0;
+        for path in tags_under(&root, &root, "decorator_set") {
+            let set = match tags.runtime::<Halo2Set>((b"DECR", path.as_str()), &()) {
+                Ok(set) => set,
+                Err(error) => {
+                    eprintln!("{path}: {error}");
+                    continue;
+                }
+            };
+            assert!(set.classes.iter().all(|class| class.kind.is_some()), "{path}: a class of no known type");
+            let records = scatter_halo_2(&set, Layout::default());
+            bake_halo_2(&Halo2Set { records, ..(*set).clone() }, 1.0);
+            read += 1;
+        }
+        let notes = tags.report().notes();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(read > 0, "no Halo 2 decorator set read");
     }
 }

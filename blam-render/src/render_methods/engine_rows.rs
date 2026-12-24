@@ -26,7 +26,7 @@ use blam_shade::interface::{BlockLifetime, UniformBlock};
 use blam_shade::uniform_writer::{UniformValue, UniformWriter};
 use blam_sim::objects::object_functions::names::FunctionName;
 use blam_sim::objects::object_lights_halo4::H4LightFunction;
-use blam_sim::objects::object_placement::ObjectType;
+use blam_sim::objects::object_placement::{ObjectIndex, ObjectType};
 use blam_sim::objects::object_states::{ObjectLight, ObjectState};
 use blam_sim::render::lighting_interface::ProbeLighting;
 use blam_sim::render::lighting_interface_halo4::{analytic_light_rows, probe_sh_constants};
@@ -213,7 +213,9 @@ pub struct Halo4PieceLight {
 /// What the pieces and objects of one Halo 4 BSP share.
 #[derive(Debug, Clone, Default)]
 pub struct Halo4BspLight {
-    /// Toward the sun, and its intensity by the lightmap's scale constant.
+    /// The way the sun's light falls, as the lightmap stores it and
+    /// `floating_shadow.fxh` negates it, and its intensity by the lightmap's
+    /// scale constant.
     pub sun: Option<([f32; 3], [f32; 3])>,
     pub sharpening: [f32; 4],
     pub info: Arc<Halo4LightingInfo>,
@@ -243,6 +245,12 @@ impl PieceLights {
     fn bsp(&self, bsp: BspIndex) -> Option<&Halo4BspLight> {
         let at = self.bsps.binary_search_by_key(&bsp, |(known, _)| *known).ok()?;
         self.bsps.get(at).map(|(_, light)| light)
+    }
+
+    /// The way each BSP's sun falls.
+    #[cfg(test)]
+    pub(crate) fn sun_directions(&self) -> Vec<[f32; 3]> {
+        self.bsps.iter().filter_map(|(_, light)| light.sun.map(|(direction, _)| direction)).collect()
     }
 }
 
@@ -927,19 +935,26 @@ impl<'a> Thing<'a> {
     }
 
     fn lit_by(&self, game: GameId, heading: f32, toward: Option<[f32; 3]>) -> LitBy {
-        if let Some([x, y, z]) = toward {
-            return if [x, y, z] == [0.0; 3] { LitBy::Nothing } else { LitBy::Object(studio_light(game, y.atan2(x) - heading)) };
-        }
-        match self.object_light() {
-            None | Some(ObjectLight::None) if self.world.assets.kind == WorldKind::Object => LitBy::Object(studio_light(game, 0.0)),
-            None | Some(ObjectLight::None) => LitBy::Place,
-            Some(light) => LitBy::Object(light.clone()),
-        }
+        lit_by(game, heading, toward, self.object_light(), self.world.assets.kind)
+    }
+}
+
+/// The light a thing whose object has `own` is drawn by: the studio's turned
+/// toward `toward` (zero: the studio's light is off), else its own, else on an
+/// object page the studio's default. The self shadows of a page take the same.
+pub(crate) fn lit_by(game: GameId, heading: f32, toward: Option<[f32; 3]>, own: Option<&ObjectLight>, kind: WorldKind) -> LitBy {
+    if let Some([x, y, z]) = toward {
+        return if [x, y, z] == [0.0; 3] { LitBy::Nothing } else { LitBy::Object(studio_light(game, y.atan2(x) - heading)) };
+    }
+    match own {
+        None | Some(ObjectLight::None) if kind == WorldKind::Object => LitBy::Object(studio_light(game, 0.0)),
+        None | Some(ObjectLight::None) => LitBy::Place,
+        Some(light) => LitBy::Object(light.clone()),
     }
 }
 
 /// Where the light of a thing comes from.
-enum LitBy {
+pub(crate) enum LitBy {
     /// The studio's light is off.
     Nothing,
     Object(ObjectLight),
@@ -990,12 +1005,50 @@ fn change_colors(thing: &Thing<'_>) -> [[f32; 3]; 4] {
 }
 
 /// `none` in the place of no camouflage, else how much of it there is.
-fn camouflage(thing: &Thing<'_>, none: [f32; 4]) -> [f32; 4] {
+///
+/// The amount is the one that made the object an element of camouflage: its
+/// own, else that of what it hangs on, as the frame takes it. The game sets the
+/// factor once for all parts of the element from that element's amount (Halo 3
+/// Sapien: the amount at 0x14086028D, the factor 0x14085D6ED to 0x14085D736;
+/// ODST 0x1408D23B0; Reach 0x140BDF2FC), so the frame and the material never
+/// differ.
+fn camouflage(thing: &Thing<'_>, frame: &ViewFrame, none: [f32; 4]) -> [f32; 4] {
     let [_, across, down, last] = none;
-    match thing.object.map(|object| byte(object.camo)) {
+    match thing.object.map(|object| byte(held_camouflage(thing, frame, object))) {
         Some(factor) if factor > 0.0 => [factor, across, down, last],
         Some(_) | None => none,
     }
+}
+
+/// How camouflaged the thing's object is: its own amount, else that of the
+/// nearest object it hangs on that has one.
+fn held_camouflage(thing: &Thing<'_>, frame: &ViewFrame, own: &ObjectState) -> f32 {
+    let states = thing.world.objects;
+    let parent = |object: ObjectIndex| states.objects().get(object).and_then(|row| row.parent);
+    let holder = thing.instance.object.and_then(parent);
+    let amount = |object: ObjectIndex| (object.at() < states.len()).then(|| frame.camouflage(states.row(object)));
+    worn_camouflage(frame.camouflage(own), holder, amount, parent, states.len())
+}
+
+/// `own` where there is some, else the amount of the nearest of `holder` and
+/// those it hangs on (`parent`) that has some, at most `limit` of them. 0 where
+/// none has any. `amount`: `None` for an object that is not there, which ends
+/// the walk.
+pub(super) fn worn_camouflage(
+    own: f32, mut holder: Option<ObjectIndex>, amount: impl Fn(ObjectIndex) -> Option<f32>,
+    parent: impl Fn(ObjectIndex) -> Option<ObjectIndex>, limit: usize,
+) -> f32 {
+    if own > 0.0 {
+        return own;
+    }
+    for _ in 0..limit {
+        let Some((object, worn)) = holder.and_then(|object| Some((object, amount(object)?))) else { break };
+        if worn > 0.0 {
+            return worn;
+        }
+        holder = parent(object);
+    }
+    0.0
 }
 
 // Halo 3 and ODST.
@@ -1015,7 +1068,7 @@ fn halo3_object(thing: &Thing<'_>, frame: &ViewFrame, view: &Halo3View) -> Objec
         change_colors: change_colors(thing),
         sphere,
         shield: shield_quantities(thing, frame.time),
-        camouflage: camouflage(thing, Gen3Rules::HALO3.camo_factor),
+        camouflage: camouflage(thing, frame, Gen3Rules::HALO3.camo_factor),
         ..ObjectValues::NOTHING
     }
 }
@@ -1178,7 +1231,7 @@ fn reach_object(thing: &Thing<'_>, frame: &ViewFrame, view: &ReachView, reach_in
         light_count,
         lights,
         change_colors: change_colors(thing),
-        camouflage: camouflage(thing, Gen3Rules::REACH.camo_factor),
+        camouflage: camouflage(thing, frame, Gen3Rules::REACH.camo_factor),
         ..ObjectValues::NOTHING
     }
 }
@@ -1352,10 +1405,12 @@ fn gobo_of<'a>(world: WorldRef<'a>, bsp: Option<BspIndex>, lamp: &Halo4AnalyticL
     piece_lights(world).bsp(bsp?)?.gobos.get(lamp.definition? as usize)?.as_ref()
 }
 
-/// How many change colors the object's definition has.
+/// How many change colors the object's definition has: its `change colors`
+/// block's count, up to four (`render_object_update_change_colors`, Halo 4
+/// X360 debug 0x82934148), not how many initial permutations they hold.
 fn color_count(thing: &Thing<'_>) -> u8 {
     let definition = || thing.world.objects.objects().definition_of(thing.instance.object?);
-    definition().map_or(0, |definition| definition.change_colors.initial.len().min(4) as u8)
+    definition().map_or(0, |definition| definition.change_colors.shader_count())
 }
 
 // ---------------------------------------------------------------------------
@@ -1476,6 +1531,25 @@ pub fn view_texture(which: ExternTexture, frame: &ViewFrame) -> Option<MaterialT
         | ExternTexture::TableC78d78
         | ExternTexture::Normalization
         | ExternTexture::Default(_) => None,
+    }
+}
+
+/// The frame targets [`view_texture`] may answer `which` with, whichever the
+/// frame has. The draw plan needs them: a target that no planned draw samples
+/// is not kept for the stage that binds it.
+pub fn view_texture_targets(which: ExternTexture) -> &'static [TargetId] {
+    match which {
+        ExternTexture::SceneColor | ExternTexture::CamoSource => &[TargetId::Behind],
+        ExternTexture::SceneCopy => &[TargetId::PreviousPicture, TargetId::Behind],
+        ExternTexture::Albedo => &[TargetId::Albedo],
+        ExternTexture::Normal => &[TargetId::Normal],
+        ExternTexture::ShadowMask => &[TargetId::ShadowMask],
+        ExternTexture::DarkMask => &[TargetId::Dark],
+        ExternTexture::RippleSlope => &[TargetId::RippleSlope],
+        ExternTexture::WaterReflection => &[TargetId::WaterReflection, TargetId::MirrorColor],
+        ExternTexture::FogTable => &[TargetId::FogTable],
+        ExternTexture::ScopeCamera => &[TargetId::ScopeScreen],
+        _ => &[],
     }
 }
 

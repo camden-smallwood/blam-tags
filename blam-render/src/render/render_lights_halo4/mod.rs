@@ -524,4 +524,21 @@ mod tests {
         assert!(adds([-2.0, 0.1, 0.0]));
         assert!(!adds([-2.0, 0.0, -0.1]));
     }
+
+    /// Sapien `0x140C5E6A0` draws each light with a channel above 0 as the
+    /// list gives it (`0x140C5E780`..`0x140C5E80E`) and keeps the others for a
+    /// second loop after the whole list (`0x140C5E842`). The subtracting
+    /// slot comes after every slot an adding light of any kind draws in.
+    #[test]
+    fn slots_draw_adding_lights_first() {
+        use crate::render::render_frame_slots::Halo4Slot;
+
+        for adding in [Halo4Slot::DynamicLights, Halo4Slot::ShadowedLights] {
+            assert!(adding < Halo4Slot::LightsSubtract, "{adding:?}");
+        }
+        let slot = |color: [f32; 3]| if adds(color) { Halo4Slot::ShadowedLights } else { Halo4Slot::LightsSubtract };
+        let mut drawn = [[-1.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [2.0, -1.0, 0.0]].map(slot);
+        drawn.sort();
+        assert_eq!(drawn, [Halo4Slot::ShadowedLights, Halo4Slot::ShadowedLights, Halo4Slot::LightsSubtract, Halo4Slot::LightsSubtract]);
+    }
 }

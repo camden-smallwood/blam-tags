@@ -38,6 +38,7 @@ use crate::render::parameter_animation::{Gen3Animated, Gen3Animation, Gen3Clock,
 use crate::render::render_blend::RenderMethodDefinitionBlend;
 use crate::render_methods::material_halo4::h4_sampler;
 use crate::render_methods::material_submit_halo4::{H4Submit, HologramKind};
+use crate::render_methods::material_resolve::slots::{MATERIAL_SLOT_PARAMETERS, SLOT_PARAMETERS, TextureSlot};
 use crate::render_methods::render_method_definitions::{DecalRenderPass, RenderMethodCategory, RenderMethodOptions};
 use crate::render_methods::render_method_types::Gen3Value;
 use crate::tag_files::Tags;
@@ -397,6 +398,20 @@ impl<'c, 'b> ShaderReader<'c, 'b> {
         Ok((shown, header))
     }
 
+    /// [`Self::bitmap`] of a parameter's own reference. For the slots the
+    /// kit's plain white stands without its tag and header: no slot shows it.
+    fn parameter_bitmap(
+        &mut self,
+        path: &str,
+        kind: TextureKind,
+        reading: Reading,
+    ) -> Result<(BitmapUse, Option<Arc<BitmapHeader>>), TagLoadError> {
+        if reading == Reading::Slots && self.tags().key((b"bitm", path)).is_ok_and(|key| is_default_white(&key)) {
+            return Ok((BitmapUse::Empty(DefaultImage::White), None));
+        }
+        self.bitmap(path, kind)
+    }
+
     fn empty(&self, kind: TextureKind) -> BitmapUse {
         self.cx.rules().materials.empty.of(kind, self.cx)
     }
@@ -467,7 +482,7 @@ impl RuntimeTag for FinishedRenderMethod {
     const LAYER: u8 = layer::MATERIAL;
 
     fn build(cx: &BuildContext<'_>, place: &MethodPlace) -> Result<Self, TagLoadError> {
-        ShaderReader::new(cx).finish_method(place)
+        ShaderReader::new(cx).finish_method(place, Reading::Whole)
     }
 
     fn heap_bytes(&self) -> usize {
@@ -485,6 +500,53 @@ impl RuntimeTag for FinishedRenderMethod {
 
     fn same(&self, old: &Self) -> bool {
         self == old
+    }
+}
+
+/// A render method read for its sort and its texture slots alone, as the
+/// plain look draws it ([`crate::render_methods::surface_shader::surface_slots`]):
+/// of its parameters only those of [`SLOT_PARAMETERS`] are finished, so no
+/// other bitmap the shader names (a self-illumination map, a display's
+/// numbers, the engine's camouflage distortion) is read. Their bitmaps carry
+/// no Reach LOD bias, which the plain look does not use.
+#[derive(Debug, PartialEq)]
+pub struct SlotRenderMethod(pub Arc<FinishedRenderMethod>);
+
+impl RuntimeTag for SlotRenderMethod {
+    type Params = MethodPlace;
+    const LAYER: u8 = layer::MATERIAL;
+
+    fn build(cx: &BuildContext<'_>, place: &MethodPlace) -> Result<Self, TagLoadError> {
+        ShaderReader::new(cx).finish_method(place, Reading::Slots).map(|form| Self(Arc::new(form)))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        RuntimeTag::heap_bytes(&*self.0)
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+/// How much of a shader is finished: [`FinishedRenderMethod`] and
+/// [`FinishedMaterial`] read the whole, [`SlotRenderMethod`] and
+/// [`SlotMaterial`] the slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// Every parameter, as the game draws it.
+    Whole,
+    /// Only the parameters of the texture slots.
+    Slots,
+}
+
+impl Reading {
+    /// Whether parameter `name` is finished in a shader whose slots are `slots`.
+    fn takes(self, slots: &[(TextureSlot, &str)], name: &str) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Slots => slots.iter().any(|(_, slot)| *slot == name),
+        }
     }
 }
 
@@ -526,12 +588,12 @@ impl RuntimeTag for ReferenceMethod {
 }
 
 impl ShaderReader<'_, '_> {
-    fn finish_method(mut self, place: &MethodPlace) -> Result<FinishedRenderMethod, TagLoadError> {
+    fn finish_method(mut self, place: &MethodPlace, reading: Reading) -> Result<FinishedRenderMethod, TagLoadError> {
         let rules = self.cx.rules().materials;
         let mut method = self.read_method(place)?;
         let (definition_key, definition) = self.definition(&method.definition_path)?;
         let Some(definition) = definition else {
-            return self.without_definition(method, definition_key);
+            return self.without_definition(method, definition_key, reading);
         };
 
         if rules.reach_finish {
@@ -545,14 +607,16 @@ impl ShaderReader<'_, '_> {
         }
 
         let clock = clock_of(rules.clock, method.class);
-        let biased = if rules.reach_finish { self.template_textures(&method, &definition)? } else { Vec::new() };
+        let biased = if rules.reach_finish && reading == Reading::Whole { self.template_textures(&method, &definition)? } else { Vec::new() };
         let mut parameters = Vec::new();
-        for declared in options.declared() {
-            if let Some(parameter) = self.parameter(&method, declared, clock, &biased)? {
+        for declared in options.declared().into_iter().filter(|declared| reading.takes(&SLOT_PARAMETERS, &declared.parameter_name)) {
+            if let Some(parameter) = self.parameter(&method, declared, clock, &biased, reading)? {
                 parameters.push(parameter);
             }
         }
-        add_undeclared_bitmaps(&method, clock, &mut parameters);
+        if reading == Reading::Whole {
+            add_undeclared_bitmaps(&method, clock, &mut parameters);
+        }
         parameters.sort_by(|a, b| a.name.cmp(&b.name));
 
         let chosen: Vec<usize> = method.options.iter().map(|&option| usize::try_from(option).unwrap_or(0)).collect();
@@ -683,6 +747,7 @@ impl ShaderReader<'_, '_> {
         declared: &RenderMethodOptionParameter,
         clock: Gen3Clock,
         biased: &[String],
+        reading: Reading,
     ) -> Result<Option<FinishedParameter>, TagLoadError> {
         let own = method.own_parameter(declared);
         let resolved = method.resolve_parameter(declared);
@@ -693,7 +758,7 @@ impl ShaderReader<'_, '_> {
             ParameterSource::Inline(ResolvedValue::Bool(value)) => (Gen3Value::Integer(i32::from(*value)), None),
             ParameterSource::Inline(ResolvedValue::Bitmap(binding)) => {
                 let biased = biased.contains(&resolved.name);
-                let bitmap = self.method_bitmap(declared, own, binding, biased)?;
+                let bitmap = self.method_bitmap(declared, own, binding, biased, reading)?;
                 (Gen3Value::Floats(own.map_or(IDENTITY_TRANSFORM, transform)), Some(bitmap))
             }
             ParameterSource::Extern(source) if resolved.parameter_type == RenderMethodParameterType::Bitmap => {
@@ -718,13 +783,14 @@ impl ShaderReader<'_, '_> {
         own: Option<&RenderMethodParameter>,
         binding: &BitmapBinding,
         biased: bool,
+        reading: Reading,
     ) -> Result<MethodBitmap, TagLoadError> {
         let own = own.filter(|own| !own.bitmap_path.is_empty());
         // The bake fills an empty reference with a white bitmap of the kit;
         // here an empty slot stays one.
         let named = own.is_some() || !declared.default_bitmap_path.is_empty();
         let (bitmap, header) = if named {
-            self.bitmap(&binding.bitmap_path, slot_kind(&declared.parameter_name))?
+            self.parameter_bitmap(&binding.bitmap_path, slot_kind(&declared.parameter_name), reading)?
         } else {
             (self.empty(slot_kind(&declared.parameter_name)), None)
         };
@@ -803,15 +869,15 @@ impl ShaderReader<'_, '_> {
 
     /// A shader whose definition does not load draws nothing of its own; its
     /// bitmaps are kept for the plain picture.
-    fn without_definition(mut self, method: RenderMethod, definition: TagKey) -> Result<FinishedRenderMethod, TagLoadError> {
+    fn without_definition(mut self, method: RenderMethod, definition: TagKey, reading: Reading) -> Result<FinishedRenderMethod, TagLoadError> {
         let clock = clock_of(self.cx.rules().materials.clock, method.class);
         let mut parameters = Vec::new();
-        for own in method.parameters.iter().filter(|own| is_bitmap(own) && !own.parameter_name.is_empty()) {
+        for own in method.parameters.iter().filter(|own| is_bitmap(own) && !own.parameter_name.is_empty() && reading.takes(&SLOT_PARAMETERS, &own.parameter_name)) {
             if parameters.iter().any(|known: &FinishedParameter| *known.name == *own.parameter_name) {
                 continue;
             }
             let kind = slot_kind(&own.parameter_name);
-            let bitmap = if own.bitmap_path.is_empty() { self.empty(kind) } else { self.bitmap(&own.bitmap_path, kind)?.0 };
+            let bitmap = if own.bitmap_path.is_empty() { self.empty(kind) } else { self.parameter_bitmap(&own.bitmap_path, kind, reading)?.0 };
             let axis = |flag: i16, mode: BitmapAddressMode| {
                 if own.bitmap_flags & flag != 0 {
                     mode
@@ -1026,7 +1092,7 @@ impl RuntimeTag for FinishedMaterial {
     const LAYER: u8 = layer::MATERIAL;
 
     fn build(cx: &BuildContext<'_>, place: &MethodPlace) -> Result<Self, TagLoadError> {
-        ShaderReader::new(cx).finish_material(place)
+        ShaderReader::new(cx).finish_material(place, Reading::Whole)
     }
 
     fn heap_bytes(&self) -> usize {
@@ -1041,8 +1107,32 @@ impl RuntimeTag for FinishedMaterial {
     }
 }
 
+/// [`SlotRenderMethod`] of a material. It is baked whole but for its bitmaps:
+/// of its parameters only those of [`MATERIAL_SLOT_PARAMETERS`] are finished,
+/// and only their bitmaps are looked for. The other textures of its
+/// [`H4Submit`] stand as the bake's white, which the plain look does not draw.
+#[derive(Debug, PartialEq)]
+pub struct SlotMaterial(pub Arc<FinishedMaterial>);
+
+impl RuntimeTag for SlotMaterial {
+    type Params = MethodPlace;
+    const LAYER: u8 = layer::MATERIAL;
+
+    fn build(cx: &BuildContext<'_>, place: &MethodPlace) -> Result<Self, TagLoadError> {
+        ShaderReader::new(cx).finish_material(place, Reading::Slots).map(|form| Self(Arc::new(form)))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        RuntimeTag::heap_bytes(&*self.0)
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
 impl ShaderReader<'_, '_> {
-    fn finish_material(mut self, place: &MethodPlace) -> Result<FinishedMaterial, TagLoadError> {
+    fn finish_material(mut self, place: &MethodPlace, reading: Reading) -> Result<FinishedMaterial, TagLoadError> {
         let tag = self.cx.own()?;
         let material = match place {
             MethodPlace::Tag => Material::from_tag(&tag),
@@ -1060,12 +1150,13 @@ impl ShaderReader<'_, '_> {
         }
         let shader_key = self.tags().key((b"mats", material.shader.as_str()))?;
         let shader = self.cx.runtime::<MaterialShader>(&shader_key, &())?;
-        let baked = self.bake(&material, &shader)?;
+        let baked = self.bake(&material, &shader, reading)?;
 
         let mut parameters = Vec::with_capacity(shader.parameters.len());
         for kind in MaterialParameterType::ALL {
-            for declared in shader.parameters.iter().filter(|declared| declared.kind == kind) {
-                parameters.push(self.material_parameter(&material, declared, &baked)?);
+            let taken = |declared: &&MaterialParameter| declared.kind == kind && reading.takes(&MATERIAL_SLOT_PARAMETERS, &declared.name);
+            for declared in shader.parameters.iter().filter(taken) {
+                parameters.push(self.material_parameter(&material, declared, &baked, reading)?);
             }
         }
         let hologram = if shader.flags & shader_flags::IS_BLENDED_HOLOGRAM != 0 {
@@ -1084,14 +1175,23 @@ impl ShaderReader<'_, '_> {
     }
 
     /// `c_material::postprocess`. It asks of a bitmap whether its tag is there
-    /// and whether it is a cube.
-    fn bake(&mut self, material: &Material, shader: &MaterialShader) -> Result<BakedMaterial, TagLoadError> {
+    /// and whether it is a cube; a texture that `reading` leaves out asks
+    /// nothing.
+    fn bake(&mut self, material: &Material, shader: &MaterialShader, reading: Reading) -> Result<BakedMaterial, TagLoadError> {
         let cx = self.cx;
         let failures = RefCell::new(Vec::new());
-        let find = |path: &str| -> Option<bool> {
+        let find = |parameter: &str, path: &str| -> Option<bool> {
+            if !reading.takes(&MATERIAL_SLOT_PARAMETERS, parameter) {
+                return None;
+            }
             let key = Tags::key(cx, (b"bitm", path)).ok()?;
             if !cx.exists(&key) {
                 return None;
+            }
+            // The white one is no cube, and no slot shows it: that it is there
+            // is all the slots need.
+            if reading == Reading::Slots && is_default_white(&key) {
+                return Some(false);
             }
             // One that is there but does not read keeps its place, and is
             // `Missing` below.
@@ -1110,7 +1210,13 @@ impl ShaderReader<'_, '_> {
         Ok(baked)
     }
 
-    fn material_parameter(&mut self, material: &Material, declared: &MaterialParameter, baked: &BakedMaterial) -> Result<FinishedParameter, TagLoadError> {
+    fn material_parameter(
+        &mut self,
+        material: &Material,
+        declared: &MaterialParameter,
+        baked: &BakedMaterial,
+        reading: Reading,
+    ) -> Result<FinishedParameter, TagLoadError> {
         let source = material.parameter(&declared.name).unwrap_or(declared);
         let mut animations: Box<[Gen3Animation]> = Box::default();
         let (value, bitmap) = match declared.kind {
@@ -1128,7 +1234,7 @@ impl ShaderReader<'_, '_> {
                     .copied()
                     .unwrap_or(IDENTITY_TRANSFORM);
                 let bitmap = match texture {
-                    Some(texture) => Some(self.material_bitmap(source, declared, texture)?),
+                    Some(texture) => Some(self.material_bitmap(source, declared, texture, reading)?),
                     None => None,
                 };
                 let frame = texture.and_then(|texture| baked.functions.get(texture.frame_index_function?));
@@ -1154,20 +1260,23 @@ impl ShaderReader<'_, '_> {
         })
     }
 
-    fn material_bitmap(&mut self, source: &MaterialParameter, declared: &MaterialParameter, texture: &BakedTexture) -> Result<MethodBitmap, TagLoadError> {
+    fn material_bitmap(
+        &mut self,
+        source: &MaterialParameter,
+        declared: &MaterialParameter,
+        texture: &BakedTexture,
+        reading: Reading,
+    ) -> Result<MethodBitmap, TagLoadError> {
         let kind = slot_kind(&declared.name);
         // The runtime submit clears a sampler with an unusable authored
         // reference (Halo 4 Sapien 0x140C279A0). Retain that reference even
         // when the postprocess used a white bitmap to lay out the register.
         let authored = source.bitmap.as_deref().filter(|path| !path.is_empty());
-        let bitmap = if let Some(path) = authored {
-            self.bitmap(path, kind)?.0
-        } else if texture.bitmap != DEFAULT_BITMAP {
-            self.bitmap(&texture.bitmap, kind)?.0
-        } else if let Some(path) = [&source.bitmap_path, &declared.bitmap_path].into_iter().find(|path| !path.is_empty()) {
-            self.bitmap(path, kind)?.0
-        } else {
-            self.empty(kind)
+        let baked = Some(texture.bitmap.as_str()).filter(|path| *path != DEFAULT_BITMAP);
+        let unresolved = || [&source.bitmap_path, &declared.bitmap_path].into_iter().map(String::as_str).find(|path| !path.is_empty());
+        let bitmap = match authored.or(baked).or_else(unresolved) {
+            Some(path) => self.parameter_bitmap(path, kind, reading)?.0,
+            None => self.empty(kind),
         };
         Ok(MethodBitmap {
             bitmap,
@@ -1176,6 +1285,12 @@ impl ShaderReader<'_, '_> {
             lod_bias: LodBias { mode: texture.mip_bias_mode & 0xF, by_height: false },
         })
     }
+}
+
+/// Whether `bitmap` is the kit's plain white, [`DEFAULT_BITMAP`], which stands
+/// for a bitmap that is not set. The plain look has no slot for it.
+pub(crate) fn is_default_white(bitmap: &TagKey) -> bool {
+    bitmap.name.as_str() == DEFAULT_BITMAP
 }
 
 fn is_cube(header: &BitmapHeader) -> bool {

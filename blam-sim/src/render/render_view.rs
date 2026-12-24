@@ -668,6 +668,27 @@ mod projection_tests {
         assert!((depth(&view, 100.0) - want).abs() < 1e-8);
     }
 
+    /// Two surfaces 0.002 apart at 10,000 units get two different 32-bit
+    /// depths, the nearer the greater, with and without a far plane: a
+    /// 32-bit float depth buffer stores each as it is and tells them apart.
+    /// The control: standard depth (`f/(f−n)·(1 − n/d)`) at the same
+    /// distances rounds both to one number.
+    #[test]
+    fn reversed_depth_resolves_two_thousandths_at_ten_thousand_units() {
+        let (near, far, distance, apart) = (0.01f32, 1.0e5f32, 10_000.0f32, 0.002f32);
+        let depth = |view: &View, d: f32| {
+            let clip = view.clip([d, 0.0, 0.0]);
+            clip[2] / clip[3]
+        };
+        for far_plane in [None, Some(far)] {
+            let view = looking_down_x(near, far_plane);
+            let (front, back) = (depth(&view, distance), depth(&view, distance + apart));
+            assert!(front > back, "{far_plane:?}: {front} against {back}");
+        }
+        let standard = |d: f32| far / (far - near) * (1.0 - near / d);
+        assert_eq!(standard(distance), standard(distance + apart), "the control: standard depth can't tell them apart");
+    }
+
     #[test]
     fn frustum_planes_face_out() {
         let view = looking_down_x(0.01, None);

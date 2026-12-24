@@ -26,12 +26,12 @@
 //! A load that is given the level on show takes over the scenario and every BSP
 //! whose tags are still the same versions (`BspKey`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use blam_tags::game::GameId;
-use blam_tags::math::RealPoint3d;
+use blam_tags::math::{RealEulerAngles3d, RealPoint3d};
 use blam_tags::paths::strip_extension_ignore_ascii_case;
 use blam_tags::tag_files::TagFileName;
 use blam_tags::{TagKey, TagLoadError, TagReadList, TagVersion};
@@ -97,6 +97,25 @@ pub struct Level {
     pub objects: Arc<Vec<CreatedObject>>,
     pub wind: Arc<LevelWind>,
     pub media: Arc<LevelMedia>,
+    /// ODST: the startup objects that Sapien left where they stood when an edit
+    /// moved their row out of the BSPs (`0x1409FC4B0`), by slot, with that
+    /// place. Sapien never loads the level again for an edit, so a reload puts
+    /// them there again.
+    pub odst_kept: Arc<BTreeMap<PlacementSlot, KeptPlace>>,
+}
+
+/// Where an object stands whose row says otherwise.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeptPlace {
+    pub position: RealPoint3d,
+    pub rotation: RealEulerAngles3d,
+    pub scale: f32,
+}
+
+impl KeptPlace {
+    pub fn of(row: &crate::scenario::scenario::Placement) -> Self {
+        Self { position: row.position, rotation: row.rotation, scale: row.scale }
+    }
 }
 
 impl Level {
@@ -515,7 +534,24 @@ fn read_level(tags: &Tags, inputs: &LevelInputs<'_>, clock: &mut Clock, assemble
     let definitions = read_placement_bounds(tags, &mut scenario, &slots, inputs.threads);
     go_on(tags)?;
     object_placement_attach(&mut scenario, active, &cluster_skies(&bsps), &collision);
-    let objects = objects_create_from_scenario(&scenario, active, &inputs.creation, &collision);
+    // ODST carries over what Sapien kept through the edits since the level was
+    // opened: the reload is the editor's, not the game's.
+    let carried = inputs.previous.and_then(|previous| {
+        crate::scenario::level_edit::odst_carried(&previous.level, &scenario, selection, active, &bsps, &inputs.creation)
+    });
+    let (objects, odst_kept) = match carried {
+        Some((objects, kept)) => {
+            if !kept.is_empty() {
+                for (slot, place) in &kept {
+                    let row = scenario.placements.edit(*slot);
+                    (row.position, row.rotation, row.scale) = (place.position, place.rotation, place.scale);
+                }
+                object_placement_attach(&mut scenario, active, &cluster_skies(&bsps), &collision);
+            }
+            (objects, kept)
+        }
+        None => (objects_create_from_scenario(&scenario, active, &inputs.creation, &collision), BTreeMap::new()),
+    };
     let wind = LevelWind::read(&scenario, &bsps, tags);
     let media = LevelMedia::read(&scenario, &bsps, tags);
     clock.step("placements");
@@ -533,6 +569,7 @@ fn read_level(tags: &Tags, inputs: &LevelInputs<'_>, clock: &mut Clock, assemble
         objects: Arc::new(objects),
         wind: Arc::new(wind),
         media: Arc::new(media),
+        odst_kept: Arc::new(odst_kept),
     };
     Ok(ReadLevel { level, read, definitions })
 }

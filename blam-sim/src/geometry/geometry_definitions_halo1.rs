@@ -535,4 +535,41 @@ mod tests {
         blend_shared_normals(&positions, &mut normals, &apart);
         assert_eq!(normals, stored());
     }
+
+    /// With the Halo CE kit: each part of the cyborg's gbxmodel sorts from its
+    /// `centroid` on the node its vertices weigh most, as tool's postprocess
+    /// weighs it (MCC `haloce_mcc_tool` `0x4A10C0`): every `uncompressed
+    /// vertices` row once, by its raw `node0`/`node1 index`, a tie to the
+    /// lower node. Tags on disk say node 0; some part rides a node past it.
+    #[test]
+    fn a_halo_ce_part_sorts_from_its_centroid_on_its_heaviest_node() {
+        use blam_tags::game::GameId;
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::HaloCe) else { return };
+        let tags = kit.tags();
+        let model = tags.tag((b"mod2", r"characters\cyborg\cyborg")).unwrap_or_else(|error| panic!("the cyborg's gbxmodel: {error}"));
+        let root = model.root();
+        let (mut parts, mut off_the_root) = (0, 0);
+        for geometry in root.elements("geometries") {
+            for part in geometry.elements("parts") {
+                let mut totals = [0.0f32; 64];
+                for vertex in part.elements("uncompressed vertices") {
+                    for (index, weight) in [("node0 index", "node0 weight"), ("node1 index", "node1 weight")] {
+                        let node = vertex.read_int_any(index).and_then(|node| usize::try_from(node).ok());
+                        if let Some(total) = node.and_then(|node| totals.get_mut(node)) {
+                            *total += vertex.read_real(weight).unwrap_or(0.0);
+                        }
+                    }
+                }
+                let heaviest = (0..totals.len()).fold(0, |best, node| if totals[node] > totals[best] { node } else { best });
+                let rows = Rows::of::<ModelVertexFields>(&part, "uncompressed vertices");
+                let sort = part_sort_position(&part, &rows);
+                assert_eq!(sort.position, part.read_point3d("centroid"), "a part sorts from its centroid");
+                assert_eq!(usize::from(sort.node_indices[0]), heaviest, "part {parts}: its heaviest node by stored index");
+                parts += 1;
+                off_the_root += usize::from(heaviest != 0);
+            }
+        }
+        assert!(parts > 0, "the cyborg has parts");
+        assert!(off_the_root > 0, "some part rides a node past the root");
+    }
 }

@@ -18,6 +18,7 @@ use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render::render_frame_ids::StageId;
 use crate::render::render_frame_slots::{Halo4Slot, ReachSlot};
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
+use crate::render::render_lights_reach::carrier_shown;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{DrawOrder, DrawStage, StageDesc, TargetRef, TargetSet};
 use crate::render::render_view_features::{FeatureGame, view_exposures};
@@ -123,7 +124,8 @@ impl CheapParticles {
 
     fn live<G: FeatureGame>(&self, cx: &FrameContext<'_>) -> Option<StageDesc> {
         let mut corners = Vec::new();
-        cx.sim.effects.cheap.vertices(&cx.input.view, &mut corners);
+        let objects = cx.world.objects.objects();
+        cx.sim.effects.cheap.vertices_shown(&cx.input.view, &|object| carrier_shown(cx.input, objects, object), &mut corners);
         debug_assert!(corners.len() <= MOST_PARTICLES * CORNERS_PER_PARTICLE);
         (!corners.is_empty()).then(|| self.stage::<G>(cx, &corners.into_iter().flat_map(corner_rows).collect::<Vec<_>>()))
     }

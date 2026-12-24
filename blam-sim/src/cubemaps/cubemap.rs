@@ -392,6 +392,16 @@ pub struct ObjectCubemap {
     pub scenario_cubemap: u16,
 }
 
+/// The image an object at `at` in `cluster` reflects, and the scenario cubemap
+/// it is of. Halo 4 and Halo 2 Anniversary take image 0 of the BSP's bitmap
+/// where the cluster's list is empty, as in all of Halo 2 Anniversary's kit
+/// (`c_dynamic_cubemap_sample::search_for_cubemap_sample_in_cluster`, Halo 4 X
+/// `0x82B96F30`); its scenario cubemap is then `u16::MAX`.
+pub fn object_cluster_cubemap(game: GameId, lists: &ClusterCubemaps, cluster: u16, at: [f32; 3]) -> Option<(u16, u16)> {
+    let first_image = || matches!(game, GameId::Halo4 | GameId::Halo2Amp).then_some((0, u16::MAX));
+    nearest_cluster_cubemap(lists, cluster, at).or_else(first_image)
+}
+
 /// The nearest entry of `cluster`'s list (squared distance, first strictly
 /// smallest), as `c_dynamic_cubemap_sample` searches it.
 pub fn nearest_cluster_cubemap(lists: &ClusterCubemaps, cluster: u16, at: [f32; 3]) -> Option<(u16, u16)> {

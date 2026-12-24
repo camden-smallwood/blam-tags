@@ -21,7 +21,8 @@ mod attached;
 mod programs;
 mod screen;
 
-pub(in crate::render) use attached::{carrier_shown, lamps_cast, lamps_draw_again, push_shadowed_lights, warm_shadowed_lights};
+pub(crate) use attached::{carrier_shown, carrier_shown_by};
+pub(in crate::render) use attached::{lamps_cast, lamps_draw_again, push_shadowed_lights, warm_shadowed_lights};
 pub use screen::{ReachLights, moving_light_spheres};
 
 /// Instances of one mesh that a view gives out anew in every frame, to its

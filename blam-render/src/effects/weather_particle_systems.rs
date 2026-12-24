@@ -22,6 +22,7 @@ use crate::effects::effect_feed::{
 use crate::effects::particle_emitter_material::{ParticleMaterial, ParticleReads};
 use crate::effects::particle_system::ParticleSetFeed;
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::render_methods::material_build::guarded_result;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo3Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
@@ -87,8 +88,11 @@ impl Halo3Weather {
                 if looks.contains_key(&key) {
                     continue;
                 }
-                let material = match ParticleMaterial::of(&look.shader, Some(look), game, read) {
-                    Ok(material) if material.slot() == DrawSlot::Transparent => Arc::new(material.with_textures(build)),
+                let made = guarded_result(cx.tags, None, || ParticleMaterial::of(&look.shader, Some(look), game, read).map(|material| {
+                    (material.slot() == DrawSlot::Transparent).then(|| material.with_textures(build))
+                }));
+                let material = match made {
+                    Ok(Some(material)) => Arc::new(material),
                     Ok(_) => continue,
                     Err(error) => {
                         cx.note(error);
@@ -121,6 +125,7 @@ impl Halo3Weather {
             exposure: ExposureStops { stops: cx.exposure.stops, ..Default::default() },
             fog: ParticleFog::Halo3(fog.fog),
             scale: cx.input.view.observer_scale,
+            studio_lighting: None,
         });
         let view = EffectView { view: &cx.input.view, time: cx.time as f32, terms: &terms, sim: &population.sim, objects: cx.world.objects };
         let world = &population.sim.effects.particles;

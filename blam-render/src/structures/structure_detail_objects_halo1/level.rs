@@ -196,7 +196,7 @@ struct CeDetailMaterial {
     revision: u64,
     pass: PassRef,
     bytes: Vec<u8>,
-    camera_offsets: [usize; 6],
+    camera_offsets: [usize; 8],
     textures: Vec<MaterialTexture>,
 }
 
@@ -238,6 +238,7 @@ impl MaterialPasses for CeDetailMaterial {
             let right = blam_tags::math::real_math::unit_or_unchanged([camera[0][0], camera[1][0], camera[2][0]]);
             let up = blam_tags::math::real_math::cross(right, blam_tags::math::real_math::unit_or_unchanged(draw.view.forward));
             let rows = (0..4).map(|row| blam_sim::render::render_view::mat_row(&matrix, row))
+                .chain(crate::render_methods::dx9_material::ce_eye_rows(draw.view))
                 .chain([[right[0], right[1], right[2], 0.0], [up[0], up[1], up[2], 0.0]]);
             for (offset, values) in self.camera_offsets.into_iter().zip(rows) {
                 if let Some(row) = bytes.get_mut(offset..offset + 16) {
@@ -326,7 +327,9 @@ fn detail_material(build: &MaterialBuild<'_>, collection: &Halo1DetailCollection
     let block = linked.interface.block(BlockLifetime::Draw).ok_or("detail objects: vertex registers are missing")?;
     let bank = block.members.iter().find(|member| member.name == VERTEX_BANK && member.count > EYE_XFORM + 1)
         .ok_or("detail objects: the vertex bank does not hold the eye rows")?;
-    let camera_offsets = [0, 1, 2, 3, EYE_XFORM, EYE_XFORM + 1].map(|index| (bank.offset + index * bank.stride) as usize);
+    // c0 to c5 the view's (its matrix, the eye and the way it looks, as
+    // MCC Sapien 0x4C2990 uploads them), c27 and c28 the eye's right and up.
+    let camera_offsets = [0, 1, 2, 3, 4, 5, EYE_XFORM, EYE_XFORM + 1].map(|index| (bank.offset + index * bank.stride) as usize);
     let mut bytes = vec![0u8; block.size as usize];
     let mut writer = UniformWriter::new(block, &mut bytes);
     writer.write_register(VERTEX_BANK, DETAILOBJ_OFFSET, [255.01, 0.0, 1.0, 1.0]);

@@ -232,7 +232,7 @@ impl H4LampShadows {
         let pass = ShadowPass {
             map: TargetId::LightShadowMap,
             format: MAP_FORMAT,
-            generate: ShadowGenerate { entry: SHADOW_GENERATE, state, clear: ClearValues { depth: Some(1.0), ..ClearValues::default() } },
+            generate: ShadowGenerate { entry: SHADOW_GENERATE, state: Some(state), clear: ClearValues { depth: Some(1.0), ..ClearValues::default() } },
             blur: &|_| Vec::new(),
             apply: light,
         };

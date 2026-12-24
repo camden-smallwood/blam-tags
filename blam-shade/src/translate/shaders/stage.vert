@@ -14,8 +14,7 @@ out vec4 v_tc5;
 out vec4 v_tc6;
 out vec4 v_tc7;
 out float v_fog;
-uniform vec4 u_tint_facing;
-uniform vec4 u_tint_glancing;
+uniform vec4 u_tints[6];
 ${pieces}void main() {
     vec3 position = a_position;
     vec3 normal_in = a_normal;
@@ -27,7 +26,7 @@ ${pieces}void main() {
     vec3 to_eye = baboon_draw_eye.xyz - position;
     float facing = max(dot(normal, normalize(to_eye)), 0.0);
     gl_Position = baboon_draw_view_projection * vec4(${drawn}, 1.0);
-    v_color0 = u_tint_facing * facing + u_tint_glancing * (1.0 - facing);
+    v_color0 = u_tints[0] * facing + u_tints[1] * (1.0 - facing);
     v_color1 = vec4(1.0);
     v_tc0 = vec4(0.0, 0.0, 0.0, 1.0);
     v_tc1 = v_tc0;

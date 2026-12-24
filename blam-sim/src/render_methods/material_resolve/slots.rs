@@ -47,3 +47,8 @@ pub const SLOT_PARAMETERS: [(TextureSlot, &str); 5] = [
     (TextureSlot::BumpDetail, "bump_detail_map"),
     (TextureSlot::AlphaTest, "alpha_test_map"),
 ];
+
+/// [`SLOT_PARAMETERS`] of a Halo 4 or Halo 2 Anniversary `material`, which
+/// shows its `color_map` alone: its shaders are written one by one, and no
+/// other name means the same in all of them.
+pub const MATERIAL_SLOT_PARAMETERS: [(TextureSlot, &str); 1] = [(TextureSlot::Base, "color_map")];

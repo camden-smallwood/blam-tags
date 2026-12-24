@@ -11,7 +11,7 @@ use super::collision_surface::{Contact, Surface};
 use super::{COLLISION, COLOR0, EMPTY, FADE, MOST_PARTICLES, MOST_SHADER_STEP, PHYSICS, RENDER, frac, sign};
 use crate::effects::surroundings::{SurfaceTest, Surroundings};
 use crate::math::random_math::Random;
-use crate::objects::object_placement::ObjectKinds;
+use crate::objects::object_placement::{ObjectIndex, ObjectKinds};
 use crate::render::render_view::ViewFrame;
 
 /// The pool every emitter writes, as the card holds it. Its slots are there
@@ -26,6 +26,11 @@ pub(super) struct CheapField {
     /// Each kind of turbulence's `(du_dp, dv_dp, phase)`, for one step.
     transforms: Vec<[f32; 4]>,
     slots: LiveSlots,
+    /// Not the game's: by slot, the object whose emitter spawned it, so a view
+    /// that hides its type leaves it out ([`Self::vertices_where`]).
+    owners: Vec<Option<ObjectIndex>>,
+    /// The object of what is spawned next.
+    pub(super) owner: Option<ObjectIndex>,
 }
 
 /// The slots an update and a draw have to look at. Draw includes both
@@ -141,6 +146,7 @@ impl CheapField {
         self.cursor = 0;
         self.phases.clear();
         self.slots = LiveSlots::default();
+        self.owners.clear();
     }
 
     /// Whether there is nothing to draw.
@@ -201,6 +207,7 @@ impl CheapField {
             return;
         }
         self.particles.resize(MOST_PARTICLES, EMPTY);
+        self.owners.resize(MOST_PARTICLES, None);
         let transforms = spawn_transforms(random, definition.correlate);
         let lighting = packed_lighting(definition.lighting, at.intensity);
         let dt = dt.min(MOST_SHADER_STEP);
@@ -211,6 +218,7 @@ impl CheapField {
             let slot = (self.cursor + offset) % MOST_PARTICLES;
             let particle = definition.spawn_particle(library, at, &transforms, lighting, slot, dt);
             self.particles[slot] = particle;
+            self.owners[slot] = self.owner;
             self.slots.write(slot, particle.age);
         }
         self.cursor = end;
@@ -220,8 +228,18 @@ impl CheapField {
     /// triangles each, put after what `out` holds: facing along the velocity,
     /// stretched by its speed, or the screen; colored by the type's color, its
     /// fade and the packed lighting. There is no fog to scatter in.
+    #[cfg(test)]
     pub fn vertices(&self, library: &CheapLibrary, view: &ViewFrame, out: &mut Vec<CheapVertex>) {
+        self.vertices_where(library, view, &|_| true, out);
+    }
+
+    /// [`Self::vertices`] of the particles whose object `shown` keeps; one
+    /// spawned by no object is always kept.
+    pub fn vertices_where(&self, library: &CheapLibrary, view: &ViewFrame, shown: &dyn Fn(ObjectIndex) -> bool, out: &mut Vec<CheapVertex>) {
         for index in self.slots.draw.iter() {
+            if self.owners.get(index).copied().flatten().is_some_and(|owner| !shown(owner)) {
+                continue;
+            }
             let particle = &self.particles[index];
             let [kind, lighting, dx, dy] = particle.parameters;
             let Some(found) = library
@@ -400,3 +418,7 @@ fn bounce(particle: &mut CheapParticle, point: [f32; 3], normal: [f32; 3], colli
 #[cfg(test)]
 #[path = "sparse_tests.rs"]
 mod sparse_tests;
+
+#[cfg(test)]
+#[path = "cheap_particle_field_tests.rs"]
+mod tests;

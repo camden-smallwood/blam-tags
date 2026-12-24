@@ -30,6 +30,7 @@ use blam_shade::shader_library::{PassRequest, PassResult, ShaderFault, ShaderFau
 use blam_shade::uniform_writer::{UniformValue, UniformWriter};
 use blam_sim::bitmaps::bitmap_images::LodBias;
 use blam_sim::objects::object_functions::names::{FunctionName, FunctionsAt};
+use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::parameter_animation::{AnimationOwner, Gen3Animated, Gen3Animation, Gen3Clock, LevelOwner, level_phase};
 use blam_sim::render_methods::material_rules::MaterialRules;
 use blam_sim::render_methods::material_submit_halo4::blend_constant_in_view;
@@ -39,6 +40,7 @@ use blam_sim::render_methods::render_method_forms::{
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::render_methods::surface_shader::SurfaceShader;
 use blam_tags::bitmap::BitmapHeader;
+use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_tags::game::GameId;
 use blam_tags::material::FunctionInput;
 use blam_tags::render_method::{
@@ -55,7 +57,7 @@ use crate::render::render_rules::RenderRules;
 use crate::render::render_structure::LightKind;
 use crate::render_methods::engine_rows::{light_texture, view_texture};
 use crate::render_methods::gen3_entries::{EntryForm, FogRule, LodBiasRule, SamplerSlots, ShaderEntry, StateRule, halo4, two_sided};
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, baked_sampler, fault_text, request_ahead, shared_samplers, sharpen_falloff};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, Unmade, baked_sampler, fault_text, request_ahead, shared_samplers, sharpen_falloff};
 use crate::render_methods::material_pass_rules::{Gen3Rules, MaterialPassRules};
 use crate::render_methods::render_method_submit::{
     DrawContext, EntryFacts, EntryName, MaterialPasses, MaterialSort, MaterialTexture, ObjectRows, PassRef, Sharing, SortLayer, StorageData, VertexKind,
@@ -324,7 +326,7 @@ impl Gen3Material {
         }
         let plans: Vec<EntryPlan> = plans.into_iter().flatten().collect();
         if plans.is_empty() {
-            return Err(if faults.is_empty() { "the shader has none of the passes drawn here".to_owned() } else { faults.join("; ") });
+            return Err(if faults.is_empty() { NO_PASSES_HERE.to_owned() } else { faults.join("; ") });
         }
         for fault in faults {
             cx.tags.note(fault);
@@ -421,6 +423,13 @@ impl EntryPlan {
         self.textures.iter().map(sampler_of).collect()
     }
 
+    /// In the order of the pass's textures: the picture each shows before a
+    /// function or the engine picks another; `None` for the engine's own.
+    #[cfg(test)]
+    pub(super) fn first_pictures(&self) -> Vec<Option<MaterialTexture>> {
+        self.textures.iter().map(first_picture).collect()
+    }
+
     fn same_textures(&self, old: &Self) -> bool {
         let stand_ins = || self.stand_ins.iter().zip(&old.stand_ins);
         self.probe.as_ref().map(|p| &p.texture.key) == old.probe.as_ref().map(|p| &p.texture.key)
@@ -463,6 +472,26 @@ impl EntryPlan {
 
 fn same_texture(new: &MaterialTexture, old: &MaterialTexture) -> bool {
     new.key == old.key && new.sampler == old.sampler
+}
+
+/// Why a shader that has none of the passes asked for makes no material. It
+/// draws nothing there, as in the game: that is no failure, and no stand-in
+/// takes its place ([`made_or_stand_in`]).
+///
+/// [`made_or_stand_in`]: crate::render_methods::material_build::made_or_stand_in
+pub(crate) const NO_PASSES_HERE: &str = "the shader has none of the passes drawn here";
+
+/// The material of `shader` for [`made_or_stand_in`]: a shader with none of
+/// the passes ([`NO_PASSES_HERE`]) is [`Unmade::Nothing`], any other error a
+/// failure, with its note.
+///
+/// [`made_or_stand_in`]: crate::render_methods::material_build::made_or_stand_in
+pub(crate) fn unmade(cx: &MaterialBuild<'_>, made: Result<Arc<Gen3Material>, String>) -> Result<Arc<Gen3Material>, Unmade> {
+    made.map_err(|why| {
+        let unmade = if why == NO_PASSES_HERE { Unmade::Nothing } else { Unmade::Failed };
+        cx.tags.note(why);
+        unmade
+    })
 }
 
 fn gen3_rules(game: GameId) -> Result<&'static Gen3Rules, String> {
@@ -866,6 +895,8 @@ impl Builder<'_> {
         let of_the_place = self.inputs.constants.iter().find(|(known, _)| *known == constant).map(|(_, rows)| rows);
         if constant == EngineConstant::DynamicEnvironmentBlend {
             return Some(match of_the_place.map(|rows| &**rows) {
+                // An object's cube decides, which the material does not know.
+                None | Some([]) if self.cx.game == GameId::HaloReach => Known::Moves(ValueSource::Engine(constant), Need::INSTANCE),
                 None | Some([]) => Known::Still(Gen3Value::Floats((self.rules.environment_blend)(None))),
                 Some([row]) => Known::Still(Gen3Value::Floats(*row)),
                 // One row for each cubemap of the place.
@@ -1123,7 +1154,9 @@ impl Builder<'_> {
         let several = pages.len() > 1 || pages.first().is_some_and(|page| page.iter().filter(|(known, _)| *known == role).count() > 1);
         let of_the_place = pages.iter().flatten().any(|(known, _)| *known == role);
         let of_a_light = matches!(role, ExternTexture::SunGel | ExternTexture::AnalyticGobo | ExternTexture::VertexWetness);
-        let sharing = if of_a_light || (several && of_the_place) { Sharing::Object } else { Sharing::Stage };
+        // Without cubes of the place it is each object's own ([`object_cube`]).
+        let of_the_object = matches!(role, ExternTexture::DynamicCube0 | ExternTexture::DynamicCube1) && !of_the_place;
+        let sharing = if of_a_light || of_the_object || (several && of_the_place) { Sharing::Object } else { Sharing::Stage };
         Need { sharing, animates: follows_the_view(role) && !of_the_place }
     }
 
@@ -1304,7 +1337,7 @@ fn reads_constant(state: &PassState) -> bool {
 /// its macro. `None`: nobody binds it. Halo 4 puts `_texture` behind the names
 /// of its engine textures.
 pub(super) fn engine_role(name: &str, kind: TextureKind) -> Option<ExternTexture> {
-    let stage_name = name.starts_with("ps_") || name.starts_with("vs_");
+    let stage_name = ["ps_", "vs_", "tex_"].iter().any(|prefix| name.starts_with(prefix));
     let name = name.strip_suffix("_texture").filter(|_| stage_name).unwrap_or(name);
     Some(match name {
         "albedo_texture" | "ps_view_albedo" => ExternTexture::Albedo,
@@ -1461,7 +1494,8 @@ fn share_states(interface: &WgpuInterface, slots: &mut [Slot]) {
 // ------------------------------------------------------------ Halo 4's submit constants
 
 /// `GetEntrypointRenderPhaseMask` (halo4_tag_test `0x140880780`) by the
-/// technique's name; one that has none is asked for by its place.
+/// technique's name. One that has none, the water's, is asked for by its
+/// place, which is its entry point.
 pub(super) fn phase_mask(technique: &str) -> u8 {
     const ALBEDO: u8 = 1;
     const LIT: u8 = 2;
@@ -1555,8 +1589,9 @@ impl<'a> Moment<'a> {
     /// shares has nobody's number and nobody's functions.
     fn of(draw: &'a DrawContext<'a>, sharing: Sharing) -> Self {
         let interpolators = FunctionsAt::fixed(&draw.world.assets.interpolators);
-        let owner = match (draw.effect_draw.and_then(|draw| draw.native.as_ref()), sharing) {
-            (Some(effect), _) => match effect.owner.filter(|object| object.at() < draw.world.objects.len()) {
+        let effect = draw.effect_draw.and_then(|draw| draw.native.as_ref());
+        let owner = match (effect, stage_owner(draw), sharing) {
+            (Some(effect), _, _) => match effect.owner.filter(|object| object.at() < draw.world.objects.len()) {
                 Some(object) => AnimationOwner::Object {
                     functions: draw.world.objects.functions(object),
                     number: object.at() as f32,
@@ -1564,11 +1599,22 @@ impl<'a> Moment<'a> {
                 },
                 None => AnimationOwner::Level { number: 0.0, interpolators },
             },
-            (None, Sharing::Stage) => AnimationOwner::Level { number: 0.0, interpolators },
-            (None, Sharing::Object | Sharing::Draw) => owner_of(draw, interpolators),
+            // A draw with no object of its own whose stage names one reads
+            // that object's functions (`DrawOverrides::functions_of`).
+            (None, Some(object), _) => {
+                AnimationOwner::Object { functions: draw.world.objects.functions(object), number: object.at() as f32, interpolators }
+            }
+            (None, None, Sharing::Stage) => AnimationOwner::Level { number: 0.0, interpolators },
+            (None, None, Sharing::Object | Sharing::Draw) => owner_of(draw, interpolators),
         };
         Self { draw, owner, time: draw.frame.clock }
     }
+}
+
+/// The object the stage hands a draw whose instance has none.
+fn stage_owner(draw: &DrawContext<'_>) -> Option<ObjectIndex> {
+    let object = draw.overrides?.functions_of?;
+    (draw.world.instance(draw.instance).object.is_none() && object.at() < draw.world.objects.len()).then_some(object)
 }
 
 /// Whose functions a draw's instance follows, and its number. A sky is a surface
@@ -1653,7 +1699,8 @@ impl Gen3Material {
             let rows = self.inputs.constants.iter().find(|(known, _)| *known == constant).map_or(&[][..], |(_, rows)| &**rows);
             let cubemap = draw.world.instance(draw.instance).cubemap;
             let row = cubemap.and_then(|cubemap| rows.get(usize::from(cubemap)).copied());
-            writer.write(member, UniformValue::Vec4(row.unwrap_or_else(|| (self.rules.environment_blend)(None))));
+            let of_object = || object_cubemap(draw).and_then(|(bsp, image)| draw.world.assets.cubes.choice(bsp, image));
+            writer.write(member, UniformValue::Vec4(row.unwrap_or_else(|| (self.rules.environment_blend)(of_object()))));
         } else if constant == EngineConstant::MaterialBlendConstant {
             writer.write(member, UniformValue::Vec4(blend_constant_in_view(plan.submit.blend, fog_is_on(draw))));
         } else if constant == EngineConstant::MaterialGenericParameters
@@ -1674,6 +1721,7 @@ impl Gen3Material {
             .overrides
             .and_then(|overrides| overrides.role(role, draw.instance).cloned())
             .or_else(|| self.of_the_place(role, draw))
+            .or_else(|| object_cube(role, draw))
             .or_else(|| light_texture(role, draw.instance, draw.world, draw.frame))
             .or_else(|| if stand_in.view { view_texture(role, draw.frame) } else { None });
         match found {
@@ -1706,6 +1754,24 @@ impl Gen3Material {
     }
 }
 
+/// The object drawn and the image it has of its BSP's cubemap bitmap. `None`
+/// for level geometry, whose cubes are in the material's own pages.
+fn object_cubemap(draw: &DrawContext<'_>) -> Option<(BspIndex, Option<u16>)> {
+    let object = draw.world.instance(draw.instance).object?;
+    let cubemap = draw.world.objects.objects().get(object).and_then(|object| object.cubemap);
+    Some(cubemap.map_or((0, None), |cubemap| (cubemap.bsp, Some(cubemap.bitmap_index))))
+}
+
+/// The cube an object reflects, as its BSP's scenario entry has it
+/// (`render_method_submit_dynamic_cubemap`).
+fn object_cube(role: ExternTexture, draw: &DrawContext<'_>) -> Option<MaterialTexture> {
+    if !matches!(role, ExternTexture::DynamicCube0 | ExternTexture::DynamicCube1) {
+        return None;
+    }
+    let (bsp, image) = object_cubemap(draw)?;
+    draw.world.assets.cubes.texture(bsp, image).cloned()
+}
+
 /// The view has a fog, so blended materials scatter light themselves.
 fn fog_is_on(draw: &DrawContext<'_>) -> bool {
     draw.frame.game.halo4().is_some_and(|view| view.fog.fog.enabled)
@@ -1724,7 +1790,26 @@ fn hologram_node(draw: &DrawContext<'_>) -> [[f32; 4]; 3] {
         }
         None => instance.transform,
     };
-    std::array::from_fn(|row| std::array::from_fn(|column| placed[3 * column + row]))
+    let rows = std::array::from_fn(|row| std::array::from_fn(|column| placed[3 * column + row]));
+    studio_turned_node(rows, draw.frame.studio_light, draw.frame.view.forward)
+}
+
+/// With the page's light following the camera, the hologram's rig also turns
+/// about the vertical by the eye's heading, so its key light keeps the side
+/// it was authored on toward the viewer, as the object's own lobes turn toward
+/// the camera (`engine_rows` `halo4_object`). The Default light and no light
+/// leave it as the node has it.
+pub(crate) fn studio_turned_node(rows: [[f32; 4]; 3], studio_light: Option<[f32; 3]>, forward: [f32; 3]) -> [[f32; 4]; 3] {
+    if studio_light.is_none_or(|toward| toward == [0.0; 3]) {
+        return rows;
+    }
+    let (sin, cos) = (-forward[1]).atan2(-forward[0]).sin_cos();
+    let turn = [[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]];
+    std::array::from_fn(|row| {
+        let mut turned: [f32; 4] = std::array::from_fn(|column| (0..3).map(|k| turn[row][k] * rows[k][column]).sum());
+        turned[3] = rows[row][3];
+        turned
+    })
 }
 
 impl MaterialPasses for Gen3Material {
@@ -1745,6 +1830,12 @@ impl MaterialPasses for Gen3Material {
             copies_frame: None,
             instanced: false,
         })
+    }
+
+    /// Every row's culling is the view's: the game culls by the method's mode
+    /// and leaves Render Backfaces to the editor.
+    fn culls_by_frame(&self, entry: EntryName) -> bool {
+        self.entries.iter().any(|plan| plan.spec.entry == entry)
     }
 
     fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {

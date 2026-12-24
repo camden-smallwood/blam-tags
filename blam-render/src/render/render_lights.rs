@@ -10,6 +10,7 @@ use blam_sim::objects::light_locations::{LightListing, LightPartition};
 use blam_sim::objects::light_world::LightWorld;
 use blam_sim::objects::lights::{Halo3Light, LightGeometry, LightSource, aim};
 use blam_sim::objects::object_lights_halo3::H3LightDefinition;
+use blam_sim::render::camera_fx_settings::{CameraFxValues, ExposureStops, SelfIllum};
 use blam_sim::render::render_lights::{FadeWithoutPlaces, LightFalloff, SIMPLE_LIGHT_SLOTS, SimpleLightRows, halo3_light_priority, simple_light_rows};
 use blam_sim::render::render_view::View;
 use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
@@ -189,7 +190,7 @@ impl Halo3Lights {
         found
     }
 
-    fn shining<'a>(&'a self, cx: &'a ViewContext<'_>, index: u32) -> Option<Shining<'a>> {
+    fn shining<'a>(&'a self, cx: &'a ViewContext<'_>, index: u32, scale: f32) -> Option<Shining<'a>> {
         if let Some(placed) = self.placed.get(index as usize) {
             let LightDefinition::Halo3(definition) = &*placed.definition else { return None };
             let light = &placed.light;
@@ -202,7 +203,7 @@ impl Halo3Lights {
                 color: definition.color_at(cx.time as f32),
                 gel: definition.gel.clone(),
             };
-            return Shining::new(index, definition, lit, light.casts_shadow, &cx.input.view);
+            return Shining::new(index, definition, lit, light.casts_shadow, scale, &cx.input.view);
         }
         let &(key, id) = self.running.get(index as usize - self.placed.len())?;
         let light = cx.sim.effects.lights.get(key)?;
@@ -211,7 +212,7 @@ impl Halo3Lights {
         }
         let (Some(LitLight::Halo3(lit)), LightDefinition::Halo3(definition)) =
             (&light.lit, &**cx.sim.effects.lights.definition(key)?) else { return None };
-        Shining::new(id, definition, lit.clone(), !light.policy.no_shadow, &cx.input.view)
+        Shining::new(id, definition, lit.clone(), !light.policy.no_shadow, scale, &cx.input.view)
     }
 
     fn redraw(&self, cx: &ViewContext<'_>, light: &Shining<'_>, strength: f32) -> Option<RerenderLight> {
@@ -277,6 +278,16 @@ impl LayerOutput for Halo3Lights {
     fn rebase(&mut self, _at: SceneBase) {}
 }
 
+/// How bright every light of a view is, however it is drawn: as
+/// self-illumination, so a light does not rise with the exposure of a dark
+/// place (Halo 3 Sapien `0x1407EDE80` sets it, ODST Sapien `0x140878479`,
+/// Reach Sapien `0x140B991D0`; Halo 3's `0x14083E640` and `0x14083F310` and
+/// Reach's `0x140B956D0` multiply a light's color by it). Halo 4 sets it as
+/// well (`0x140C7F5D0`), but nothing there reads it.
+pub(crate) fn light_scale(stops: f32, effects: &CameraFxValues) -> f32 {
+    ExposureStops { stops, illum: SelfIllum { preferred: effects.self_illum_preferred, scale: effects.self_illum_scale } }.illum_scale()
+}
+
 struct Shining<'a> {
     id: u32,
     definition: &'a H3LightDefinition,
@@ -285,10 +296,12 @@ struct Shining<'a> {
     bounds: BoundingSphere,
     priority: f32,
     distance_fade: f32,
+    /// [`light_scale`].
+    scale: f32,
 }
 
 impl<'a> Shining<'a> {
-    fn new(id: u32, definition: &'a H3LightDefinition, lit: Halo3Light, casts_shadow: bool, view: &View) -> Option<Self> {
+    fn new(id: u32, definition: &'a H3LightDefinition, lit: Halo3Light, casts_shadow: bool, scale: f32, view: &View) -> Option<Self> {
         let sphere = lit.size_sphere();
         let (priority, distance_fade) = halo3_light_priority(definition.priority, &sphere, view);
         (!definition.first_person_only
@@ -296,12 +309,12 @@ impl<'a> Shining<'a> {
             && sphere.radius > 0.0
             && (definition.never_priority_cull || distance_fade > 0.0)
             && (!definition.allow_shadows_and_gels || (lit.geometry.frustum && lit.geometry.field_of_view < std::f32::consts::PI - 1e-4)))
-            .then_some(Self { id, definition, lit, casts_shadow, bounds: sphere, priority, distance_fade })
+            .then_some(Self { id, definition, lit, casts_shadow, bounds: sphere, priority, distance_fade, scale })
     }
 
     fn color(&self, strength: f32) -> [f32; 3] {
         let fade = if self.definition.never_priority_cull { 1.0 } else { self.distance_fade * strength };
-        self.lit.color.map(|value| value * fade * fade)
+        self.lit.color.map(|value| value * fade * fade * self.scale)
     }
 
     fn expensive(&self) -> bool {
@@ -350,8 +363,9 @@ impl FrameFeature<Halo3Game> for Halo3Lights {
             return;
         }
         let frustum = cx.input.view.frustum();
+        let scale = light_scale(cx.exposure.stops, &out.camera_effects);
         let lights: Vec<_> = self.listed(cx).into_iter()
-            .filter_map(|index| self.shining(cx, index))
+            .filter_map(|index| self.shining(cx, index, scale))
             .filter(|light| sphere_test(&frustum, &light.bounds) != SphereTest::Outside)
             .take(VISIBLE_LIGHTS)
             .collect();

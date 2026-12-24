@@ -12,6 +12,7 @@ use blam_tags::TagStruct;
 use blam_tags::game::GameId;
 use blam_tags_definitions::runtime::TagReference;
 
+use crate::animations::animation_playback::PlaybackClock;
 use crate::game::world_clock::{DeviceMotionEdge, DevicePowerEdge};
 use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario::{DeviceGroup, Placement, ScenarioModel};
@@ -111,6 +112,48 @@ impl GearRates {
     }
 }
 
+/// How a device lays its position clip at its position. Halo CE Sapien's
+/// device node pass (0x63CC40) takes frame `(frame count − 1) · position`, or
+/// `frame count · position` when the device tag's `position loops` is set
+/// (`[+0x17C]` bit 0, 0x63CD3C), so position 1 comes round to frame 0
+/// through the sampler's wrap (0x58E240). With `position not interpolated`
+/// (bit 1, 0x63CD52) the frame is cut to a whole number (0x63CD57) and laid
+/// alone (0x58D9A0), which lays nothing for a frame past the last
+/// (0x58D9EC). The clip is laid over the nodes the object pass
+/// (0x4A7930) has already set before it calls the device hook (type
+/// definition +0x48, 0x4A7C80): the object's own animation when it has one
+/// (0x58D310), else the model's default node orientations (0x5822C0); the
+/// power clip is still laid over them after (0x63CD71). A device has no
+/// animation of its own at rest, so a frame past the last shows the default
+/// pose under the power clip. The other games are not read here and keep the
+/// default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PositionClipRule {
+    pub loops: bool,
+    pub whole_frames: bool,
+}
+
+impl PositionClipRule {
+    /// Whether some position lays nothing ([`PositionClipRule::clock`] gives
+    /// `None`): only a looping whole-frame clip reaches a frame past its last,
+    /// at position 1. Such a device keeps the default pose to stand in.
+    pub fn may_lay_nothing(self) -> bool {
+        self.whole_frames && self.loops
+    }
+
+    /// The clock of a position clip of `frames` frames at `ratio` (the
+    /// position, reversed as the device reads it); `None` where the game lays
+    /// nothing.
+    pub fn clock(self, ratio: f32, frames: u16) -> Option<PlaybackClock> {
+        if self.whole_frames {
+            let span = if self.loops { frames } else { frames.saturating_sub(1) };
+            let frame = (f32::from(span) * ratio) as i32;
+            return u16::try_from(frame).ok().filter(|&frame| frame < frames).map(|frame| PlaybackClock::WholeTicks { offset: u32::from(frame) });
+        }
+        Some(if self.loops { PlaybackClock::SkyOverlay { phase: ratio } } else { PlaybackClock::Ratio(ratio) })
+    }
+}
+
 /// What a device definition says of its motion. Pairs are `[powered,
 /// depowered]`; the game blends them by the device's power. Speeds are in
 /// shares of the whole way a second, accelerations in those a second.
@@ -135,6 +178,7 @@ pub struct DeviceDefinition {
     pub power_effects: Vec<(DevicePowerEdge, TagReference)>,
     /// The effect played when the delay starts.
     pub delay_effect: Option<TagReference>,
+    pub position_clip: PositionClipRule,
 }
 
 impl DeviceDefinition {
@@ -184,6 +228,10 @@ impl DeviceDefinition {
                 .filter_map(|(edge, name)| Some((edge, effect(name)?)))
                 .collect(),
             delay_effect: effect("delay effect"),
+            position_clip: PositionClipRule {
+                loops: game == GameId::HaloCe && device.has_flag("flags", "position loops"),
+                whole_frames: game == GameId::HaloCe && device.has_flag("flags", "position not interpolated"),
+            },
         }
     }
 }
@@ -273,5 +321,27 @@ mod tests {
         let group = DeviceGroup { name: "lift".to_owned(), initial_value: 0.0, can_change_only_once: false };
         assert_eq!(rest.with_power_group(Some(&group)).power, 0.0);
         assert_eq!(rest.with_power_group(None).power, 1.0);
+    }
+
+    /// Halo CE Sapien 0x63CD3C: a position clip spans `frame count − 1`, or
+    /// the whole count when it loops, so position 1 comes round to frame 0;
+    /// `position not interpolated` (0x63CD52) cuts it to a whole frame, and
+    /// a frame past the last lays nothing (0x58D9EC).
+    #[test]
+    fn a_halo_ce_position_clip_spans_its_count_by_its_flags() {
+        let plain = PositionClipRule::default();
+        assert_eq!(plain.clock(0.5, 10), Some(PlaybackClock::Ratio(0.5)));
+        let loops = PositionClipRule { loops: true, whole_frames: false };
+        assert_eq!(loops.clock(0.5, 10), Some(PlaybackClock::SkyOverlay { phase: 0.5 }));
+        let whole = PositionClipRule { loops: false, whole_frames: true };
+        // 9 · 0.5 = 4.5: frame 4; 9 · 1 = 9, the last.
+        assert_eq!(whole.clock(0.5, 10), Some(PlaybackClock::WholeTicks { offset: 4 }));
+        assert_eq!(whole.clock(1.0, 10), Some(PlaybackClock::WholeTicks { offset: 9 }));
+        let both = PositionClipRule { loops: true, whole_frames: true };
+        // 10 · 0.5 = 5; 10 · 1 = 10, past the last.
+        assert_eq!(both.clock(0.5, 10), Some(PlaybackClock::WholeTicks { offset: 5 }));
+        assert_eq!(both.clock(1.0, 10), None);
+        assert!(both.may_lay_nothing());
+        assert!(!whole.may_lay_nothing() && !loops.may_lay_nothing() && !plain.may_lay_nothing());
     }
 }

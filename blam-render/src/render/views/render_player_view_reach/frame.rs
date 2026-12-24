@@ -577,7 +577,7 @@ struct Camouflaged {
 impl Surfaces {
     fn camouflaged(&self, cx: &FrameContext<'_>, warm: bool) -> Vec<Camouflaged> {
         let Some(curves) = &self.camouflage else { return Vec::new() };
-        let studio = cx.input.studio.as_deref().is_some_and(|studio| studio.switches.camo);
+        let studio = cx.input.camouflaged();
         let states = cx.world.objects;
         let mut families = BTreeMap::new();
         for &(slot, fade) in &cx.visible.set.instances {
@@ -616,7 +616,9 @@ fn camouflage_amount(cx: &FrameContext<'_>, object: ObjectIndex) -> f32 {
     let mut next = Some(object);
     for _ in 0..states.len() {
         let Some(object) = next.filter(|object| object.at() < states.len()) else { break };
-        let amount = states.row(object).camo;
+        // With what the effects' camo parts add to the object's byte (Reach
+        // Sapien 0x1405C8BA1).
+        let amount = cx.sim.effects.effect_camo_amount(object, states.row(object).camo);
         if amount > 0.0 {
             return amount;
         }

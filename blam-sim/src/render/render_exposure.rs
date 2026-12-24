@@ -172,11 +172,35 @@ pub fn effect_lighting_constants(sample: Option<&crate::geometry::geometry_sampl
 /// weighed 0.3, 0.59, 0.11. `None` reads the default lighting (as
 /// [`effect_lighting_constants`]).
 pub fn effect_probe_intensity(sample: Option<&crate::geometry::geometry_sampling_halo4::Halo4Sample>) -> f32 {
+    let rgb = effect_probe_color(sample);
+    rgb[0] * 0.3 + rgb[1] * 0.59 + rgb[2] * 0.11
+}
+
+/// The colour [`effect_probe_intensity`] weighs, `v0.w·v1 + v2.w·v3 + v1.w·a`
+/// (Halo 4 Sapien 0x140C51440 with its analytic flag set). `None` reads the
+/// default lighting.
+pub fn effect_probe_color(sample: Option<&crate::geometry::geometry_sampling_halo4::Halo4Sample>) -> [f32; 3] {
     use crate::scenario::scenario_lightmap_halo4::DEFAULT_LIGHTING;
     let vmf = sample.map_or(DEFAULT_LIGHTING, |s| s.vmf);
     let analytic = sample.and_then(|s| s.analytic).map_or([0.0; 3], |light| light.colour);
-    let rgb: [f32; 3] = std::array::from_fn(|k| vmf[0][3] * vmf[1][k] + vmf[2][3] * vmf[3][k] + vmf[1][3] * analytic[k]);
-    rgb[0] * 0.3 + rgb[1] * 0.59 + rgb[2] * 0.11
+    std::array::from_fn(|k| vmf[0][3] * vmf[1][k] + vmf[2][3] * vmf[3][k] + vmf[1][3] * analytic[k])
+}
+
+/// `effect_lightprobe_get_lightmap_tint_rgbe` (Halo 4 Sapien 0x1409B7EA0) of
+/// a sample's [`effect_probe_color`], as `[r, g, b, e]`, the order a
+/// profile's initial colour is packed in (`[1, 1, 1, 0]` untinted): with `l`
+/// the log2 of the brightest channel (at least 1e-4), `c = min(l, 1)`, and
+/// `e = trunc(max(c, 0)·255)/255`, each channel times `2^(c − l − e)`, all
+/// four held to 0..1. Decoded `rgb·2^e`: the colour brought to a brightness
+/// of `2^c`, at most 2.
+pub fn lightmap_tint_rgbe(color: [f32; 3]) -> [f32; 4] {
+    let brightest = color[0].max(color[1]).max(color[2]).max(1e-4);
+    let level = brightest.log2();
+    let capped = level.min(1.0);
+    let exponent = ((capped.max(0.0) * 255.0) as i32) as f32 / 255.0;
+    let scale = (capped - level - exponent).exp2();
+    let [r, g, b] = color.map(|channel| channel * scale);
+    [r, g, b, exponent].map(|value| value.clamp(0.0, 1.0))
 }
 
 #[cfg(test)]

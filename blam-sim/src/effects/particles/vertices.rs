@@ -506,3 +506,211 @@ pub fn screen_lean(
     }
     [(x / w - a / d) * 0.5, (y / w - b / d) * 0.5]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use blam_tags::math::real_math::IDENTITY3;
+
+    use crate::effects::particles::emitter::Emitter;
+    use crate::effects::particles::look::ParticleLook;
+    use crate::effects::particles::property::{ParticleProperty, ParticleState};
+    use crate::effects::particles::rules::ParticleRules;
+    use crate::effects::particles::sim::Particle;
+    use crate::effects::surroundings::SurroundingLight;
+    use crate::render::camera_fx_settings::ExposureStops;
+    use crate::render::render_view::{View, look_along};
+
+    #[test]
+    fn a_flat_distortion_keeps_its_lean_and_a_curved_one_tilts_it() {
+        let plane = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        assert_eq!(curved_lean(plane, plane, [1.0, 0.0], 0.0)[0], plane[0]);
+        let curved = curved_lean(plane, plane, [1.0, 0.0], 0.5);
+        assert!(curved[0][2].abs() > 0.5, "{curved:?}");
+        assert!((curved[1][1] - 1.0).abs() < 1e-3, "the axis itself stays: {curved:?}");
+    }
+
+    /// The probe's constant term over `sqrt(4π)`, brought down to a brightness
+    /// of at most 2.
+    #[test]
+    fn a_lightmap_tint_is_the_probes_constant_and_keeps_only_two_stops() {
+        let scale = (4.0 * std::f32::consts::PI).sqrt();
+        let mut lighting = [[0.0; 4]; 10];
+        lighting[0] = [0.5 * scale, 0.25 * scale, 0.0, 0.0];
+        let tint = lightmap_tint(&lighting);
+        assert!((tint[0] - 0.5).abs() < 1e-5 && (tint[1] - 0.25).abs() < 1e-5, "{tint:?}");
+        lighting[0] = [16.0 * scale, 8.0 * scale, 0.0, 0.0];
+        let tint = lightmap_tint(&lighting);
+        assert!((tint[0] - 2.0).abs() < 1e-5, "{tint:?}");
+    }
+
+    #[test]
+    fn a_turn_about_x_carries_y_to_z_and_leaves_x() {
+        let turned = axis_rotation([1.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2);
+        assert!((turned[0][0] - 1.0).abs() < 1e-6);
+        assert!((turned[1][2] - 1.0).abs() < 1e-6, "{turned:?}");
+        assert!((turned[2][1] + 1.0).abs() < 1e-6, "{turned:?}");
+    }
+
+    #[test]
+    fn the_cheap_shader_faces_the_screen_or_camera_or_lies_flat() {
+        assert_eq!(cheap_billboard(Billboard::ScreenFacing), Billboard::ScreenFacing);
+        assert_eq!(cheap_billboard(Billboard::CameraFacing), Billboard::CameraFacing);
+        assert_eq!(cheap_billboard(Billboard::ScreenParallel), Billboard::World);
+        assert_eq!(cheap_billboard(Billboard::LocalVertical), Billboard::World);
+    }
+
+    /// `DOUBLE_SPRITE_TEXCOORD`: the next frame when frames blend, else a
+    /// Reach plasma's sixteenth of seed 1 on.
+    #[test]
+    fn a_reach_plasma_reads_its_second_noise_a_seeded_number_of_frames_on() {
+        assert_eq!(second_frame(2.5, false, true, 0.2), 5.0, "floor(2.5) + floor(3.2)");
+        assert_eq!(second_frame(2.5, true, true, 0.2), 3.5, "blending, the next");
+        assert_eq!(second_frame(2.5, false, false, 0.2), 3.5, "not Reach's plasma");
+    }
+
+    /// Ten units back from the origin along y, looking at it.
+    fn side_view() -> View {
+        let (eye, forward, up) = ([0.0, -10.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        View { position: eye, view: look_along(eye, forward, up), forward, ..View::default() }
+    }
+
+    /// A system that draws: whole alpha, white, one frame, its near fade open
+    /// from where [`side_view`] stands.
+    fn drawing_system(rules: &'static ParticleRules, look: ParticleLook) -> ParticleSystemDefinition {
+        let white = || ParticleProperty::fixed_color(0xFFFF_FFFF).expect("a constant colour");
+        let emitter = Emitter { tint: white(), ..Emitter::for_test() };
+        let look = ParticleLook { frames: vec![[0.0, 0.0, 1.0, 1.0]], color: white(), ..look };
+        ParticleSystemDefinition {
+            look: Arc::new(look),
+            near_range: 1.0,
+            near_cutoff: -100.0,
+            ..ParticleSystemDefinition::for_test(rules, vec![emitter])
+        }
+    }
+
+    /// Particles along x, one a unit, oldest first.
+    fn particles(count: usize) -> Vec<Particle> {
+        (0..count)
+            .map(|at| Particle { id: at as u64, position: [at as f32, 0.0, 0.0], inverse_lifespan: 0.5, ..Particle::default() })
+            .collect()
+    }
+
+    /// The corners `system` draws of `particles`, its first emitter's, from
+    /// [`side_view`], lit by `surroundings`.
+    fn corners(system: &ParticleSystemDefinition, particles: &[Particle], surroundings: Option<SurroundingLight>) -> Vec<ParticleCorner> {
+        let view = side_view();
+        let lighting = [[0.0; 4]; 10];
+        let draw = ParticleDraw { view: &view, lighting: &lighting, exposure: ExposureStops::default(), fade: 1.0 };
+        let now = EmitterNow {
+            emitter: &system.emitters[0],
+            particles,
+            state: ParticleState::default(),
+            frame: ([0.0; 3], IDENTITY3),
+            center: [0.0; 3],
+            time: 0.5,
+            surroundings,
+        };
+        let mut out = Vec::new();
+        system.emitter_vertices(&now, &draw, &mut out);
+        out
+    }
+
+    /// Reach's particles draw newest first (its card rows,
+    /// `c_particle_emitter_gpu::render`), unless `render in spawn order`: the
+    /// spawn order reversed, quad for quad. Control: the spawn-order draw.
+    #[test]
+    fn a_newest_first_system_draws_its_particles_in_reverse_spawn_order() {
+        let live = particles(5);
+        let drawn = |newest_first: bool| {
+            let system = ParticleSystemDefinition { newest_first, ..drawing_system(&ParticleRules::HALO3, ParticleLook::for_test()) };
+            corners(&system, &live, None).chunks(6).map(|quad| quad[0].place).collect::<Vec<_>>()
+        };
+        let (forward, reversed) = (drawn(false), drawn(true));
+        assert_eq!(forward.len(), live.len());
+        let mut expected = forward.clone();
+        expected.reverse();
+        assert_eq!(reversed, expected, "the newest-first draw is the spawn order reversed");
+        assert_ne!(forward, expected, "the control: the spawn order is not its own reverse");
+        const { assert!(ParticleRules::REACH.draws_newest_first && !ParticleRules::HALO3.draws_newest_first) };
+    }
+
+    /// Two triangles, six corners, for each live particle; none for a wholly
+    /// transparent one (`default_vs`) or for a system drawn through a material
+    /// of its own (Halo 4's).
+    #[test]
+    fn each_live_particle_draws_six_corners() {
+        let live = particles(4);
+        let system = drawing_system(&ParticleRules::HALO3, ParticleLook::for_test());
+        assert_eq!(corners(&system, &live, None).len(), 6 * live.len());
+        let clear = ParticleLook { alpha: ParticleProperty::fixed(0.0).expect("a constant"), ..ParticleLook::for_test() };
+        assert!(corners(&drawing_system(&ParticleRules::HALO3, clear), &live, None).is_empty(), "a transparent particle drew");
+        let material = drawing_system(&ParticleRules::HALO4, ParticleLook::for_test());
+        assert!(corners(&material, &live, None).is_empty(), "a material's system drew quads");
+    }
+
+    /// The near fade is the vertex shader's, per corner (`particle_render.hlsl`:
+    /// `saturate(m_near_range * (depth - m_near_cutoff))` of each corner's
+    /// depth). A world-flat quad seen along its plane spans depths: with the
+    /// cutoff at its middle its far corners show and its near ones are clear.
+    #[test]
+    fn the_near_fade_is_per_corner() {
+        let view = side_view();
+        let flat = |cutoff: f32| ParticleSystemDefinition {
+            near_cutoff: cutoff,
+            ..drawing_system(
+                &ParticleRules::HALO3,
+                ParticleLook { corner: [-0.5, -0.5, 1.0, 1.0], billboard: Billboard::World, ..ParticleLook::for_test() },
+            )
+        };
+        let live = particles(1);
+        let depth = |corner: &ParticleCorner| dot(view.forward, minus(corner.place, view.position));
+        let whole = corners(&flat(-100.0), &live, None);
+        assert_eq!(whole.len(), 6);
+        let base = whole[0].color[3];
+        assert!(base > 0.0 && whole.iter().all(|corner| corner.color[3] == base), "control: the same alpha at every corner");
+        let middle = whole.iter().map(depth).sum::<f32>() / 6.0;
+        let (nearest, farthest) = whole.iter().map(depth).fold((f32::MAX, f32::MIN), |(a, b), d| (a.min(d), b.max(d)));
+        assert!(farthest - nearest > 0.1, "the quad spans depths: {nearest}..{farthest}");
+        let faded = corners(&flat(middle), &live, None);
+        assert_eq!(faded.len(), whole.len());
+        for corner in &faded {
+            let expected = base * (depth(corner) - middle).clamp(0.0, 1.0);
+            assert!((corner.color[3] - expected).abs() < 1e-4, "corner at depth {} has alpha {}, the shader's {expected}", depth(corner), corner.color[3]);
+        }
+        assert!(faded.iter().any(|corner| corner.color[3] == 0.0) && faded.iter().any(|corner| corner.color[3] > 0.0), "clear near and showing far");
+    }
+
+    /// With `BLAM_TEST_H3EK`: brute_mist sets `tint from diffuse texture`
+    /// (its appearance flags in the kit), brute_fluid_spray does not, and a
+    /// tinted particle's colour is multiplied by the lighting sample's diffuse
+    /// (`initialize_particle`).
+    #[test]
+    fn kit_halo3_brute_mist_is_tinted_by_the_diffuse_sample() {
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let look = |path: &str| tags.runtime::<ParticleLook>((b"prt3", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert!(look(r"fx\particles\material\blood\brute_mist").tint_from_diffuse, "brute_mist is tinted from the diffuse texture");
+        assert!(!look(r"fx\particles\material\blood\brute_fluid_spray").tint_from_diffuse, "control: brute_fluid_spray is not");
+
+        let live = particles(3);
+        let colours = |tinted: bool, diffuse: [f32; 3]| -> Vec<[f32; 4]> {
+            let system = drawing_system(&ParticleRules::HALO3, ParticleLook { tint_from_diffuse: tinted, ..ParticleLook::for_test() });
+            let light = SurroundingLight { diffuse, ambient: [0.25; 3], probe: [[0.0; 4]; 10], intensity: None, color: None };
+            corners(&system, &live, Some(light)).iter().map(|corner| corner.color).collect()
+        };
+        let white = colours(true, [1.0; 3]);
+        let tinted = colours(true, [0.5, 0.25, 1.0]);
+        assert!(!white.is_empty() && white.len() == tinted.len());
+        for (w, t) in white.iter().zip(&tinted) {
+            assert!(
+                (t[0] - w[0] * 0.5).abs() < 1e-5 && (t[1] - w[1] * 0.25).abs() < 1e-5 && (t[2] - w[2]).abs() < 1e-5 && t[3] == w[3],
+                "{w:?} → {t:?}"
+            );
+        }
+        assert!(white.iter().any(|w| w[0] > 0.0), "something to tint");
+        assert_eq!(colours(false, [0.5, 0.25, 1.0]), colours(false, [1.0; 3]), "control: no flag, no tint");
+    }
+}

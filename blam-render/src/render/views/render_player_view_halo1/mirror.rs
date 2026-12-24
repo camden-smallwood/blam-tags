@@ -34,7 +34,7 @@ use crate::render::render_object_layer::{ObjectLayer, ObjectView};
 use crate::render::render_object_model::mesh_positions;
 use crate::render::render_objects_halo1::CeModelRules;
 use crate::render::render_scene::Scene;
-use crate::render::render_stages::{ClearValues, StageDesc, StageKind, StageView, TargetDesc, TargetRef, TargetSet, ViewIndices};
+use crate::render::render_stages::{ClearValues, SortedGroup, StageDesc, StageKind, StageView, TargetDesc, TargetRef, TargetSet, ViewIndices};
 use crate::render::render_structure_halo1::surfaces::{SurfaceFlags, SurfaceGeometry};
 use crate::render::render_visibility::{VisibleLevel, VisibleSet};
 use crate::render::render_world::WorldRef;
@@ -468,6 +468,13 @@ fn crop(mut view: View, [x, y, width, height]: [u32; 4]) -> View {
 }
 
 fn reflected_stage(mut stage: StageDesc, window: &Arc<StageView>, scissor: [u32; 4]) -> Option<StageDesc> {
+    if let StageKind::Draw(draw) = &mut stage.kind && !draw.sorted_groups.is_empty() {
+        draw.sorted_groups = draw.sorted_groups.iter().map(|group| SortedGroup {
+            center: group.center,
+            offset: group.offset,
+            stages: group.stages.iter().filter_map(|stage| reflected_stage(stage.clone(), window, scissor)).collect(),
+        }).collect();
+    }
     let to_mirror = |target: &mut TargetRef| match *target {
         TargetRef::Ldr => *target = COLOR,
         TargetRef::Depth => *target = DEPTH,

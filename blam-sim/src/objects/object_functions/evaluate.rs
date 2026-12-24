@@ -420,4 +420,130 @@ mod tests {
         assert!(!functions.moves(FunctionName::of("first"), &FunctionInputs::default(), &|_| false));
         assert!(functions.find_imports(&functions.names.made).is_empty());
     }
+
+    /// A curve parsed from `function`, as a tag stores it.
+    fn curve(function: &blam_tags::tag_function::H2Function) -> std::sync::Arc<blam_tags::TagFunction> {
+        let bytes = function.to_bytes();
+        std::sync::Arc::new(blam_tags::TagFunction::parse_encoded(blam_tags::tag_function::FunctionEncoding::H2, &bytes).expect("a curve"))
+    }
+
+    /// `export` as its import, clamped to 0 to 1.
+    fn through(import: &str, export: &str) -> ObjectFunction {
+        let mut identity = blam_tags::tag_function::H2Function::new(FunctionType::Identity);
+        identity.set_clamp_range(0.0, 1.0).expect("a range");
+        ObjectFunction { function: curve(&identity), ..test_function(import, export, 0.0) }
+    }
+
+    fn set(pairs: &[(&str, f32)]) -> FunctionInputs {
+        let mut inputs = FunctionInputs::default();
+        for (name, value) in pairs {
+            inputs.set(FunctionName::of(name), Some(*value));
+        }
+        inputs
+    }
+
+    /// The value a function makes follows what it imports through its curve.
+    #[test]
+    fn an_output_follows_what_it_imports() {
+        for game in [GameId::Halo2, GameId::Halo3, GameId::HaloReach, GameId::Halo4] {
+            let functions = functions(game, vec![through("dial", "glow")], Vec::new());
+            let at = |dial: f32| read(&functions, "glow", &set(&[("dial", dial)]), None);
+            assert_eq!(at(0.5), FunctionValue { value: 0.5, on: true }, "{game:?}");
+            assert_eq!(at(0.0), FunctionValue::OFF, "{game:?}");
+        }
+    }
+
+    /// `invert` reads the import as one less it before the curve.
+    #[test]
+    fn invert_and_scale_by_shape_the_value() {
+        let mut inverted = through("dial", "glow");
+        inverted.flags.invert = true;
+        let functions = functions(GameId::Halo3, vec![inverted], Vec::new());
+        assert_eq!(read(&functions, "glow", &set(&[("dial", 0.25)]), None).value, 0.75);
+    }
+
+    /// A script's value for an import that a function here makes is the
+    /// reading function's value, unmapped: the curve's constant is passed by.
+    #[test]
+    fn a_script_sets_what_a_function_makes_and_what_it_reads() {
+        let made = vec![test_function("one", "source", 0.25), test_function("source", "effects", 0.6)];
+        let functions = functions(GameId::Halo3, made, Vec::new());
+        assert_eq!(read(&functions, "effects", &FunctionInputs::default(), None).value, 0.6, "control: the curve's own");
+        assert_eq!(read(&functions, "effects", &set(&[("source", 0.75)]), None), FunctionValue { value: 0.75, on: true });
+    }
+
+    /// A switch reads its switch function and the functions of its cases, and
+    /// makes its export: the panel offers what it reads, not what it makes.
+    #[test]
+    fn a_switch_reads_its_switch_function_and_makes_its_export() {
+        use crate::objects::object_functions::read::ObjectFunctions;
+        let switch = FunctionSwitch { switch: FunctionName::of("pick"), export: FunctionName::of("color"), cases: vec![([0.0, 1.0], FunctionName::of("red_out"))] };
+        let functions = ObjectFunctions::Named(functions(GameId::Halo4, vec![through("red", "red_out")], vec![switch]));
+        let imports = functions.imports();
+        assert!(imports.contains(&FunctionName::of("pick")) && imports.contains(&FunctionName::of("red")), "{imports:?}");
+        assert!(!imports.contains(&FunctionName::of("red_out")), "a case is made here");
+        assert!(functions.makes(FunctionName::of("color")));
+    }
+
+    /// The Halo 3 family looks a `turn off with` up in full, so a function
+    /// made here gates it; `turn off with uses magnitude` turns it off as well
+    /// while that reads 0, though on.
+    #[test]
+    fn halo_3_and_reach_look_turn_off_with_up_in_full_and_can_ask_its_magnitude() {
+        for game in [GameId::Halo3, GameId::HaloReach] {
+            let tied = ObjectFunction { turn_off_with: FunctionName::of("gate"), ..through("dial", "glow") };
+            let mut held = test_function("one", "gate", 0.0);
+            held.flags.always_active = true;
+            let mut magnitude = tied.clone();
+            magnitude.flags.turn_off_with_uses_magnitude = true;
+            let inputs = set(&[("dial", 1.0)]);
+            let on = functions(game, vec![tied, held.clone()], Vec::new());
+            assert_eq!(read(&on, "glow", &inputs, None), FunctionValue { value: 1.0, on: true }, "{game:?}: on is enough");
+            let off = functions(game, vec![magnitude, held], Vec::new());
+            assert_eq!(read(&off, "glow", &inputs, None), FunctionValue::OFF, "{game:?}: 0 turns it off");
+        }
+    }
+
+    /// The value of a function's `range` name reaches its curve's range, and
+    /// the panel is offered the name as an input.
+    #[test]
+    fn a_range_name_feeds_the_curves_range() {
+        use crate::objects::object_functions::read::ObjectFunctions;
+        // A curve whose output is its range: a Halo 2 constant reads its range
+        // only when ranged.
+        let mut ranged = blam_tags::tag_function::H2Function::new(FunctionType::Constant);
+        ranged.set_ranged(true);
+        ranged.set_clamp_range(0.0, 1.0).expect("a range");
+        let ranged = curve(&ranged);
+        let [low, high] = [0.0, 1.0].map(|range| ranged.evaluate(0.5, range).clamp(0.0, 1.0));
+        assert_ne!(low, high, "the fixture's range must matter");
+        let function = ObjectFunction { range: FunctionName::of("ranger"), function: ranged, ..through("dial", "glow") };
+        let functions = functions(GameId::Halo3, vec![function], Vec::new());
+        let at = |range: f32| read(&functions, "glow", &set(&[("dial", 0.5), ("ranger", range)]), None).value;
+        assert_eq!([at(0.0), at(1.0)], [low, high]);
+        assert!(ObjectFunctions::Named(functions).imports().contains(&FunctionName::of("ranger")), "the panel sets it");
+    }
+
+    /// In the Halo 3 family a function asks for its import in full: an empty
+    /// import reads 1, and one function's export feeds another's import. A
+    /// constant mapping turns a function on whatever its import; an identity
+    /// of an unpowered seat reads 0 and off.
+    #[test]
+    fn a_halo_3_function_of_a_constant_reads_the_constant_at_rest() {
+        let made = vec![
+            test_function("", "glow", 0.4),
+            through("glow", "fed"),
+            through("", "whole"),
+            through("driver_seat_power", "engine"),
+            test_function("driver_seat_power", "gated", 0.4),
+        ];
+        let functions = NamedObjectFunctions::new(made, Vec::new(), Some(test_exports(GameId::Halo3, ObjectType::Vehicle, 1)));
+        let read = |name: &str| read(&functions, name, &FunctionInputs::default(), None);
+        let close = |found: FunctionValue, want: f32| found.on && (found.value - want).abs() < 1e-6;
+        assert!(close(read("glow"), 0.4), "{:?}", read("glow"));
+        assert!(close(read("fed"), 0.4), "an export feeds an import");
+        assert_eq!(read("whole"), FunctionValue { value: 1.0, on: true }, "an empty import reads 1");
+        assert_eq!(read("engine"), FunctionValue::OFF);
+        assert!(close(read("gated"), 0.4), "a constant mapping turns it on");
+    }
 }

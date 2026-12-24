@@ -28,17 +28,21 @@ use blam_tags::sort::crt_qsort;
 
 use crate::effects::effect_feed::{EffectStage, EffectStageDraw};
 use crate::main::load_pool::LoadPool;
-use crate::rasterizer::rasterizer_states::{BlendKey, PassState, PipelineKey, StencilKey, TargetSetId, VertexLayoutId};
+use crate::rasterizer::rasterizer_states::{BlendKey, CullKey, PassState, PipelineKey, StencilKey, TargetSetId, VertexLayoutId};
 use crate::rasterizer::rasterizer_stencil_modes::{OdstStencilMode, StencilMode, fade_reference};
 use crate::rasterizer::rasterizer_stipple_odst::{STIPPLE, STIPPLE_REFERENCE};
 use crate::render::render::{pipeline_key, read_only_state};
-use crate::render::render_frame_graph::{GraphCaps, PlannedReads, target_sets};
+use crate::render::render_frame_graph::{GraphCaps, PlannedReads, declares_sample, target_sets};
+use crate::render_methods::engine_rows::view_texture_targets;
+use blam_sim::render_methods::render_method_forms::ExternTexture;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_instance::{DrawableTags, Instance, PartChoice};
 use crate::render::render_mesh::{CePartLink, MeshDesc, MeshEntry, MeshId, MeshPart, PartKind, SortPlane};
 use crate::render::render_sort::{SortKey, back_to_front_split};
-use crate::render::render_stages::{CopyWhen, DrawOrder, DrawStage, FrameDesc, StageDesc, StageKind, StippleMode, TargetRef, ViewIndices};
+use crate::render::render_stages::{CopyWhen, DrawOrder, DrawStage, FrameDesc, HdrFormat, StageDesc, StageKind, StippleMode, TargetRef, ViewIndices};
 use crate::render::render_visibility::VisibleSet;
+use crate::render::studio_camouflage::goes_with_copy;
+use crate::render_methods::gen3_entries::without_transfer;
 use crate::render::render_world::{LevelAssets, WorldId, WorldRef};
 use crate::render::views::render_view_frame::{FramePacket, ViewFrame};
 use crate::render_methods::render_method_submit::{
@@ -209,6 +213,23 @@ impl FramePlan {
                     reads.push(*target);
                 }
             }
+            // A view's texture is the first of its targets that the frame has
+            // (`engine_rows::view_texture`), the scene copy where the pass
+            // makes it; it counts where the stage names it (a CE mirror's
+            // picture in a frame that has the mirror).
+            for draw in &stage.draws {
+                for &role in draw.pass.view_reads.iter() {
+                    let has = |id: &&TargetId| recipe.targets.iter().any(|target| target.id == **id);
+                    let Some(&id) = view_texture_targets(role).iter().find(has) else { continue };
+                    let target = match draw.pass.frame_copy {
+                        Some(copy) if id == TargetId::Behind => copy,
+                        Some(_) | None => TargetRef::Frame(id),
+                    };
+                    if !reads.contains(&target) && declares_sample(desc, target) {
+                        reads.push(target);
+                    }
+                }
+            }
             // A stage may put a frame texture over a kit bitmap. The
             // material's load-time image list cannot see that substitution.
             if !stage.draws.is_empty() && let StageKind::Draw(draw) = &desc.kind
@@ -295,6 +316,9 @@ pub(crate) struct ResolvedPass {
     /// of its entries together, so this is empty where it has several: a target
     /// that only another entry samples would be an error of this stage.
     pub reads: Arc<[TargetRef]>,
+    /// The view's textures this entry binds ([`MaterialPasses::view_inputs`]):
+    /// a frame target sampled where the frame has it and the stage declares it.
+    pub view_reads: Arc<[ExternTexture]>,
     /// Destination selected by this stage for the material's scene copy.
     pub frame_copy: Option<TargetRef>,
     ce_writer: bool,
@@ -320,6 +344,50 @@ struct Question {
     variant: Variant,
     copies: [Option<TargetRef>; 3],
     group_background: Option<TargetRef>,
+    counted: Option<Counted>,
+    /// [`DrawStage::back_faces`].
+    back_faces: bool,
+    /// [`DrawStage::without_transfer`].
+    without_transfer: bool,
+}
+
+/// What a stage does to the coverage of an object alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Counted {
+    /// Draws into the light. `packed`: which has no alpha in the game.
+    Light { packed: bool },
+    /// Active camouflage into the light.
+    Camouflage { packed: bool },
+    /// What the camouflage lets through of the backdrop.
+    Through,
+    /// What the surfaces that multiply leave of the backdrop.
+    Kept,
+}
+
+impl Counted {
+    fn of(recipe: &FrameDesc, desc: &StageDesc) -> Option<Self> {
+        if !recipe.coverage {
+            return None;
+        }
+        let packed = recipe.hdr == HdrFormat::Wide;
+        match (desc.id, desc.targets.color.first()) {
+            (StageId::CamoBackdrop, _) => Some(Self::Through),
+            (StageId::BackdropKept, _) => Some(Self::Kept),
+            (StageId::Camo, Some(TargetRef::Hdr)) => Some(Self::Camouflage { packed }),
+            (_, Some(TargetRef::Hdr)) => Some(Self::Light { packed }),
+            _ => None,
+        }
+    }
+
+    /// `None`: the pass draws nothing in the stage.
+    fn state(self, state: PassState) -> Option<PassState> {
+        match self {
+            Self::Light { packed } => Some(state.counting_coverage(packed)),
+            Self::Camouflage { packed } => Some(state.counting_from_nothing(packed)),
+            Self::Through => Some(state.letting_through()),
+            Self::Kept => state.keeping_backdrop(),
+        }
+    }
 }
 
 fn copy_index(when: CopyWhen) -> usize {
@@ -470,7 +538,8 @@ impl ResolvedPasses {
     }
 
     /// What a stage asks, by number.
-    fn asks(&mut self, desc: &StageDesc, draw: &DrawStage, targets: TargetSetId) -> Asks {
+    fn asks(&mut self, recipe: &FrameDesc, desc: &StageDesc, draw: &DrawStage, targets: TargetSetId) -> Asks {
+        let counted = Counted::of(recipe, desc);
         let mut copies = [None; 3];
         for copy in &draw.copy_before {
             copies[copy_index(copy.when)] = Some(copy.to);
@@ -485,6 +554,9 @@ impl ResolvedPasses {
                 variant,
                 copies,
                 group_background,
+                counted,
+                back_faces: draw.back_faces,
+                without_transfer: draw.without_transfer,
             })
         };
         let whole = ask(Variant::Own);
@@ -524,8 +596,16 @@ impl ResolvedPasses {
                     reads = reads.iter().copied().chain([target]).collect();
                 }
             });
+            let mut view_reads: Vec<ExternTexture> = Vec::new();
+            entry.passes.view_inputs(entry_name, &mut |role| {
+                if !view_reads.contains(&role) && !view_texture_targets(role).is_empty() {
+                    view_reads.push(role);
+                }
+            });
             let ce_writer = assets.game == Some(GameId::HaloCe) && entry.passes.may_write_ce_carry(entry_name);
-            let resolved = ResolvedPass { entry: entry_name, key, facts, blocks: block_sizes(&pass), pass, reads, frame_copy, ce_writer };
+            let resolved = ResolvedPass {
+                entry: entry_name, key, facts, blocks: block_sizes(&pass), pass, reads, view_reads: view_reads.into(), frame_copy, ce_writer,
+            };
             Answer { pass: Arc::new(resolved), pipeline, fades: fade_test(state.stencil) }
         });
         row.known.insert(place, (ask, answer));
@@ -540,13 +620,22 @@ impl ResolvedPasses {
 /// The pass that answers `question`, the entry it was asked by, and the state
 /// it draws in.
 fn pass_and_state(passes: &dyn MaterialPasses, question: &Question, kind: VertexKind) -> Option<(EntryName, PassRef, PassState)> {
-    let pass = passes.pass(question.entry, kind)?;
+    // The PRT switch off: a part with transfer answers by its entry without it.
+    let without = question.without_transfer.then(|| without_transfer(question.entry)).flatten();
+    let (asked, pass) = match without.and_then(|entry| Some((entry, passes.pass(entry, kind)?))) {
+        Some(found) => found,
+        None => (question.entry, passes.pass(question.entry, kind)?),
+    };
     let mut state = question.state_override.clone().unwrap_or_else(|| pass.state.clone());
+    // Render Backfaces lifts only the view's own culling, never a stage's.
+    if question.back_faces && question.state_override.is_none() && state.cull == CullKey::BACK && passes.culls_by_frame(asked) {
+        state.cull = CullKey::NONE;
+    }
     let (entry, pass) = match question.variant {
-        Variant::Own => (question.entry, pass),
+        Variant::Own => (asked, pass),
         Variant::Pattern(mode) => {
             state.stencil = mode.key();
-            (question.entry, pass)
+            (asked, pass)
         }
         Variant::PrePass => {
             let pattern = passes.pass(STIPPLE, kind)?;
@@ -568,6 +657,9 @@ fn pass_and_state(passes: &dyn MaterialPasses, question: &Question, kind: Vertex
     };
     if question.read_only {
         state = read_only_state(state);
+    }
+    if let Some(counted) = question.counted {
+        state = counted.state(state)?;
     }
     Some((entry, pass, state))
 }
@@ -592,8 +684,11 @@ impl About {
             at_once |= entry == HALO1_IMMEDIATE;
         });
         let mut targets: Vec<TargetRef> = Vec::new();
-        if !several {
-            passes.images(&mut |texture, _| {
+        // Only the one entry's: a queue's wrapper of an object material keeps
+        // `h2 transparent` but wraps the active camo pass, whose frame copy
+        // that entry neither reads nor copies.
+        if let Some(entry) = first.filter(|_| !several) {
+            passes.entry_images(entry, &mut |texture, _| {
                 if let Some(target @ TargetRef::Frame(_)) = texture.frame_target()
                     && !targets.contains(&target)
                 {
@@ -848,13 +943,13 @@ pub(crate) fn plan(packet: &FramePacket, frame: &ViewFrame, sets: &[TargetSetId]
     }
 }
 
-/// Plan the Halo 2 groups as ordinary stages, then splice them into the
+/// Plan the sorted groups as ordinary stages, then splice them into the
 /// recipe where the same sort that orders the parts placed their nodes.
 pub(crate) fn plan_with_groups(
     packet: &FramePacket, frame: &ViewFrame, caps: &GraphCaps, passes: &mut ResolvedPasses, pool: &LoadPool,
 ) -> (FramePlan, Option<FrameDesc>, Vec<TargetSetId>) {
     let base = &frame.stages;
-    let groups_of = |stage: &StageDesc| matches!(&stage.kind, StageKind::Draw(draw) if !draw.halo2_groups.is_empty());
+    let groups_of = |stage: &StageDesc| matches!(&stage.kind, StageKind::Draw(draw) if !draw.sorted_groups.is_empty());
     if !base.stages.iter().any(groups_of) {
         let sets = target_sets(base, caps);
         return (plan(packet, frame, &sets, passes, pool), None, sets);
@@ -864,7 +959,7 @@ pub(crate) fn plan_with_groups(
     for stage in &base.stages {
         let mut ranges = Vec::new();
         if let StageKind::Draw(draw) = &stage.kind {
-            for group in draw.halo2_groups.iter() {
+            for group in draw.sorted_groups.iter() {
                 let first = recipe.stages.len();
                 recipe.stages.extend(group.stages.iter().cloned());
                 ranges.push(first..recipe.stages.len());
@@ -876,43 +971,98 @@ pub(crate) fn plan_with_groups(
     let world = WorldRef { assets: &packet.assets, instances: &packet.instances, objects: &packet.objects };
     let warm = packet.warm.as_ref().is_some_and(|warm| std::ptr::eq(&warm.frame, frame));
     let mut plan = plan_recipe(world, frame, &recipe, warm, &sets, passes, Some(pool));
-    let mut recipes: Vec<_> = std::mem::take(&mut recipe.stages).into_iter().map(Some).collect();
-    let mut planned = std::mem::take(&mut plan.stages);
+    let (stages, planned) = splice_groups(std::mem::take(&mut recipe.stages), std::mem::take(&mut plan.stages), groups);
+    recipe.stages = stages;
+    plan.stages = planned;
+    let sets = target_sets(&recipe, caps);
+    (plan, Some(recipe), sets)
+}
+
+/// `stages` and their plan `planned` with the groups of each list spliced in
+/// where the list's sort drew them. `groups`: for each list, the ranges of its
+/// groups' stages, which follow the lists in `stages`.
+pub(super) fn splice_groups(
+    stages: Vec<StageDesc>, mut planned: Vec<PlannedStage>, groups: Vec<Vec<Range<usize>>>,
+) -> (Vec<StageDesc>, Vec<PlannedStage>) {
+    let mut recipes: Vec<_> = stages.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(recipes.len());
+    let mut plan = Vec::with_capacity(recipes.len());
     for (at, groups) in groups.into_iter().enumerate() {
         let Some(mut stage) = recipes[at].take() else { continue };
         let PlannedStage { draws, groups: boundaries } = std::mem::take(&mut planned[at]);
         if boundaries.is_empty() {
-            recipe.stages.push(stage);
-            plan.stages.push(PlannedStage { draws, ..PlannedStage::default() });
+            out.push(stage);
+            plan.push(PlannedStage { draws, ..PlannedStage::default() });
             continue;
         }
         if let StageKind::Draw(draw) = &mut stage.kind {
-            draw.halo2_groups = Arc::default();
+            draw.sorted_groups = Arc::default();
         }
+        let mut children: Vec<Vec<usize>> = groups.into_iter().map(|range| range.collect()).collect();
+        list_copies_with_first_group(&recipes, &mut children, boundaries[0].1);
         let mut draws = draws.into_iter();
         let mut previous = 0;
         for (boundary, group) in boundaries {
             let before: Vec<_> = draws.by_ref().take(boundary - previous).collect();
             if !before.is_empty() || stage.clear.is_some() {
-                recipe.stages.push(stage.clone());
-                plan.stages.push(PlannedStage { draws: before, ..PlannedStage::default() });
+                out.push(stage.clone());
+                plan.push(PlannedStage { draws: before, ..PlannedStage::default() });
                 stage.clear = None;
             }
-            for child in groups[group].clone() {
+            for &child in &children[group] {
                 if let Some(desc) = recipes[child].take() {
-                    recipe.stages.push(desc);
-                    plan.stages.push(std::mem::take(&mut planned[child]));
+                    out.push(desc);
+                    plan.push(std::mem::take(&mut planned[child]));
                 }
             }
             previous = boundary;
         }
         if draws.len() != 0 {
-            recipe.stages.push(stage);
-            plan.stages.push(PlannedStage { draws: draws.collect(), ..PlannedStage::default() });
+            out.push(stage);
+            plan.push(PlannedStage { draws: draws.collect(), ..PlannedStage::default() });
         }
     }
-    let sets = target_sets(&recipe, caps);
-    (plan, Some(recipe), sets)
+    (out, plan)
+}
+
+/// A copy of the picture that leads one group of a list alone, and that the
+/// list's other groups read, is the list's: it is made at the first group the
+/// sort reaches, whichever that is. Halo 3 and ODST resolve the picture behind
+/// camouflage once, at the first camouflage element of the see-through sort
+/// (Halo 3 Sapien `0x14084BDD0`, armed at the start of the list by
+/// `0x14084BDA0`); the layers and planes of the sort may put any camouflaged
+/// object first. A copy that leads every group (Halo CE's) stays with each.
+/// What an object page lays after the copy for its backdrop goes with it
+/// ([`goes_with_copy`]). `first`: the group drawn first.
+fn list_copies_with_first_group(recipes: &[Option<StageDesc>], children: &mut [Vec<usize>], first: usize) {
+    let copy_to = |child: usize| match recipes[child].as_ref().map(|stage| &stage.kind) {
+        Some(StageKind::Copy { to, .. }) => Some(*to),
+        _ => None,
+    };
+    let reads = |child: usize, target: TargetRef| recipes[child].as_ref().is_some_and(|stage| stage.reads.iter().any(|(read, _)| *read == target));
+    for group in 0..children.len() {
+        if group == first {
+            continue;
+        }
+        let Some(&lead) = children[group].first() else { continue };
+        let Some(target) = copy_to(lead) else { continue };
+        let (mut led_elsewhere, mut read_elsewhere) = (false, false);
+        for (other, stages) in children.iter().enumerate() {
+            if other != group {
+                led_elsewhere |= stages.first().is_some_and(|&child| copy_to(child) == Some(target));
+                read_elsewhere |= stages.iter().any(|&child| reads(child, target));
+            }
+        }
+        if !led_elsewhere && read_elsewhere {
+            let mut taken = 1;
+            while children[group].get(taken).is_some_and(|&child| recipes[child].as_ref().is_some_and(goes_with_copy)) {
+                taken += 1;
+            }
+            let moved: Vec<usize> = children[group].drain(..taken).collect();
+            let rest = std::mem::replace(&mut children[first], moved);
+            children[first].extend(rest);
+        }
+    }
 }
 
 /// [`plan`] on all of `pool`. `warm`: the frame is only loaded, so what draws
@@ -941,11 +1091,13 @@ fn plan_recipe(
         .filter_map(|(index, desc)| match &desc.kind {
             StageKind::Draw(draw) => {
                 let (view, visible) = stage_view(desc, frame);
-                let asks = passes.asks(desc, draw, *sets.get(index)?);
-                let effect_question = (!draw.effects.is_empty() && desc.id == StageId::Transparents
+                let asks = passes.asks(recipe, desc, draw, *sets.get(index)?);
+                // A stage drawn again into what is kept of an object page's
+                // backdrop asks its particles as the stage it copies did.
+                let effect_question = (!draw.effects.is_empty() && matches!(desc.id, StageId::Transparents | StageId::BackdropKept)
                     && draw.entry != crate::render::render_transparents::TRANSPARENT_ENTRY).then(|| {
                     let effect_stage = DrawStage { entry: crate::render::render_transparents::TRANSPARENT_ENTRY, ..draw.clone() };
-                    passes.asks(desc, &effect_stage, sets[index]).whole
+                    passes.asks(recipe, desc, &effect_stage, sets[index]).whole
                 });
                 Some(Stage { index, desc, draw, view, visible, asks, effect_question })
             }
@@ -1230,7 +1382,7 @@ impl<'a> Planner<'a> {
 
     /// The draws of one stage, in order. Every material has answered.
     fn draws(&self, passes: &ResolvedPasses, stage: &Stage<'_>, found: &[Found]) -> Drawn {
-        if found.is_empty() && stage.draw.halo2_groups.is_empty() {
+        if found.is_empty() && stage.draw.sorted_groups.is_empty() {
             return Drawn::default();
         }
         let mut copy_masks = [0; 3];
@@ -1253,7 +1405,7 @@ impl<'a> Planner<'a> {
             self.draw_ordered(passes, stage, found, &mut emitter);
         }
         if self.warm {
-            for group in 0..stage.draw.halo2_groups.len() {
+            for group in 0..stage.draw.sorted_groups.len() {
                 emitter.group_boundary(group);
             }
         }
@@ -1276,7 +1428,11 @@ impl<'a> Planner<'a> {
                 }
             }
         } else if let Some(order) = self.order(passes, stage, found, &items) {
-            order.into_iter().for_each(|at| emitter.draw(&items[at]));
+            // The places past the items are the stage's groups.
+            order.into_iter().for_each(|at| match items.get(at) {
+                Some(item) => emitter.draw(item),
+                None => emitter.group_boundary(at - items.len()),
+            });
         } else {
             items.iter().for_each(|item| emitter.draw(item));
         }
@@ -1292,10 +1448,15 @@ impl<'a> Planner<'a> {
                 return None;
             }
             if !self.warm && stage.desc.id == StageId::Transparents {
+                // Halo 4's volume fog apply is such a row too, queued by
+                // itself (QueueVolumeFog, Sapien 0x140C732F0) whether or not
+                // the patchy fog is: either queue keeps the rows, and each
+                // row's material draws only for its own
+                // (`live_indices`).
                 let game = &self.frame.game;
                 let queued = game.halo3().is_some_and(|v| v.patchy.sort.is_some())
                     || game.reach().is_some_and(|v| v.patchy.sort.is_some())
-                    || game.halo4().is_some_and(|v| v.patchy.sort.is_some());
+                    || game.halo4().is_some_and(|v| v.patchy.sort.is_some() || !v.volume_fog.parts.is_empty());
                 if !queued {
                     return None;
                 }
@@ -1340,6 +1501,7 @@ impl<'a> Planner<'a> {
     }
 
     /// The sort's indices into `items`, or `None` to draw the list directly.
+    /// A group of the stage is an index past them.
     fn order(&self, passes: &ResolvedPasses, stage: &Stage<'_>, found: &[Found], items: &[Item<'_>]) -> Option<Vec<usize>> {
         let order = match stage.draw.order {
             DrawOrder::ShadowedTransparents { .. } | DrawOrder::AsListed | DrawOrder::Halo2Transparents => return None,
@@ -1368,7 +1530,7 @@ impl<'a> Planner<'a> {
                 };
                 if halo1 {
                     linked_halo1_order(order, |at| {
-                        let found = &items[at].found;
+                        let found = &items.get(at)?.found;
                         if found.effect.is_some() {
                             return None;
                         }
@@ -1529,6 +1691,15 @@ impl<'a> Planner<'a> {
             centers.push(center);
             planes.push(plane);
         }
+        for group in stage.draw.sorted_groups.iter() {
+            // A group is one element of the list, never one of the buckets.
+            if let Some(bucketed) = &mut reach_bucketed {
+                bucketed.push(false);
+            }
+            keys.push(SortKey::new(stage.view, &MaterialSort { offset: group.offset, ..MaterialSort::default() }, 0, group.center));
+            centers.push(group.center);
+            planes.push(None);
+        }
         let mut order = match reach_bucketed {
             Some(bucketed) if bucketed.iter().any(|&yes| yes) => {
                 crate::effects::effect_feed::reach_transparent_order(stage.view, &keys, &centers, &planes, &bucketed)
@@ -1546,7 +1717,7 @@ impl<'a> Planner<'a> {
     /// model cannot draw over what lies in front of it.
     fn order_regions(&self, items: &[Item<'_>], order: &mut [usize]) {
         let region = |at: usize| {
-            let found = &items[at].found;
+            let Some(Item { found, .. }) = items.get(at) else { return 0 };
             self.mesh(found).parts[usize::from(found.part)].sort_region
         };
         let mut listed: Vec<(Owner, usize)> = (0..order.len())
@@ -1616,9 +1787,9 @@ impl<'a> Planner<'a> {
                 plane: self.sort_plane(found).map(|SortPlane { plane: [i, j, k, d], .. }| RealPlane3d { i, j, k, d }),
             });
         }
-        for (index, group) in stage.draw.halo2_groups.iter().enumerate() {
+        for (index, group) in stage.draw.sorted_groups.iter().enumerate() {
             payloads.push(Halo2Node::Group(index));
-            let sort = MaterialSort { layer: SortLayer(LAST_SORT_LAYER), offset: 0.0 };
+            let sort = MaterialSort { layer: SortLayer(LAST_SORT_LAYER), offset: group.offset };
             nodes.push(TransparentNode {
                 layer: LAST_SORT_LAYER,
                 z: SortKey::new(stage.view, &sort, 0, group.center).z_sort,
@@ -2132,6 +2303,7 @@ mod tests {
             pass,
             facts: EntryFacts { sharing: Sharing::Draw, animates: false, variant: ViewVariant(0), copies_frame: None, instanced: false },
             reads: Arc::default(),
+            view_reads: Arc::default(),
             frame_copy: None,
             ce_writer: false,
         })

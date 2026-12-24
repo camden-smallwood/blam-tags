@@ -338,4 +338,142 @@ mod tests {
         index.placements[7].as_mut().expect("an indexed placement").object = None;
         assert_eq!(index.world_box(world, &scenery(1)).map(|bounds| bounds.min), None, "a deleted one");
     }
+
+    /// A kit level's gate: an object instance picked by a ray resolves to its
+    /// subject, whose stored position lies at the drawn box (a parented one
+    /// stands at its parent's marker and is left out); the objects that came
+    /// with a placement of their own name each their own subject; a structure
+    /// hit (a cluster's mesh or a placed instance of the BSP's) names none.
+    fn kit_picks_resolve_to_placements(game: GameId, scenario: &str) {
+        use std::collections::HashMap;
+
+        use blam_sim::game::game_rules::GameRules;
+
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_picking::pick;
+        use crate::render::render_structure::InstanceOrigin;
+        use crate::render::render_visibility::{VisibleLevel, VisibleSet};
+
+        let Some(mut shot) = WorldShot::level(game, scenario, None) else { return };
+        let input = shot.input(shot.opening_camera().view(GameRules::of(Some(game)).camera, [640, 360]));
+        let frame = shot.frame(&input);
+        let preview = &shot.preview;
+        let level = preview.level.as_deref().expect("a level");
+        let world = WorldRef { assets: &preview.world.assets, instances: &preview.world.instances, objects: &preview.world.objects };
+        let index = PlacementIndex::build(level, world);
+        let only = |slots: &[u32]| VisibleLevel {
+            set: VisibleSet::new(slots.iter().map(|&slot| (slot, 1.0)).collect(), Vec::new()),
+            clusters: Vec::new(),
+            start: None,
+            outside: false,
+            overflowed: false,
+            walk: None,
+        };
+        // Rays at `target` from six sides, against `slots` only.
+        let pick_at = |slots: &[u32], target: [f32; 3], reach: f32| {
+            let visible = only(slots);
+            let sides = [[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]];
+            sides.into_iter().find_map(|d: [f32; 3]| {
+                let origin = std::array::from_fn(|k| target[k] - d[k] * reach);
+                pick(world, &visible, &frame.game, origin, d)
+            })
+        };
+        let distance_to_box = |b: &Aabb, p: [f32; 3]| (0..3).map(|k| (b.min[k] - p[k]).max(p[k] - b.max[k]).max(0.0).powi(2)).sum::<f32>().sqrt();
+
+        let placements = &level.scenario.placements;
+        let drawn: Vec<SubjectRef> =
+            placements.living().map(|(_, placement)| SubjectRef::of_placement(placement)).filter(|subject| !index.instances_of(subject).is_empty()).collect();
+        assert!(!drawn.is_empty(), "{scenario}: no object drawn");
+
+        // Objects that came with a placement of their own: one subject each.
+        let objects = world.objects.objects();
+        let mut owners: HashMap<SubjectRef, u32> = HashMap::new();
+        for (_, row) in world.instances.iter() {
+            if let Picked::Object(object) = row.pick.decode()
+                && placement_of(objects, ObjectIndex(object)).is_some()
+                && let Some(subject) = index.subject_of_pick(row.pick)
+            {
+                let owner = *owners.entry(subject).or_insert(object);
+                assert_eq!(owner, object, "{scenario}: objects {owner} and {object} both name {}", subject.label());
+            }
+        }
+
+        let mut tested = 0;
+        for subject in drawn.iter().take(40) {
+            let slot = index.placement_of(subject).expect("a placement");
+            let placement = placements.get(slot as usize).expect("its row");
+            if placement.parent.is_some() {
+                continue;
+            }
+            let bounds = index.world_box(world, subject).expect("a box");
+            let slots: Vec<u32> = index
+                .instances_of(subject)
+                .iter()
+                .copied()
+                .filter(|&slot| {
+                    let tags = world.instance(slot).tags;
+                    tags.intersects(DrawableTags::OBJECT) && !tags.intersects(NOT_THE_OBJECT)
+                })
+                .collect();
+            let Some(hit) = pick_at(&slots, bounds.center(), bounds.radius() + 5.0) else { continue };
+            assert_eq!(index.subject_of_hit(&hit), Some(*subject), "{scenario}: the hit names its own subject");
+            let off = distance_to_box(&bounds, placement.position.to_array());
+            assert!(off <= 1.0 + 0.5 * bounds.radius(), "{scenario}: {} sits {off} from its drawn box {bounds:?}", subject.label());
+            tested += 1;
+        }
+        assert!(tested > 0, "{scenario}: no object could be picked");
+
+        // The control: structure names no subject. The first twenty with
+        // geometry are tried (a Halo 4 cluster may hold no mesh of its own).
+        let mut structure_hits = 0;
+        let origins = &world.assets.origins.instances;
+        let structure = (0..world.instances.len() as u32).filter(|&slot| {
+            let has_geometry = !world.mesh(world.instance(slot).mesh).desc.bounds.is_empty();
+            matches!(origins.get(slot as usize), Some(InstanceOrigin::Cluster { .. } | InstanceOrigin::Instance { .. })) && has_geometry
+        });
+        for slot in structure.take(20) {
+            let row = world.instance(slot);
+            let bounds = world.mesh(row.mesh).desc.bounds.transformed(&row.transform);
+            if let Some(hit) = pick_at(&[slot], bounds.center(), bounds.radius() + 5.0) {
+                assert_eq!(index.subject_of_hit(&hit), None, "{scenario}: structure slot {slot} names a subject");
+                structure_hits += 1;
+            }
+        }
+        assert!(structure_hits > 0, "{scenario}: no structure hit to check");
+    }
+
+    #[test]
+    fn a10_picks_resolve_to_placements() {
+        kit_picks_resolve_to_placements(GameId::HaloCe, r"levels\a10\a10");
+    }
+
+    #[test]
+    fn high_charity_picks_resolve_to_placements() {
+        kit_picks_resolve_to_placements(GameId::Halo2, r"scenarios\solo\07a_highcharity\07a_highcharity");
+    }
+
+    #[test]
+    fn guardian_picks_resolve_to_placements() {
+        kit_picks_resolve_to_placements(GameId::Halo3, r"levels\multi\guardian\guardian");
+    }
+
+    #[test]
+    fn voi_picks_resolve_to_placements() {
+        kit_picks_resolve_to_placements(GameId::Halo3, r"levels\solo\040_voi\040_voi");
+    }
+
+    #[test]
+    fn sc100_picks_resolve_to_placements() {
+        kit_picks_resolve_to_placements(GameId::Halo3Odst, r"levels\atlas\sc100\sc100");
+    }
+
+    #[test]
+    fn m60_picks_resolve_to_placements() {
+        kit_picks_resolve_to_placements(GameId::HaloReach, r"levels\solo\m60\m60");
+    }
+
+    #[test]
+    fn warhouse_picks_resolve_to_placements() {
+        kit_picks_resolve_to_placements(GameId::Halo4, r"levels\multi\ca_warhouse\ca_warhouse");
+    }
 }

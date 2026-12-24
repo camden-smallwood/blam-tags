@@ -951,4 +951,83 @@ mod tests {
         let [ones, tens] = ["primary_ammunition_ones", "primary_ammunition_tens"].map(|name| read(GameId::Halo3, name).unwrap_or(-1.0));
         assert!((ones - 0.2).abs() < 1e-6 && (tens - 0.3).abs() < 1e-6, "{ones} {tens}");
     }
+
+    /// Halo 2's device at rest: powered, at the loop's start, and the first of
+    /// its model's four variants; a name of another type (a weapon's
+    /// `turned_on`) it does not export.
+    #[test]
+    fn an_idle_object_reads_what_its_type_and_model_give() {
+        let facts = RestFacts { variants: 4, ..RestFacts::default() };
+        let damage = DamageExports { body: true, ..DamageExports::default() };
+        let device = TypeExports::new(GameId::Halo2, ObjectType::Machine, damage, &facts);
+        let inputs = FunctionInputs::default();
+        assert_eq!(read(&device, "power", &inputs), Some(1.0), "a device starts powered");
+        assert_eq!(read(&device, "loop", &inputs), Some(1.0));
+        assert_eq!(read(&device, "variant", &inputs), Some(0.25), "the first of four");
+        assert_eq!(read(&device, "turned_on", &inputs), None, "a weapon's");
+    }
+
+    /// `object_compute_function_value` and the parts after it, at rest:
+    /// powered, a unit that can blink with its doors open, a powered device,
+    /// scenery that exports no power, an equipment's age.
+    #[test]
+    fn a_halo_3_object_at_rest_reads_what_its_type_parts_give() {
+        let inputs = FunctionInputs::default();
+        let at_rest = |kind, name| read(&test_exports(GameId::Halo3, kind, 0), name, &inputs);
+        assert_eq!(at_rest(ObjectType::Scenery, "electrical_power"), Some(1.0));
+        assert_eq!(at_rest(ObjectType::Vehicle, "can_blink"), Some(1.0));
+        assert_eq!(at_rest(ObjectType::Vehicle, "unit_open"), Some(1.0));
+        assert_eq!(at_rest(ObjectType::Machine, "power"), Some(1.0));
+        assert_eq!(at_rest(ObjectType::Scenery, "power"), None, "scenery exports no power");
+        assert_eq!(at_rest(ObjectType::Equipment, "age"), Some(1.0));
+    }
+
+    /// What one placement adds reaches a device's exporter: its variant, its
+    /// device state, its object's random constant.
+    #[test]
+    fn a_placement_gives_its_variant_device_and_random_constant() {
+        use crate::devices::devices::DeviceRest;
+        let device = Some(DeviceRest { position: 1.0, power: 0.0, reversed: false });
+        let at = |object: u32, variant, device| FunctionInputs::at_rest(ObjectIndex(object), ObjectType::Machine, PlacedState::default(), variant, device, GameId::Halo3);
+        let inputs = at(5, Some((1, 2)), device);
+        let exports = test_exports(GameId::Halo3, ObjectType::Machine, 0);
+        assert_eq!(read(&exports, "variant", &inputs), Some(1.0));
+        assert_eq!(read(&exports, "power", &inputs), Some(0.0));
+        assert_eq!(read(&exports, "locked", &inputs), Some(1.0), "unpowered");
+        assert_eq!(read(&exports, "loop", &inputs), Some(0.0), "open past 0.9");
+        let random = inputs.get(FunctionName::RANDOM_CONSTANT).expect("its random constant");
+        assert_eq!(random, ((1_664_525u32.wrapping_mul(5).wrapping_add(1_013_904_223)) >> 16) as f32 / 65_535.0);
+        assert_ne!(Some(random), at(6, None, None).get(FunctionName::RANDOM_CONSTANT));
+    }
+
+    /// Reach's and Halo 4's object parts claim their own names: both claim
+    /// `active_shield_vitality` (Halo 3 does not, the control) and
+    /// `cinematic_in_progress`; Halo 4 alone claims `age` for every object
+    /// (seconds over 5: 0.4 at the still's 2 s) and the dissolve; Reach's
+    /// object part does not claim `jetpack_exhaust`, which Halo 3's does, but
+    /// its biped part does. A seat's power stays unclaimed with no powered seat.
+    #[test]
+    fn reach_and_halo_4_objects_read_their_own_object_parts() {
+        let inputs = FunctionInputs::default();
+        let exports = |game, kind, active_shield| {
+            let damage = DamageExports { body: true, shield: active_shield, shield_capacity: active_shield, active_shield, ..DamageExports::default() };
+            TypeExports::new(game, kind, damage, &RestFacts::default())
+        };
+        let claims = |game, kind, name| exports(game, kind, false).claims(FunctionName::of(name));
+        for game in [GameId::HaloReach, GameId::Halo4] {
+            assert_eq!(read(&exports(game, ObjectType::Scenery, true), "active_shield_vitality", &inputs), Some(1.0), "{game:?}");
+            assert_eq!(read(&exports(game, ObjectType::Scenery, false), "active_shield_vitality", &inputs), Some(0.0), "{game:?}");
+            assert_eq!(read(&exports(game, ObjectType::Scenery, false), "alive", &inputs), Some(1.0), "{game:?}");
+            assert!(claims(game, ObjectType::Scenery, "cinematic_in_progress"), "{game:?}");
+            assert!(!claims(game, ObjectType::Vehicle, "driver_seat_power"), "{game:?}: no powered seat, unclaimed");
+        }
+        assert!(!claims(GameId::Halo3, ObjectType::Scenery, "active_shield_vitality"), "Halo 3 claims no active shield");
+        let age = read(&exports(GameId::Halo4, ObjectType::Scenery, false), "age", &inputs).expect("Halo 4's age");
+        assert!((age - 0.4).abs() < 1e-6, "{age}");
+        assert!(!claims(GameId::HaloReach, ObjectType::Scenery, "age"), "Reach's scenery claims no age");
+        assert!(claims(GameId::Halo4, ObjectType::Scenery, "dissolving_amount"));
+        assert!(claims(GameId::Halo3, ObjectType::Scenery, "jetpack_exhaust"));
+        assert!(!claims(GameId::HaloReach, ObjectType::Scenery, "jetpack_exhaust"));
+        assert!(claims(GameId::HaloReach, ObjectType::Biped, "jetpack_exhaust"));
+    }
 }

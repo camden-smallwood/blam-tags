@@ -11,6 +11,7 @@
 //!
 //! Everything read back has its lowest row first.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
@@ -18,15 +19,17 @@ use blam_sim::camera::flying_camera::FlyingCamera;
 use blam_sim::decorators::decorator_placement_reach::Layout;
 use blam_sim::game::game_rules::GameRules;
 use blam_sim::game::world_clock::WorldClock;
-use blam_sim::objects::object_placement::CreationOptions;
+use blam_sim::objects::object_placement::{CreationOptions, ObjectPicks};
 use blam_sim::render::camera_fx_settings::Measured;
 use blam_sim::render::render_view::View;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
 use blam_sim::tag_files::object_load::ObjectLoadSettings;
 use blam_sim::tag_files::test_kits::kit;
+use blam_sim::tag_files::{TagKit, Tags};
 use blam_tags::game::GameId;
 use blam_tags::math::floating_point_tools::half_to_f32;
-use blam_tags::{TagKey, TagReadList};
+use blam_tags::{OpenTag, OpenTags, TagFieldData, TagFile, TagKey, TagReadList, TagReferenceData, TagStore, TagVersion};
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::cache::{Budget, ResourceCaches};
 use crate::harness::{device, gates};
@@ -89,7 +92,88 @@ impl WorldShot {
     /// editing kit. `None` (with a printed reason) when the kit or the GPU is
     /// missing; a kit that lacks the scenario or cannot load it fails the test.
     pub fn level(game: GameId, scenario: &str, selection: Option<BspSelection>) -> Option<Self> {
+        Self::level_created(game, scenario, selection, CreationOptions::default())
+    }
+
+    /// [`Self::level`] with Sapien's creation options `creation`: with
+    /// `not_automatically`, the placements a script would make are made too.
+    pub fn level_created(game: GameId, scenario: &str, selection: Option<BspSelection>, creation: CreationOptions) -> Option<Self> {
         Self::loaded(game, (b"scnr", scenario), |load, _| {
+            load.level(LevelRequest { scenario: scenario.into(), selection, creation, previous: None, options: LoadOptions::default() })
+        })
+    }
+
+    /// One object of the kit on a page of its own; `None` as [`Self::level`].
+    pub fn object(game: GameId, tag: (&[u8; 4], &str)) -> Option<Self> {
+        Self::object_with(game, tag, LoadOptions::default())
+    }
+
+    /// [`Self::object`] loaded with `options`: without `game_shaders`, the
+    /// plain look the app's Game Shaders switch gives.
+    pub fn object_with(game: GameId, tag: (&[u8; 4], &str), options: LoadOptions) -> Option<Self> {
+        Self::loaded(game, tag, |load, tag| {
+            load.object(ObjectRequest {
+                tag,
+                settings: ObjectLoadSettings::default(),
+                decorators: Layout::default(),
+                options,
+                foreign: None,
+            })
+        })
+    }
+
+    /// [`Self::object`] of a unit that holds `weapon` in its right hand.
+    pub fn armed_unit(game: GameId, unit: (&[u8; 4], &str), weapon: (&[u8; 4], &str)) -> Option<Self> {
+        let primary = TagReference { group: Some(u32::from_be_bytes(*weapon.0)), path: weapon.1.to_owned() };
+        let picks = ObjectPicks { primary: Some(primary), ..ObjectPicks::default() };
+        Self::loaded(game, unit, |load, tag| {
+            load.object(ObjectRequest {
+                tag,
+                settings: ObjectLoadSettings { picks, ..ObjectLoadSettings::default() },
+                decorators: Layout::default(),
+                options: LoadOptions::default(),
+                foreign: None,
+            })
+        })
+    }
+
+    /// [`Self::level`] as seen from far: the throttles the level draws with,
+    /// opened as an unsaved document of a name no file has, have their first
+    /// set's `structure instance lod modifier` at `modifier`. It scales every
+    /// instance's transition distance (Reach Sapien 0x140B3E980, the same
+    /// factor for a piece and its imposter), so a small one draws the stand-ins
+    /// in the place of the instances they stand for. The throttles are the
+    /// scenario's own, else the rasterizer globals' default.
+    pub fn level_far(game: GameId, scenario: &str, selection: Option<BspSelection>, modifier: f32) -> Option<Self> {
+        const THROTTLES: &str = r"levels\preview_only\far_throttles";
+        let documents = |tags: &Tags| {
+            let raw = |group: &[u8; 4], name: &str| tags.raw((group, name)).ok().map(|tag| TagFile::clone(&tag));
+            let mut level = raw(b"scnr", scenario).unwrap_or_else(|| panic!("{game}: the kit has no {scenario}"));
+            let own = level.root().read_tag_ref_path("performance throttles").filter(|path| !path.is_empty());
+            let named = own.or_else(|| {
+                let rasterizer = raw(b"matg", r"globals\globals")?.root().read_tag_ref_path("rasterizer_globals_ref")?;
+                raw(b"rasg", &rasterizer)?.root().read_tag_ref_path("default performance throttles")
+            });
+            let mut throttles = named.as_deref().and_then(|path| raw(b"perf", path)).unwrap_or_else(|| panic!("{game}: {scenario} draws with no throttles"));
+            let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"perf"), THROTTLES.to_owned())) };
+            level.root_mut().field_mut("performance throttles").expect("the scenario's throttles").set(TagFieldData::TagReference(reference)).expect("a reference");
+            {
+                let mut root = throttles.root_mut();
+                let mut sets = root.field_path_mut("Performance Throttles").expect("the sets");
+                let mut block = sets.as_block_mut().expect("a block");
+                if block.is_empty() {
+                    block.add_element();
+                }
+            }
+            {
+                let mut root = throttles.root_mut();
+                let mut lod = root.field_path_mut("Performance Throttles[0]/structure instance lod modifier").expect("the instance lod modifier");
+                lod.set(TagFieldData::Real(modifier)).expect("a real");
+            }
+            let key = |group: &[u8; 4], name: &str| tags.key((group, name)).unwrap_or_else(|why| panic!("{name}: {why}"));
+            vec![(key(b"scnr", scenario), level), (key(b"perf", THROTTLES), throttles)]
+        };
+        Self::loaded_with(game, (b"scnr", scenario), documents, |load, _| {
             load.level(LevelRequest {
                 scenario: scenario.into(),
                 selection,
@@ -100,20 +184,32 @@ impl WorldShot {
         })
     }
 
-    /// One object of the kit on a page of its own; `None` as [`Self::level`].
-    pub fn object(game: GameId, tag: (&[u8; 4], &str)) -> Option<Self> {
-        Self::loaded(game, tag, |load, tag| {
-            load.object(ObjectRequest {
-                tag,
-                settings: ObjectLoadSettings::default(),
-                decorators: Layout::default(),
+    /// [`Self::level`] with `documents` opened over the kit's files as unsaved
+    /// documents: a test's edit of the kit, for a case no kit tag has.
+    pub fn level_with(game: GameId, scenario: &str, selection: Option<BspSelection>, documents: impl FnOnce(&Tags) -> Vec<(TagKey, TagFile)>) -> Option<Self> {
+        Self::loaded_with(game, (b"scnr", scenario), documents, |load, _| {
+            load.level(LevelRequest {
+                scenario: scenario.into(),
+                selection,
+                creation: CreationOptions::default(),
+                previous: None,
                 options: LoadOptions::default(),
-                foreign: None,
             })
         })
     }
 
     fn loaded(game: GameId, tag: (&[u8; 4], &str), load: impl FnOnce(PreviewLoad, TagKey) -> Result<LoadedPreview, LoadError>) -> Option<Self> {
+        Self::loaded_with(game, tag, |_| Vec::new(), load)
+    }
+
+    /// `documents`: tags opened over the kit's files as unsaved documents.
+    fn loaded_with(
+        game: GameId,
+        tag: (&[u8; 4], &str),
+        documents: impl FnOnce(&Tags) -> Vec<(TagKey, TagFile)>,
+        load: impl FnOnce(PreviewLoad, TagKey) -> Result<LoadedPreview, LoadError>,
+    ) -> Option<Self> {
+        static OPENED: AtomicU64 = AtomicU64::new(1);
         let _ = gates::kit_required(game);
         let Some(kit) = kit(game) else {
             gates::skip(game, "no editing kit");
@@ -123,6 +219,18 @@ impl WorldShot {
             gates::skip(game, "no adapter");
             return None;
         }
+        let opened = documents(&kit.tags());
+        let kit = if opened.is_empty() {
+            kit
+        } else {
+            let open = OpenTags::default();
+            for (key, tag) in opened {
+                let version = TagVersion::Document { id: OPENED.fetch_add(1, Ordering::Relaxed), revision: 0 };
+                open.set(key, OpenTag { tag: Arc::new(tag), version });
+            }
+            let store = TagStore::new(Arc::clone(kit.store().backend()), kit.store().instances().clone(), open);
+            TagKit::new(store, kit.definitions_root().into(), kit.forms().clone())
+        };
         let name = tag.1;
         let tags = kit.tags();
         assert!(tags.exists(tag), "{game}: the kit has no {name}");
@@ -265,6 +373,24 @@ impl WorldShot {
         for why in &stats.errors {
             eprintln!("{}: {why}", target.name());
         }
+        texels(gpu, &texture)
+    }
+
+    /// [`Self::target`] of a frame that `change` had its way with: a target
+    /// that later stages write again is read as an earlier stage left it once
+    /// `change` takes them out.
+    pub fn target_changed(&mut self, input: &ViewInput, target: TargetId, change: impl FnOnce(&mut ViewFrame)) -> Vec<f32> {
+        let gpu = drawing_gpu();
+        let (mut state, frame) = self.settled(gpu, input);
+        let mut frame = taken(&mut state, frame);
+        change(&mut frame);
+
+        let frame = Arc::new(frame);
+        let out = SceneTargets::for_frame(gpu, frame.view.size, &frame.stages);
+        let packet = self.preview.world.packet(frame, None, &state);
+        let (stats, texture) = draw_target_until_ready(gpu, &packet, opened(&mut self.caches, gpu), &out, target);
+        assert!(stats.errors.is_empty(), "drawing {}: {}", target.name(), stats.errors.join("\n"));
+        let Some(texture) = texture else { panic!("the frame has no target {}", target.name()) };
         texels(gpu, &texture)
     }
 
@@ -430,6 +556,7 @@ fn graph_caps_for(hdr: HdrFormat, size: [u32; 2]) -> GraphCaps {
             transient: false,
             view_formats: false,
             uniform_limit: 1 << 16,
+            max_volume: 2048,
         },
     }
 }
@@ -539,5 +666,159 @@ mod tests {
     fn ten_bit_channels_start_at_the_low_end() {
         assert_eq!(unpack_rgb10a2(0x3ff), [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(unpack_rgb10a2(0xc000_0000 | 0x3ff << 20), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    /// One picture of [`object_shot`]:
+    /// `<game id>|<group>|<tag path>|<out file>[|<yaw>|<pitch>|<seconds>|<shaders 0/1>|<lights 0/1>]`.
+    #[derive(Debug, PartialEq)]
+    struct ShotSpec {
+        game: GameId,
+        group: [u8; 4],
+        tag: String,
+        out: std::path::PathBuf,
+        /// Radians the camera turns about the object from the one it opens with.
+        yaw: f32,
+        pitch: f32,
+        /// How long the world runs before the picture.
+        seconds: f64,
+        /// The page's Game Shaders switch (on unless given): off, the plain look.
+        shaders: bool,
+        /// Its Default Lights switch (off unless given): Halo 2's alone, and
+        /// only with Game Shaders, as the page offers it.
+        lights: bool,
+    }
+
+    fn parse_shot(spec: &str) -> Result<ShotSpec, String> {
+        let fields: Vec<&str> = spec.split('|').map(str::trim).collect();
+        let [game, group, tag, out, rest @ ..] = fields.as_slice() else {
+            return Err(format!("{spec}: expected <game id>|<group>|<tag path>|<out file>[|<yaw>|<pitch>|<seconds>|<shaders 0/1>|<lights 0/1>]"));
+        };
+        if rest.len() > 5 {
+            return Err(format!("{spec}: more than nine fields"));
+        }
+        let game = GameId::from_id(game).ok_or_else(|| format!("{spec}: no game is called {game}"))?;
+        let group: [u8; 4] = group.as_bytes().try_into().map_err(|_| format!("{spec}: a group has four letters, not {group}"))?;
+        let given = |at: usize| rest.get(at).copied().filter(|field| !field.is_empty());
+        let number = |at: usize| match given(at) {
+            Some(field) => field.parse::<f64>().map_err(|why| format!("{spec}: {field}: {why}")),
+            None => Ok(0.0),
+        };
+        let switch = |at: usize, default: bool| match given(at) {
+            None => Ok(default),
+            Some("1") => Ok(true),
+            Some("0") => Ok(false),
+            Some(field) => Err(format!("{spec}: a switch is 0 or 1, not {field}")),
+        };
+        let (shaders, lights) = (switch(3, true)?, switch(4, false)?);
+        if lights && game != GameId::Halo2 {
+            return Err(format!("{spec}: Default Lights is Halo 2's alone"));
+        }
+        if lights && !shaders {
+            return Err(format!("{spec}: Default Lights needs Game Shaders"));
+        }
+        Ok(ShotSpec {
+            game,
+            group,
+            tag: (*tag).to_owned(),
+            out: (*out).into(),
+            yaw: number(0)? as f32,
+            pitch: number(1)? as f32,
+            seconds: number(2)?,
+            shaders,
+            lights,
+        })
+    }
+
+    /// `<width>x<height>`.
+    fn parse_size(text: &str) -> Result<[u32; 2], String> {
+        let (width, height) = text.trim().split_once('x').ok_or_else(|| format!("{text}: expected <width>x<height>"))?;
+        let side = |side: &str| side.parse::<u32>().ok().filter(|&side| side > 0).ok_or_else(|| format!("{text}: {side} is no size"));
+        Ok([side(width)?, side(height)?])
+    }
+
+    /// The shot tool: any object of a kit by name, on its page as the app
+    /// opens it. `BLAM_RENDER_SHOT` holds the pictures, separated by `;`, each
+    /// `<game id>|<group>|<tag path>|<out file>[|<yaw>|<pitch>|<seconds>|<shaders 0/1>|<lights 0/1>]`:
+    /// the camera turned by `yaw` and `pitch` radians about the object from the
+    /// opening one, the world run `seconds` first, the page's Game Shaders
+    /// (on unless given) and Halo 2's Default Lights (off unless given)
+    /// switches as given. `BLAM_RENDER_SHOT_SIZE`
+    /// (`1280x720`) sets the size. Each picture is written upright as a PNG.
+    /// The kits are the `BLAM_TEST_*` ones; without the variable it draws
+    /// nothing.
+    #[test]
+    fn object_shot() {
+        let Ok(shots) = std::env::var("BLAM_RENDER_SHOT") else { return };
+        let size = std::env::var("BLAM_RENDER_SHOT_SIZE").map_or(Ok([1280, 720]), |text| parse_size(&text)).unwrap_or_else(|why| panic!("{why}"));
+        for spec in shots.split(';').filter(|spec| !spec.trim().is_empty()) {
+            let spec = parse_shot(spec).unwrap_or_else(|why| panic!("{why}"));
+            let options = LoadOptions { game_shaders: spec.shaders, ..LoadOptions::default() };
+            let Some(mut shot) = WorldShot::object_with(spec.game, (&spec.group, spec.tag.as_str()), options) else { continue };
+            shot.advance_to(spec.seconds);
+            let rules = GameRules::of(shot.preview.world.assets.game).camera;
+            let mut camera = shot.opening_camera();
+            camera.orbit(shot.preview.world.assets.bounds.center(), spec.yaw, spec.pitch, std::f32::consts::FRAC_PI_2);
+            let input = shot_input(shot.input(camera.view(rules, size)), &spec);
+            let picture = shot.draw(&input);
+            for why in &picture.stats.errors {
+                eprintln!("{}: {why}", spec.tag);
+            }
+            let [width, height] = picture.size;
+            let upright: Vec<u8> = picture.ldr.chunks_exact(width as usize * 4).rev().flatten().copied().collect();
+            image::save_buffer(&spec.out, &upright, width, height, image::ExtendedColorType::Rgba8)
+                .unwrap_or_else(|why| panic!("{}: {why}", spec.out.display()));
+            eprintln!("{}: {}", spec.tag, spec.out.display());
+        }
+    }
+
+    /// The page's input with the shot's Default Lights switch.
+    fn shot_input(mut input: ViewInput, spec: &ShotSpec) -> ViewInput {
+        if let Some(studio) = &mut input.studio {
+            Arc::make_mut(studio).switches.default_lights = spec.lights;
+        }
+        input
+    }
+
+    /// The shot tool's switches: Game Shaders on and Default Lights off unless
+    /// given; Default Lights only for Halo 2 and with Game Shaders, as the
+    /// page offers it; and it reaches the page's switches.
+    #[test]
+    fn the_shot_tool_takes_the_pages_switches() {
+        let plain = parse_shot(r"halo2_mcc|bipd|objects\characters\masterchief\masterchief|m.png").unwrap();
+        assert_eq!((plain.shaders, plain.lights), (true, false));
+        let lit = parse_shot(r"halo2_mcc|bipd|objects\characters\masterchief\masterchief|m.png|0|0|0|1|1").unwrap();
+        assert_eq!((lit.shaders, lit.lights), (true, true));
+        let unshaded = parse_shot(r"halo3_mcc|vehi|objects\vehicles\warthog\warthog|w.png|||1|0").unwrap();
+        assert_eq!((unshaded.seconds, unshaded.shaders, unshaded.lights), (1.0, false, false));
+        assert!(parse_shot(r"halo3_mcc|vehi|warthog|w.png|0|0|0|1|1").is_err(), "Default Lights is Halo 2's");
+        assert!(parse_shot(r"halo2_mcc|bipd|masterchief|m.png|0|0|0|0|1").is_err(), "Default Lights needs Game Shaders");
+        assert!(parse_shot(r"halo2_mcc|bipd|masterchief|m.png|0|0|0|yes").is_err(), "a switch is 0 or 1");
+        let page = |spec: &ShotSpec| shot_input(everything_of(View::default(), Some(Arc::new(object_page()))), spec).studio.map(|studio| studio.switches.default_lights);
+        assert_eq!(page(&lit), Some(true));
+        assert_eq!(page(&plain), Some(false), "control: off unless given");
+    }
+
+    #[test]
+    fn the_shot_tool_reads_its_shots() {
+        let spec = parse_shot(r"halo4_mcc|bipd|objects\characters\storm_cortana\storm_cortana|/tmp/cortana.png|0.5|-0.25|2").unwrap();
+        assert_eq!(spec, ShotSpec {
+            game: GameId::Halo4,
+            group: *b"bipd",
+            tag: r"objects\characters\storm_cortana\storm_cortana".to_owned(),
+            out: "/tmp/cortana.png".into(),
+            yaw: 0.5,
+            pitch: -0.25,
+            seconds: 2.0,
+            shaders: true,
+            lights: false,
+        });
+        let plain = parse_shot(r"halo3_mcc|vehi|objects\vehicles\warthog\warthog|w.png").unwrap();
+        assert_eq!((plain.yaw, plain.pitch, plain.seconds), (0.0, 0.0, 0.0));
+        assert!(parse_shot("halo3_mcc|vehi|warthog").is_err(), "no out file");
+        assert!(parse_shot("halo3|vehi|warthog|w.png").is_err(), "no such game");
+        assert!(parse_shot("halo3_mcc|vehicle|warthog|w.png").is_err(), "a group of four letters");
+        assert!(parse_shot("halo3_mcc|vehi|warthog|w.png|x").is_err(), "a yaw that is no number");
+        assert_eq!(parse_size("640x360"), Ok([640, 360]));
+        assert!(parse_size("640").is_err() && parse_size("0x360").is_err());
     }
 }

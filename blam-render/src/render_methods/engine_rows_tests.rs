@@ -17,7 +17,7 @@ use blam_tags::math::matrix_math::scale_translation;
 
 use super::engine_rows::{
     ExternTexture, Given, Halo4BspLight, Halo4PieceLight, PieceLight, PieceLights, ReachPieceLight, SkyFollow, Wetness, light_texture, object_row_stamp,
-    sky_follow_transform, view_texture, view_variants, whose, write_nodes, write_object_row, write_view_row,
+    sky_follow_transform, view_texture, view_variants, whose, worn_camouflage, write_nodes, write_object_row, write_view_row,
 };
 use super::render_method_submit::{MaterialTexture, ObjectRows, ViewVariant};
 use crate::cache::texture_table::TextureTable;
@@ -95,7 +95,9 @@ fn frame(world: &RenderWorld, game: GameView) -> ViewFrame {
         layers: LevelLayers::ALL_ON,
         game,
         studio_light: None,
+        camouflaged: false,
         only: None,
+        hidden: Arc::default(),
         stages: FrameDesc::default(),
     }
 }
@@ -203,6 +205,45 @@ fn halo4_soft_depth_reconstructs_distance_for_both_projection_kinds() {
             let depth = clip[2] / clip[3];
             let reconstructed = (a + b * depth) / (c + d * depth);
             assert!((reconstructed - distance).abs() < 1e-4, "{projection:?}: {reconstructed} instead of {distance}");
+        }
+    }
+}
+
+/// Halo 3's soft fade gets the drawing view's numbers (`common.fx` as
+/// `source_patches` changes it): the scene's depth turns into the distance
+/// along the view, perspective or orthographic, and so does the part's own
+/// clip position, which in perspective is its clip w as in the game. With the
+/// game camera's planes the scene's distance is the game's `z_to_w`.
+#[test]
+fn halo3_soft_fade_reads_distance_in_any_view() {
+    let world = world(GameId::Halo3, WorldKind::Level, Vec::new(), PieceLights::default());
+    let mut frame = frame(&world, GameView::Halo3(Box::default()));
+    let (zf, zn) = (0.0078125_f32, 10_240.0_f32);
+    let game = reversed_projection(1.0, 2.0, zf, Some(zn));
+    let orthographic = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0 / 16.0, 0.0],
+        [0.0, 0.0, 1.0, 1.0],
+    ];
+    for projection in [game, orthographic] {
+        frame.view.projection = projection;
+        let row = view_row(ConstantFamily::Halo3, 0, &frame);
+        let [a, b, c, d] = floats(ConstantFamily::Halo3, EngineConstant::SoftDepthToDistance, &row)[0];
+        // `baboon_view_distance` of the patched common.fx.
+        let own = |clip: [f32; 4]| if d != 0.0 { clip[3] } else { (a * clip[3] + b * clip[2]) / (c * clip[3] + d * clip[2]) };
+        for distance in [0.5, 7.0, 15.0] {
+            let clip = frame.view.clip([10.0, 20.0 + distance, 30.0]);
+            let depth = clip[2] / clip[3];
+            let scene = (a + b * depth) / (c + d * depth);
+            assert!((scene - distance).abs() < 1e-3, "{projection:?}: {scene} instead of {distance}");
+            assert!((own(clip) - distance).abs() < 1e-3, "{projection:?}: {} instead of {distance}", own(clip));
+            if projection == game {
+                let k = [zf / (zf - zn), -zn * zf / (zf - zn)];
+                let compiled = k[1] / (depth - k[0]);
+                assert!((scene - compiled).abs() <= compiled * 1e-4, "{scene} against the game's {compiled}");
+                assert_eq!(own(clip), clip[3], "a perspective view keeps the clip w");
+            }
         }
     }
 }
@@ -614,4 +655,59 @@ fn a_view_names_the_targets_of_its_frame() {
     ] {
         assert!(view_texture(role, &frame).is_none(), "{role:?} is sourced by the material or its BSP");
     }
+}
+
+/// Halo 4: `ps_worldspace_normal_axis`, which a decal that writes normals
+/// (Valhalla's cracks, `decals\base_alpha_normal`) reads, carries the
+/// camera's axes, the same as the camera-to-world matrix: orthonormal, so
+/// `EncodeWorldspaceNormal`'s `normalize(mul(n, axis))` is finite for a ground
+/// normal. The control: the zero matrix (Valhalla's black cracks) encodes
+/// that normal as NaN.
+#[test]
+fn valhalla_crack_decal_writes_the_worldspace_normal_axis() {
+    let world = world(GameId::Halo4, WorldKind::Level, Vec::new(), PieceLights::default());
+    let frame = frame(&world, GameView::Halo4(Box::default()));
+    let row = view_row(ConstantFamily::Halo4, 0, &frame);
+    let axis = floats(ConstantFamily::Halo4, EngineConstant::WorldspaceNormalAxis, &row);
+    let camera = floats(ConstantFamily::Halo4, EngineConstant::CameraToWorld, &row);
+    assert_eq!(axis.len(), 3);
+    for (at, column) in axis.iter().enumerate() {
+        assert_eq!(column[..3], camera[at][..3], "column {at}");
+        let length = column[..3].iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((length - 1.0).abs() < 1e-4, "a unit column: {axis:?}");
+    }
+    // `EncodeWorldspaceNormal`: normalize(mul(n, axis)), then the Lambert
+    // rescale.
+    let encode = |n: [f32; 3], axis: &[[f32; 4]]| -> [f32; 2] {
+        let t: [f32; 3] = std::array::from_fn(|c| n[0] * axis[c][0] + n[1] * axis[c][1] + n[2] * axis[c][2]);
+        let length = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+        let t = t.map(|v| v / length);
+        let rescale = (t[2] * 8.0 + 8.0).max(0.0).sqrt();
+        let scale = if rescale > 0.0 { rescale } else { 1.0 };
+        [t[0] / scale + 512.0 / 1023.0, t[1] / scale + 512.0 / 1023.0]
+    };
+    let up = [0.0, 0.0, 1.0];
+    assert!(encode(up, &axis).iter().all(|v| v.is_finite()), "the ground's normal encodes");
+    assert!(encode(up, &[[0.0; 4]; 3]).iter().all(|v| v.is_nan()), "the control: the zero axis gives NaN");
+}
+
+/// A held weapon wears the camouflage of what holds it, as the game sets the
+/// factor of every part of the camouflaged element from that element's amount
+/// (Halo 3 Sapien 0x14086028D, 0x14085D6ED to 0x14085D736): its own where it
+/// has some, else that of the nearest holder up the chain that has some.
+#[test]
+fn a_held_weapon_wears_the_camouflage_of_its_holder() {
+    use blam_sim::objects::object_placement::ObjectIndex;
+    // 0 holds 1, which holds 2; 3 holds itself, a loop the walk must leave.
+    let amounts = [0.75_f32, 0.0, 0.0, 0.0];
+    let parents = [None, Some(ObjectIndex(0)), Some(ObjectIndex(1)), Some(ObjectIndex(3))];
+    let amount = |object: ObjectIndex| amounts.get(object.at()).copied();
+    let parent = |object: ObjectIndex| parents.get(object.at()).copied().flatten();
+    let worn = |own: f32, object: usize| worn_camouflage(own, parents[object], amount, parent, amounts.len());
+    assert_eq!(worn(0.0, 1), 0.75, "the weapon takes its holder's");
+    assert_eq!(worn(0.0, 2), 0.75, "and a thing on the weapon the holder's too");
+    assert_eq!(worn(0.25, 1), 0.25, "its own comes first");
+    assert_eq!(worn(0.0, 0), 0.0, "the holder hangs on nothing");
+    assert_eq!(worn(0.0, 3), 0.0, "a loop of nothing camouflaged ends");
+    assert_eq!(worn_camouflage(0.0, Some(ObjectIndex(9)), amount, parent, 4), 0.0, "an object not there ends the walk");
 }

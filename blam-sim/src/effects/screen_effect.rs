@@ -821,6 +821,8 @@ struct LiveScreen<'a> {
     object: Option<FunctionsAt<'a>>,
     /// It let go of that object when it was made.
     detached: bool,
+    /// The object it goes with, which a view may hide.
+    carrier: Option<ObjectIndex>,
 }
 
 /// An element that shows to any camera near enough.
@@ -831,6 +833,7 @@ struct ShownElement {
     position: [f32; 3],
     /// All of its strength that no camera changes.
     strength: f32,
+    carrier: Option<ObjectIndex>,
 }
 
 impl LiveScreen<'_> {
@@ -844,7 +847,7 @@ impl LiveScreen<'_> {
             }
             let strength = element.falloff(self.age, self.object);
             if strength != 0.0 {
-                shown.push(ShownElement { definition: Arc::clone(self.definition), element: index, position: self.position, strength });
+                shown.push(ShownElement { definition: Arc::clone(self.definition), element: index, position: self.position, strength, carrier: self.carrier });
             }
         }
     }
@@ -901,6 +904,14 @@ impl ScreenEffectWorld {
         self.showing.clear();
     }
 
+    /// What `family` hangs on itself is now `carried`: it draws other
+    /// permutations. What its effects started stays.
+    pub(crate) fn rehang(&mut self, family: &[ObjectIndex], carried: Vec<Carried<ScreenEffectDefinition>>) {
+        self.carried.retain(|screen| !family.contains(&screen.at.object));
+        self.carried.extend(carried);
+        self.carried.sort_by_key(|screen| screen.at.object);
+    }
+
     pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
         let (states, started, time) = (cx.states, cx.started, cx.moment.time);
         if self.last.is_some_and(|last| last > time) {
@@ -926,7 +937,14 @@ impl ScreenEffectWorld {
         for screen in carried.iter().filter(|screen| states.row(screen.at.object).shown) {
             let now = states.now(screen);
             if now.scales[0].or_zero() > 0.0 {
-                show(LiveScreen { definition: &screen.definition, age: now.age, position: origin(&now.frame), object: Some(now.functions), detached: false });
+                show(LiveScreen {
+                    definition: &screen.definition,
+                    age: now.age,
+                    position: origin(&now.frame),
+                    object: Some(now.functions),
+                    detached: false,
+                    carrier: Some(screen.at.object),
+                });
             }
         }
         // One of a hidden object ages on unseen.
@@ -937,6 +955,7 @@ impl ScreenEffectWorld {
                 position: datum.position,
                 object: datum.object.map(|object| states.functions(object)),
                 detached: datum.place.is_none(),
+                carrier: datum.object,
             });
         }
     }
@@ -1007,6 +1026,12 @@ impl ScreenEffectWorld {
     /// `screen_effect_sample`: everything that shows at this camera, the
     /// scenario's global effect first.
     pub fn sample(&self, view: &View) -> ScreenSample {
+        self.sample_shown(view, &|_| true)
+    }
+
+    /// [`Self::sample`] without what goes with an object that `shows` leaves
+    /// out: a view's hidden types take their screen effects along.
+    pub fn sample_shown(&self, view: &View, shows: &dyn Fn(ObjectIndex) -> bool) -> ScreenSample {
         let mut sample = ScreenSample::default();
         if let Some(global) = &self.global {
             // At full strength wherever the camera is: no falloff, no lifetime
@@ -1023,7 +1048,7 @@ impl ScreenEffectWorld {
         }
         let frame = view_frame_of(view);
         let mut taken = Vec::new();
-        for shown in &self.showing {
+        for shown in self.showing.iter().filter(|shown| shown.carrier.is_none_or(shows)) {
             let Some(element) = shown.definition.effects.get(shown.element) else { continue };
             let key = (&shown.definition.tag, shown.element);
             if element.precisely_one && taken.contains(&key) {
@@ -1102,7 +1127,7 @@ mod tests {
 
     /// `definition` 1 unit off the default view.
     fn alive(definition: &Arc<ScreenEffectDefinition>, age: f32) -> LiveScreen<'_> {
-        LiveScreen { definition, age, position: [1.0, 0.0, 0.0], object: None, detached: false }
+        LiveScreen { definition, age, position: [1.0, 0.0, 0.0], object: None, detached: false, carrier: None }
     }
 
     /// What the default view gets in `game` of `live`.
@@ -1114,6 +1139,19 @@ mod tests {
 
     fn lookup(sample: &ScreenSample) -> Option<(&str, f32)> {
         sample.grading.as_ref().map(|(tag, strength)| (tag.path.as_str(), *strength))
+    }
+
+    /// A view that hides the object a screen effect goes with leaves it out;
+    /// a view that hides another keeps it.
+    #[test]
+    fn a_hidden_carrier_takes_its_screen_effect_along() {
+        let placed = definition(vec![graded("carried", 0.75)]);
+        let mut world = ScreenEffectWorld::new(Vec::new(), GameId::Halo4);
+        LiveScreen { carrier: Some(ObjectIndex(3)), ..alive(&placed, 1.0) }.show(world.rules, &mut world.showing);
+        let view = View::default();
+        assert_eq!(lookup(&world.sample(&view)), Some(("carried", 0.75)));
+        assert_eq!(lookup(&world.sample_shown(&view, &|object| object != ObjectIndex(3))), None);
+        assert_eq!(lookup(&world.sample_shown(&view, &|object| object != ObjectIndex(4))), Some(("carried", 0.75)));
     }
 
     /// The strongest lookup wins, the first of two alike, and one at nothing
@@ -1315,5 +1353,141 @@ mod tests {
         assert_eq!(sample.color_replace, [1.0 / 3.0, 2.0 / 3.0, 0.0]);
         sample.accumulate(&replace([0.0, 0.0, 1.0]), 1.0, [0.0; 3]);
         assert_eq!(sample.color_replace, [1.0 / 6.0, 1.0 / 3.0, 0.5]);
+    }
+
+    /// `color` as a row on the left of `matrix`.
+    fn apply(matrix: &Matrix, color: [f32; 3]) -> [f32; 3] {
+        let color = [color[0], color[1], color[2], 1.0];
+        std::array::from_fn(|column| (0..4).map(|row| color[row] * matrix[row][column]).sum())
+    }
+
+    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+        (0..3).all(|axis| (a[axis] - b[axis]).abs() < 1e-3)
+    }
+
+    /// Motion suck is the one setting that adds up: each effect's amount along
+    /// the unit direction to it, by its falloff.
+    #[test]
+    fn motion_suck_adds_up_along_the_way_to_each_effect() {
+        let mut settings = Gen3ScreenSettings::default();
+        assert_eq!(settings.suck(), None, "nothing moved");
+        let sucks = Gen3ScreenSettings { suck: 0.5, ..Default::default() };
+        settings.accumulate(&sucks, 0.5, [0.0, 0.0, 4.0]);
+        settings.accumulate(&sucks, 1.0, [3.0, 0.0, 0.0]);
+        assert_eq!(settings.suck(), Some([0.5, 0.0, 0.25]));
+        settings.accumulate(&Gen3ScreenSettings::default(), 1.0, [3.0, 0.0, 0.0]);
+        assert_eq!(settings.suck(), Some([0.5, 0.0, 0.25]), "no suck adds none");
+    }
+
+    /// `screen_effect_apply_field_of_view_scale`: each stop doubles the
+    /// tangent, and the whole view is held to 150 degrees.
+    #[test]
+    fn the_view_widens_by_stops_up_to_its_limit() {
+        let half = 30f32.to_radians();
+        assert_eq!(Gen3ScreenSettings::default().view_scale(half), 1.0);
+        let one_stop = Gen3ScreenSettings { fov: [0.0, 1.0], ..Default::default() }.view_scale(half);
+        assert!((one_stop - 2.0).abs() < 1e-4, "{one_stop}");
+        let narrower = Gen3ScreenSettings { fov: [1.0, 0.0], ..Default::default() }.view_scale(half);
+        assert!((narrower - 0.5).abs() < 1e-4, "{narrower}");
+        let most = Gen3ScreenSettings { fov: [0.0, 9.0], ..Default::default() }.view_scale(half);
+        assert!((most - 75f32.to_radians().tan() / half.tan()).abs() < 1e-3, "{most}");
+    }
+
+    /// Reach's `c_player_view::render`: its stops are the strongest boost less
+    /// the strongest deboost; each noise is the strongest too.
+    #[test]
+    fn reachs_stops_are_boost_less_deboost_and_noise_takes_the_strongest() {
+        let mut settings = Gen3ScreenSettings::default();
+        assert_eq!(settings.stops(), 0.0);
+        let boost = Gen3ScreenSettings { exposure_boost: 2.0, bright_noise: 0.4, ..Default::default() };
+        let deboost = Gen3ScreenSettings { exposure_deboost: 3.0, dark_noise: 0.8, bright_noise: 0.1, ..Default::default() };
+        settings.accumulate(&boost, 1.0, [0.0; 3]);
+        settings.accumulate(&deboost, 0.5, [0.0; 3]);
+        assert_eq!(settings.stops(), 2.0 - 1.5);
+        assert_eq!(settings.noise(), [0.4, 0.4]);
+        assert_eq!(settings.exposure(), 4.0, "Halo 3's composite reads the boost alone");
+    }
+
+    /// With `BLAM_TEST_H3EK`: 040's lightning (`voi_lightning`) has no
+    /// lifetime, so its time falloff reads the raw age (halo3.dll 0x1801C64E8,
+    /// Ares `screen_effect.cpp:329`). Its periodic flashes and goes dark over a
+    /// minute; an input clamped to 1 would hold one value at every age.
+    #[test]
+    fn kit_halo3_lightning_without_a_lifetime_reads_its_raw_age() {
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo3) else { return };
+        let path = r"levels\solo\040_voi\voi_lightning";
+        let definition = kit.tags().runtime::<ScreenEffectDefinition>((b"sefc", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let element = definition.effects.first().expect("one element");
+        assert!(element.lifetime <= REAL_EPSILON, "no lifetime");
+        let time = element.time_falloff.as_ref().expect("a time falloff");
+        // The camera's share at the effect's center, looking at it.
+        let base = element.camera_falloff(0.0, 0.0);
+        assert!(base > 0.0, "the center sees it: {base}");
+        let falloffs: Vec<f32> = (0..6000)
+            .map(|k| {
+                let age = 0.01 * k as f32;
+                let falloff = element.falloff(age, None);
+                let raw = time.evaluate(age, FALLOFF_RANGE);
+                assert!((falloff - raw).abs() < 1e-5, "the raw age at {age}: {falloff} vs {raw}");
+                falloff * base
+            })
+            .collect();
+        let lit = falloffs.iter().filter(|&&falloff| falloff > 1e-3).count();
+        assert!(lit > 0, "the lightning flashes within a minute");
+        assert!(lit < falloffs.len(), "and goes dark between flashes");
+        let clamped = time.evaluate(1.0, FALLOFF_RANGE) * base;
+        assert!(falloffs.iter().any(|&falloff| (falloff - clamped).abs() > 1e-3), "a clamped input would hold {clamped} at every age");
+    }
+
+    #[test]
+    fn nothing_on_leaves_the_picture_alone() {
+        let settings = Gen3ScreenSettings::default();
+        assert_eq!(settings.color_matrix(), identity());
+        assert_eq!(settings.gamma(), 1.0);
+        assert_eq!(settings.exposure(), 1.0);
+    }
+
+    /// `build_saturation_matrix` at 0 leaves each channel its luminance share.
+    #[test]
+    fn full_desaturation_leaves_only_luminance() {
+        let settings = Gen3ScreenSettings { desaturate: 1.0, ..Default::default() };
+        let grey = apply(&settings.color_matrix(), [1.0, 0.0, 0.0]);
+        assert!(close(grey, [LUMINANCE[0]; 3]), "{grey:?}");
+    }
+
+    /// `build_hue_matrix` turns about the grey axis.
+    #[test]
+    fn a_turn_of_hue_keeps_grey_and_moves_red() {
+        let matrix = Gen3ScreenSettings { hue_right: 120.0, ..Default::default() }.color_matrix();
+        assert!(close(apply(&matrix, [0.5; 3]), [0.5; 3]));
+        assert!(!close(apply(&matrix, [1.0, 0.0, 0.0]), [1.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_full_turn_of_hue_comes_back() {
+        assert!(close(apply(&hue_matrix(0.0), [0.2, 0.5, 0.9]), [0.2, 0.5, 0.9]));
+        assert!(close(apply(&hue_matrix(360.0), [0.2, 0.5, 0.9]), [0.2, 0.5, 0.9]));
+        let turned = Gen3ScreenSettings { hue_left: 30.0, hue_right: 390.0, ..Default::default() };
+        assert!(close(apply(&turned.color_matrix(), [0.2, 0.5, 0.9]), [0.2, 0.5, 0.9]));
+    }
+
+    /// `accumulate_settings`: the strongest of each by its falloff, and a
+    /// filter that fades toward white as its falloff goes.
+    #[test]
+    fn the_strongest_wins_and_a_filter_fades_out_with_its_falloff() {
+        let mut settings = Gen3ScreenSettings::default();
+        let strong = Gen3ScreenSettings { desaturate: 0.8, color_filter: [0.0, 1.0, 1.0], ..Default::default() };
+        settings.accumulate(&strong, 0.5, [0.0; 3]);
+        settings.accumulate(&Gen3ScreenSettings { desaturate: 0.2, ..Default::default() }, 1.0, [0.0; 3]);
+        assert_eq!(settings.desaturate, 0.4);
+        assert_eq!(settings.color_filter[0], 0.5);
+        assert_eq!(settings.color_filter[1], 1.0);
+    }
+
+    /// `postprocess_player_view` holds gamma to 0.01 and 10.
+    #[test]
+    fn gamma_stays_within_its_limits() {
+        assert_eq!(Gen3ScreenSettings { gamma_reduce: 5.0, ..Default::default() }.gamma(), 0.01);
+        assert_eq!(Gen3ScreenSettings { gamma_enhance: 20.0, ..Default::default() }.gamma(), 10.0);
     }
 }

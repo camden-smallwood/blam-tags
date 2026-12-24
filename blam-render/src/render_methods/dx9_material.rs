@@ -4,12 +4,12 @@ use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use blam_shade::interface::{BlockLifetime, TextureKind, UniformBlock, UniformMember};
-use blam_shade::shader_library::{Halo1Vertex, PassRequest, TranslatedPass};
+use blam_shade::shader_library::{Halo1Vertex, Halo2Vertex, PassRequest, ShaderFile, TranslatedPass};
 use blam_shade::uniform_writer::{UniformValue, UniformWriter};
 use blam_sim::objects::object_functions::names::{FunctionName, FunctionsAt};
 use blam_sim::objects::object_states::ObjectLight;
 use blam_sim::render::parameter_animation::{AnimationOwner, Dx9Animation, PassAnimation, PassVisibility, animated_vector};
-use blam_sim::render::render_active_camo_halo1::CeActiveCamo;
+use blam_sim::render::render_active_camo_halo1::{CeActiveCamo, CeUnitCamo};
 use blam_sim::render::render_blend_dx9::{Dx9Blend, Dx9BlendEquation, Dx9BlendFactor};
 use blam_sim::render::render_fog_halo1::{Halo1ViewFog, read_fog_maps};
 use blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS;
@@ -17,9 +17,9 @@ use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::render::render_objects_static_lighting_halo1::{DEFAULT_OBJECT_LIGHTING, RenderLighting};
 use blam_sim::render::render_objects_static_lighting_halo2::Halo2RenderLighting;
 use blam_sim::render::render_view::{mat_row, View};
-use blam_sim::render_methods::halo1_shader::{Halo1EnvironmentShader, Halo1Shader};
+use blam_sim::render_methods::halo1_shader::{Halo1EnvironmentShader, Halo1ModelShader, Halo1Shader};
 use blam_sim::render_methods::material_rules::{ConstantPrecision, MaterialRules};
-use blam_sim::render_methods::render_method_definitions_halo2::{Dx9Pass, H2Extern, H2ExternInputs, H2HudValues, H2ShaderLighting, extern_value};
+use blam_sim::render_methods::render_method_definitions_halo2::{Dx9Pass, H2Extern, H2ExternInputs, H2HudValues, H2ShaderLighting, Halo2ShaderLevel, extern_value};
 use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage, ExternTexture};
 use blam_sim::render_methods::surface_shader::SurfaceShader;
 use blam_tags::bitmap::BitmapHeader;
@@ -34,11 +34,13 @@ use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, DepthB
 use crate::rasterizer::rasterizer_vertex_definitions::{VertexLayout, screen_quad_layout};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_instance::InstanceLighting;
-use crate::render::render_mesh::{StreamDesc, layout_id_with};
+use crate::render::render_mesh::{MeshId, StreamDesc, layout_id_with};
 use crate::render::render_object_model::PrtKind;
 use crate::render::render_objects_halo2;
+use crate::decorators::decorators_halo2::view_constant_rows;
 use crate::render::render_water_halo2::carried_bumpenv;
-use crate::render::render_world::WorldKind;
+use crate::render::views::game_views::Halo2View;
+use crate::render::render_world::{WorldKind, WorldRef};
 use crate::render::render_stages::{CopyWhen, OverrideValue, TargetRef};
 use crate::render::render_structure::LightKind;
 use crate::render_methods::engine_rows::{light_texture, view_texture};
@@ -49,7 +51,7 @@ use crate::render_methods::render_method_submit::{
     VertexKind, next_revision,
 };
 use crate::render_methods::render_method_submit_dx9::{
-    ALWAYS, DX9_REFLECTION_SCALE, Dx9Address, Dx9Compare, Dx9Cull, Dx9Depth, Dx9DepthBias, Dx9DrawPass, Dx9DrawTexture, Dx9Target, Dx9TextureSource,
+    ALWAYS, DX9_REFLECTION_SCALE, DX9_TINT_REGISTERS, Dx9Address, Dx9Compare, Dx9Cull, Dx9Depth, Dx9DepthBias, Dx9DrawPass, Dx9DrawTexture, Dx9Target, Dx9TextureSource,
 };
 use crate::render_methods::render_method_submit_halo1::{self as ce, halo1_passes};
 use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, TEXACCUM_TARGET, WATER_REFRACTION_TARGET, fill_template, halo2_passes, sky_passes, vertex_for, water_grid_pass};
@@ -80,6 +82,26 @@ impl Default for Dx9Part {
         Self {
             permutation: 0, turn: 0, light: LightKind::None, prt: PrtKind::None,
             layout: None, classification: None, plane: [0.0; 3],
+        }
+    }
+}
+
+/// Which vertex stage a Halo 2 pass gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VertexChoice {
+    /// Ours where one was written from the pass's vertex shader.
+    Ours,
+    /// Always the kit's own shader, translated. The water grid's vertices are
+    /// the grid's, which the kit shader places through the registers
+    /// `render_water` fills (`decorator_bank`); ours read world vertices.
+    Kit,
+}
+
+impl VertexChoice {
+    fn of(self, vertex: Halo2Vertex, classification: Option<u8>) -> Halo2Vertex {
+        match (self, vertex) {
+            (Self::Kit, Halo2Vertex::Translated(ShaderFile::Tag { name, .. })) => Halo2Vertex::Decorator(format!("{name}[{}]", classification.unwrap_or(0))),
+            (_, vertex) => vertex,
         }
     }
 }
@@ -306,6 +328,7 @@ pub fn layer_entry(layer: Dx9Layer) -> EntryName {
         L::ObjectLightmap => "h2 object lightmap",
         L::Prt => "h2 prt",
         L::Environment => "h2 environment",
+        L::Decal => "h2 decal layer",
         L::SelfIllumination => "h2 self-illumination",
         L::Overlay => "h2 overlay",
         L::LightDiffuse => "h2 light diffuse",
@@ -320,9 +343,6 @@ pub fn layer_entry(layer: Dx9Layer) -> EntryName {
         L::ActiveCamo => "h2 active camo",
         L::WaterEdgeBlend => "h2 water edge blend",
         L::Transparent => "h2 transparent",
-        L::ShieldDamaged => "h2 shield damaged",
-        L::Overshield => "h2 overshield",
-        L::HologramBloom => "h2 hologram bloom",
         L::Bloom => "h2 selfibloomination",
         L::ShadowCaster => "h2 shadow caster",
         L::ShadowMask => "h2 shadow mask",
@@ -372,7 +392,14 @@ enum Dx9Source {
     Register { register: u32, base: [f32; 4], changes: Box<[RegisterChange]> },
     TextureRows,
     TextureRow(usize),
-    Tint(bool),
+    /// One of the pass's `Vn10` to `Vn15`, from 0.
+    Tint(usize),
+    /// c21 to c25 of a `water` shader's section (MCC Sapien `0x812340`).
+    WaterRows,
+    /// Halo 2's view constants c4 to c7, from 0.
+    H2ViewRow(usize),
+    /// Halo CE's c4 and c5, from 0 ([`ce_eye_rows`]).
+    CeEyeRow(usize),
     LightDirect,
     LightIndirect,
     CeLight,
@@ -400,6 +427,7 @@ enum RegisterChange {
     Camo(usize),
     Extern(usize, H2Extern),
     CarriedBump(u8),
+    WaterSection(u8),
     WaterTint,
     WaterFog,
     WaterRippleBias,
@@ -434,7 +462,7 @@ impl Dx9Material {
         let place = Dx9Place::Structure;
         let part = Dx9Part { layout: Some(layout), classification: Some(1), ..Dx9Part::default() };
         let description = water_grid_pass(form);
-        Self::from_descriptions(cx, shader, place, part, SurfaceInputs::default(), [description]).map(Arc::new)
+        Self::from_descriptions(cx, shader, place, part, SurfaceInputs::default(), [description], VertexChoice::Kit).map(Arc::new)
     }
 
     pub fn turns(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Part) -> u16 {
@@ -481,12 +509,12 @@ impl Dx9Material {
     fn build(cx: &MaterialBuild<'_>, shader: &SurfaceShader, place: Dx9Place, part: Dx9Part, inputs: SurfaceInputs) -> Result<Self, String> {
         let selected = descriptions(shader, place, &part).into_iter()
             .filter_map(|(turn, description)| (turn == part.turn).then_some(description));
-        Self::from_descriptions(cx, shader, place, part, inputs, selected)
+        Self::from_descriptions(cx, shader, place, part, inputs, selected, VertexChoice::Ours)
     }
 
     fn from_descriptions(
         cx: &MaterialBuild<'_>, shader: &SurfaceShader, place: Dx9Place, part: Dx9Part, inputs: SurfaceInputs,
-        descriptions: impl IntoIterator<Item = Dx9DrawPass>,
+        descriptions: impl IntoIterator<Item = Dx9DrawPass>, choice: VertexChoice,
     ) -> Result<Self, String> {
         let (rules, receives) = match shader {
             SurfaceShader::Halo1(shader) => {
@@ -511,7 +539,7 @@ impl Dx9Material {
             let vertex = vertex_kind(place, &part);
             match (&description.template, &mut description.request) {
                 (Some(template), PassRequest::Halo2 { vertex: stage, og_xbox_mip_slots, .. }) => {
-                    let selected = vertex_for(template, place, vertex, part.classification);
+                    let selected = choice.of(vertex_for(template, place, vertex, part.classification), part.classification);
                     *stage = if place == Dx9Place::Sky { selected.at_far_plane() } else { selected };
                     *og_xbox_mip_slots = crate::render_methods::render_method_submit_halo2::og_xbox_mip_slots(template, cx.tags);
                 }
@@ -530,6 +558,7 @@ impl Dx9Material {
                 faults.push(why);
                 continue;
             }
+            description.water_section = matches!(shader, SurfaceShader::Halo2(shader) if shader.water());
             entries.push(Dx9PassPlan::build(cx, description, &translated, place, &part, rules, &inputs));
         }
         if entries.iter().all(|plan| ce_fog_screen(plan.entry)) && !faults.is_empty() {
@@ -573,6 +602,7 @@ impl Dx9Material {
             for (register, value) in writes.vertex_c15_c25[..6].iter_mut().zip(moment.point_rows()) {
                 *register = Some(value);
             }
+            // c21 to c25 in the order the model upload writes them (0x4C2690).
             let light = moment.ce_lighting();
             let light = override_rows(draw, "u_ce_light").unwrap_or(&light);
             for (register, &value) in writes.vertex_c15_c25[6..].iter_mut().zip(light) {
@@ -637,7 +667,7 @@ pub(crate) fn descriptions(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Pa
                 passes.retain(|draw| draw.template.as_ref().is_some_and(|pass| pass.place == 0 && pass.implementation == 0));
                 passes.truncate(1);
             } else {
-                add_h2_entry_variants(&mut passes, shader.flags, place);
+                add_h2_entry_variants(&mut passes, place);
             }
             (below..level.max_pixels, passes)
         }).collect(),
@@ -667,14 +697,11 @@ pub(crate) fn descriptions(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Pa
     all
 }
 
-fn add_h2_entry_variants(passes: &mut Vec<Dx9DrawPass>, flags: u16, place: Dx9Place) {
+fn add_h2_entry_variants(passes: &mut Vec<Dx9DrawPass>, place: Dx9Place) {
     use crate::render::views::render_player_view_halo2::entries;
 
     let mut variants = Vec::new();
     for pass in passes.iter_mut() {
-        if flags & 1 != 0 && place == Dx9Place::Structure && pass.layer == Dx9Layer::Transparent {
-            pass.entry = entries::WATER;
-        }
         if place == Dx9Place::Object {
             if pass.layer == Dx9Layer::LightmapPerVertex {
                 // Baked scenery uses implementation 1 of the lightmap pass,
@@ -690,6 +717,9 @@ fn add_h2_entry_variants(passes: &mut Vec<Dx9DrawPass>, flags: u16, place: Dx9Pl
                 variants.push(Dx9DrawPass { entry, ..pass.clone() });
             }
             if let Some(entry) = entries::hologram_group_entry(pass.entry).filter(|entry| *entry != pass.entry) {
+                variants.push(Dx9DrawPass { entry, ..pass.clone() });
+            }
+            if let Some(entry) = entries::camouflage_group_entry(pass.entry) {
                 variants.push(Dx9DrawPass { entry, ..pass.clone() });
             }
             let light_pass = match pass.layer {
@@ -725,7 +755,10 @@ fn ce_receiver_passes(wall: &Halo1EnvironmentShader, permutation: i16) -> [Dx9Dr
             vertex: Halo1Vertex::Kit(vs.to_owned()), file: ps.to_owned(), entry: function.to_owned(), alpha_reference: None,
         };
         let mut draw = Dx9DrawPass::new(entry, layer, request, Dx9Depth { compare: Some(Dx9Compare::Equal), write: false });
-        draw.cull = Dx9Cull::Front;
+        // CULLMODE 3, as the walls draw the same triangles: the diffuse
+        // lights 0x621A8A, the shadows 0x682F41, the specular lights
+        // 0x683785. The other face would fail the equal depth everywhere.
+        draw.cull = Dx9Cull::Back;
         draw.channels = [true, true, true, entry == CE_SHADOW];
         draw.blend = Some(Dx9Blend { source, destination, equation: Dx9BlendEquation::Add, constant: [0; 4] });
         let scale = wall.bump_map.scale;
@@ -827,8 +860,15 @@ fn ce_extras(cx: &MaterialBuild<'_>, pass: &mut Dx9DrawPass) {
             if camo.tint_edge_density && let PassRequest::Halo1 { entry, .. } = &mut pass.request {
                 "main_T0_P1".clone_into(entry);
             }
-            pass.texture_rows[0] = [camo.refraction / 320.0, camo.falloff, 0.0, 0.0];
-            pass.texture_rows[1] = row4(camo.tint, 0.0);
+            // The weight is the unit's `CeUnitCamo::hyper_stealth`, which grows
+            // only while its camouflage was given again (flag 4, MCC Sapien
+            // 0x54844C), and only the cheats set that flag; no game variant
+            // runs here either (0x4F97A0). A unit starts at rest, so none of
+            // the second set is mixed in.
+            let look = camo.look(CeUnitCamo::default().hyper_stealth);
+            // MCC Sapien 0x62E93B divides by 240.
+            pass.texture_rows[0] = [look.refraction / 240.0, look.falloff, 0.0, 0.0];
+            pass.texture_rows[1] = row4(look.tint, 0.0);
             let bitmap = camo.distortion.as_deref().map_or(BitmapUse::Empty(DefaultImage::Gray), |path| bitmap_use(cx, path, DefaultImage::Gray));
             pass.textures.push(Dx9DrawTexture::bitmap(0, TextureKind::Cube, bitmap));
         }
@@ -898,26 +938,14 @@ impl Dx9PassPlan {
             textures.push(texture);
             stand_ins.push(stand_in);
         }
-        let mut sharing = Sharing::Stage;
         let mut animates = rows.iter().any(|row| row.lifetime == BlockLifetime::Material);
         for texture in &textures {
-            match texture {
-                TextureSlotPlan::Frames { animation, .. } => {
-                    let animation = &texture_animations[usize::from(*animation)];
-                    animates |= animation.moves();
-                    if object_animation(animation) {
-                        sharing = Sharing::Object;
-                    }
-                }
-                TextureSlotPlan::Extern(role, _) => {
-                    let one_page = inputs.lightmap.as_deref().is_some_and(|pages| pages.pages.len() == 1);
-                    if *role != ExternTexture::LightmapIntensity || !one_page {
-                        sharing = Sharing::Object;
-                    }
-                }
-                TextureSlotPlan::Own(_) => {}
+            if let TextureSlotPlan::Frames { animation, .. } = texture {
+                animates |= texture_animations[usize::from(*animation)].moves();
             }
         }
+        let one_page = inputs.lightmap.as_deref().is_some_and(|pages| pages.pages.len() == 1);
+        let sharing = texture_sharing(&textures, |at| object_animation(&texture_animations[usize::from(at)]), one_page);
         let facts = EntryFacts { sharing, animates, variant: ViewVariant(0), copies_frame: description.copies_frame, instanced: false };
         Self {
             entry: description.entry, layer: description.layer, pixels: description.pixels.clone(), distance: description.distance.clone(),
@@ -994,12 +1022,41 @@ fn rasterizer_map(cx: &MaterialBuild<'_>, name: &str, kind: TextureKind, sampler
 const FOG_NAMES: [&str; 4] = ["c_fog_color_correction_0", "c_fog_color_correction_E", "c_fog_color_correction_1", "c_fog_color"];
 const GLOW_NAMES: [&str; 3] = ["c_plasma_animation", "c_primary_color", "c_secondary_color"];
 
+/// Pixel c0 to c2, which a Halo 2 `water` shader's section draw takes from
+/// the water definition (MCC Sapien `0x812340` writes 3 rows from 0).
+const SECTION_WATER_ROWS: u8 = 3;
+
+/// Halo CE's vertex c4 and c5: the eye with 2 in `w`, and the way the view
+/// looks with ½ (MCC Sapien `0x4C2990` uploads them with the view's matrix,
+/// c0 to c5, at `0x4C2AC3`). The kit's stages read them as `C_EYE_POSITION`,
+/// `C_TWO`, `C_EYE_FORWARD` and `C_ONE_HALF`: the diffuse light's falloff is
+/// centered by the ½, the mirror reads the eye's way in tangent space, the
+/// detail objects fade by the distance along it.
+pub(crate) fn ce_eye_rows(view: &blam_sim::render::render_view::View) -> [[f32; 4]; 2] {
+    [row4(view.position, 2.0), row4(view.forward, 0.5)]
+}
+
 fn named_register(shader: &TranslatedPass, wanted: &str) -> Option<u32> {
     shader.registers.iter().find(|binding| binding.source == wanted).map(|binding| binding.register)
 }
 
 fn array_row(member: &UniformMember, at: usize) -> UniformMember {
     UniformMember { offset: member.offset + member.stride * at as u32, stride: 0, count: 1, ..member.clone() }
+}
+
+/// Whether a plan's textures can be bound once for a stage. A texture of its
+/// own, a frame target among them, is the same for every draw: the game binds
+/// a frame target by its number alone (MCC Sapien `0x5F7EF0`; the camouflage
+/// draw `0x62DC00` binds target 2 to stage 2 at `0x62E41E`), and the copy into
+/// it is the pass's `copies_frame`. Frames picked by an object function, and
+/// every extern but a lightmap of one page, are each object's own.
+fn texture_sharing(textures: &[TextureSlotPlan], object_animated: impl Fn(u16) -> bool, one_lightmap_page: bool) -> Sharing {
+    let per_object = textures.iter().any(|texture| match texture {
+        TextureSlotPlan::Frames { animation, .. } => object_animated(*animation),
+        TextureSlotPlan::Extern(role, _) => *role != ExternTexture::LightmapIntensity || !one_lightmap_page,
+        TextureSlotPlan::Own(_) => false,
+    });
+    if per_object { Sharing::Object } else { Sharing::Stage }
 }
 
 fn object_animation(animation: &Dx9Animation) -> bool {
@@ -1011,7 +1068,7 @@ fn register_lifetime(changes: &[RegisterChange]) -> BlockLifetime {
         RegisterChange::Animated(_, animations) => animations.iter().any(object_animation),
         RegisterChange::Glow(_) => false,
         RegisterChange::CeAnimation | RegisterChange::Eye | RegisterChange::Color { .. } | RegisterChange::Camo(_) | RegisterChange::Extern(_, _)
-        | RegisterChange::CarriedBump(_) | RegisterChange::WaterTint | RegisterChange::WaterFog | RegisterChange::WaterRippleBias | RegisterChange::ModelFog(_)
+        | RegisterChange::CarriedBump(_) | RegisterChange::WaterSection(_) | RegisterChange::WaterTint | RegisterChange::WaterFog | RegisterChange::WaterRippleBias | RegisterChange::ModelFog(_)
         | RegisterChange::CeSkyFog | RegisterChange::ReceiverColor | RegisterChange::ReceiverSpecular => true,
     });
     if per_draw { BlockLifetime::Draw } else { BlockLifetime::Material }
@@ -1057,7 +1114,16 @@ pub(super) fn compile_rows(pass: &Dx9DrawPass, shader: &TranslatedPass) -> (Box<
     for &(register, stage) in &pass.carried_bumps {
         registers.entry(register).or_default().1.push(RegisterChange::CarriedBump(stage));
     }
-    if pass.entry == CE_DIFFUSE {
+    if pass.water_section {
+        for row in 0..SECTION_WATER_ROWS {
+            registers.entry(u32::from(row)).or_default().1.push(RegisterChange::WaterSection(row));
+        }
+    }
+    if matches!(pass.entry, CE_DIFFUSE | CE_SHADOW) {
+        // The light's color, or the shadow's `1 - local_shadow_color`: the
+        // pixel stage's c0 either way, `w` 1 (MCC Sapien: the diffuse light's
+        // at 0x622372, the shadow's at 0x683572). The pixel registers are one
+        // bank beside a kit vertex stage, so the draw's `c0` is put here.
         let register = named_register(shader, "c0").unwrap_or(0);
         registers.entry(register).or_default().1.push(RegisterChange::ReceiverColor);
     } else if matches!(pass.entry, CE_SPECULAR | CE_SPOT_SPECULAR) {
@@ -1113,20 +1179,53 @@ pub(super) fn compile_rows(pass: &Dx9DrawPass, shader: &TranslatedPass) -> (Box<
                     pixel_row(pass, &registers, lifetime, array_row(member, register as usize), register, &mut rows);
                 }
             } else if member.name == "vertex_c" {
-                for at in 0..(member.count as usize).min(10 + DX9_TEXTURE_ROWS) {
-                    let (source, wanted) = match at {
-                        0..=3 => (Dx9Source::ViewProjection(at), BlockLifetime::Draw),
-                        6..=9 if matches!(pass.request, PassRequest::Halo1 { .. }) => {
+                let texture_row = |row: usize| if fixed_texture_rows {
+                    (Dx9Source::Fixed(pass.texture_rows[row]), BlockLifetime::Material)
+                } else {
+                    (Dx9Source::TextureRow(row), texture_lifetime)
+                };
+                for at in 0..member.count as usize {
+                    let (source, wanted) = if matches!(pass.request, PassRequest::Halo1 { .. }) {
+                        match at {
+                            0..=3 => (Dx9Source::ViewProjection(at), BlockLifetime::Draw),
+                            // The eye and the way it looks (`C_EYE_POSITION`,
+                            // `C_TWO`, `C_EYE_FORWARD`, `C_ONE_HALF`), which
+                            // the view's upload writes with c0 to c3.
+                            4..=5 => (Dx9Source::CeEyeRow(at - 4), BlockLifetime::Draw),
                             // Kit CE vertices (including environment_fog.vsh)
                             // read fog from c6-c9, not the replacement stages' rows.
-                            (Dx9Source::FogVertexRegister(at - 6), BlockLifetime::Draw)
+                            6..=9 => (Dx9Source::FogVertexRegister(at - 6), BlockLifetime::Draw),
+                            13..=17 if ce_receiver(pass.entry) => (Dx9Source::CeLightRegister(at - 13), BlockLifetime::Draw),
+                            10..20 => texture_row(at - 10),
+                            _ => continue,
                         }
-                        13..=17 if ce_receiver(pass.entry) => (Dx9Source::CeLightRegister(at - 13), BlockLifetime::Draw),
-                        10.. if fixed_texture_rows => (Dx9Source::Fixed(pass.texture_rows[at - 10]), BlockLifetime::Material),
-                        10.. => (Dx9Source::TextureRow(at - 10), texture_lifetime),
-                        _ => continue,
+                    } else {
+                        // Halo 2's bank: the view (MCC Sapien `0xA6E660`), a
+                        // pass's `Cn n` at c(18 + n) (`0xA7ED5A`) and `Vn n` at
+                        // c(192 + n) (`0xA7ECAB`), and the identity for the
+                        // decompression rows, our vertices being whole.
+                        match at {
+                            0..=3 => (Dx9Source::ViewProjection(at), BlockLifetime::Draw),
+                            4..=7 => (Dx9Source::H2ViewRow(at - 4), BlockLifetime::Draw),
+                            H2_FIRST_CN..H2_AFTER_CN => texture_row(at - H2_FIRST_CN),
+                            H2_POSITION_DECOMPRESSION => (Dx9Source::Fixed([1.0, 1.0, 1.0, 0.0]), BlockLifetime::Material),
+                            H2_TEXCOORD_DECOMPRESSION => (Dx9Source::Fixed([1.0, 1.0, 0.0, 0.0]), BlockLifetime::Material),
+                            H2_FIRST_TINT..H2_AFTER_TINT => match tint_source(pass, at - H2_FIRST_TINT) {
+                                Some(source) => source,
+                                None => continue,
+                            },
+                            _ => continue,
+                        }
                     };
                     if lifetime == wanted {
+                        rows.push(Row { member: array_row(member, at), source, lifetime });
+                    }
+                }
+            } else if member.name == "u_tints" {
+                for at in 0..(member.count as usize).min(DX9_TINT_REGISTERS) {
+                    if let Some((source, wanted)) = tint_source(pass, at)
+                        && lifetime == wanted
+                    {
                         rows.push(Row { member: array_row(member, at), source, lifetime });
                     }
                 }
@@ -1183,7 +1282,7 @@ fn ce_fog_screen(entry: EntryName) -> bool {
 }
 
 fn texture_lifetime(pass: &Dx9DrawPass) -> BlockLifetime {
-    let depends_on_draw = ce_vertex_fog(pass) || ce_model(pass) || ce_fog_screen(pass.entry) || pass.first_map_by_distance
+    let depends_on_draw = pass.entry == ce::CAMOUFLAGE || ce_vertex_fog(pass) || ce_model(pass) || ce_fog_screen(pass.entry) || pass.first_map_by_distance
         || pass.own_animation.as_ref().is_some_and(|animation| animation.reads_outputs())
         || pass.externs.iter().any(|(target, _)| matches!(target, Dx9Target::Row { .. }))
         || pass.animated_row_values.iter().any(|(_, _, list)| list.iter().any(object_animation))
@@ -1191,18 +1290,40 @@ fn texture_lifetime(pass: &Dx9DrawPass) -> BlockLifetime {
     if depends_on_draw { BlockLifetime::Draw } else { BlockLifetime::Material }
 }
 
+/// Halo 2's vertex registers: where a pass's `Cn` constants start and end,
+/// the decompression rows of position and texture coordinates, and where
+/// [`Dx9Tints`](super::render_method_submit_dx9::Dx9Tints) are (`Vn10`).
+const H2_FIRST_CN: usize = 18;
+const H2_AFTER_CN: usize = H2_FIRST_CN + DX9_TEXTURE_ROWS;
+const H2_POSITION_DECOMPRESSION: usize = 170;
+const H2_TEXCOORD_DECOMPRESSION: usize = 172;
+const H2_FIRST_TINT: usize = 202;
+const H2_AFTER_TINT: usize = H2_FIRST_TINT + DX9_TINT_REGISTERS;
+
+/// c21 to c25 for a section of `shader`: only a `water` shader's read the
+/// view's (MCC Sapien `0xAA7CF2`, `0xAA8208`); the rest keep the pass's own.
+pub(super) fn water_rows(shader: &SurfaceShader, view: Option<&Halo2View>) -> Option<[[f32; 4]; 5]> {
+    let SurfaceShader::Halo2(shader) = shader else { return None };
+    if !shader.water() {
+        return None;
+    }
+    view?.water_vertex_rows
+}
+
+/// Where the tint register `register` comes from, and in which block.
+fn tint_source(pass: &Dx9DrawPass, register: usize) -> Option<(Dx9Source, BlockLifetime)> {
+    let list = pass.tints.animated.get(register)?;
+    let per_draw = pass.externs.iter().any(|(target, _)| matches!(target, Dx9Target::Tint { register: at, .. } if *at == register))
+        || list.iter().any(|(_, list)| list.iter().any(object_animation));
+    let wanted = if per_draw { BlockLifetime::Draw } else { BlockLifetime::Material };
+    let base = pass.tints.values[register];
+    Some((if list.is_empty() && !per_draw { Dx9Source::Fixed(base) } else { Dx9Source::Tint(register) }, wanted))
+}
+
 fn vertex_source(pass: &Dx9DrawPass, name: &str, lifetime: BlockLifetime) -> Option<Dx9Source> {
     let (source, wanted) = match name {
         "u_texture_rows" => (Dx9Source::TextureRows, texture_lifetime(pass)),
-        "u_tint_facing" | "u_tint_glancing" => {
-            let facing = name == "u_tint_facing";
-            let list = if facing { &pass.animated_tint_facing } else { &pass.animated_tint_glancing };
-            let per_draw = pass.externs.iter().any(|(target, _)| matches!(target, Dx9Target::Tint { facing: at, .. } if *at == facing))
-                || list.iter().any(|(_, list)| list.iter().any(object_animation));
-            let wanted = if per_draw { BlockLifetime::Draw } else { BlockLifetime::Material };
-            let base = if facing { pass.tint_facing } else { pass.tint_glancing };
-            (if list.is_empty() && !per_draw { Dx9Source::Fixed(base) } else { Dx9Source::Tint(facing) }, wanted)
-        }
+        "u_water_rows" => (Dx9Source::WaterRows, BlockLifetime::Draw),
         "zwriteout" => (Dx9Source::Fixed([1.0; 4]), lifetime),
         "u_reflection_scale" => (Dx9Source::Fixed([DX9_REFLECTION_SCALE, 0.0, 0.0, 0.0]), BlockLifetime::Draw),
         "u_light_direct" => (Dx9Source::LightDirect, BlockLifetime::Draw),
@@ -1236,6 +1357,8 @@ struct Moment<'a> {
     colors: [[f32; 3]; 4],
     center: [f32; 3],
     fog: Option<&'a Halo1ViewFog>,
+    /// Whether Halo CE's object draws with `model_fogged.vsh`.
+    planar_fog: bool,
     ce_light: RenderLighting,
     h2_light: Option<Halo2RenderLighting>,
     h2_shader: H2ShaderLighting,
@@ -1294,6 +1417,16 @@ impl<'a> Moment<'a> {
             _ if draw.stage == StageId::MirrorView => view.mirror.as_ref().map(|mirror| &mirror.fog),
             _ => Some(&view.fog),
         }).filter(|fog| fog.atmospheric_density > 0.0 || fog.planar.mode != 0);
+        // A shader with `true atmospheric fog` takes no planar fog.
+        let planar_fog = reads_object && material.place == Dx9Place::Object && match &material.shader {
+            SurfaceShader::Halo1(shader) => !matches!(&**shader,
+                Halo1Shader::Model(Halo1ModelShader { true_atmospheric_fog: true, .. })
+                | Halo1Shader::Environment(Halo1EnvironmentShader { true_atmospheric_fog: true, .. })),
+            _ => false,
+        } && fog.is_some_and(|fog| {
+            let sphere = draw.world.sphere(draw.instance);
+            fog.planar_fog_reaches(sphere.center, sphere.radius)
+        });
         let (h2_shader, pixel_precision) = match &material.shader {
             SurfaceShader::Halo2(shader) => (shader.lighting, MaterialRules::HALO2.pixel_constants),
             _ => (DEFAULT_H2_SHADER_LIGHT, ConstantPrecision::Float),
@@ -1311,8 +1444,8 @@ impl<'a> Moment<'a> {
             outputs: if index.is_some() { (*OUTPUTS).map(|name| functions.get(name).value) } else { [0.0; 4] },
             colors: object.map_or([[1.0; 3]; 4], |object| object.change_colors),
             center: if reads_object { draw.world.sphere(draw.instance).center } else { draw.view.position },
-            fog, ce_light, h2_light, h2_shader, pixel_precision, pass_light, hud,
-            camouflage: object.map_or(0.0, |object| object.camo),
+            fog, planar_fog, ce_light, h2_light, h2_shader, pixel_precision, pass_light, hud,
+            camouflage: object.map_or(0.0, |object| draw.frame.camouflage(object)),
         }
     }
 
@@ -1357,6 +1490,10 @@ impl<'a> Moment<'a> {
             rows[1][3] += u.offset(self.time);
             rows[2][3] += v.offset(self.time);
         }
+        if pass.entry == ce::CAMOUFLAGE {
+            // The bend grows with the amount (MCC Sapien 0x62E943).
+            rows[0][0] *= self.camouflage;
+        }
         if pass.first_map_by_distance {
             // 0x7B1800 and 0x7B22D0 use depth along the camera, not range.
             let scale = view_depth(self.draw.view, self.center);
@@ -1367,10 +1504,14 @@ impl<'a> Moment<'a> {
             }
         }
         if ce_model(pass) || immediate_glass(pass) {
+            // Ambient, first color, second direction, second color.
             let light = self.stage_ce_lighting(pass);
-            rows[4..8].copy_from_slice(&[light[0], light[2], light[3], light[4]]);
+            rows[4..8].copy_from_slice(&[light[4], light[1], light[2], light[3]]);
         }
-        if ce_vertex_fog(pass) {
+        // The lit model passes alone: a shadow or camouflage pass on the same
+        // stage has other uses for the first color's alpha.
+        let model_fog = self.planar_fog && ce_model(pass) && pass.named.iter().any(|(name, _)| *name == FOG_NAMES[0]);
+        if ce_vertex_fog(pass) || model_fog {
             rows[9] = self.fog.map_or([0.0; 4], |fog| fog.vertex_constants().c9);
         }
         if ce_fog_screen(pass.entry)
@@ -1386,9 +1527,9 @@ impl<'a> Moment<'a> {
         rows
     }
 
-    fn tint(&self, pass: &Dx9DrawPass, facing: bool) -> [f32; 4] {
-        let (mut tint, animations) = if facing { (pass.tint_facing, &pass.animated_tint_facing) } else { (pass.tint_glancing, &pass.animated_tint_glancing) };
-        for (mask, animations) in animations {
+    fn tint(&self, pass: &Dx9DrawPass, register: usize) -> [f32; 4] {
+        let mut tint = pass.tints.values[register];
+        for (mask, animations) in &pass.tints.animated[register] {
             if let Some(value) = animated_vector(animations, self.time, self.owner) {
                 for (lane, yes) in mask.iter().enumerate() {
                     if *yes {
@@ -1398,28 +1539,16 @@ impl<'a> Moment<'a> {
             }
         }
         for &(target, which) in &pass.externs {
-            if let Dx9Target::Tint { facing: wanted, component } = target && facing == wanted {
+            if let Dx9Target::Tint { register: wanted, component } = target && register == wanted {
                 tint[component] = self.extern_value(which)[component];
             }
         }
         tint
     }
 
+    /// c21 to c25 in the game's order (`RenderLighting::vertex_rows`).
     fn ce_lighting(&self) -> [[f32; 4]; 5] {
-        let distant = |at: usize| {
-            if at < usize::from(self.ce_light.distant_light_count) {
-                self.ce_light.distant[at].color
-            } else {
-                [0.0; 3]
-            }
-        };
-        [
-            row4(self.ce_light.ambient, 0.0),
-            row4(self.ce_light.distant[0].direction, 0.0),
-            row4(distant(0), 0.0),
-            row4(self.ce_light.distant[1].direction, 0.0),
-            row4(distant(1), 0.0),
-        ]
+        self.ce_light.vertex_rows()
     }
 
     fn stage_ce_lighting(&self, pass: &Dx9DrawPass) -> [[f32; 4]; 5] {
@@ -1487,6 +1616,11 @@ impl<'a> Moment<'a> {
                         .or_else(|| carried_bumpenv(self.draw, stage))
                     {
                         value = carried;
+                    }
+                }
+                RegisterChange::WaterSection(row) => {
+                    if let Some(rows) = self.draw.frame.game.halo2().and_then(|view| view.water_pixel_rows) {
+                        value = rows[usize::from(*row)];
                     }
                 }
                 RegisterChange::WaterTint => {
@@ -1603,6 +1737,13 @@ pub(super) fn ce_phase(object: u32) -> f64 {
     f64::from(object.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) >> 16) / 65_535.0
 }
 
+/// `u_object`: a placement (three axes, then the origin) as three rows,
+/// each a coordinate's product with `(p, 1)`: the axes' x, y or z lanes,
+/// then the origin's.
+fn object_rows(transform: &[f32; 12]) -> [[f32; 4]; 3] {
+    std::array::from_fn(|row| std::array::from_fn(|lane| transform[row + 3 * lane]))
+}
+
 fn row4([x, y, z]: [f32; 3], w: f32) -> [f32; 4] {
     [x, y, z, w]
 }
@@ -1649,25 +1790,47 @@ impl Dx9Material {
     }
 
     fn projected_part_pixels(&self, draw: &DrawContext<'_>, sphere: BoundingSphere) -> f32 {
+        self.part_pixels(draw.world, draw.view, draw.instance, draw.mesh, draw.part, sphere)
+    }
+
+    fn part_pixels(&self, world: WorldRef<'_>, view: &View, instance: u32, mesh: MeshId, part: u32, sphere: BoundingSphere) -> f32 {
         if matches!((&self.shader, self.place), (SurfaceShader::Halo2(_), Dx9Place::Structure | Dx9Place::Object)) {
-            let mesh = &draw.world.mesh(draw.mesh).desc;
-            let scale = mesh.parts.get(draw.part as usize)
+            let mesh = &world.mesh(mesh).desc;
+            let scale = mesh.parts.get(part as usize)
                 .and_then(|part| mesh.indices.halo2_part_lod_scale(part.index_start, part.index_count));
             if let Some(scale) = scale {
                 let structure = if self.place == Dx9Place::Structure {
-                    draw.world.assets.origins.instances.get(draw.instance as usize).and_then(|&origin| {
-                        draw.world.assets.visibility.as_ref()?.halo2_shader_lod_sphere(origin)
+                    world.assets.origins.instances.get(instance as usize).and_then(|&origin| {
+                        world.assets.visibility.as_ref()?.halo2_shader_lod_sphere(origin)
                     })
                 } else {
                     None
                 };
                 let (sphere, instance) = structure.unwrap_or((sphere, false));
-                return halo2_part_pixels(draw.view.sphere_pixels(&sphere), draw.view.size[1], sphere.radius, instance, scale);
+                return halo2_part_pixels(view.sphere_pixels(&sphere), view.size[1], sphere.radius, instance, scale);
             }
         }
         // Generated geometry without an authored Halo 2 part uses its prior
         // projected-size rule.
-        draw.view.sphere_pixels(&sphere) * 480.0 / draw.view.size[1].max(1) as f32
+        view.sphere_pixels(&sphere) * 480.0 / view.size[1].max(1) as f32
+    }
+
+    /// The render layers of the level of detail that part `part` of
+    /// `instance` is drawn at in `view`: Sapien picks the level by the part's
+    /// size in the camera's view (0x82082A → 0xA7D620) and puts the primitive
+    /// in that level's layers alone (0x82CBE7, skipped by 0x82CCB8). `None`: not
+    /// a Halo 2 shader; 0 where no level is drawn at that size.
+    pub(crate) fn halo2_drawn_layers(&self, world: WorldRef<'_>, view: &View, instance: u32, part: u32) -> Option<u32> {
+        let SurfaceShader::Halo2(shader) = &self.shader else { return None };
+        let pixels = self.part_pixels(world, view, instance, world.instance(instance).mesh, part, world.sphere(instance));
+        Some(halo2_level_at(&shader.levels, pixels).map_or(0, |level| level.available_layers))
+    }
+
+    /// Whether the levels of a Halo 2 shader differ in `layer` (bit n for
+    /// render layer n): then which is drawn decides.
+    pub(crate) fn halo2_levels_differ_in(&self, layer: u32) -> bool {
+        let SurfaceShader::Halo2(shader) = &self.shader else { return false };
+        halo2_levels_differ_in(&shader.levels, layer)
     }
 
     fn bind_rows(&self, plan: &Dx9PassPlan, draw: &DrawContext<'_>, lifetime: BlockLifetime, block: &UniformBlock, bytes: &mut [u8]) {
@@ -1704,14 +1867,21 @@ impl Dx9Material {
                     continue;
                 }
                 Dx9Source::TextureRow(at) => texture_rows.get_or_insert_with(|| moment.texture_rows(description))[*at],
-                Dx9Source::Tint(facing) => moment.tint(description, *facing),
+                Dx9Source::Tint(register) => moment.tint(description, *register),
+                Dx9Source::WaterRows => {
+                    if let Some(rows) = water_rows(&self.shader, draw.frame.game.halo2()) {
+                        writer.write(member, UniformValue::Rows(&rows));
+                    }
+                    continue;
+                }
+                Dx9Source::H2ViewRow(at) => view_constant_rows(draw.view)[*at],
+                Dx9Source::CeEyeRow(at) => ce_eye_rows(draw.view)[*at],
                 Dx9Source::LightDirect => {
                     let vec = match &self.shader {
-                        SurfaceShader::Halo1(_) if immediate_glass(description) => {
-                            let [x, y, z, _] = moment.stage_ce_lighting(description)[1];
+                        SurfaceShader::Halo1(_) if immediate_glass(description) || ce_model(description) => {
+                            let [x, y, z, _] = moment.stage_ce_lighting(description)[0];
                             [x, y, z]
                         }
-                        SurfaceShader::Halo1(_) if ce_model(description) => moment.ce_light.distant[0].direction,
                         SurfaceShader::Halo2(_) => moment.h2_light_vector(description, true),
                         _ => description.light_direct,
                     };
@@ -1747,8 +1917,7 @@ impl Dx9Material {
                     .map_or([0.0; 4], |fog| [fog.gradient[2], f32::from(u8::from(fog.texture_falloff)), 1.0, 1.0]),
                 Dx9Source::ViewProjection(at) => mat_row(vp.get_or_insert_with(|| draw.view.view_projection()), *at),
                 Dx9Source::Object => {
-                    let transform = moment.transform(self);
-                    let rows = std::array::from_fn::<_, 3, _>(|row| std::array::from_fn(|lane| transform[row + 3 * lane]));
+                    let rows = object_rows(&moment.transform(self));
                     writer.write(member, UniformValue::Rows(&rows));
                     continue;
                 }
@@ -1843,6 +2012,15 @@ impl MaterialPasses for Dx9Material {
         }
     }
 
+    fn view_inputs(&self, entry: EntryName, visit: &mut dyn FnMut(ExternTexture)) {
+        let Some(plan) = self.plan(entry) else { return };
+        for slot in &plan.textures {
+            if let TextureSlotPlan::Extern(role, _) = slot {
+                visit(*role);
+            }
+        }
+    }
+
     fn facts(&self, entry: EntryName) -> EntryFacts {
         self.plan(entry).map_or(EntryFacts {
             sharing: Sharing::Stage, animates: false, variant: ViewVariant(0), copies_frame: None, instanced: false,
@@ -1862,6 +2040,12 @@ impl MaterialPasses for Dx9Material {
 
     fn reads_ce_vertex_bank(&self, entry: EntryName) -> bool {
         self.plan(entry).is_some_and(|plan| immediate_glass(&plan.description))
+    }
+
+    /// Only the ordinary culling: a two-sided pair's halves and a `CCW` pass
+    /// keep theirs.
+    fn culls_by_frame(&self, entry: EntryName) -> bool {
+        self.plan(entry).is_some_and(|plan| plan.description.cull == Dx9Cull::Frame)
     }
 
     fn ce_stage0_sampler(&self, entry: EntryName) -> Option<u32> {
@@ -1949,7 +2133,7 @@ impl MaterialPasses for Dx9Material {
         if let Some(visibility) = &plan.visible && !visibility.shows(&Moment::new(self, draw, true).outputs) {
             return Some(0..0);
         }
-        let camouflage = draw.world.object_of(draw.instance).map_or(0.0, |object| object.camo);
+        let camouflage = draw.world.object_of(draw.instance).map_or(0.0, |object| draw.frame.camouflage(object));
         if (plan.description.hidden_by_camo && camouflage >= 1.0)
             || (plan.layer == Dx9Layer::ActiveCamo && camouflage <= 0.0)
         {
@@ -1960,6 +2144,10 @@ impl MaterialPasses for Dx9Material {
 
     fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
         self.visit_images(None, visit);
+    }
+
+    fn entry_images(&self, entry: EntryName, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+        self.visit_images(Some(entry), visit);
     }
 
     fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
@@ -1975,11 +2163,10 @@ impl MaterialPasses for Dx9Material {
 
 impl Dx9Material {
     /// A material that exposes only one entry must also report only its images.
+    /// Every plan of the entry: a shader of several passes in one layer has
+    /// a plan for each.
     pub(crate) fn visit_images(&self, entry: Option<EntryName>, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
-        let plans = match entry {
-            Some(entry) => self.plan(entry).map_or(&[][..], std::slice::from_ref),
-            None => &self.entries,
-        };
+        let plans = self.entries.iter().filter(|plan| entry.is_none_or(|entry| plan.entry == entry));
         for plan in plans {
             let Some(interface) = plan.pass.interface.as_deref() else { continue };
             for (at, (binding, texture)) in interface.textures.iter().zip(&plan.textures).enumerate() {
@@ -2011,6 +2198,22 @@ impl Dx9Material {
     }
 }
 
+/// The level of a Halo 2 shader a part of `pixels` is drawn at: each from the
+/// next one's size up to its own (0xA7D620). `None`: none at that size.
+pub(crate) fn halo2_level_at(levels: &[Halo2ShaderLevel], pixels: f32) -> Option<&Halo2ShaderLevel> {
+    levels.iter().enumerate().find_map(|(at, level)| {
+        let below = levels.get(at + 1).map_or(0.0, |next| next.max_pixels);
+        (below..level.max_pixels).contains(&pixels).then_some(level)
+    })
+}
+
+/// Whether some of `levels` draw in `layer` (bit n for render layer n) and
+/// some don't.
+pub(crate) fn halo2_levels_differ_in(levels: &[Halo2ShaderLevel], layer: u32) -> bool {
+    let has = |level: &Halo2ShaderLevel| level.available_layers & layer != 0;
+    levels.iter().any(has) && !levels.iter().all(has)
+}
+
 /// Sphere diameter in 480 lines (0x7FA6D0), corrected only for small BSP
 /// instances (0x673030), packed to a byte (0x81E4A0), then scaled per part
 /// (0x81F630). The shader's authored bias is already in the pass thresholds.
@@ -2024,4 +2227,529 @@ pub(super) fn halo2_part_pixels(pixels: f32, viewport_height: u32, radius: f32, 
 fn shadowed_entry(entry: EntryName) -> bool {
     use crate::render::views::render_player_view_halo2::entries;
     matches!(entry, entries::LIGHTMAP_SHADOWED | entries::PRT_SHADOWED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blam_shade::engine_constants::{ConstantFamily, PassScope};
+    use blam_shade::interface::{ValueType, WgpuInterface};
+    use blam_shade::stage::ShaderStage;
+    use blam_shade::translate::translate_halo2::ConstantBinding;
+    use blam_tags::game::GameId;
+
+    /// The water grid draws its pass with the kit's vertex shader, which
+    /// places the grid's vertices through the registers the grid fills; a
+    /// section of the same shader (the control) gets our `water_static`.
+    #[test]
+    fn the_water_grid_takes_the_kits_vertex_shader() {
+        let name = r"rasterizer\vertex_shaders_dx9\water_static";
+        let stage = || Halo2Vertex::Translated(ShaderFile::Tag { group: *b"vrtx", name: name.to_owned(), field: "geometry classifications dx9[1]/code" });
+        assert!(VertexChoice::Ours.of(stage(), Some(1)).uses_scale_rows(), "control: a section draw gets our stage");
+        let kit = VertexChoice::Kit.of(stage(), Some(1));
+        assert_eq!(kit, Halo2Vertex::Decorator(format!("{name}[1]")));
+        assert!(!kit.uses_scale_rows());
+    }
+
+    /// A pass binds once for a stage unless a texture is an object's own: a
+    /// frame target is one target for every draw, as the game binds it.
+    #[test]
+    fn ce_stage_bindings_reuse_only_fixed_textures() {
+        let sampler = SamplerState::wrap();
+        let fixed = || TextureSlotPlan::Own(TextureTable::constant(TextureKind::D2, [255; 4], sampler));
+        let frame = || TextureSlotPlan::Own(MaterialTexture::frame(FRAME_COPY_TARGET, sampler));
+        let frames = || TextureSlotPlan::Frames { images: Arc::from([TextureTable::constant(TextureKind::D2, [0; 4], sampler)]), animation: 0 };
+        let lightmap = || TextureSlotPlan::Extern(ExternTexture::LightmapIntensity, sampler);
+        let ripples = || TextureSlotPlan::Extern(ExternTexture::RippleSlope, sampler);
+        let by_time = |_: u16| false;
+        let by_object = |_: u16| true;
+        assert_eq!(texture_sharing(&[fixed(), frame()], by_time, false), Sharing::Stage);
+        assert_eq!(texture_sharing(&[frames()], by_time, false), Sharing::Stage);
+        assert_eq!(texture_sharing(&[fixed(), frames()], by_object, false), Sharing::Object);
+        assert_eq!(texture_sharing(&[lightmap()], by_time, true), Sharing::Stage);
+        assert_eq!(texture_sharing(&[lightmap()], by_time, false), Sharing::Object, "a lightmap of many pages is each object's");
+        assert_eq!(texture_sharing(&[frame(), ripples()], by_time, true), Sharing::Object);
+    }
+
+    #[test]
+    fn object_rows_take_columns_then_translation() {
+        let t = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
+        assert_eq!(object_rows(&t), [[1.0, 4.0, 7.0, 10.0], [2.0, 5.0, 8.0, 11.0], [3.0, 6.0, 9.0, 12.0]]);
+    }
+
+    fn halo1_request() -> PassRequest {
+        PassRequest::Halo1 { vertex: Halo1Vertex::Model, file: "test.psh".to_owned(), entry: "main".to_owned(), alpha_reference: None }
+    }
+
+    fn halo1_pass() -> Dx9DrawPass {
+        Dx9DrawPass::new(ce::OPAQUE, Dx9Layer::Lightmap, halo1_request(), Dx9Depth { compare: Some(Dx9Compare::LessOrEqual), write: true })
+    }
+
+    /// A model pass tests GE under reversed depth, writes depth and the
+    /// channels it asks for, culls back faces by the frame's rule unless it
+    /// asks for its own; no test writes no depth; a bias toward the camera
+    /// is positive under reversed depth.
+    #[test]
+    fn dx9_state_maps_to_reversed_depth() {
+        let state = |draw: &Dx9DrawPass| pass_state(draw, &Dx9Rules::HALO1, Dx9Place::Object).0;
+        let mut draw = halo1_pass();
+        draw.channels = [true, true, true, false];
+        draw.cull = Dx9Cull::Frame;
+        let model = state(&draw);
+        assert_eq!(model.depth_compare.function(), wgpu::CompareFunction::GreaterEqual);
+        assert!(model.depth_write);
+        assert_eq!(model.write_mask[0], 7);
+        assert_eq!(model.cull, CullKey::BACK);
+        draw.cull = Dx9Cull::Front;
+        assert_eq!(state(&draw).cull, CullKey::FRONT, "a pass's own culling holds");
+        draw.cull = Dx9Cull::None;
+        assert_eq!(state(&draw).cull, CullKey::NONE);
+        draw.depth = Dx9Depth { compare: None, write: true };
+        let off = state(&draw);
+        assert!(!off.depth_write && off.depth_compare.function() == wgpu::CompareFunction::Always, "no test, no write");
+        draw.depth = Dx9Depth { compare: Some(Dx9Compare::LessOrEqual), write: true };
+        draw.depth_bias = Dx9DepthBias { offset: -5.5e-5, slope_scale: 0.0 };
+        assert!(state(&draw).bias.state().constant > 0, "toward the camera under reversed depth");
+    }
+
+    /// A constant-alpha factor takes the stored alpha in every channel; a
+    /// constant color keeps its RGB; min and max ignore their factors.
+    #[test]
+    fn blends_follow_gl() {
+        assert_eq!(blend_state(None), (BlendKey::NONE, None));
+        let blend = Dx9Blend { equation: Dx9BlendEquation::Add, source: Dx9BlendFactor::ConstantAlpha, destination: Dx9BlendFactor::One, constant: [51, 255, 0, 0] };
+        let (key, constant) = blend_state(Some(blend));
+        assert_eq!(constant, Some([0.2; 4]));
+        assert_eq!(key.state().expect("a blend").color.src_factor, wgpu::BlendFactor::Constant);
+        let color = Dx9Blend { source: Dx9BlendFactor::ConstantColor, ..blend };
+        assert_eq!(blend_state(Some(color)).1, Some([1.0, 0.0, 0.0, 0.2]));
+        let max = Dx9Blend { equation: Dx9BlendEquation::Max, source: Dx9BlendFactor::Zero, ..blend };
+        let (key, constant) = blend_state(Some(max));
+        assert_eq!(key.state().expect("a blend").color.src_factor, wgpu::BlendFactor::One);
+        assert_eq!(constant, None);
+    }
+
+    /// Under the y turn a Halo CE structure pass's Direct3D cull is the other
+    /// wgpu face, and no cull stays none. Controls: an object keeps its cull,
+    /// and so does a Halo 2 structure pass.
+    #[test]
+    fn structure_culls_turn_with_the_y_flip() {
+        let culled = |cull, place, request: PassRequest| {
+            let mut draw = Dx9DrawPass::new(ce::OPAQUE, Dx9Layer::Lightmap, request, Dx9Depth::default());
+            draw.cull = cull;
+            pass_state(&draw, &Dx9Rules::HALO1, place).0.cull
+        };
+        assert_eq!(culled(Dx9Cull::Back, Dx9Place::Structure, halo1_request()), CullKey::FRONT);
+        assert_eq!(culled(Dx9Cull::Front, Dx9Place::Structure, halo1_request()), CullKey::BACK);
+        assert_eq!(culled(Dx9Cull::None, Dx9Place::Structure, halo1_request()), CullKey::NONE);
+        assert_eq!(culled(Dx9Cull::Back, Dx9Place::Object, halo1_request()), CullKey::BACK);
+        let halo2 = PassRequest::Halo2 {
+            vertex: blam_shade::shader_library::Halo2Vertex::World, file: blam_shade::shader_library::ShaderFile::Kit("test.psh".to_owned()),
+            cases: Box::default(), alpha_test: None, og_xbox_mip_slots: 0,
+        };
+        assert_eq!(culled(Dx9Cull::Back, Dx9Place::Structure, halo2), CullKey::BACK);
+    }
+
+    /// The four fog registers of a model pass are found by the names the
+    /// kit's source defines them with, and change with every draw; a shader
+    /// that names none has none (the control).
+    #[test]
+    fn object_fog_reads_its_registers_by_name() {
+        let wanted = [(1, "c_fog_color_correction_0"), (2, "c_fog_color_correction_E"), (3, "c_fog_color_correction_1"), (6, "c_fog_color")];
+        let members: Vec<UniformMember> = wanted.iter().enumerate()
+            .map(|(at, (register, _))| UniformMember { name: format!("c{register}"), ty: ValueType::Vec4, offset: 16 * at as u32, stride: 0, count: 1 })
+            .collect();
+        let block = UniformBlock { members, size: 64 };
+        let shader = |registers: Box<[ConstantBinding]>| TranslatedPass {
+            vertex: ShaderStage::wgsl("test", "", "main"),
+            fragment: None,
+            interface: Arc::new(WgpuInterface { blocks: [None, Some(block.clone()), None, Some(block.clone())], ..WgpuInterface::default() }),
+            family: ConstantFamily::Dx9,
+            scope: PassScope::Surface,
+            unknown: Box::default(),
+            registers,
+            samplers: Box::default(),
+        };
+        let named = wanted.iter().map(|&(register, source)| ConstantBinding { register, components: "rgba".to_owned(), source: source.to_owned() }).collect();
+        let (_, rows) = compile_rows(&halo1_pass(), &shader(named));
+        for (at, (register, name)) in wanted.into_iter().enumerate() {
+            let row = rows.iter().find(|row| row.member.name == format!("c{register}")).unwrap_or_else(|| panic!("{name}: no row"));
+            assert_eq!(row.lifetime, BlockLifetime::Draw, "{name}");
+            assert_eq!(row.source, Dx9Source::Register { register, base: [0.0; 4], changes: vec![RegisterChange::ModelFog(at)].into_boxed_slice() }, "{name}");
+        }
+        let (_, rows) = compile_rows(&halo1_pass(), &shader(Box::default()));
+        assert!(rows.is_empty(), "control: no names, no fog rows");
+    }
+
+    /// A kit CE vertex stage gets the view's c4 and c5, the eye with 2 and the
+    /// way it looks with ½, every draw (MCC Sapien `0x4C2990`); the shadow
+    /// receiver's pixel c0 is the draw's, as the diffuse light's is. Control:
+    /// a model pass has no receiver color.
+    #[test]
+    fn ce_kit_passes_get_the_eye_rows_and_the_receivers_color() {
+        let member = |name: &str, offset, count| UniformMember { name: name.to_owned(), ty: ValueType::Vec4, offset, stride: 16, count };
+        let block = UniformBlock { members: vec![member(blam_shade::link_dx9::VERTEX_BANK, 0, 18), member("c", 18 * 16, 1)], size: 19 * 16 };
+        let shader = TranslatedPass {
+            vertex: ShaderStage::wgsl("test", "", "main"),
+            fragment: None,
+            interface: Arc::new(WgpuInterface { blocks: [None, Some(block.clone()), None, Some(block)], ..WgpuInterface::default() }),
+            family: ConstantFamily::Dx9,
+            scope: PassScope::Surface,
+            unknown: Box::default(),
+            registers: Box::new([ConstantBinding { register: 0, components: "rgba".to_owned(), source: "c0".to_owned() }]),
+            samplers: Box::default(),
+        };
+        let request = PassRequest::Halo1 {
+            vertex: Halo1Vertex::Kit("environment_shadow.vsh".to_owned()), file: "env_shadow.psh".to_owned(), entry: "main".to_owned(), alpha_reference: None,
+        };
+        let shadow = Dx9DrawPass::new(CE_SHADOW, Dx9Layer::ShadowApply, request, Dx9Depth { compare: Some(Dx9Compare::Equal), write: false });
+        let (_, rows) = compile_rows(&shadow, &shader);
+        for at in 0..2 {
+            let row = rows.iter().find(|row| row.source == Dx9Source::CeEyeRow(at)).unwrap_or_else(|| panic!("no c{}", at + 4));
+            assert_eq!((row.member.offset, row.lifetime), (16 * (4 + at as u32), BlockLifetime::Draw));
+        }
+        let color = Dx9Source::Register { register: 0, base: [0.0; 4], changes: vec![RegisterChange::ReceiverColor].into_boxed_slice() };
+        assert!(rows.iter().any(|row| row.member.name == "c" && row.source == color), "the shadow's c0 is the draw's");
+        let (_, rows) = compile_rows(&halo1_pass(), &shader);
+        assert!(!rows.iter().any(|row| row.source == color), "control: a model pass has none");
+
+        let view = blam_sim::render::render_view::View { position: [1.0, 2.0, 3.0], forward: [0.0, 1.0, 0.0], ..Default::default() };
+        assert_eq!(ce_eye_rows(&view), [[1.0, 2.0, 3.0, 2.0], [0.0, 1.0, 0.0, 0.5]]);
+    }
+
+    /// A wall's specular light passes: `c_multiplier` 4 under `overbright`,
+    /// else 2; the bumped or the flat file by `bump map is specular mask`;
+    /// added over what is there by the frame's alpha, RGB only, on the
+    /// wall's own depth.
+    #[test]
+    fn the_specular_constants_follow_the_light_and_the_surface() {
+        use blam_sim::render::pass_animation_halo1::{CeGlow, CeScroll};
+        use blam_sim::render_methods::halo1_shader::{Halo1DetailMap, Halo1EnvironmentReflection, Halo1EnvironmentType, Halo1ScaledMap};
+        use blam_sim::render_methods::render_method_options_halo1::CeDetailFunction;
+        use blam_sim::tag_files::tag_options_halo1::PeriodicFunction;
+
+        let detail = || Halo1DetailMap { bitmap: BitmapUse::Empty(DefaultImage::Gray), scale: 1.0, wall_scale: [1.0; 2] };
+        let still = CeScroll { function: PeriodicFunction::One, period: 1.0, scale: 0.0 };
+        let glow = CeGlow { on: [1.0; 3], off: [0.0; 3], function: PeriodicFunction::One, period: 1.0, phase: 0.0 };
+        let wall = |overbright, bump_map_is_specular_mask| Halo1EnvironmentShader {
+            alpha_tested: false,
+            bump_map_is_specular_mask,
+            true_atmospheric_fog: false,
+            bump_attenuation_variant_2: false,
+            kind: Halo1EnvironmentType::Normal,
+            base_map: BitmapUse::Empty(DefaultImage::White),
+            detail_function: CeDetailFunction::Multiply,
+            primary_detail: detail(),
+            secondary_detail: detail(),
+            micro_detail_function: CeDetailFunction::DoubleBiasedAdd,
+            micro_detail: detail(),
+            material_color: [1.0; 3],
+            bump_map: Halo1ScaledMap { bitmap: BitmapUse::Empty(DefaultImage::FlatNormal), scale: 1.0 },
+            scroll: [still, still],
+            self_illumination: Halo1ScaledMap { bitmap: BitmapUse::Empty(DefaultImage::White), scale: 1.0 },
+            self_illumination_unfiltered: false,
+            primary_glow: glow,
+            secondary_glow: glow,
+            plasma_glow: glow,
+            overbright,
+            specular_brightness: 0.5,
+            perpendicular_color: [1.0; 3],
+            parallel_color: [1.0; 3],
+            dynamic_mirror: false,
+            reflection: Halo1EnvironmentReflection::BumpedCubeMap,
+            lightmap_brightness_scale: 1.0,
+            perpendicular_brightness: 0.5,
+            parallel_brightness: 1.0,
+            reflection_cube_map: BitmapUse::Empty(DefaultImage::Black),
+            missing: Box::default(),
+        };
+        let multiplier = |pass: &Dx9DrawPass| pass.named.iter().find(|(name, _)| *name == "c_multiplier").map(|(_, value)| value[0]);
+        let file = |pass: &Dx9DrawPass| match &pass.request {
+            PassRequest::Halo1 { file, .. } => file.clone(),
+            _ => panic!("a Halo CE request"),
+        };
+        let [_, point, spot, _] = ce_receiver_passes(&wall(true, false), 0);
+        assert_eq!((point.entry, spot.entry), (CE_SPECULAR, CE_SPOT_SPECULAR));
+        assert_eq!((multiplier(&point), multiplier(&spot)), (Some(4.0), Some(4.0)));
+        assert_eq!(file(&point), "env_spec_light_bumped.psh");
+        assert_eq!(point.blend.map(|blend| (blend.source, blend.destination)), Some((Dx9BlendFactor::DstAlpha, Dx9BlendFactor::One)));
+        assert_eq!(point.channels, [true, true, true, false]);
+        assert_eq!(point.depth, Dx9Depth { compare: Some(Dx9Compare::Equal), write: false });
+        // Every receiver keeps the faces the walls drew (CULLMODE 3).
+        for pass in ce_receiver_passes(&wall(true, false), 0) {
+            assert_eq!(pass.cull, Dx9Cull::Back, "{:?}", pass.entry);
+        }
+        let [_, point, _, _] = ce_receiver_passes(&wall(false, true), 0);
+        assert_eq!(multiplier(&point), Some(2.0));
+        assert_eq!(file(&point), "env_spec_light_flat.psh");
+    }
+
+    /// A Halo CE kit without globals notes why it has no camouflage, rather
+    /// than leaving Active Camo to draw the plain model unexplained.
+    #[test]
+    fn camo_without_globals_says_why() {
+        use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
+        use blam_sim::render::pass_animation_halo1::CeModelAnimation;
+        use blam_sim::render_methods::halo1_shader::Halo1ModelShader;
+        use blam_sim::render_methods::render_method_options_halo1::{CeDetailFunction, CeDetailMask};
+        use blam_sim::tag_files::test_kits::documents;
+
+        use crate::main::load_pool::RequestSink;
+        use crate::render::render_world::MaterialStores;
+        use crate::render_methods::material_build::PassStore;
+
+        let kit = documents(GameId::HaloCe, Vec::new());
+        let tags = kit.tags();
+        let stores = MaterialStores {
+            shaders: ShaderLibrary::new(ShaderLibraryConfig::default()),
+            passes: PassStore::default(),
+            textures: TextureTable::new(kit),
+            anisotropy_level: 1.0,
+            sink: RequestSink::none(),
+        };
+        let session = stores.session(&tags);
+        let cx = stores.build(GameId::HaloCe, &tags, &session);
+        let model = Halo1ModelShader {
+            detail_after_reflection: false,
+            two_sided: false,
+            not_alpha_tested: false,
+            alpha_blended_decal: false,
+            true_atmospheric_fog: false,
+            disable_two_sided_culling: false,
+            multipurpose_xbox_order: false,
+            translucency: 0.0,
+            change_color: None,
+            map_scale: [1.0; 2],
+            base_map: BitmapUse::Empty(DefaultImage::White),
+            multipurpose_map: BitmapUse::Empty(DefaultImage::White),
+            detail_function: CeDetailFunction::DoubleBiasedMultiply,
+            detail_mask: CeDetailMask::None,
+            detail_map: BitmapUse::Empty(DefaultImage::Gray),
+            detail_scale: [1.0; 2],
+            animation: CeModelAnimation::default(),
+            reflection_falloff: 0.0,
+            reflection_cutoff: 0.0,
+            perpendicular: [0.0; 4],
+            parallel: [0.0; 4],
+            reflection_cube_map: BitmapUse::Empty(DefaultImage::Black),
+            missing: Box::default(),
+        };
+        let shader = SurfaceShader::Halo1(Arc::new(Halo1Shader::Model(model)));
+        // The kit has no shader files either; only the note matters here.
+        let _ = Dx9Material::new(&cx, &shader, Dx9Place::Object, SurfaceInputs::default());
+        let notes = tags.report().notes();
+        assert!(notes.iter().any(|note| note.contains(r"globals\globals")), "{notes:?}");
+    }
+
+    /// A Halo 2 kit shader built as the app builds it, `None` without the kit.
+    fn h2_material(path: &str, place: Dx9Place, part: Dx9Part) -> Option<Arc<Dx9Material>> {
+        use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
+        use blam_sim::render_methods::render_method_definitions_halo2::Halo2Shader;
+        use blam_sim::tag_files::test_kits::kit;
+
+        use crate::main::load_pool::RequestSink;
+        use crate::render::render_world::MaterialStores;
+        use crate::render_methods::material_build::PassStore;
+
+        let kit = kit(GameId::Halo2)?;
+        let tags = kit.tags();
+        let stores = MaterialStores {
+            shaders: ShaderLibrary::new(ShaderLibraryConfig::default()),
+            passes: PassStore::default(),
+            textures: TextureTable::new(kit),
+            anisotropy_level: 1.0,
+            sink: RequestSink::none(),
+        };
+        let session = stores.session(&tags);
+        let cx = stores.build(GameId::Halo2, &tags, &session);
+        let shader = tags.runtime::<Halo2Shader>((b"shad", path), &()).unwrap_or_else(|why| panic!("{path}: {why}"));
+        Some(Dx9Material::for_part(&cx, &SurfaceShader::Halo2(shader), place, part, SurfaceInputs::default()).unwrap_or_else(|why| panic!("{path}: {why}")))
+    }
+
+    fn of_layer(material: &Dx9Material, layer: Dx9Layer) -> Vec<&Dx9PassPlan> {
+        material.entries.iter().filter(|plan| plan.layer == layer).collect()
+    }
+
+    /// With the Halo 2 kit: 05b's gondola (`prt_simple`) builds a PRT pass on
+    /// an object with PRT; the control: the structure use has none.
+    #[test]
+    fn kit_gondola_resolves_a_prt_pass() {
+        let path = r"scenarios\objects\solo\deltatemple\gondola\shaders\gondola_wall";
+        let prt = Dx9Part { prt: PrtKind::Halo2, ..Dx9Part::default() };
+        let Some(object) = h2_material(path, Dx9Place::Object, prt) else { return };
+        assert!(!of_layer(&object, Dx9Layer::Prt).is_empty(), "no PRT pass on the object");
+        let lit = Dx9Part { light: LightKind::PerPixel, ..Dx9Part::default() };
+        let structure = h2_material(path, Dx9Place::Structure, lit).expect("the kit");
+        assert!(of_layer(&structure, Dx9Layer::Prt).is_empty());
+    }
+
+    /// With the Halo 2 kit: 03b's pool water (`nm_nonrefrac_water`) draws
+    /// through the kit's own `water_pool_static` vertex shader, and each
+    /// stage takes the address state its pass stores on the axes its mode
+    /// has: the reflection (stage 1, stored clamp on U, V and W) clamped on U
+    /// and V; a 2D stage's W is the stage default, wrap for a bitmap (MCC
+    /// Sapien 0x83C3C0 reads 2 axes for modes 0, 5-8, 11, 14 at 0x83C4F5 and
+    /// fills the rest at 0x83C6A0). The bump, mask and fresnel are wrapped.
+    #[test]
+    fn kit_pool_water_reads_its_own_vertex_shader_and_address_states() {
+        let path = r"scenarios\shaders\solo\earthcity\new_mombassa\nm_nonrefrac_water";
+        let lit = Dx9Part { light: LightKind::PerPixel, ..Dx9Part::default() };
+        let Some(water) = h2_material(path, Dx9Place::Structure, lit) else { return };
+        let passes = of_layer(&water, Dx9Layer::Transparent);
+        let pass = passes.first().expect("a transparent pass");
+        let template = pass.description.template.as_ref().expect("the shader's pass");
+        assert!(template.vertex_shader.ends_with("water_pool_static"), "{}", template.vertex_shader);
+        let (wrap, clamp) = (Some([Dx9Address::Wrap; 3]), Some([Dx9Address::Clamp, Dx9Address::Clamp, Dx9Address::Wrap]));
+        let mut addresses: Vec<(u32, Option<[Dx9Address; 3]>)> = pass.description.textures.iter().map(|unit| (unit.slot, unit.address)).collect();
+        addresses.sort_by_key(|(slot, _)| *slot);
+        assert_eq!(addresses, [(0, wrap), (1, clamp), (2, wrap), (3, wrap)]);
+    }
+
+    /// With the Halo 2 kit: 05a's bridge (`delta_bridge`). Its PRT pass
+    /// scales the transfer by the shader's own `prt_diffuse_scale`, which
+    /// `prt_simple`'s vertex shader reads at `c[18 + 3].x` (the pass's row
+    /// 3); the control: the kit sets another value than the default 1. Its
+    /// texaccum pass binds the kit's maps, not stand-ins.
+    #[test]
+    fn kit_05a_bridge_passes_carry_the_shaders_values() {
+        use blam_sim::render_methods::render_method_definitions_halo2::Dx9ParameterValue;
+
+        let path = r"scenarios\objects\solo\deltatemple\bridge\shaders\delta_bridge";
+        let prt = Dx9Part { prt: PrtKind::Halo2, ..Dx9Part::default() };
+        let Some(object) = h2_material(path, Dx9Place::Object, prt) else { return };
+        let passes = of_layer(&object, Dx9Layer::Prt);
+        let pass = passes.first().expect("a PRT pass");
+        let template = pass.description.template.as_ref().expect("the shader's pass");
+        let Some((_, Dx9ParameterValue::Value(scale))) = template.parameters.iter().find(|(name, _)| name == "prt_diffuse_scale") else {
+            panic!("the bridge sets prt_diffuse_scale: {:?}", template.parameters);
+        };
+        assert!((scale - 1.0).abs() > 0.1, "control: the kit's value is not the default ({scale})");
+        assert_eq!(pass.description.texture_rows[3][0], *scale, "{:?}", pass.description.texture_rows[3]);
+
+        let texaccum = of_layer(&object, Dx9Layer::Texaccum);
+        let maps: Vec<&BitmapUse> = texaccum.iter().flat_map(|plan| &plan.description.textures).filter_map(|unit| match &unit.source {
+            Dx9TextureSource::Bitmap { bitmap, .. } => Some(bitmap),
+            _ => None,
+        }).collect();
+        assert!(maps.len() >= 2, "the base and detail maps: {maps:?}");
+        assert!(maps.iter().all(|bitmap| matches!(bitmap, BitmapUse::Tag(_))), "{maps:?}");
+    }
+
+    /// With the Halo 2 kit: a change-color shader (the jackal's legs) has no
+    /// texaccum pass; its light albedo layer fills the texaccum target, which
+    /// its diffuse light passes read.
+    #[test]
+    fn jackal_legs_diffuse_reads_its_light_albedo() {
+        let Some(legs) = h2_material(r"objects\characters\jackal\shaders\jackal_legs", Dx9Place::Object, Dx9Part::default()) else { return };
+        assert!(of_layer(&legs, Dx9Layer::Texaccum).is_empty());
+        assert!(!of_layer(&legs, Dx9Layer::LightAlbedo).is_empty(), "a light albedo pass");
+        let diffuse = of_layer(&legs, Dx9Layer::LightDiffuse);
+        assert!(!diffuse.is_empty(), "a diffuse light pass");
+        for plan in diffuse {
+            assert!(plan.description.textures.iter().any(|unit| matches!(unit.source, Dx9TextureSource::Texaccum)), "{:?}", plan.entry);
+        }
+    }
+
+    /// With the Halo CE kit, a10 drawn as the app draws it: the sky is placed
+    /// around the eye at 1/1024 of its size (`p' = eye + (p - eye) / 1024`),
+    /// so a point 1024 units out lands one unit from the eye and the eye
+    /// stays put; the instance's own transform would leave it 1024 out. A
+    /// draw without an object takes the default object lighting
+    /// (`default_object_lighting`, MCC 0xB28498): each distant light's
+    /// direction and color, then its ambient, a light past the count 0.
+    #[test]
+    fn the_sky_sits_at_the_camera_scaled_down() {
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_instance::DrawableTags;
+        use crate::render::render_world::WorldRef;
+        use blam_sim::camera::camera_rules::CameraRules;
+
+        let Some(mut shot) = WorldShot::level(GameId::HaloCe, r"levels\a10\a10", None) else { return };
+        let input = shot.input(shot.opening_camera().view(&CameraRules::HALO1, [640, 360]));
+        let frame = shot.frame(&input);
+        let world = &shot.preview.world;
+        let refs = WorldRef { assets: &world.assets, instances: &world.instances, objects: &world.objects };
+        let eye = frame.view.position;
+        let mut checked = 0;
+        for (slot, instance) in world.instances.iter().filter(|(_, instance)| instance.tags.intersects(DrawableTags::SKY)) {
+            for (part, mesh_part) in refs.mesh(instance.mesh).desc.parts.iter().enumerate() {
+                let passes: &dyn std::any::Any = &*refs.material(mesh_part.material).passes;
+                let Some(material) = passes.downcast_ref::<Dx9Material>() else { continue };
+                let Some(plan) = material.entries.first().filter(|_| material.place == Dx9Place::Sky) else { continue };
+                let draw = DrawContext {
+                    stage: StageId::Sky, view: &frame.view, world: refs, frame: &frame, instance: slot, instances: &[slot],
+                    mesh: instance.mesh, part: part as u32, pass: &plan.pass, overrides: None, effect: None, effect_draw: None, ce_carry: None,
+                };
+                let mut moment = Moment::new(material, &draw, false);
+                let t = moment.transform(material);
+                let place = |p: [f32; 3]| -> [f32; 3] { std::array::from_fn(|k| t[k] * p[0] + t[3 + k] * p[1] + t[6 + k] * p[2] + t[9 + k]) };
+                let far = place([eye[0] + 1024.0, eye[1], eye[2]]);
+                assert!((far[0] - (eye[0] + 1.0)).abs() < 1e-2 && (far[1] - eye[1]).abs() < 1e-2 && (far[2] - eye[2]).abs() < 1e-2, "{far:?}");
+                let at = place(eye);
+                assert!((0..3).all(|k| (at[k] - eye[k]).abs() < 1e-2), "{at:?}");
+                let own = instance.transform;
+                let unplaced: [f32; 3] = std::array::from_fn(|k| own[k] * (eye[0] + 1024.0) + own[3 + k] * eye[1] + own[6 + k] * eye[2] + own[9 + k]);
+                let off = (0..3).map(|k| (unplaced[k] - eye[k]).powi(2)).sum::<f32>().sqrt();
+                assert!(off > 100.0, "control: its own transform leaves the point far out ({off})");
+
+                let light = DEFAULT_OBJECT_LIGHTING;
+                let rows = moment.ce_lighting();
+                // c21 to c25 as 0x4C2690 writes them and model.vsh reads them.
+                assert_eq!(rows, [
+                    row4(light.distant[0].direction, 0.0),
+                    row4(light.distant[0].color, 0.0),
+                    row4(light.distant[1].direction, 0.0),
+                    row4(light.distant[1].color, 0.0),
+                    row4(light.ambient, 0.0),
+                ]);
+                moment.ce_light = RenderLighting { distant_light_count: 1, ..DEFAULT_OBJECT_LIGHTING };
+                assert_eq!(moment.ce_lighting()[2..4], [[0.0; 4]; 2], "a light past the count is 0");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "a10 draws a Halo CE sky");
+    }
+
+    /// With the Halo CE kit, a10's objects: an opaque model pass leaves c15
+    /// to c25 as the model upload writes them (MCC Sapien `0x4C2690`): the
+    /// point lights, each distant light's direction and color, then the
+    /// object's ambient in c25, where `model.vsh` reads `C_LIGHT_AMBIENT`.
+    #[test]
+    fn a_model_pass_leaves_the_lights_in_the_games_registers() {
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_instance::DrawableTags;
+        use crate::render::render_world::WorldRef;
+        use blam_sim::camera::camera_rules::CameraRules;
+
+        let Some(mut shot) = WorldShot::level(GameId::HaloCe, r"levels\a10\a10", None) else { return };
+        let input = shot.input(shot.opening_camera().view(&CameraRules::HALO1, [640, 360]));
+        let frame = shot.frame(&input);
+        let world = &shot.preview.world;
+        let refs = WorldRef { assets: &world.assets, instances: &world.instances, objects: &world.objects };
+        let mut checked = 0;
+        for (slot, instance) in world.instances.iter().filter(|(_, instance)| instance.tags.intersects(DrawableTags::OBJECT)) {
+            for (part, mesh_part) in refs.mesh(instance.mesh).desc.parts.iter().enumerate() {
+                let passes: &dyn std::any::Any = &*refs.material(mesh_part.material).passes;
+                let Some(material) = passes.downcast_ref::<Dx9Material>() else { continue };
+                if material.place != Dx9Place::Object || !matches!(material.shader, SurfaceShader::Halo1(_)) {
+                    continue;
+                }
+                let Some(plan) = material.plan(ce::OPAQUE).filter(|plan| plan.description.channels.iter().any(|on| *on)) else { continue };
+                let draw = DrawContext {
+                    stage: StageId::Objects, view: &frame.view, world: refs, frame: &frame, instance: slot, instances: &[slot],
+                    mesh: instance.mesh, part: part as u32, pass: &plan.pass, overrides: None, effect: None, effect_draw: None, ce_carry: None,
+                };
+                let light = Moment::new(material, &draw, true).ce_light;
+                let writes = material.ce_carry_writes(ce::OPAQUE, &draw);
+                let rows: Vec<[f32; 4]> = writes.vertex_c15_c25[6..].iter().map(|row| row.expect("c21 to c25 are written")).collect();
+                assert_eq!(rows[4], row4(light.ambient, 0.0), "c25 is the ambient");
+                for (at, distant) in light.distant.iter().enumerate().take(usize::from(light.distant_light_count)) {
+                    assert_eq!(rows[2 * at], row4(distant.direction, 0.0), "c{} is distant light {at}'s direction", 21 + 2 * at);
+                    assert_eq!(rows[2 * at + 1], row4(distant.color, 0.0), "c{} is distant light {at}'s color", 22 + 2 * at);
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "a10 draws Halo CE models");
+    }
 }

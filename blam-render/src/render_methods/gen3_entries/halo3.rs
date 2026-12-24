@@ -7,7 +7,7 @@ use blam_tags::render_method::AlphaBlendMode;
 
 use super::{
     ALBEDO, CAMO, ChangeColorRule, DECAL, DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY, DYNAMIC_LIGHT, EntryCase, EntrySpec, ExposureForm,
-    FogRule, GameMeshes, LIT, LodBiasRule, MeshLayout, RGBA, SamplerSlots, ShaderEntry, StateRule, after_lighting, always, blend_state, camouflage,
+    FogRule, GameMeshes, LIT, LIT_WITHOUT_TRANSFER, LodBiasRule, MeshLayout, RGBA, SamplerSlots, ShaderEntry, StateRule, after_lighting, always, blend_state, camouflage,
     clusters_and_instances, decal_bias, early_decal, for_a_light, is_blended, is_opaque, is_painted, is_probe_lit, joined, late_decal, lit,
     modulates_bump, modulates_specular, over, part_decal, point, scenario_decal_state, see_through, solid, solid_with_holes, surface, whole_point,
 };
@@ -125,7 +125,10 @@ fn blended_quadratic(case: &EntryCase<'_>) -> bool {
 /// Objects and skies (`c_object_renderer`). The mesh picks the lit entry
 /// (Halo 3 0x14085ECB0, ODST 0x1408D4040): entry 14 for painted vertex colors,
 /// the entry of its transfer order, else entry 8, `static_sh`. A method
-/// without it lights by the next one it has.
+/// without it lights by the next one it has. One with no lit entry at all
+/// (ODST's `black`: `albedo` and `stipple` alone) is not drawn again here: the
+/// game skips a part whose template lacks the entry (ODST Sapien `0x1408A6D29`),
+/// and its albedo, drawn as light, would leave its packed normal in the bloom.
 const OBJECT: &[EntrySpec] = &[
     object(ALBEDO, point("albedo"), solid, StateRule::Opaque),
     object(LIT, point("static_per_vertex_color"), solid_painted, StateRule::Lit),
@@ -135,7 +138,6 @@ const OBJECT: &[EntrySpec] = &[
     object(LIT, point("static_sh"), solid, StateRule::Lit),
     object(LIT, point("static_per_vertex"), solid, StateRule::Lit),
     object(LIT, point("default"), solid, StateRule::Lit),
-    object(LIT, point("albedo"), solid, StateRule::Lit),
     object(TRANSPARENT_ENTRY, whole_point("static_per_vertex_color"), see_through_painted, StateRule::Blend),
     object(TRANSPARENT_ENTRY, whole_point("static_sh"), see_through, StateRule::Blend),
     object(TRANSPARENT_ENTRY, whole_point("static_per_vertex"), see_through, StateRule::Blend),
@@ -150,11 +152,27 @@ const OBJECT: &[EntrySpec] = &[
     object(CAMO, point("active_camo"), always, StateRule::Camouflage),
 ];
 
-pub static HALO3_OBJECT: &[EntrySpec] = OBJECT;
+/// The PRT switch of an object page off: a part with transfer is lit as one
+/// without it. No level draws these, so only an object page's lists have them.
+const WITHOUT_TRANSFER: &[EntrySpec] = &[
+    object(LIT_WITHOUT_TRANSFER, point("static_sh"), solid_with_transfer, StateRule::Lit),
+    object(LIT_WITHOUT_TRANSFER, point("static_per_vertex"), solid_with_transfer, StateRule::Lit),
+    object(LIT_WITHOUT_TRANSFER, point("default"), solid_with_transfer, StateRule::Lit),
+];
 
 /// ODST draws a fading part's `stipple` first (0x1408D2880). A decal has none.
-pub static ODST_OBJECT: &[EntrySpec] =
-    &joined::<{ OBJECT.len() + 1 }>(&[OBJECT, &[object(STIPPLE, point("stipple"), solid, StateRule::Stencil(STIPPLE_PRE_PASS))]]);
+const STIPPLE_FIRST: &[EntrySpec] = &[object(STIPPLE, point("stipple"), solid, StateRule::Stencil(STIPPLE_PRE_PASS))];
+
+/// A level's objects and skies.
+pub static HALO3_OBJECT: &[EntrySpec] = OBJECT;
+/// An object page's: [`HALO3_OBJECT`] and the parts lit without transfer.
+pub static HALO3_OBJECT_PAGE: &[EntrySpec] = &joined::<{ OBJECT.len() + WITHOUT_TRANSFER.len() }>(&[OBJECT, WITHOUT_TRANSFER]);
+
+/// ODST's level objects: Halo 3's and the stipple.
+pub static ODST_OBJECT: &[EntrySpec] = &joined::<{ OBJECT.len() + STIPPLE_FIRST.len() }>(&[OBJECT, STIPPLE_FIRST]);
+/// ODST's object page: [`ODST_OBJECT`] and the parts lit without transfer.
+pub static ODST_OBJECT_PAGE: &[EntrySpec] =
+    &joined::<{ OBJECT.len() + STIPPLE_FIRST.len() + WITHOUT_TRANSFER.len() }>(&[OBJECT, STIPPLE_FIRST, WITHOUT_TRANSFER]);
 
 fn solid_painted(case: &EntryCase<'_>) -> bool {
     solid(case) && is_painted(case)
@@ -170,6 +188,10 @@ fn solid_linear(case: &EntryCase<'_>) -> bool {
 
 fn solid_quadratic(case: &EntryCase<'_>) -> bool {
     solid(case) && !is_painted(case) && case.prt == PrtKind::Quadratic
+}
+
+fn solid_with_transfer(case: &EntryCase<'_>) -> bool {
+    solid_ambient(case) || solid_linear(case) || solid_quadratic(case)
 }
 
 fn see_through_painted(case: &EntryCase<'_>) -> bool {
@@ -266,7 +288,9 @@ fn halo3_states(rule: StateRule, blend: AlphaBlendMode) -> PassState {
 }
 
 /// ODST draws a whole part in mode 23, which tests nothing and writes the same
-/// bits (0x1408E4CB0).
+/// bits (0x1408E4CB0). The `stipple` draw before a fading part keeps the part's
+/// own cull and depth: `0x1408E4B20` sets only the color writes (`0x1408936E0`), the
+/// threshold and stencil mode 21 (`0x1408947D0`) before the part is drawn.
 fn odst_states(rule: StateRule, blend: AlphaBlendMode) -> PassState {
     states(rule, blend, StencilMode::Odst(OdstStencilMode::ObjectNoStipple).key(), |mode, whole| match mode {
         STIPPLE_PRE_PASS => PassState { cull: CullKey::BACK, ..stipple_state() },

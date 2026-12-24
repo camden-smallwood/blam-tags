@@ -179,7 +179,10 @@ pub fn rebuild_cbuffer_bytes_at_time(
 
 /// Canonical per-slot merge — mirror of
 /// `c_render_method::compile_single_real_constant @ 0x826E42E8` from
-/// Reach tag-debug XEX. Reproduces the cache-builder's two-stage bake.
+/// Reach tag-debug XEX, and `0x140B22A60` in Reach's MCC Sapien: the
+/// option's default first (a real in all four lanes, `0x140B22C65`), then the
+/// shader's own parameter only where it has one (`0x140B22D02`).
+/// Reproduces the cache-builder's two-stage bake.
 /// Animated functions evaluate at `(input, range) = (0, 0)` — what the
 /// engine does at load time for the static cache. Use
 /// [`compile_real_constant_at_time`] for the per-frame runtime overlay.
@@ -542,6 +545,27 @@ mod input_tests {
         assert_eq!((red, blue), (1.0, 0.0));
         assert_eq!(green, 0x40 as f32 / 255.0);
         assert_eq!(alpha, 0x80 as f32 / 255.0);
+    }
+
+    /// A real the shader does not author is the option's default in all four
+    /// lanes; an authored one, 0 included, replaces it (Reach MCC Sapien
+    /// `0x140B22C65`, `0x140B22E13`).
+    #[test]
+    fn an_unauthored_real_is_the_options_default() {
+        use crate::render_method::bake::category_marker;
+        use crate::render_method::types::RenderMethodDefinitionCategory;
+
+        let category = RenderMethodDefinitionCategory {
+            category_name: "distortion_scale".to_owned(),
+            vertex_function: String::new(),
+            pixel_function: String::new(),
+            options: Vec::new(),
+        };
+        let option = category_marker(&category, RenderMethodParameterType::Real, 2);
+        assert_eq!(compile_real_constant(&option, None).0, [2.0; 4]);
+        let authored = |value| RenderMethodParameter { real_parameter: value, ..RenderMethodParameter::default() };
+        assert_eq!(compile_real_constant(&option, Some(&authored(0.5))).0, [0.5; 4]);
+        assert_eq!(compile_real_constant(&option, Some(&authored(0.0))).0, [0.0; 4]);
     }
 
     /// Linear slope=1 offset=0, clamp_range [0,1] (no CLAMPED flag) → an

@@ -998,4 +998,48 @@ mod tests {
         assert!(up > side && side > down && side > 0.0, "{up} {side} {down}");
         assert!((up + down - 2.0 * side).abs() < 1e-5);
     }
+
+    /// A Halo 3 or ODST plant in a BSP without a lightmap carries its tint,
+    /// read back from its sRGB bytes, as the RGBE color the shader reads:
+    /// Halo 3 Sapien `0x1407F1290` jumps past the lightmap (`0x1407F13D9`)
+    /// to the same RGBE tail (`frexp` at `0x1407F1C70`). The control: the
+    /// tint and ground bytes read as RGBE are not the tint.
+    #[test]
+    fn unlit_decorators_carry_the_tint_as_rgbe() {
+        use blam_tags::game::GameId;
+        use blam_tags::math::color_math::srgb_to_linear;
+        use blam_tags::math::floating_point_tools::decode_rgbe;
+
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let set = tags
+            .runtime::<DecoratorSetDefinition>((b"dctr", r"levels\dlc\bunkerworld\decorators\deadweed"), &())
+            .unwrap_or_else(|error| panic!("{error}"));
+        let relative = |got: [f32; 3], wanted: [f32; 3]| {
+            let largest = wanted[0].max(wanted[1]).max(wanted[2]).max(1e-6);
+            (0..3).map(|channel| (got[channel] - wanted[channel]).abs() / largest).fold(0.0f32, f32::max)
+        };
+        for (encoding, odst) in [(InstanceEncoding::Halo3, false), (InstanceEncoding::Odst, true)] {
+            for tint in [[0.8, 0.5, 0.2], [0.05, 0.3, 0.9], [1.0, 1.0, 1.0]] {
+                let plant = Plant { position: [1.0; 3], rotation: RealQuaternion::IDENTITY, scale: 1.0, mesh: 0, motion: 0, ground_tint: 200, tint };
+                let bytes = pack_instance(encoding, &plant, [0.0; 3], [2.0; 3]);
+                let packed = PackedPlant {
+                    bytes: &bytes,
+                    encoding,
+                    bounds_min: [0.0; 3],
+                    bounds_size: [2.0; 3],
+                    set: &set,
+                    do_not_desaturate: false,
+                    bsp: 0,
+                    cluster: 0,
+                };
+                let light = unlit_probe_plant(&packed, odst);
+                let stored = [12, 13, 14].map(|at| srgb_to_linear(f32::from(bytes[at]) / 255.0));
+                let back = decode_rgbe(light.color);
+                assert!(relative(back, stored) < 0.02, "{encoding:?} {tint:?}: {back:?} for {stored:?}");
+                let raw = decode_rgbe([bytes[12], bytes[13], bytes[14], bytes[15]]);
+                assert!(relative(raw, stored) > 0.02, "control: {encoding:?} {tint:?}: the raw bytes are {raw:?}");
+            }
+        }
+    }
 }

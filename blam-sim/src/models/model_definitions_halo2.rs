@@ -5,8 +5,6 @@
 use blam_tags::TagStruct;
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::render::render_layers_dx9::Dx9Layer;
-
 /// How much farther than its sort point the parts of a variant's `region` are
 /// taken to lie.
 ///
@@ -21,21 +19,33 @@ pub fn region_sort_distance(region: &TagStruct<'_>) -> f32 {
     }
 }
 
+/// Why a `.model` is drawn again with a shader of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayKind {
+    /// `hologram shader`, while its control function is above 0.
+    Hologram,
+    /// `shield damaged shader`, while the shield has just taken damage.
+    ShieldDamaged,
+    /// `overshield shader`, while the shield is above full.
+    Overshield,
+}
+
 /// A shader a `.model` is drawn again with over every section, from no part of
-/// its render model.
+/// its render model. It draws in the layers of its own passes: MCC Sapien
+/// submits the model once more with it (`0x672760`), and that submission sorts
+/// with every other.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayShader {
-    pub layer: Dx9Layer,
+    pub kind: OverlayKind,
     pub shader: TagReference,
     /// The object function it is drawn by, while that is above 0. `None` for
     /// the shield's two, which the object's damage drives.
     pub control: Option<String>,
 }
 
-/// The overlay shaders of a `.model`, in the order the game lays them
-/// (`sub_6C18F0`): the hologram shader, whose bloom passes join the frame's
-/// bloom, then the shield's. A hologram shader without a `hologram control
-/// function` is never drawn.
+/// The overlay shaders of a `.model`, in the order the game submits them (MCC
+/// Sapien `0x672760`). A hologram shader without a `hologram control function`
+/// is never drawn.
 pub fn read_overlay_shaders(model: &TagStruct<'_>) -> Vec<OverlayShader> {
     let shader = |holder: &TagStruct<'_>, field: &str| {
         let reference = holder.reference(field)?;
@@ -47,12 +57,12 @@ pub fn read_overlay_shaders(model: &TagStruct<'_>) -> Vec<OverlayShader> {
     if let Some(shader) = shader(model, "hologram shader")
         && !control.is_empty()
     {
-        overlays.push(OverlayShader { layer: Dx9Layer::HologramBloom, shader, control: Some(control.to_owned()) });
+        overlays.push(OverlayShader { kind: OverlayKind::Hologram, shader, control: Some(control.to_owned()) });
     }
     if let Some(damage) = model.elements("new damage info").first() {
-        let shields = [("shield damaged shader", Dx9Layer::ShieldDamaged), ("overshield shader", Dx9Layer::Overshield)];
-        overlays.extend(shields.into_iter().filter_map(|(field, layer)| {
-            Some(OverlayShader { layer, shader: shader(damage, field)?, control: None })
+        let shields = [("shield damaged shader", OverlayKind::ShieldDamaged), ("overshield shader", OverlayKind::Overshield)];
+        overlays.extend(shields.into_iter().filter_map(|(field, kind)| {
+            Some(OverlayShader { kind, shader: shader(damage, field)?, control: None })
         }));
     }
     overlays

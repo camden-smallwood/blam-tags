@@ -76,8 +76,9 @@ impl RunningStrip {
         self.contrail.profiles.is_empty()
     }
 
-    /// Runs a contrail for `dt` seconds, up to `moment`.
-    pub(in crate::effects) fn step(&mut self, strip: &StripDefinition, moment: &StripMoment<'_>, dt: f32) {
+    /// Runs a contrail for `dt` seconds, up to `moment`; what it lays down
+    /// keeps `tint` ([`ContrailRun::tint`]).
+    pub(in crate::effects) fn step(&mut self, strip: &StripDefinition, moment: &StripMoment<'_>, tint: Option<[f32; 3]>, dt: f32) {
         let StripKind::Contrail(contrail) = &strip.kind else { return };
         let at = moment.place();
         let running = &mut self.contrail;
@@ -85,7 +86,7 @@ impl RunningStrip {
         match moment.state(self.seeds) {
             Some(state) => {
                 let state = StripState { speed: running.speed, ..state };
-                let run = ContrailRun { contrail, look: &strip.look, most_profiles: usize::from(strip.most_profiles) };
+                let run = ContrailRun { contrail, look: &strip.look, most_profiles: usize::from(strip.most_profiles), tint };
                 running.pulse(run, &state, at, dt);
                 running.update(contrail, &state, dt);
             }

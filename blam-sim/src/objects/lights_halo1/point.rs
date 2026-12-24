@@ -81,4 +81,34 @@ mod tests {
         assert_eq!(kept(&[-0.2]), [0]);
         assert_eq!(kept(&[-0.2, -0.5, -0.1]), [0, 2]);
     }
+
+    /// The lights are chosen anew for each object every frame, from where the
+    /// lamp is: brought from beside objects 0 and 1 to object 2, it lights
+    /// object 2 and no longer the other two. Object 3 is out of its way
+    /// throughout.
+    #[test]
+    fn a_moved_lamp_lights_what_it_was_brought_to() {
+        use super::point_light_rows;
+        use crate::objects::lights_halo1::dynamic_light::CeLitLight;
+
+        let lamp = |position: [f32; 3]| CeLitLight {
+            position,
+            forward: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            radius: 3.0,
+            color: [1.0; 3],
+            gel: None,
+            gel_frame: 0.0,
+            angles: [std::f32::consts::PI; 2],
+        };
+        let objects = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [20.0, 0.0, 0.0], [50.0, 0.0, 0.0]];
+        let lit = |lamp: &CeLitLight| objects.map(|center| {
+            let rows = point_light_rows([lamp], center, 1.0);
+            let first = rows[0];
+            assert!(rows[3..].iter().all(|row| *row == [0.0; 4]), "one lamp fills one slot");
+            first[3] > 0.0 && first[..3] == lamp.position
+        });
+        assert_eq!(lit(&lamp([0.0; 3])), [true, true, false, false]);
+        assert_eq!(lit(&lamp([18.0, 0.0, 0.0])), [false, false, true, false]);
+    }
 }

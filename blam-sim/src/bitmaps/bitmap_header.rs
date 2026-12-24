@@ -467,4 +467,44 @@ mod tests {
         set_pixels(&mut tag, vec![1, 2, 3, 5]);
         assert_ne!(pixel_id(&document(3), &tag.root(), &header), before);
     }
+
+    /// The Halo 2 kit's bitmaps (masterchief's 512² diffuse, the 128²
+    /// `metal_dirty` detail, the 64² armor cube) are drawn over the levels
+    /// they store, none made up, as far as MCC Sapien's cap lets the texture
+    /// have them (0xA959A0: a power-of-two size keeps up to log2 of its
+    /// largest side, a DXT format's sides counted in 4×4 blocks).
+    #[test]
+    fn halo2_bitmaps_carry_their_stored_levels() {
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        for (path, top) in [
+            (r"objects\characters\masterchief\bitmaps\masterchief", 512u32),
+            (r"objects\bitmaps\detail_maps\metal_dirty", 128),
+            (r"objects\bitmaps\reflection_maps\masterchief_armor", 64),
+        ] {
+            let name = (b"bitm", path);
+            let stored = BitmapHeader::read(&tags.skim(name).unwrap().root(), PixelId(0)).unwrap();
+            let header = tags.runtime::<BitmapHeader>(name, &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+            let image = &stored.images[0];
+            let block = if matches!(image.format, Some(BitmapFormat::Dxt1 | BitmapFormat::Dxt3 | BitmapFormat::Dxt5)) { 4 } else { 1 };
+            let cap = (top / block).ilog2() as usize;
+            let kept = usize::try_from(image.mipmap_count_excluding_highest).unwrap_or(0).min(cap);
+            let sides: Vec<u32> = header.levels(0).iter().map(|level| level.width).collect();
+            let expected: Vec<u32> = (0..=kept).map(|level| top >> level).collect();
+            assert_eq!(sides, expected, "{path}: {:?}, {} stored", image.format, image.mipmap_count_excluding_highest);
+            assert!(kept > 0, "{path} stores a chain");
+        }
+    }
+
+    /// The Halo 2 shields' 32³ `plasma_shield_noise` carries its 5 stored
+    /// levels, 16³ down to 1³, each a whole volume.
+    #[test]
+    fn the_shield_noise_volume_carries_its_stored_levels() {
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let path = r"rasterizer\plasma_shield_noise";
+        let header = tags.runtime::<BitmapHeader>((b"bitm", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let shapes: Vec<_> = header.levels(0).iter().map(|level| (level.width, level.height, level.depth)).collect();
+        assert_eq!(shapes, [(32, 32, 32), (16, 16, 16), (8, 8, 8), (4, 4, 4), (2, 2, 2), (1, 1, 1)]);
+    }
 }

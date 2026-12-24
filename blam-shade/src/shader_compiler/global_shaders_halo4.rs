@@ -4,15 +4,17 @@
 
 use super::material_shader_halo4::{effect_stage, vertex_pass};
 use super::shader_compile_gen3::{PACKED_PLACEMENT, own_triangle};
-use super::shader_include_gen3::include_tag;
 use super::{PassRecipe, StageEntry, TARGET_VERTEX};
 use crate::shader_library::engine_shaders::{EngineShaderId, EngineVertex, TECHNIQUE};
 use crate::shader_library::{Gen3Dialect, VertexType};
 
-/// `case` of a Halo 4 row.
-pub(crate) fn engine_recipe(shader: EngineShaderId, case: u16) -> PassRecipe {
+/// `case` of a Halo 4 row, from the `material_shader` at `path`: the one
+/// `rasterizer_globals` names for the row ([`EngineShader::explicit`]).
+///
+/// [`EngineShader::explicit`]: crate::shader_library::engine_shaders::EngineShader::explicit
+pub(crate) fn engine_recipe(shader: EngineShaderId, case: u16, path: &str) -> PassRecipe {
     let row = shader.row();
-    let path = include_tag(Gen3Dialect::Halo4, row.file);
+    let path = path.to_owned();
     let extra = row.cases.get(usize::from(case)).copied().unwrap_or_default();
     let technique = extra.iter().find(|(name, _)| *name == TECHNIQUE).map_or(row.pixel_entry, |(_, technique)| technique).to_owned();
     let defines: Vec<(String, String)> =
@@ -43,11 +45,12 @@ pub(crate) fn engine_recipe(shader: EngineShaderId, case: u16) -> PassRecipe {
 mod tests {
     use super::*;
     use crate::shader_compiler::StageText;
+    use crate::shader_compiler::shader_include_gen3::include_tag;
     use crate::shader_library::engine_shaders as shaders;
 
     #[test]
     fn a_case_is_a_technique() {
-        let light = engine_recipe(shaders::HALO4_SCREEN_LIGHT, 11);
+        let light = engine_recipe(shaders::HALO4_SCREEN_LIGHT, 11, &include_tag(Gen3Dialect::Halo4, shaders::HALO4_SCREEN_LIGHT.row().file));
         assert_eq!(light.vertex.text, StageText::Own(TARGET_VERTEX));
         assert_eq!(light.pixel.text, StageText::Effect("shaders\\material_shaders\\explicit_shaders\\lighting\\gobo_specular".to_owned()));
         assert_eq!(light.pixel.entry, StageEntry::Pixel { technique: "11".to_owned(), pass: None, from: None });
@@ -56,9 +59,9 @@ mod tests {
 
     #[test]
     fn a_row_with_vertices_of_its_own_takes_the_pass_for_them() {
-        let decorator = engine_recipe(shaders::HALO4_DECORATOR_MESH, 0);
+        let decorator = engine_recipe(shaders::HALO4_DECORATOR_MESH, 0, &include_tag(Gen3Dialect::Halo4, shaders::HALO4_DECORATOR_MESH.row().file));
         assert_eq!(decorator.vertex.entry, StageEntry::Vertex { technique: "_default".to_owned(), pass: "decorator", from: None });
         assert_eq!(decorator.vertex.integer_inputs, PACKED_PLACEMENT);
-        assert_eq!(engine_recipe(shaders::HALO4_LENS_FLARE, 0).vertex.integer_inputs, &[] as &[&str]);
+        assert_eq!(engine_recipe(shaders::HALO4_LENS_FLARE, 0, &include_tag(Gen3Dialect::Halo4, shaders::HALO4_LENS_FLARE.row().file)).vertex.integer_inputs, &[] as &[&str]);
     }
 }

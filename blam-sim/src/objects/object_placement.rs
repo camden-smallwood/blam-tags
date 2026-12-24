@@ -130,7 +130,7 @@ use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, affine_inverse, compose, 
 use blam_tags::math::real_math::BoundingSphere;
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::cubemaps::cubemap::{ClusterCubemaps, ObjectCubemap, nearest_cluster_cubemap};
+use crate::cubemaps::cubemap::{ClusterCubemaps, ObjectCubemap, object_cluster_cubemap};
 use crate::devices::devices::{DeviceRest, device_position, placed_device_rest};
 use crate::game::game_rules::GameRules;
 use crate::math::random_math::Random;
@@ -2114,7 +2114,7 @@ impl<'a> ObjectPass<'a> {
         let Some(at) = super::light_locations::owner_cluster(level, &owner) else { return (None, None) };
         let center = sphere.center;
         let lists = level.bsps.iter().position(|bsp| bsp.index == at.bsp).and_then(|bsp| self.inputs.cubemaps.get(bsp)).and_then(Option::as_ref);
-        let nearest = lists.and_then(|lists| nearest_cluster_cubemap(lists, at.cluster, center));
+        let nearest = lists.and_then(|lists| object_cluster_cubemap(level.scenario.game, lists, at.cluster, center));
         let cubemap = nearest.map(|(bitmap_index, scenario_cubemap)| ObjectCubemap { bsp: at.bsp, cluster: at.cluster, bitmap_index, scenario_cubemap });
         (Some(at), cubemap)
     }
@@ -2673,6 +2673,7 @@ pub(crate) mod tests {
             flocks: Arc::default(),
             acoustics: Arc::default(),
             structure_meta: None,
+            level_digest: Default::default(),
         }
     }
 
@@ -3238,12 +3239,16 @@ mod level_object_tests {
 
     #[test]
     fn the_nearest_cubemap_of_the_cluster_wins() {
-        use crate::cubemaps::cubemap::ClusterCubemap;
+        use crate::cubemaps::cubemap::{ClusterCubemap, nearest_cluster_cubemap};
         let entry = |x: f32, bitmap: u16| ClusterCubemap { position: RealPoint3d { x, y: 0.0, z: 0.0 }, scenario_cubemap_index: bitmap + 10, cubemap_bitmap_index: bitmap };
         let lists = ClusterCubemaps { clusters: vec![vec![entry(0.0, 0), entry(10.0, 1)], vec![]], assigned: Vec::new(), dropped: 0, reach: None };
         assert_eq!(nearest_cluster_cubemap(&lists, 0, [7.0, 0.0, 0.0]), Some((1, 11)));
         assert_eq!(nearest_cluster_cubemap(&lists, 0, [2.0, 0.0, 0.0]), Some((0, 10)));
         assert_eq!(nearest_cluster_cubemap(&lists, 0, [5.0, 0.0, 0.0]), Some((0, 10)), "a tie keeps the first");
         assert_eq!(nearest_cluster_cubemap(&lists, 1, [0.0; 3]), None, "an empty list gives none");
+        for (game, image) in [(GameId::Halo3, None), (GameId::HaloReach, None), (GameId::Halo4, Some(0)), (GameId::Halo2Amp, Some(0))] {
+            assert_eq!(object_cluster_cubemap(game, &lists, 1, [0.0; 3]).map(|(image, _)| image), image, "{game:?}: an empty list");
+            assert_eq!(object_cluster_cubemap(game, &lists, 0, [7.0, 0.0, 0.0]), Some((1, 11)), "{game:?}");
+        }
     }
 }

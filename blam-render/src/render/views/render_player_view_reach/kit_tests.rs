@@ -219,6 +219,28 @@ fn the_spray_stays_as_the_camera_turns() {
     }
 }
 
+/// An effect part is kept by the camera cluster's stored PVS row, not by the
+/// portals (Sapien `effect_update` 0x1405C49D0): the falls' particles seen
+/// from the upper camera stay from the lower one in another cluster, whose
+/// walk reaches less of the falls.
+#[test]
+fn the_falls_effects_draw_from_both_clusters() {
+    let Some(mut shot) = forge_halo() else { return };
+    let mut covered = Vec::new();
+    for z in [23.66, 19.66] {
+        let pose = [-1.2, 53.56, z, 1.62, -0.15];
+        let shown = input(&shot, pose, FORGE);
+        let frame = shot.frame(&shown);
+        let start = frame.visible.start.expect("the camera is in a cluster");
+        let row = frame.game.reach().and_then(|view| view.effect_pvs.clone()).expect("forge_halo stores its PVS");
+        assert!(row.contains(&start), "height {z}: the row is not cluster {start:?}'s");
+        let bare = without(&shot, pose, FORGE, Layer::Particles);
+        let (with, bare) = (draw(&mut shot, &shown), draw(&mut shot, &bare));
+        covered.push(changed(&with, &bare, 24));
+    }
+    assert!(covered[0] > 100 && covered[1] * 2 > covered[0], "{covered:?} pixels");
+}
+
 const PINES: Pose = [-86.34, -158.74, 32.47, 1.62, -0.22];
 
 /// Instances with a foliage part whose sphere holds the camera of [`PINES`].

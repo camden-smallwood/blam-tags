@@ -60,6 +60,9 @@ pub struct GraphCaps {
     /// Linear and sRGB views of the same texture can be made.
     pub view_formats: bool,
     pub uniform_limit: u64,
+    /// The longest side a 3D texture can have (`max_texture_dimension_3d`): a
+    /// color grading volume past it is left out.
+    pub max_volume: u32,
 }
 
 impl GraphCaps {
@@ -75,6 +78,7 @@ impl GraphCaps {
             transient: gpu.info.transient_saves_memory == Some(true),
             view_formats: gpu.view_formats(),
             uniform_limit: gpu.limits.max_uniform_buffer_binding_size,
+            max_volume: gpu.limits.max_texture_dimension_3d,
         }
     }
 }
@@ -350,7 +354,7 @@ fn device_format(frame: &FrameDesc, id: TargetRef, declared: wgpu::TextureFormat
         // A copy needs one format on both sides, so the scene's copy has the
         // scene's. Smaller pictures and what is made by drawing keep theirs,
         // and with it their alpha.
-        HDR_FORMAT if size == caps.size && caps.hdr != HDR_FORMAT && is_copied_with_hdr(frame, id) => caps.hdr,
+        HDR_FORMAT | Format::Rg11b10Ufloat if size == caps.size && caps.hdr != declared && is_copied_with_hdr(frame, id) => caps.hdr,
         Format::Rgba16Unorm if !caps.unorm16 => Format::Rgba8Unorm,
         Format::Rg11b10Ufloat if !caps.packed_hdr => HDR_FORMAT,
         Format::Depth32FloatStencil8 if !caps.depth.has_stencil_aspect() => caps.depth,
@@ -1351,6 +1355,7 @@ mod tests {
             transient: true,
             view_formats: false,
             uniform_limit: 64 << 10,
+            max_volume: 2048,
         }
     }
 

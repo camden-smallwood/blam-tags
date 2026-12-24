@@ -310,8 +310,8 @@ struct RollState {
     /// The end of the last pass so far.
     ended: f64,
     done: bool,
-    /// Halo CE: events since time last moved on, and where this time through
-    /// the events began.
+    /// Events since time last moved on (Halo CE, and a sequence whose events
+    /// take no time), and, Halo CE, where this time through the events began.
     still: u32,
     through_from: f64,
     /// Halo CE: it went past its loop.
@@ -566,8 +566,11 @@ impl Rolls {
         if self.draws.reuse_parts {
             state.running_already[event] = true;
         }
-        // A tag without the load's bake: nothing runs for no time at all.
-        (if duration > 0.0 { duration } else { ONE_TICK }, seed)
+        // Without the load's bake (Halo 3, ODST, Reach) a duration of 0 stays
+        // 0: `event_update_time` (Halo 3 0x1405027E0, ODST 0x14056A0D0, Reach
+        // 0x1405CCD60) finds no time left in it, generates its parts with a
+        // step of 0 and goes on within the same update.
+        (duration.max(0.0), seed)
     }
 
     pub(super) fn offset_radius(&self, pass: &RolledPass, index: u16, [low, high]: [f32; 2]) -> Option<f32> {
@@ -622,6 +625,20 @@ impl Rolls {
         let (duration, part_seed) = self.enter_duration(state, event);
         let pass = RolledPass { event, start: state.next_start, delay, duration, cut: None, part_seed };
         state.next_start = pass.ends();
+        // The next event starts at the moment one of no time ends, as
+        // `event_update_time` goes on within its update. A run that loops
+        // round all its events without time passing never leaves that update
+        // in the game (Reach 0x1405CCEC0 loops while time is left); here the
+        // next round starts a tick later, so the preview does not stop.
+        if pass.ends() > pass.start {
+            state.still = 0;
+        } else {
+            state.still += 1;
+            if state.still as usize >= count {
+                state.still = 0;
+                state.next_start += f64::from(ONE_TICK);
+            }
+        }
         state.push(pass);
         if !self.looping && event + 1 >= count {
             state.done = true;
@@ -1008,5 +1025,120 @@ mod tests {
         // Nothing in it lasts: once a tick, not over and over in one.
         let still = halo1(vec![fixed(0.0, 0.0)], None, Halo1Stop::default());
         assert_eq!(still.passes_to(0.99).len(), 30);
+    }
+
+    use crate::effects::effects::times::EffectTimes;
+
+    /// One after another, and a looping run goes back to its `loop start event`,
+    /// not to the first: the first event never comes round again.
+    #[test]
+    fn events_follow_each_other_and_loop_from_the_loop_start() {
+        let draws = draws(vec![fixed(0.0, 1.0), fixed(0.0, 2.0)], Repeat::Sequence { start: 1 }, true, DrawMap::Quotient);
+        let rolls = Rolls::new(Arc::clone(&draws), 1, true, Halo1Stop::default());
+        let passes = rolls.passes_to(7.5);
+        assert_eq!(&passes[..4], &[pass(0, 0.0, 0.0, 1.0), pass(1, 1.0, 0.0, 2.0), pass(1, 3.0, 0.0, 2.0), pass(1, 5.0, 0.0, 2.0)]);
+        assert!(passes.iter().skip(1).all(|pass| pass.event == 1));
+        let times = EffectTimes::looping(&draws, 1, false);
+        assert_eq!(times.age(0, 0.5), Some(0.5));
+        assert_eq!(times.age(1, 0.5), None);
+        assert_eq!(times.age(1, 2.0), Some(0.5));
+        assert_eq!(times.age(0, 3.5), None, "the first event never comes round again");
+        assert_eq!(times.age(1, 3.5), Some(0.25));
+    }
+
+    /// A duration the load baked to a tick is seen at age 0 whenever it runs,
+    /// and a single such event that loops without a delay never changes.
+    #[test]
+    fn a_duration_that_can_be_zero_bakes_to_a_tick_and_stays_at_age_zero() {
+        let draws = draws(vec![fixed(0.0, ONE_TICK)], Repeat::Sequence { start: 0 }, true, DrawMap::Quotient);
+        let times = EffectTimes::looping(&draws, 1, false);
+        for time in [0.0, 0.001, 7.3] {
+            assert_eq!(times.age(0, time), Some(0.0), "{time}");
+        }
+        assert!(!times.moves());
+        let longer = EffectTimes::looping(&self::draws(vec![fixed(0.0, 2.0)], Repeat::Sequence { start: 0 }, true, DrawMap::Quotient), 1, false);
+        assert!(longer.moves(), "the control: one of 2 s ages");
+    }
+
+    /// Where the load leaves a duration that can be 0 alone (MCC Halo 3, ODST
+    /// and Reach Sapien, `tick` 0), it is rolled as authored (Reach
+    /// `effect_start_event` 0x1405C4621), and one of nothing at all takes no
+    /// time: `event_update_time` (Reach 0x1405CCD60) goes on to the next event
+    /// within the same update, so that event starts at the same moment. The
+    /// old test gave it a tick, which no traced Sapien does.
+    #[test]
+    fn an_unbaked_duration_that_can_be_zero_is_rolled_as_authored() {
+        let unbaked = |events: Vec<EventDraws>, looping: bool| {
+            let draws = EffectDraws { tick: 0.0, ..(*draws(events, Repeat::Sequence { start: 0 }, true, DrawMap::Quotient)).clone() };
+            Rolls::new(Arc::new(draws), 3, looping, Halo1Stop::default())
+        };
+        let rolled = unbaked(vec![EventDraws { duration: [0.0, 3.0], ..fixed(0.0, 0.0) }], false);
+        assert_eq!(rolled.passes_to(10.0)[0].duration, Random(3).range(0.0, 3.0));
+        let passes = unbaked(vec![fixed(0.0, 0.0), fixed(0.0, 1.0)], false).passes_to(10.0);
+        assert_eq!(&passes[..], &[pass(0, 0.0, 0.0, 0.0), pass(1, 0.0, 0.0, 1.0)], "the next event starts as one of no time does");
+        // Looping round events that all take no time never leaves the game's
+        // update; the preview's next round starts a tick later.
+        let rounds = unbaked(vec![fixed(0.0, 0.0), fixed(0.0, 0.0)], true).passes_to(2.5 * f64::from(ONE_TICK));
+        let starts: Vec<f64> = rounds.iter().map(|pass| pass.start).collect();
+        let tick = f64::from(ONE_TICK);
+        assert_eq!(starts, [0.0, 0.0, tick, tick, 2.0 * tick, 2.0 * tick]);
+    }
+
+    /// The `effect` `path` of `game`'s kit, and what it draws.
+    fn kit_draws(game: GameId, path: &str) -> Option<(Arc<EffectDefinition>, Arc<EffectDraws>)> {
+        let kit = crate::tag_files::test_kits::kit(game)?;
+        let effect = kit.tags().runtime::<EffectDefinition>((b"effe", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let draws = Arc::new(EffectDraws::of(&effect, &EffectSetup::default()));
+        Some((effect, draws))
+    }
+
+    /// With `BLAM_TEST_HREK`: a parallel effect restarts every event each cycle
+    /// (`effect_restart_all_events`, the 360's 0x82EB2548) without asking
+    /// `effect_get_next_event_index`, so no skip is drawn. The large ceiling
+    /// dust is parallel, so its skip fractions (0.67, 0.67, 0.33) never apply.
+    /// Control: the same events in sequence skip, the dust (0.33) running more
+    /// often than the debris (0.67).
+    #[test]
+    fn kit_reach_parallel_ceiling_dust_never_skips() {
+        let path = r"fx\fx_library\ambient\ceiling_dust\human_dust_fall_large\human_dust_fall_large";
+        let Some((_, draws)) = kit_draws(GameId::HaloReach, path) else { return };
+        assert_eq!(draws.repeat, Repeat::Parallel);
+        assert_eq!(draws.events.iter().map(|event| event.skip).collect::<Vec<_>>(), vec![0.67, 0.67, 0.33]);
+        let count = |passes: &[RolledPass], event: usize| passes.iter().filter(|pass| pass.event == event).count();
+        let passes = Rolls::new(Arc::clone(&draws), 7, true, Halo1Stop::default()).passes_to(60.0);
+        assert!(count(&passes, 0) > 10, "the dust loops");
+        assert_eq!([count(&passes, 0), count(&passes, 1)], [count(&passes, 2); 2], "parallel: every event every cycle");
+        let sequential = EffectDraws { repeat: Repeat::Sequence { start: 0 }, ..(*draws).clone() };
+        let passes = Rolls::new(Arc::new(sequential), 7, true, Halo1Stop::default()).passes_to(60.0);
+        assert!(count(&passes, 2) > count(&passes, 0), "the control: in sequence the debris skips more: {} against {}", count(&passes, 2), count(&passes, 0));
+    }
+
+    /// With `BLAM_TEST_H2EK`: Halo 2 rolls an event's delay and duration each
+    /// pass (`sub_7D1C00`, `sub_7D28C0`, MCC halo2_mcc_tool). `sparking_light`,
+    /// one looping event, begins its passes at gaps that vary within its
+    /// bounds. Control: the same event at its middles begins them at one gap.
+    #[test]
+    fn kit_halo2_event_times_roll_each_pass() {
+        assert!(GameRules::of(Some(GameId::Halo2)).effects.rolls_event_times, "Halo 2 rolls");
+        let path = r"effects\scenery\sparks\sparking_light";
+        let Some((effect, draws)) = kit_draws(GameId::Halo2, path) else { return };
+        let ([delay_low, delay_high], [duration_low, duration_high]) = (effect.events[0].delay, effect.events[0].duration);
+        assert!(delay_high > delay_low && duration_high > duration_low, "{path}: its times are ranges");
+        let gaps = |draws: Arc<EffectDraws>| {
+            let begins: Vec<f64> = Rolls::new(draws, 5, true, Halo1Stop::default()).passes_to(20.0).iter().filter(|pass| pass.event == 0).map(RolledPass::begins).collect();
+            begins.windows(2).map(|pair| (pair[1] - pair[0]) as f32).collect::<Vec<f32>>()
+        };
+        let rolled = gaps(Arc::clone(&draws));
+        let (least, most) = (delay_low + duration_low - 1e-4, delay_high + duration_high + 1e-4);
+        assert!(rolled.len() > 5 && rolled.iter().all(|gap| (least..=most).contains(gap)), "each pass within its bounds: {rolled:?}");
+        let spread = rolled.iter().copied().fold(f32::MIN, f32::max) - rolled.iter().copied().fold(f32::MAX, f32::min);
+        assert!(spread > 0.05, "the gaps vary: {rolled:?}");
+        let middle = |[low, high]: [f32; 2]| [(low + high) * 0.5; 2];
+        let mut fixed = (*draws).clone();
+        for event in &mut fixed.events {
+            (event.delay, event.duration) = (middle(event.delay), middle(event.duration));
+        }
+        let plain = gaps(Arc::new(fixed));
+        assert!(plain.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 1e-4), "the control: one gap: {plain:?}");
     }
 }

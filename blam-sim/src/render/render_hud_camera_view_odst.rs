@@ -159,4 +159,15 @@ mod tests {
         let settled = visr_constants(&mode, VisrCamera::OnFoot, mode.ping(VisrCamera::OnFoot).settled_phase(), 1.0);
         assert_eq!(visr_mask_and_pulse(&settled, 25.0).1, 0.0);
     }
+
+    /// A creature's team is its own `default team`, not a unit's: ODST's
+    /// glowbug stores `player`, its lod banshee `covenant` (kit tags).
+    #[test]
+    fn a_creature_is_classed_by_its_own_default_team() {
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo3Odst) else { return };
+        let tags = kit.tags();
+        let class = |path: &str| vision_class(&tags.tag((b"crea", path)).unwrap_or_else(|error| panic!("{path}: {error}")));
+        assert_eq!(class(r"objects\levels\multi\guardian\glowbug\glowbug"), 1);
+        assert_eq!(class(r"objects\characters\ambient_life\lod_banshee\lod_banshee"), 0);
+    }
 }

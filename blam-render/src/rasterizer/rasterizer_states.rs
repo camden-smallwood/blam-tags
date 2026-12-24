@@ -407,6 +407,92 @@ impl PassState {
         }
     }
 
+    /// This state drawn into the light of an object alone, target 0, whose alpha
+    /// is what the object hides of the backdrop. The games keep other things
+    /// there or nothing at all, so a blend's color says what it covers: what it
+    /// leaves of the picture it also leaves of the backdrop, and what only adds
+    /// light hides nothing. `packed`: the game's own light has no alpha and
+    /// reads as 1.
+    ///
+    /// Surfaces that multiply the picture by a color, and `inv_alpha_blend`,
+    /// cannot be told with one number: they leave the count as it is and are
+    /// drawn once more by [`Self::keeping_backdrop`].
+    pub fn counting_coverage(mut self, packed: bool) -> Self {
+        use wgpu::BlendFactor as F;
+        let Some(mut blend) = self.blend[0].state() else { return self };
+        if packed {
+            for factor in [&mut blend.color.src_factor, &mut blend.color.dst_factor] {
+                *factor = match *factor {
+                    F::DstAlpha => F::One,
+                    F::OneMinusDstAlpha => F::Zero,
+                    other => other,
+                };
+            }
+        }
+        let over = blend.color.dst_factor == F::OneMinusSrcAlpha && blend.color.operation == wgpu::BlendOperation::Add;
+        let (src_factor, dst_factor) = if over { (F::One, F::OneMinusSrcAlpha) } else { (F::Zero, F::One) };
+        blend.alpha = wgpu::BlendComponent { src_factor, dst_factor, operation: wgpu::BlendOperation::Add };
+        self.blend[0] = BlendKey::new(Some(blend));
+        let [color, alpha] = [wgpu::ColorWrites::COLOR, wgpu::ColorWrites::ALPHA].map(|writes| writes.bits() as u8);
+        if self.write_mask[0] & color != 0 {
+            self.write_mask[0] |= alpha;
+        }
+        self
+    }
+
+    /// This state drawn into what an object alone leaves of its backdrop by
+    /// color, target 0, cleared to 1: a surface that multiplies the picture by
+    /// its color (`multiply`, `double_multiply`) multiplies it alike in color,
+    /// and `inv_alpha_blend`, which keeps the source's alpha of the picture,
+    /// multiplies its alpha by that. `None`: the state leaves the backdrop to
+    /// [`Self::counting_coverage`].
+    pub fn keeping_backdrop(mut self) -> Option<Self> {
+        use wgpu::BlendFactor as F;
+        let blend = self.blend[0].state()?;
+        let [color, alpha] = [wgpu::ColorWrites::COLOR, wgpu::ColorWrites::ALPHA].map(|writes| writes.bits() as u8);
+        let writes = self.write_mask[0] & color;
+        if writes == 0 || blend.color.operation != wgpu::BlendOperation::Add {
+            return None;
+        }
+        let kept = wgpu::BlendComponent { src_factor: F::Zero, dst_factor: F::One, operation: wgpu::BlendOperation::Add };
+        let (blend, mask) = match (blend.color.src_factor, blend.color.dst_factor) {
+            (F::Dst, F::Zero | F::Src) => (wgpu::BlendState { color: blend.color, alpha: kept }, writes),
+            (F::OneMinusSrcAlpha, F::SrcAlpha) => (wgpu::BlendState { color: kept, alpha: wgpu::BlendComponent { dst_factor: F::SrcAlpha, ..kept } }, alpha),
+            _ => return None,
+        };
+        self.blend = [BlendKey::new(Some(blend)), BlendKey::NONE, BlendKey::NONE, BlendKey::NONE];
+        self.write_mask = [mask, 0, 0, 0];
+        self.depth_write = false;
+        Some(self)
+    }
+
+    /// [`Self::counting_coverage`] of active camouflage. What it covers comes
+    /// from its second draw ([`Self::letting_through`]), so the count starts
+    /// again with what is drawn over it.
+    pub fn counting_from_nothing(mut self, packed: bool) -> Self {
+        use wgpu::BlendFactor as F;
+        let replaces = wgpu::BlendComponent { src_factor: F::One, dst_factor: F::Zero, operation: wgpu::BlendOperation::Add };
+        if self.blend[0] == BlendKey::NONE {
+            self.blend[0] = BlendKey::new(Some(wgpu::BlendState { color: replaces, alpha: replaces }));
+        }
+        self = self.counting_coverage(packed);
+        if let Some(blend) = self.blend[0].state() {
+            let alpha = wgpu::BlendComponent { src_factor: F::Zero, ..replaces };
+            self.blend[0] = BlendKey::new(Some(wgpu::BlendState { alpha, ..blend }));
+        }
+        self
+    }
+
+    /// Active camouflage drawn over nothing, target 0: its own part of what
+    /// it blends.
+    pub fn letting_through(mut self) -> Self {
+        if let Some(mut blend) = self.blend[0].state() {
+            blend.color.dst_factor = wgpu::BlendFactor::Zero;
+            self.blend[0] = BlendKey::new(Some(blend));
+        }
+        self
+    }
+
     /// This state without what a pass into such targets cannot show: the
     /// blend and the mask of a target that is not there, a blend that nothing
     /// is written with, depth and stencil without theirs. Pipelines that draw
@@ -1580,6 +1666,68 @@ mod tests {
         }
     }
 
+    /// An object's light keeps in its alpha what the object hides, whatever the
+    /// game's own blend does there.
+    #[test]
+    fn an_objects_light_counts_its_coverage() {
+        use wgpu::BlendFactor as F;
+        let part = |src_factor, dst_factor| wgpu::BlendComponent { src_factor, dst_factor, operation: wgpu::BlendOperation::Add };
+        let color_only = wgpu::ColorWrites::COLOR.bits() as u8;
+        let counted = |src, dst, packed| {
+            let blend = BlendKey::new(Some(wgpu::BlendState { color: part(src, dst), alpha: part(src, dst) }));
+            let state = PassState { blend: [blend; 4], write_mask: [color_only; 4], ..PassState::default() }.counting_coverage(packed);
+            assert_eq!((state.blend[1], state.write_mask[1]), (blend, color_only), "only the light counts");
+            assert_eq!(state.write_mask[0], wgpu::ColorWrites::ALL.bits() as u8);
+            state.blend[0].state().expect("it still blends")
+        };
+        let (over, kept) = (part(F::One, F::OneMinusSrcAlpha), part(F::Zero, F::One));
+        for (src, dst, alpha) in [
+            (F::SrcAlpha, F::OneMinusSrcAlpha, over),
+            (F::One, F::OneMinusSrcAlpha, over),
+            (F::One, F::One, kept),
+            (F::SrcAlpha, F::One, kept),
+            (F::Dst, F::Zero, kept),
+        ] {
+            assert_eq!(counted(src, dst, true), wgpu::BlendState { color: part(src, dst), alpha });
+        }
+        // The game's packed light reads as opaque.
+        assert_eq!(counted(F::DstAlpha, F::One, true).color, part(F::One, F::One));
+        assert_eq!(counted(F::DstAlpha, F::One, false).color, part(F::DstAlpha, F::One));
+        let unseen = PassState { write_mask: [0; 4], blend: [BlendKey::alpha(); 4], ..PassState::default() };
+        assert_eq!(unseen.counting_coverage(true).write_mask, [0; 4]);
+        assert_eq!(PassState::opaque().counting_coverage(true), PassState::opaque());
+    }
+
+    /// A surface that multiplies the picture multiplies what it leaves of the
+    /// backdrop alike, by color; `inv_alpha_blend` by its alpha; any other
+    /// leaves it to the count in the light's alpha.
+    #[test]
+    fn a_surface_that_multiplies_keeps_the_backdrop_by_color() {
+        use wgpu::BlendFactor as F;
+        let part = |src_factor, dst_factor| wgpu::BlendComponent { src_factor, dst_factor, operation: wgpu::BlendOperation::Add };
+        let all = wgpu::ColorWrites::ALL.bits() as u8;
+        let [color, alpha] = [wgpu::ColorWrites::COLOR, wgpu::ColorWrites::ALPHA].map(|writes| writes.bits() as u8);
+        let kept = |src, dst| {
+            let blend = BlendKey::new(Some(wgpu::BlendState { color: part(src, dst), alpha: part(src, dst) }));
+            PassState { blend: [blend; 4], write_mask: [all; 4], depth_write: true, ..PassState::default() }.keeping_backdrop()
+        };
+        for (src, dst) in [(F::Dst, F::Zero), (F::Dst, F::Src)] {
+            let state = kept(src, dst).expect("a multiply keeps the backdrop");
+            assert_eq!(state.blend[0].state(), Some(wgpu::BlendState { color: part(src, dst), alpha: part(F::Zero, F::One) }));
+            assert_eq!(state.write_mask, [color, 0, 0, 0]);
+            assert!(!state.depth_write);
+        }
+        let inverse = kept(F::OneMinusSrcAlpha, F::SrcAlpha).expect("inv_alpha_blend keeps the backdrop");
+        assert_eq!(inverse.blend[0].state().map(|blend| blend.alpha), Some(part(F::Zero, F::SrcAlpha)));
+        assert_eq!(inverse.write_mask, [alpha, 0, 0, 0]);
+        for (src, dst) in [(F::SrcAlpha, F::OneMinusSrcAlpha), (F::One, F::One), (F::One, F::OneMinusSrcAlpha), (F::SrcAlpha, F::One)] {
+            assert_eq!(kept(src, dst), None, "{src:?} {dst:?}");
+        }
+        assert_eq!(PassState::opaque().keeping_backdrop(), None);
+        let unseen = PassState { write_mask: [alpha; 4], ..kept(F::Dst, F::Zero).expect("a multiply") };
+        assert_eq!(unseen.keeping_backdrop(), None);
+    }
+
     /// What a pass into its targets cannot show is not in its state; what it
     /// can show stays.
     #[test]
@@ -1826,5 +1974,152 @@ mod tests {
         assert_eq!(cache.release(OwnerId(2)), 3);
         assert_eq!(cache.len(), 1, "requested with no tab: kept");
         assert_eq!(cache.pending(), 0);
+    }
+
+    /// The done hook is called once for each finished request, a built
+    /// pipeline and a failed one alike; asking again for a known key calls
+    /// nothing. Control: a cache without a hook builds the same.
+    #[test]
+    fn the_pipeline_cache_calls_its_done_hook_per_request() {
+        let Some(gpu) = crate::harness::device::gpu_for("the_pipeline_cache_calls_its_done_hook_per_request") else { return };
+        let cache = PipelineCache::new(gpu, 2);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        cache.on_done(Arc::new(move || {
+            let _ = lock(&tx).send(());
+        }));
+        let _ = cache.get_or_request(&test_key(11), depth_only);
+        // No vertex stage: the build fails.
+        let _ = cache.get_or_request(&test_key(12), PipelineDesc::default);
+        let _ = cache.get_or_request(&test_key(11), depth_only);
+        for _ in 0..2 {
+            rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the hook is called per finished request");
+        }
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "one call per request, not more");
+        assert!(matches!(cache.peek(&test_key(11)), Some(PipelineState::Ready(_))));
+        assert!(matches!(cache.peek(&test_key(12)), Some(PipelineState::Failed(_))));
+
+        let plain = PipelineCache::new(gpu, 2);
+        assert!(matches!(plain.get_blocking(&test_key(11), depth_only), PipelineState::Ready(_)));
+    }
+
+    const INSTANCES_WGSL: &str = r"
+struct Out { @builtin(position) position: vec4<f32>, @location(0) @interpolate(flat) id: u32 }
+@vertex fn vs(@location(0) id: u32) -> Out {
+    let x = f32(id % 512u);
+    let y = f32(id / 512u);
+    let ndc = vec2<f32>((x + 0.5) / 512.0 * 2.0 - 1.0, 1.0 - (y + 0.5) / 400.0 * 2.0);
+    return Out(vec4<f32>(ndc, 0.5, 1.0), id);
+}
+@fragment fn fs(in: Out) -> @location(0) vec4<f32> {
+    let id = in.id;
+    return vec4<f32>(f32(id & 255u), f32((id >> 8u) & 255u), f32((id >> 16u) & 255u), 255.0) / 255.0;
+}
+";
+
+    const INSTANCE_SIZE: [u32; 2] = [512, 400];
+
+    /// Draw `ids` as one instanced point draw, each on pixel `id`.
+    fn draw_instances(gpu: &Gpu, cache: &PipelineCache, ids: &[u32]) -> Vec<u8> {
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        let buffer = gpu.buffer_with_contents("instances", &bytes, wgpu::BufferUsages::VERTEX);
+        let state = PassState {
+            cull: CullKey::NONE,
+            depth_write: false,
+            polygon: PolygonKey::new(wgpu::PolygonMode::Fill, wgpu::PrimitiveTopology::PointList),
+            ..PassState::opaque()
+        };
+        let key = PipelineKey { fragment: Some(ShaderId(401)), state, ..test_key(400) };
+        let pipeline = match cache.get_blocking(&key, || PipelineDesc {
+            label: "instances".into(),
+            vertex: ShaderStage::wgsl("instances", INSTANCES_WGSL, "vs"),
+            fragment: Some(ShaderStage::wgsl("instances", INSTANCES_WGSL, "fs")),
+            buffers: vec![VertexBufferDesc {
+                stride: 4,
+                step: wgpu::VertexStepMode::Instance,
+                attributes: wgpu::vertex_attr_array![0 => Uint32].to_vec(),
+            }],
+            color_formats: vec![Some(wgpu::TextureFormat::Rgba8Unorm)],
+            ..PipelineDesc::default()
+        }) {
+            PipelineState::Ready(pipeline) => pipeline,
+            other => panic!("the instance pipeline: {other:?}"),
+        };
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("instances"),
+            size: wgpu::Extent3d { width: INSTANCE_SIZE[0], height: INSTANCE_SIZE[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("instances") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("instances"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..1, 0..ids.len() as u32);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        crate::rasterizer::rasterizer_readback::read_back(gpu, &texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back")
+    }
+
+    /// Covered pixels, and covered pixels whose color isn't their own index
+    /// or lie at or past `n`.
+    fn instance_errors(pixels: &[u8], n: usize) -> (usize, usize) {
+        let mut covered = 0;
+        let mut wrong = 0;
+        for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            if p[3] == 0 {
+                continue;
+            }
+            covered += 1;
+            let id = usize::from(p[0]) | usize::from(p[1]) << 8 | usize::from(p[2]) << 16;
+            if id != i || i >= n {
+                wrong += 1;
+            }
+        }
+        (covered, wrong)
+    }
+
+    /// 200,000 instances in one draw, each on its own pixel: exactly 200,000
+    /// pixels are covered, each in its instance's color. A correctness check
+    /// only, nothing is timed. Must fail: a draw one instance short, and an
+    /// instance whose record was altered.
+    #[test]
+    fn two_hundred_thousand_instances_draw_in_one_call() {
+        let Some(gpu) = crate::harness::device::gpu_for("two_hundred_thousand_instances_draw_in_one_call") else { return };
+        let cache = PipelineCache::new(gpu, 1);
+        let n = 200_000;
+        let mut ids: Vec<u32> = (0..n as u32).collect();
+        // Draw order is not pixel order.
+        let mut seed = 7u64;
+        for i in (1..ids.len()).rev() {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ids.swap(i, (seed >> 33) as usize % (i + 1));
+        }
+        assert_eq!(instance_errors(&draw_instances(gpu, &cache, &ids), n), (n, 0));
+
+        let short = instance_errors(&draw_instances(gpu, &cache, &ids[..n - 1]), n);
+        assert_ne!(short.0, n, "a draw one instance short covered {n} pixels");
+        let mut altered = ids.clone();
+        altered[1234] = altered[1234].wrapping_add(n as u32);
+        let altered = instance_errors(&draw_instances(gpu, &cache, &altered), n);
+        assert!(altered.1 > 0 || altered.0 != n, "an altered instance went unseen");
     }
 }

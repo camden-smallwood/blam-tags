@@ -28,7 +28,7 @@ use crate::models::imposter_models_reach::imposter_model_geometry;
 use crate::models::models::{LoadedObject, LoadedRenderModel, RenderModelInstances, RenderModelLayer, VariantRoll};
 use crate::models::render_models::{game_of, particle_model_geometry, render_model_geometry, tag_stem};
 use crate::objects::object_attachments::{CarriedThings, carried};
-use crate::objects::object_definitions::{ModelPermutation, ModelRegion, ObjectDefinition, ObjectModel, ObjectRole};
+use crate::objects::object_definitions::{ModelPermutation, ModelRegion, ObjectDefinition, ObjectModel, ObjectRole, no_model_reason};
 use crate::objects::object_placement::{LevelObjects, MadeObject, ObjectIndex, ObjectOrigin, ObjectPicks, opened_object};
 use crate::tag_files::{TagKit, Tags};
 use crate::units::units::{UnitHolds, kit_equippables};
@@ -115,8 +115,15 @@ fn opened(
     tags: &Tags,
 ) -> Result<(Arc<ObjectDefinition>, LevelObjects, CarriedThings), TagLoadError> {
     let definition = tags.runtime::<ObjectDefinition>(tag, &())?;
+    // Nothing of its own to draw: the page says why.
+    if definition.model.is_none()
+        && let Some(why) = no_model_reason(tags, tag, definition.game)
+    {
+        tags.note(format!("{}: {why}", tag.path));
+    }
     let objects = or_not_usable(opened_object(tag, &settings.picks, tags), &tags.key(tag)?, tags)?;
-    let carried = if settings.game_shaders { carried(&objects, tags) } else { CarriedThings::default() };
+    // Without game shaders the sheets alone: they are drawn either way.
+    let carried = if settings.game_shaders { carried(&objects, tags) } else { CarriedThings::cloths_of(&objects) };
     if tags.is_cancelled() {
         return Err(TagLoadError::Cancelled);
     }

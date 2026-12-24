@@ -18,6 +18,7 @@ use blam_sim::render::render_view::{Mat4, View, mat_mul, mat_row, mat_vec};
 use blam_tags::math::real_math::{distance, dot};
 
 use crate::main::preview_load::{LoadCx, LoadError, SceneBase};
+use crate::main::screenshot::picture_window;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::render::picture_rules::MotionBlurSource;
@@ -62,6 +63,10 @@ const NUMBERS: &str = "motion";
 /// whether anything moved.
 const ROWS: usize = 7;
 
+/// The shader's rows: the stage's, then the part of the whole picture the draw
+/// is ([`picture_window`]), by which its clear middle is the picture's.
+const SHADER_ROWS: usize = ROWS + 1;
+
 #[derive(Debug)]
 pub(crate) struct MotionBlurPass {
     quad: ScreenQuad,
@@ -95,7 +100,7 @@ impl MotionBlurPass {
                 (scale, center_size, ODST_TEXT)
             }
         };
-        let pass = quad_pass("motion blur", ROWS, &[TextureKind::D2, TextureKind::D2], &format!("{BEFORE_WGSL}{text}"))
+        let pass = quad_pass("motion blur", SHADER_ROWS, &[TextureKind::D2, TextureKind::D2], &format!("{BEFORE_WGSL}{text}"))
             .entry(MOTION_BLUR)
             .state(PassState { write_mask: [wgpu::ColorWrites::COLOR.bits() as u8, 0, 0, 0], ..screen_state() })
             .texture("picture", MaterialTexture::frame(SOURCE, SamplerState::bilinear_clamp()))
@@ -156,16 +161,24 @@ fn write_rows(draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>) {
     let Ok(mut rows) = <[[f32; 4]; ROWS]>::try_from(&numbers[..]) else { return };
     let [x, y, z, camera] = rows[6];
     let last = if camera > 0.0 { last_camera(draw.frame, draw.view) } else { None };
-    if let Some(last) = &last {
-        rows[..4].copy_from_slice(&pixel_to_clip(&moved(last, [x, y, z]), draw.view));
-    }
+    rows[..4].copy_from_slice(&looking_back(last, draw.view, [x, y, z]));
     let [.., expected] = rows[5];
     if expected > 0.0 && draw.frame.dt > SHORTEST_FRAME {
         rows[4][2] *= expected / draw.frame.dt;
         rows[4][3] *= expected / draw.frame.dt;
     }
     rows[6][3] = if last.is_some() || [x, y, z] != [0.0; 3] { 1.0 } else { 0.0 };
-    slots.set(0, UniformValue::Rows(&rows));
+    let mut drawn = [[0.0; 4]; SHADER_ROWS];
+    drawn[..ROWS].copy_from_slice(&rows);
+    drawn[ROWS] = picture_window(draw.overrides);
+    slots.set(0, UniformValue::Rows(&drawn));
+}
+
+/// From (pixel, depth) of `view` to the clip space of `last`, the camera of the
+/// frame before, else of `view` standing where it is, the world moved by
+/// `suck`. A still's tile stands with a camera of its own.
+fn looking_back(last: Option<Mat4>, view: &View, suck: [f32; 3]) -> Mat4 {
+    pixel_to_clip(&moved(&last.unwrap_or_else(|| view.view_projection()), suck), view)
 }
 
 /// `k_real_epsilon`: a shorter frame, as while the time stands, is taken as one
@@ -214,7 +227,7 @@ impl Halo4Suck {
         if scale <= 0.0 || most <= 0.0 {
             return None;
         }
-        let pass = ScreenPass::new("halo4 screen motion suck", 1, 1, HALO4_SUCK_TEXT);
+        let pass = ScreenPass::new("halo4 screen motion suck", 1, HALO4_SUCK_ROWS, HALO4_SUCK_TEXT);
         cx.sink.stage(pass.stage());
         // `ps_pixel_blur_constants`: the limit before scaling the taps and
         // the total scale split across the six taps. The shader measures the
@@ -223,42 +236,56 @@ impl Halo4Suck {
     }
 
     pub(crate) fn stages<G: FrameGame>(&self, view: &View, suck: [f32; 3], slot: G::Slot, out: &mut StageList<G>) {
+        let Some(rows) = self.rows(view, suck) else { return };
+        out.push(slot, StageDesc::copy(StageId::FrameCopy, TargetRef::Hdr, SOURCE));
+        out.push(slot, self.pass.draw(StageId::MotionBlur, &[SOURCE], TargetRef::Hdr, &rows));
+    }
+
+    /// The pass's rows: the point the world is pulled toward as a share of the
+    /// whole picture, the limit and the strength of a step, then the part of
+    /// the whole picture the draw is ([`picture_window`]), which a still's tile
+    /// replaces. None when nothing is pulled or the point is not before the eye.
+    fn rows(&self, view: &View, suck: [f32; 3]) -> Option<[[f32; 4]; HALO4_SUCK_ROWS]> {
         let strength = dot(suck, suck).sqrt();
         if !strength.is_finite() || strength <= f32::EPSILON {
-            return;
+            return None;
         }
         let toward = std::array::from_fn(|axis| view.position[axis] + suck[axis] / strength);
         let [x, y, _, w] = view.clip(toward);
         if !w.is_finite() || w <= f32::EPSILON {
-            return;
+            return None;
         }
-        let [width, height] = view.size.map(|side| side.max(1) as f32);
-        let center = [(x / w * 0.5 + 0.5) * width, (y / w * 0.5 + 0.5) * height];
+        let center = [x / w * 0.5 + 0.5, y / w * 0.5 + 0.5];
         if !center.iter().all(|axis| axis.is_finite()) {
-            return;
+            return None;
         }
-        let rows = [[center[0], center[1], self.max_pixels * self.step, strength * self.step]];
-        out.push(slot, StageDesc::copy(StageId::FrameCopy, TargetRef::Hdr, SOURCE));
-        out.push(slot, self.pass.draw(StageId::MotionBlur, &[SOURCE], TargetRef::Hdr, &rows));
+        Some([[center[0], center[1], self.max_pixels * self.step, strength * self.step], picture_window(None)])
     }
 }
 
+/// The suck's rows: its numbers, then the window ([`Halo4Suck::rows`]).
+const HALO4_SUCK_ROWS: usize = 2;
+
+/// The suck is placed by the whole picture, of which a still's tile is the
+/// window `rows[1]` at the same pixel size.
 const HALO4_SUCK_TEXT: &str = r"
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let whole = vec2<i32>(textureDimensions(input0));
-    let size = vec2<f32>(whole);
+    let tile = vec2<i32>(textureDimensions(input0));
+    let window = rows[1];
+    let size = vec2<f32>(tile) / window.zw;
+    let place = window.xy * size + frag.xy;
     let center = textureLoad(input0, vec2<i32>(frag.xy), 0);
     // ApplyMotionSuck's normalize and multiply cancel; its two D3D
     // y reversals cancel when expressed directly in pixel coordinates.
-    let offset = (rows[0].xy - frag.xy) * 0.0001 * vec2<f32>(1.0, 1280.0 / 720.0);
+    let offset = (rows[0].xy * size - place) * 0.0001 * vec2<f32>(1.0, 1280.0 / 720.0);
     let delta = offset * rows[0].w;
     let length_at_reference_size = length(delta * vec2<f32>(1920.0, 1080.0));
     let limit = clamp(rows[0].z / max(length_at_reference_size, 1e-6), 0.0, 1.0);
     let stride = delta * limit * size;
     var sum = center.rgb;
     for (var tap = 1; tap <= 6; tap++) {
-        let at = clamp(vec2<i32>(floor(frag.xy + f32(tap) * stride)), vec2<i32>(0), whole - vec2<i32>(1));
+        let at = clamp(vec2<i32>(floor(frag.xy + f32(tap) * stride)), vec2<i32>(0), tile - vec2<i32>(1));
         sum += textureLoad(input0, at, 0).rgb;
     }
     return vec4<f32>(sum / 7.0, center.a);
@@ -285,18 +312,21 @@ const HALO3_TEXT: &str = r"
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let size = vec2<f32>(textureDimensions(picture));
     let center = textureLoad(picture, vec2<i32>(frag.xy), 0);
-    let place = frag.xy / size * 2.0 - vec2<f32>(1.0);
+    // In the whole picture, of which a still's tile is a part.
+    let window = rows[7];
+    let place = (window.xy + frag.xy / size * window.zw) * 2.0 - vec2<f32>(1.0);
     let weight = (1.0 - center.a) * min(dot(place, place) * rows[5].x, 1.0);
     if (rows[6].w == 0.0 || weight <= 0.01) {
         return center;
     }
     let steps = rows[5].z;
-    let delta = (place - clip_before(frag.xy)) * rows[4].zw;
+    let earlier = window.xy + (clip_before(frag.xy) * 0.5 + vec2<f32>(0.5)) * window.zw;
+    let delta = (place - (earlier * 2.0 - vec2<f32>(1.0))) * rows[4].zw;
     let step_by = clamp(delta, -rows[4].xy, rows[4].xy) / steps;
     var uv = frag.xy / size;
     var sum = vec4<f32>(0.0);
     for (var i = 0; i < i32(steps); i++) {
-        uv += step_by;
+        uv += step_by / window.zw;
         let there = bilinear(picture, uv);
         let share = 1.0 - there.a;
         sum += vec4<f32>(there.rgb * share, share);
@@ -313,7 +343,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let whole = vec2<i32>(textureDimensions(picture));
     let size = vec2<f32>(whole);
     let center = textureLoad(picture, vec2<i32>(frag.xy), 0);
-    let aside = (frag.xy / size - vec2<f32>(0.5)) * sqrt(rows[5].xy);
+    // In the whole picture, of which a still's tile is a part.
+    let window = rows[7];
+    let aside = (window.xy + frag.xy / size * window.zw - vec2<f32>(0.5)) * sqrt(rows[5].xy);
     let weight = clamp(center.a * clamp(dot(aside, aside), 0.0, 1.0) - 0.1, 0.0, 1.0);
     if (rows[6].w == 0.0 || weight <= 0.0) {
         return center;
@@ -341,9 +373,9 @@ mod tests {
     #[test]
     fn both_texts_are_valid() {
         for text in [HALO3_TEXT, ODST_TEXT] {
-            assert_quad_wgsl(ROWS, &format!("{BEFORE_WGSL}{text}"));
+            assert_quad_wgsl(SHADER_ROWS, &format!("{BEFORE_WGSL}{text}"));
         }
-        ScreenPass::new("halo4 screen motion suck", 1, 1, HALO4_SUCK_TEXT).assert_valid();
+        ScreenPass::new("halo4 screen motion suck", 1, HALO4_SUCK_ROWS, HALO4_SUCK_TEXT).assert_valid();
     }
 
     /// The shipped globals of ODST.
@@ -390,5 +422,46 @@ mod tests {
         assert!(x < 249.0 && x > 160.0 && y > 41.0 && y < 90.0, "{x} {y}");
         let sucked = before(&moved(&now, [0.5, 0.0, 0.0]), &here, [250.5, 40.5], 0.05);
         assert!((sucked[0] - x).abs() < 0.05 && (sucked[1] - y).abs() < 0.05, "{sucked:?}");
+    }
+
+    /// Halo 4's suck is placed by the whole picture: the point it pulls toward
+    /// is a share of the picture whatever its size, and its last row is the
+    /// window a still's tile replaces ([`picture_window`]).
+    #[test]
+    fn the_halo4_suck_pulls_toward_a_share_of_the_whole_picture() {
+        let suck = Halo4Suck { pass: ScreenPass::new("halo4 screen motion suck", 1, HALO4_SUCK_ROWS, HALO4_SUCK_TEXT), max_pixels: 2.0, step: 0.5 };
+        let whole = view([800.0, -350.0, 40.0]);
+        let forward = suck.rows(&whole, [3.0, 0.0, 0.0]).expect("pulled toward the eye's forward");
+        let tile_sized = suck.rows(&View { size: [160, 90], ..whole }, [3.0, 0.0, 0.0]).expect("the same pull");
+        assert_eq!(forward, tile_sized, "the size of the target does not place it");
+        let [x, y, limit, strength] = forward[0];
+        assert!((x - 0.5).abs() < 1e-5 && (y - 0.5).abs() < 1e-5, "{x} {y}");
+        assert_eq!([limit, strength], [1.0, 1.5]);
+        assert_eq!(forward[1], picture_window(None));
+        assert!(suck.rows(&whole, [0.0; 3]).is_none(), "nothing pulled");
+    }
+
+    /// A still's tile looks back with its own camera: a pixel of the left half
+    /// drawn as a tile of its own is sucked to where the same pixel of the whole
+    /// picture is. The control: the whole picture's camera at the tile's size,
+    /// as the stage is made, puts it elsewhere.
+    #[test]
+    fn a_tile_looks_back_with_its_own_camera() {
+        let whole = view([800.0, -350.0, 40.0]);
+        let mut tile = View { size: [160, 180], ..whole };
+        // The left half, as a still draws it (`scale_projection` by 2, offset by 1).
+        for column in &mut tile.projection {
+            column[0] = 2.0 * column[0] + column[3];
+        }
+        let suck = [0.5, 0.0, 0.0];
+        let pixel = |rows: &Mat4, width: f32| {
+            let [x, y, _, w] = mat_vec(rows, [100.5, 40.5, 0.05, 1.0]);
+            [(x / w * 0.5 + 0.5) * width, (y / w * 0.5 + 0.5) * 180.0]
+        };
+        let in_whole = pixel(&looking_back(None, &whole, suck), 320.0);
+        let in_tile = pixel(&looking_back(None, &tile, suck), 160.0);
+        assert!((in_whole[0] - in_tile[0]).abs() < 0.05 && (in_whole[1] - in_tile[1]).abs() < 0.05, "{in_whole:?} {in_tile:?}");
+        let made = pixel(&looking_back(None, &View { size: [160, 180], ..whole }, suck), 160.0);
+        assert!((made[0] - in_tile[0]).abs() > 1.0, "control: {made:?} {in_tile:?}");
     }
 }

@@ -14,8 +14,8 @@ use crate::animations::animation_pose::{NodeMap, PosedSkeleton, RootMovement, Sk
 use crate::animations::clip_poses::{ClipPlay, ClipPose, ObjectClips, OverlayPlay, PlaybackClock};
 use crate::animations::facial_animation::FacialSample;
 use crate::animations::model_animations::{AnimationGraphChain, ClipRef};
-use crate::devices::devices::{DeviceDefinition, DeviceRest, GearRates};
-use crate::effects::effect_world::CarriedNow;
+use crate::devices::devices::{DeviceDefinition, DeviceRest, GearRates, PositionClipRule};
+use crate::effects::effect_world::{CarriedNow, PartLocation};
 use crate::effects::surroundings::StructureGround;
 use crate::game::game_rules::GameRules;
 use crate::game::game_time::AUTHORED_TICK_RATE;
@@ -34,6 +34,7 @@ use crate::objects::object_functions::state::{FunctionDriver, ObjectFunctionStat
 use crate::objects::object_markers::{Follow, MarkerAt};
 use crate::objects::object_placement::{LevelObject, LevelObjects, ObjectIndex, ObjectOrigin, ObjectType};
 use crate::objects::object_rest_pose::{OverlayDrive, RestBase, armed_rest_animation, rest_suspension};
+use crate::objects::objects::OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE;
 use crate::objects::placed_state::{Life, PlacedState};
 use crate::render::render_objects_static_lighting::Halo3ObjectLight;
 use crate::render::render_objects_static_lighting_halo1::Halo1ObjectLight;
@@ -58,6 +59,8 @@ pub struct ObjectStates {
     tick_time: f64,
     wall_clock: Option<WallClock>,
     clock_rows: Arc<Vec<ObjectIndex>>,
+    /// [`ObjectStates::set_player_controlled`].
+    player_controlled: bool,
 }
 
 /// The function inputs and clock of one row, without retaining the object table.
@@ -91,12 +94,16 @@ pub struct ObjectState {
     pub shield: f32,
     pub shield_play: Option<ShieldPlay>,
     pub camo: f32,
+    /// The object whose camouflage this one wears, where it is not its own.
+    pub camo_from: Option<ObjectIndex>,
     pub device: Option<DeviceRest>,
     pub light: ObjectLight,
     pub age: f64,
     pub shown: bool,
     pub running: Running,
     revision: u64,
+    /// [`ObjectStates::set_down`].
+    set_down: u64,
     created: f64,
     initial_colors: [[f32; 3]; 4],
     own_sphere: BoundingSphere,
@@ -106,6 +113,9 @@ pub struct ObjectState {
     attachment: Option<[f32; 12]>,
     bind_nodes: Arc<[[f32; 12]]>,
     requested_shown: bool,
+    /// The sheets the editor hides, a bit for each place in the definition's
+    /// `cloths` ([`ObjectStates::set_sheet_shown`]).
+    hidden_sheets: u32,
     vitality: [f32; 2],
     vitality_overridden: bool,
     base_inputs: FunctionInputs,
@@ -120,6 +130,8 @@ pub struct ObjectState {
     animation: ObjectAnimation,
     animator: Option<Arc<Animator>>,
     muted: Arc<[bool]>,
+    /// What the object's parent hands down: how much, and whose.
+    carried_camo: Option<(f32, ObjectIndex)>,
     sky: Option<Arc<CeSkyAnimation>>,
     idle: Option<Idle>,
     overlay_times: Vec<f64>,
@@ -184,11 +196,17 @@ fn bind_nodes(model: &ObjectModel) -> Arc<[[f32; 12]]> {
 }
 
 fn node_local(row: &ObjectState, node: u16) -> [f32; 12] {
+    posed_node_local(&row.bind_nodes, row.pose.as_deref(), node)
+}
+
+/// A node's frame in its object's space with `pose`'s rows (`None`: the bind
+/// pose).
+fn posed_node_local(bind_nodes: &[[f32; 12]], pose: Option<&[[f32; 4]]>, node: u16) -> [f32; 12] {
     let index = usize::from(node);
-    let Some(bind) = row.bind_nodes.get(index) else {
+    let Some(bind) = bind_nodes.get(index) else {
         return IDENTITY_TRANSFORM;
     };
-    let rows = row.pose.as_deref().and_then(|rows| rows.get(index * 3..index * 3 + 3)).and_then(|slice| slice.try_into().ok());
+    let rows = pose.and_then(|rows| rows.get(index * 3..index * 3 + 3)).and_then(|slice| slice.try_into().ok());
     rows.map_or(*bind, |rows| compose(&columns(rows), bind))
 }
 
@@ -272,13 +290,17 @@ fn row_at_rest(
         shield: vitality,
         shield_play: None,
         camo: 0.0,
+        camo_from: None,
+        carried_camo: None,
         device: object.device,
         light: ObjectLight::None,
         age: 0.0,
         shown: true,
         requested_shown: true,
+        hidden_sheets: 0,
         running: Running::Frozen,
         revision: 1,
+        set_down: 0,
         created: now,
         initial_colors: object.change_colors,
         anchor: object.transform,
@@ -363,7 +385,7 @@ impl ObjectStates {
         }).collect();
         let order = parent_order(&objects);
         let clock_rows = Arc::new(clock_rows(&rows));
-        let mut table = Self { objects, rows: Arc::new(rows), order, time: 0.0, tick_time: 0.0, wall_clock: None, clock_rows };
+        let mut table = Self { objects, rows: Arc::new(rows), order, time: 0.0, tick_time: 0.0, wall_clock: None, clock_rows, player_controlled: false };
         table.refresh(0.0, 0.0, true);
         table
     }
@@ -384,8 +406,30 @@ impl ObjectStates {
         &self.rows[object.at()]
     }
 
+    /// Where an effect on `object` stands: at the location of the object's
+    /// ultimate parent, and outside every BSP while that has none (Halo 3 Sapien
+    /// 0x1404F6DA0, ODST 0x14055E890, Reach 0x1405C0130, Halo 4 0x14064CEC0,
+    /// Halo 2 Anniversary 0x14064ADA0). A sky object is connected to every
+    /// cluster that sees its sky instead, which is not modelled: its effects are
+    /// where the object's own row says, else unknown.
+    pub(crate) fn effect_location(&self, object: ObjectIndex) -> PartLocation {
+        let root = self.objects.get(object).map_or(object, |placed| placed.root);
+        if self.objects.get(root).is_some_and(|placed| matches!(placed.origin, ObjectOrigin::Sky { .. })) {
+            return PartLocation::known(self.row(object).cluster);
+        }
+        PartLocation::found(self.row(root).cluster)
+    }
+
     pub fn revision(&self, object: ObjectIndex) -> u64 {
         self.row(object).revision
+    }
+
+    /// How many times an edit has put `object` in its place, or put it there
+    /// again: MCC Halo 2 Sapien refreshes an edited placement
+    /// (`editor_scenario_object_refresh`, 0x9DBDF0) with `object_set_position`,
+    /// however far it goes.
+    pub fn set_down(&self, object: ObjectIndex) -> u64 {
+        self.row(object).set_down
     }
 
     /// The current face of an original render mesh. Resolve this before the
@@ -593,12 +637,78 @@ impl ObjectStates {
 
     pub fn marker(&self, at: &MarkerAt) -> [f32; 12] {
         // `u16::MAX` carries origin fallback rather than a posed node.
-        let node = self.node_world(at.object, at.node);
-        match at.follow {
-            Follow::Node => compose(&node, &at.local),
-            Follow::NodePosition => compose(&translation(position(&node)), &at.local),
-            Follow::WorldPosition => translation(position(&compose(&node, &at.local))),
+        marker_on(&self.node_world(at.object, at.node), at)
+    }
+
+    /// Where `at` stands with the clip its object plays put back at `time`
+    /// seconds into it, the rest of the row as it is: the marker as a tick
+    /// inside the last step began, for a Halo 2 animation cue of that tick
+    /// (`world_clock::TickMarkers`). The clip is posed again for this call
+    /// alone; nothing of the row changes. `None` when the object plays no
+    /// clip ([`ObjectAnimation::Clip`]) or has no model.
+    pub fn marker_at_clip_time(&self, at: &MarkerAt, time: f64) -> Option<[f32; 12]> {
+        self.node_local_at_clip_time(at.object, at.node, time)?;
+        Some(self.marker_at_clip_times(at, &|object| (object == at.object).then_some(time)))
+    }
+
+    /// Where `at` stands with each object of its family put back at
+    /// `time_of(object)` seconds into the clip it plays (`None`, or an object
+    /// with no clip: its pose as it stands): an object attached to a parent
+    /// stands on the parent's node as the parent was then. Halo 2 runs every
+    /// object's update, a cue's callback with it, before it writes any node
+    /// matrices (Sapien `game_update` 0x5E9AB0: 0x9D9890 at 0x5E9D02, then
+    /// 0x9D8C20 at 0x5E9D21), so a child's cue reads the whole family as the
+    /// tick began. Nothing of the rows changes.
+    pub fn marker_at_clip_times(&self, at: &MarkerAt, time_of: &dyn Fn(ObjectIndex) -> Option<f64>) -> [f32; 12] {
+        let local = self.node_local_at_clip_times(at.object, at.node, time_of);
+        marker_on(&compose(&self.transform_at_clip_times(at.object, time_of, 0), &local), at)
+    }
+
+    /// `node` of `object` in its object's space, its clip put back at
+    /// `time_of(object)`, else as it stands.
+    fn node_local_at_clip_times(&self, object: ObjectIndex, node: u16, time_of: &dyn Fn(ObjectIndex) -> Option<f64>) -> [f32; 12] {
+        time_of(object)
+            .and_then(|time| self.node_local_at_clip_time(object, node, time))
+            .or_else(|| self.rows.get(object.at()).map(|row| node_local(row, node)))
+            .unwrap_or(IDENTITY_TRANSFORM)
+    }
+
+    /// `object`'s transform with its parents put back as
+    /// [`Self::marker_at_clip_times`] says: an attached object on its
+    /// parent's node by its attachment, any other as it stands.
+    fn transform_at_clip_times(&self, object: ObjectIndex, time_of: &dyn Fn(ObjectIndex) -> Option<f64>, depth: usize) -> [f32; 12] {
+        let Some(row) = self.rows.get(object.at()) else { return IDENTITY_TRANSFORM };
+        let attached = self.objects.get(object).and_then(|placed| placed.parent.zip(placed.attach));
+        match (attached, row.attachment) {
+            (Some((parent, on)), Some(local)) if depth < 16 && parent.at() < self.rows.len() => {
+                let parent_node = compose(&self.transform_at_clip_times(parent, time_of, depth + 1), &self.node_local_at_clip_times(parent, on.node, time_of));
+                compose(&parent_node, &local)
+            }
+            _ => row.transform,
         }
+    }
+
+    /// `node` of `object` in its object's space with the clip it plays put
+    /// back at `time`; `None` when it plays no clip or has no model.
+    fn node_local_at_clip_time(&self, object: ObjectIndex, node: u16, time: f64) -> Option<[f32; 12]> {
+        let row = self.rows.get(object.at())?;
+        let ObjectAnimation::Clip(play) = &row.animation else { return None };
+        let model = self.objects.model_of(object)?;
+        if !time.is_finite() {
+            return None;
+        }
+        let play = ClipPlay { time, ..play.clone() };
+        let own;
+        let skeleton = match &row.animator {
+            Some(animator) => &animator.skeleton,
+            None => {
+                own = SkeletonCache::of(&model.nodes);
+                &own
+            }
+        };
+        let mut posed = PosedSkeleton::default();
+        pose_skeleton(skeleton, &play, &mut posed);
+        Some(posed_node_local(&row.bind_nodes, Some(&posed.rows), node))
     }
 
     pub fn node_world(&self, object: ObjectIndex, node: u16) -> [f32; 12] {
@@ -627,6 +737,7 @@ impl ObjectStates {
         });
         let row = &mut Arc::make_mut(&mut self.rows)[object.at()];
         row.edited = true;
+        row.set_down += 1;
         if let Some(permutations) = permutations {
             row.permutations = permutations;
         }
@@ -693,6 +804,7 @@ impl ObjectStates {
         let Some(placed) = self.objects.get(object) else { return };
         let attachment = placed.parent.zip(placed.attach).map(|(parent, at)| compose(&affine_inverse(&self.node_world(parent, at.node)), &transform));
         let Some(row) = self.row_mut(object) else { return };
+        row.set_down += 1;
         if row.anchor == transform && row.attachment == attachment {
             return;
         }
@@ -730,6 +842,32 @@ impl ObjectStates {
         let Some(row) = self.row_mut(object) else { return };
         row.requested_shown = shown;
         self.refresh_now();
+    }
+
+    /// Shows or hides the cloth sheet that `object` wears from its
+    /// definition's `cloths` at `sheet`. No game hides a sheet it made (Halo 3
+    /// Sapien makes them with the object, 0x1409EF6D0, and a model state change
+    /// leaves them, 0x14094EA00): this is the editor's switch alone.
+    pub fn set_sheet_shown(&mut self, object: ObjectIndex, sheet: u16, shown: bool) {
+        if object.at() >= self.len() {
+            return;
+        }
+        let bit = 1u32.checked_shl(u32::from(sheet)).unwrap_or(0);
+        let hidden = self.row(object).hidden_sheets;
+        let wanted = if shown { hidden & !bit } else { hidden | bit };
+        if wanted == hidden {
+            return;
+        }
+        let Some(row) = self.row_mut(object) else { return };
+        row.hidden_sheets = wanted;
+        row.revision += 1;
+    }
+
+    /// Whether the editor leaves the sheet at `sheet` of `object` shown
+    /// ([`Self::set_sheet_shown`]).
+    pub fn sheet_shown(&self, object: ObjectIndex, sheet: u16) -> bool {
+        let bit = 1u32.checked_shl(u32::from(sheet)).unwrap_or(0);
+        object.at() >= self.len() || self.row(object).hidden_sheets & bit == 0
     }
 
     pub fn set_vitality(&mut self, object: ObjectIndex, body: f32, shield: f32) {
@@ -819,6 +957,10 @@ impl ObjectStates {
                 let mut row = row_at_rest(&objects, index, object, animator, bind, self.time);
                 row.suspension = prepared.suspension.remove(&index).unwrap_or_default();
                 row.revision = old.revision + 1;
+                row.set_down = old.set_down + 1;
+                if same_definition {
+                    row.hidden_sheets = old.hidden_sheets;
+                }
                 if self.objects.game == GameId::HaloCe && same_definition && same_model && before.is_some_and(|before| before.origin == object.origin) {
                     // Sapien's same-definition sync keeps all creation rolls (0x4DC800).
                     row.initial_colors = old.initial_colors;
@@ -949,6 +1091,15 @@ impl PreparedObjectRows {
     }
 }
 
+/// `at` on its node's world frame `node`.
+fn marker_on(node: &[f32; 12], at: &MarkerAt) -> [f32; 12] {
+    match at.follow {
+        Follow::Node => compose(node, &at.local),
+        Follow::NodePosition => compose(&translation(position(node)), &at.local),
+        Follow::WorldPosition => translation(position(&compose(node, &at.local))),
+    }
+}
+
 fn node_world(row: &ObjectState, node: u16) -> [f32; 12] {
     compose(&row.transform, &node_local(row, node))
 }
@@ -975,6 +1126,9 @@ struct DeviceMotion {
     delay_started: Option<f64>,
     close_at: Option<f64>,
     previous: Option<DeviceRest>,
+    /// Whether the power has moved since placing: until then the power
+    /// channel stays at its first frame ([`power_channel_clock`]).
+    power_moved: bool,
 }
 
 impl DeviceMotion {
@@ -1002,6 +1156,7 @@ impl DeviceMotion {
         }
         self.previous = Some(*device);
         if let Some(target) = self.power {
+            self.power_moved |= device.power != target || self.velocity[1] != 0.0;
             device.power = advance_channel(device.power, target, &mut self.velocity[1], definition.power_rate[0], definition.power_acceleration[0], dt);
             if device.power == target {
                 self.power = None;
@@ -1071,6 +1226,10 @@ static AMMUNITION_INPUTS: LazyLock<[FunctionName; 4]> = LazyLock::new(|| {
 struct Firing {
     rate: f32,
     next: f64,
+    /// A shot was fired since the trigger was pressed. Halo CE keeps the
+    /// opposite, bit 0 of the trigger's `+0x22C`: each update the trigger is
+    /// not held sets it (Sapien 0x5E984E), each shot clears it (0x5ED831).
+    fired: bool,
 }
 
 impl ObjectStates {
@@ -1081,8 +1240,15 @@ impl ObjectStates {
         }
         let now = self.time;
         let Some(row) = self.row_mut(weapon) else { return };
-        row.shots.entry(trigger).and_modify(|firing| firing.rate = rate.clamp(0.0, 1.0)).or_insert(Firing { rate: rate.clamp(0.0, 1.0), next: now });
+        row.shots.entry(trigger).and_modify(|firing| firing.rate = rate.clamp(0.0, 1.0)).or_insert(Firing { rate: rate.clamp(0.0, 1.0), next: now, fired: false });
         self.refresh_now();
+    }
+
+    /// Whether a player controls the opened unit, as against an actor or
+    /// nobody (the default): what a weapon in its hands asks
+    /// ([`held_by_opened_unit`]).
+    pub fn set_player_controlled(&mut self, controlled: bool) {
+        self.player_controlled = controlled;
     }
 
     pub fn stop_fire(&mut self, weapon: ObjectIndex) {
@@ -1123,19 +1289,41 @@ fn weapon_definition(definition: Option<&ObjectDefinition>) -> Option<&WeaponDef
     }
 }
 
-fn step_weapon(row: &mut ObjectState, weapon: &WeaponDefinition, now: f64, dt: f32, tick_rate: f32) {
+/// Halo CE's least rate of fire that waits between shots: at or under it a
+/// trigger waits no ticks and is ready every tick it is held (Sapien
+/// 0x5EBA70: `rate > 1e-4` (0x9DF644) ? 30 / rate : 0 ticks, against the
+/// ticks since the last shot plus 1). The Scorpion's cannon stores 0.
+const CE_LEAST_WAITING_RATE: f32 = 1.0e-4;
+
+/// Whether the weapon `index` is in the hands of the opened unit. Halo CE
+/// keeps on a weapon whether a player's unit holds it (`+0x1C0` bit 1, Sapien
+/// 0x609090: set while the holder's `+0x1F8`, its player, is not NONE, and
+/// given again when that changes, 0x552850).
+fn held_by_opened_unit(objects: &LevelObjects, index: ObjectIndex) -> bool {
+    objects.get(index).and_then(|weapon| objects.get(weapon.parent?)).is_some_and(|holder| {
+        holder.origin == ObjectOrigin::Opened && matches!(holder.kind, ObjectType::Biped | ObjectType::Vehicle)
+    })
+}
+
+/// `player_held`: a player's unit holds the weapon. There a Halo CE trigger
+/// that `does not repeat automatically` is ready again only after it was let
+/// go (Sapien 0x5EBB92 to 0x5EBBAD); an actor's fires on.
+fn step_weapon(row: &mut ObjectState, weapon: &WeaponDefinition, game: GameId, now: f64, dt: f32, tick_rate: f32, player_held: bool) {
     let before = now - f64::from(dt);
     row.shot_effects.retain(|(at, _)| *at >= before);
     for (&trigger, firing) in &mut row.shots {
+        let once = player_held && weapon.triggers[trigger].once_per_press;
         let [lower, upper] = weapon.triggers[trigger].rounds_per_second;
         let frequency = lower + (upper - lower) * firing.rate;
+        let frequency = if game == GameId::HaloCe && frequency <= CE_LEAST_WAITING_RATE { tick_rate } else { frequency };
         if !frequency.is_finite() || frequency <= 0.0 {
             continue;
         }
         // A preview cannot advance more shots than whole weapon updates.
         let interval = f64::from(frequency.min(tick_rate)).recip();
         firing.next = firing.next.max(before);
-        while firing.next <= now {
+        while firing.next <= now && !(once && firing.fired) {
+            firing.fired = true;
             if let Some(effect) = row.weapon.fire(weapon, trigger, firing.rate, firing.next, &mut row.shot_random) {
                 row.shot_effects.push((firing.next, effect.clone()));
             }
@@ -1169,7 +1357,7 @@ enum PreparedBase {
     Default,
     Idle { head: ClipRef },
     Held { clip: ClipRef, frame: u16 },
-    Device { position: Option<ClipRef>, power: Option<ClipRef>, gear: Option<GearRates> },
+    Device { position: Option<ClipRef>, power: Option<ClipRef>, gear: Option<GearRates>, position_clip: PositionClipRule },
 }
 
 #[derive(Debug)]
@@ -1305,10 +1493,11 @@ fn prepare_with_chain(
                 PreparedBase::Held { clip, frame: frame.of(sample.clip.frames) }
             })
         }
-        RestBase::Device { position, power, gear } => PreparedBase::Device {
+        RestBase::Device { position, power, gear, position_clip } => PreparedBase::Device {
             position: position.filter(|&id| sample(id).is_some()),
             power: power.filter(|&id| sample(id).is_some()),
             gear,
+            position_clip,
         },
     };
     let overlays: Vec<_> = rest.overlays.iter().filter_map(|overlay| {
@@ -1341,7 +1530,7 @@ fn prepare_with_chain(
     if needs_bind && overlays.is_empty() && !matches!(base, PreparedBase::Device { power: Some(_), .. }) {
         return None;
     }
-    let bind = needs_bind.then(|| bind_sample(model));
+    let bind = keeps_bind_pose(base).then(|| bind_sample(model));
     Some(Arc::new(Animator {
         skeleton: SkeletonCache::of(&model.nodes),
         chain,
@@ -1354,6 +1543,18 @@ fn prepare_with_chain(
         held_layers,
         idle_sleeps: definition.kind == ObjectType::Vehicle && GameRules::of(Some(objects.game)).objects.vehicles.idle_sleeps,
     }))
+}
+
+/// Whether an animator keeps the default pose as a sample: a base without a
+/// clip of its own, and a Halo CE device whose position clip can lay nothing,
+/// which leaves the default node orientations Sapien sets before the device
+/// hook (0x4A7930 → 0x5822C0, hook at 0x4A7C80).
+fn keeps_bind_pose(base: PreparedBase) -> bool {
+    match base {
+        PreparedBase::Default | PreparedBase::Device { position: None, .. } => true,
+        PreparedBase::Device { position_clip, .. } => position_clip.may_lay_nothing(),
+        PreparedBase::Idle { .. } | PreparedBase::Held { .. } => false,
+    }
 }
 
 fn bind_sample(model: &ObjectModel) -> Sample {
@@ -1512,13 +1713,23 @@ fn pose_now(
                 PreparedBase::Held { clip, frame } => {
                     animator.samples.get(&clip).map(|sample| (sample, PlaybackClock::Once, f64::from(frame) / f64::from(AUTHORED_TICK_RATE), Some(clip)))
                 }
-                PreparedBase::Device { position, .. } => {
+                PreparedBase::Device { position, position_clip, .. } => {
                     let ratio = device.map_or(0.0, |device| {
                         let position = row.gear.map_or(device.position, |gear| gear.position_at(time));
                         DeviceRest { position, ..device }.ratio()
                     });
-                    position.and_then(|id| animator.samples.get(&id)).or(animator.bind.as_ref())
-                        .map(|sample| (sample, PlaybackClock::Ratio(ratio), 0.0, position))
+                    match position.and_then(|id| animator.samples.get(&id)) {
+                        // Halo CE lays nothing for a whole frame past the
+                        // last (0x58D9EC): the model's default node
+                        // orientations stand (0x5822C0, set by 0x4A7930
+                        // before the device hook) and the power clip is
+                        // still laid over them (0x63CD71).
+                        Some(sample) => match position_clip.clock(ratio, sample.clip.frames) {
+                            Some(clock) => Some((sample, clock, 0.0, position)),
+                            None => animator.bind.as_ref().map(|sample| (sample, PlaybackClock::Once, 0.0, None)),
+                        },
+                        None => animator.bind.as_ref().map(|sample| (sample, PlaybackClock::Ratio(ratio), 0.0, position)),
+                    }
                 }
             };
             let Some((sample, clock, clip_time, base_id)) = base else {
@@ -1538,7 +1749,7 @@ fn pose_now(
             if let PreparedBase::Device { power: Some(power), .. } = animator.base
                 && let Some(sample) = animator.samples.get(&power)
             {
-                play.overlays.push(sample.overlay(PlaybackClock::Ratio(device.map_or(1.0, |device| device.power)), 1.0));
+                play.overlays.push(sample.overlay(power_channel_clock(game, device, row.device_motion.power_moved), 1.0));
             }
             let mut screens = base_id.and_then(|id| animator.screen_layers.get(&id));
             for (overlay, elapsed) in animator.overlays.iter().zip(&mut row.overlay_times) {
@@ -1586,6 +1797,39 @@ fn pose_now(
             }
             row.pose_stamp = stamp;
         }
+    }
+}
+
+/// Where a device's power channel stands.
+///
+/// Halo 2, Halo 3, ODST, Reach, Halo 4 and H2A set the channel up at ratio 0
+/// and move it to the power only while the power differs from its group's
+/// value or still has a velocity; placing copies the group's value into the
+/// power, so a device at rest shows the power clip's first frame whatever its
+/// power (`device_place` copies the power, then `device_update` skips the
+/// channel while they agree: Halo 2 Sapien 0xA57220 (copy 0xA57426, channel
+/// 0xA584B0), 0xA585B0 at 0xA58BC0; Halo 3 0x1409D8A80, 0x1409D9B20 at
+/// 0x1409DA0CD; ODST 0x140A7F1D0, 0x140A80470 at 0x140A80A1D; Reach
+/// 0x1411426C0, 0x141143B20 at 0x1411440F7; Halo 4 0x1412BCFF0, 0x1412BADF0 at
+/// 0x1412BB502; H2A 0x1412B90C0 (copy 0x1412B92AE), 0x1412B95D0 at
+/// 0x1412B9CE2). Halo 5 has no Sapien to read; it keeps Halo 4's engine and
+/// so its rule.
+///
+/// Halo CE has no such channel: its device's node pass lays the power clip at
+/// the power every time, at frame `frame count · power`, not
+/// `(frame count − 1) · power`, and a frame past the last blends toward frame 0 (Sapien
+/// 0x63CC40 at 0x63CDAB, sampled by 0x58E240, which wraps at 0x58E391). At
+/// power 1 that is frame 0 again.
+///
+/// Campaign Evolved is not read and keeps the power as the ratio.
+fn power_channel_clock(game: GameId, device: Option<DeviceRest>, power_moved: bool) -> PlaybackClock {
+    let power = device.map_or(1.0, |device| device.power);
+    match game {
+        GameId::HaloCe => PlaybackClock::SkyOverlay { phase: power },
+        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => {
+            PlaybackClock::Ratio(if power_moved { power } else { 0.0 })
+        }
+        GameId::CampaignEvolved => PlaybackClock::Ratio(power),
     }
 }
 
@@ -1677,12 +1921,18 @@ impl ObjectStates {
             let shown = parent.and_then(|parent| rows.get(parent.at())).is_none_or(|row| row.shown);
             let follows = parent.and_then(|parent| rows.get(parent.at())).map(|row| Arc::clone(&row.functions));
             let follows_pose = parent.and_then(|parent| rows.get(parent.at())).is_some_and(|row| row.running == Running::Live);
+            let carried_camo = parent.filter(|_| definition.is_some_and(ObjectDefinition::wears_parents_camouflage))
+                .and_then(|parent| Some((parent, rows.get(parent.at())?)))
+                .filter(|(_, row)| row.camo > 0.0)
+                .map(|(parent, row)| (row.camo, row.camo_from.unwrap_or(parent)));
             let row = &mut rows[index.at()];
             let shown = shown && row.requested_shown;
+            let camo_changed = row.carried_camo != carried_camo;
+            row.carried_camo = carried_camo;
             let follows_changed = !same_handle(row.parent_functions.as_ref(), follows.as_ref());
             let moved = transform != row.transform;
             let edited = std::mem::take(&mut row.edited);
-            if !edited && !moved && !follows_changed && (edits || row.running == Running::Frozen) && row.shown == shown {
+            if !edited && !moved && !follows_changed && !camo_changed && (edits || row.running == Running::Frozen) && row.shown == shown {
                 continue;
             }
             let prior = node_local(row, 0);
@@ -1730,7 +1980,8 @@ impl ObjectStates {
                 }
             }
             if let Some(weapon) = weapon_definition(definition).filter(|_| !row.shots.is_empty() || !row.weapon.triggers.is_empty()) {
-                step_weapon(row, weapon, time, dt, rules.time.tick_rate);
+                let player_held = self.player_controlled && held_by_opened_unit(objects, index);
+                step_weapon(row, weapon, game, time, dt, rules.time.tick_rate, player_held);
             }
             let old_shield = row.shield_state;
             let old_play = row.shield_play;
@@ -1785,15 +2036,24 @@ impl ObjectStates {
                 row.clips_dirty = false;
             }
             let pose_changed = !same_handle(old_pose.as_ref(), row.pose.as_ref());
-            if edited || values_changed || changed {
+            if edited || values_changed || changed || camo_changed {
                 let values = FunctionsAt::of_row(&row.watched, &row.functions, time);
                 let colors = definition.map_or(row.initial_colors, |definition| {
                     change_colors_at(row.initial_colors, &definition.change_colors.functions, values)
                 });
                 let camo = definition.and_then(|definition| definition.camo.as_ref()).map_or(0.0, |rule| values.get(rule.amount).or_zero().clamp(0.0, 1.0));
-                changed |= colors != row.change_colors || camo != row.camo;
+                let (camo, camo_from) = match row.carried_camo {
+                    // Halo 2 hands its children the submission's own amount
+                    // (0x672D03 to 0x672DFD), also to one whose function
+                    // follows the unit's; in Halo CE a unit's own comes first
+                    // (0x5E7514).
+                    Some((amount, from)) if camo <= 0.0 || game == GameId::Halo2 => (amount, Some(from)),
+                    Some(_) | None => (camo, None),
+                };
+                changed |= colors != row.change_colors || camo != row.camo || camo_from != row.camo_from;
                 row.change_colors = colors;
                 row.camo = camo;
+                row.camo_from = camo_from;
             }
             if edited || moved || pose_changed {
                 let root = node_world(row, 0);
@@ -1961,6 +2221,23 @@ fn update_bounds(row: &mut ObjectState, object: &LevelObject, definition: Option
     changed
 }
 
+impl ObjectStates {
+    /// The sphere the game connects `object` to the map by, and so lists it in
+    /// clusters by: Halo 3 and later widen the sphere that holds the object
+    /// and its children by [`OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE`] (Halo 3
+    /// Sapien `object_compute_bounding_sphere` 0x140946DA0 adds 0.1 at
+    /// 0x140946E91 before `object_reconnect_to_map`). Halo CE and Halo 2 list
+    /// by the object's own sphere.
+    pub fn attached_sphere(&self, object: ObjectIndex) -> BoundingSphere {
+        let sphere = self.row(object).sphere;
+        if family_sphere(self.objects.game) {
+            BoundingSphere { radius: sphere.radius + OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE, ..sphere }
+        } else {
+            sphere
+        }
+    }
+}
+
 fn grow_families(objects: &LevelObjects, rows: &mut [ObjectState]) {
     for row in &mut *rows {
         row.family_radius = row.own_sphere.radius;
@@ -1988,11 +2265,66 @@ mod tests {
     use crate::objects::object_attachments::Scales;
     use crate::objects::object_definitions::AttachmentPolicy;
     use crate::objects::object_placement::{AttachedTo, test_placed_object};
-    use crate::tag_files::test_kits::documents;
+    use crate::tag_files::test_kits::{definitions_root, documents};
+    use blam_tags::TagFile;
 
     fn states(game: GameId, objects: Vec<LevelObject>) -> ObjectStates {
         let kit = documents(game, Vec::new());
         ObjectStates::new(Arc::new(LevelObjects { game, objects, ..LevelObjects::default() }), &ObjectClips::new(&kit.tags()))
+    }
+
+    /// Halo CE's `does not repeat automatically` (Sapien 0x5EBB92): held by
+    /// a player's unit, one shot for each press; held by an actor's or by
+    /// nobody, and without the flag, a shot each tick the trigger is held (a
+    /// rate of 0 waits none).
+    #[test]
+    fn a_ce_trigger_that_does_not_repeat_fires_once_per_press_for_a_player() {
+        for (flag, player_held, held_shots) in [(true, true, 1), (true, false, 4), (false, true, 4)] {
+            let mut tag = TagFile::new(definitions_root().join(GameId::HaloCe.as_str()).join("weapon.json")).expect("the weapon definition");
+            let mut root = tag.root_mut();
+            root.field_path_mut("triggers").expect("triggers").as_block_mut().expect("a block").add_element();
+            if flag {
+                let mut triggers = root.field_path_mut("triggers").expect("triggers");
+                let mut triggers = triggers.as_block_mut().expect("a block");
+                let mut trigger = triggers.element_mut(0).expect("the trigger");
+                assert_eq!(trigger.set_flags("flags", &["does not repeat automatically"], true), 1);
+            }
+            let weapon = WeaponDefinition::read(&tag.root(), GameId::HaloCe);
+            assert_eq!(weapon.triggers[0].once_per_press, flag);
+
+            let mut states = states(GameId::HaloCe, vec![test_placed_object(0, "", IDENTITY_TRANSFORM)]);
+            let row = states.row_mut(ObjectIndex(0)).unwrap();
+            let rate = AUTHORED_TICK_RATE;
+            let shots = |ticks: std::ops::Range<u32>, row: &mut ObjectState| {
+                ticks.filter(|tick| {
+                    let now = (f64::from(*tick) + 0.5) / f64::from(rate);
+                    let before = row.weapon.triggers.first().and_then(|trigger| trigger.last);
+                    step_weapon(row, &weapon, GameId::HaloCe, now, 1.0 / rate, rate, player_held);
+                    row.weapon.triggers.first().and_then(|trigger| trigger.last) != before
+                }).count()
+            };
+            let press = |tick: u32| Firing { rate: 1.0, next: (f64::from(tick) + 0.25) / f64::from(rate), fired: false };
+            row.shots.insert(0, press(1));
+            assert_eq!(shots(1..5, row), held_shots, "flag {flag}, player {player_held}: held");
+            row.shots.clear();
+            assert_eq!(shots(5..7, row), 0, "let go");
+            row.shots.insert(0, press(7));
+            assert_eq!(shots(7..11, row), held_shots, "flag {flag}, player {player_held}: pressed again");
+        }
+    }
+
+    /// Only a weapon on the opened unit is in a player's hands.
+    #[test]
+    fn a_player_holds_only_the_weapons_of_the_opened_unit() {
+        let holder = |kind, origin| LevelObject { kind, origin, ..test_placed_object(0, "", IDENTITY_TRANSFORM) };
+        let weapon = LevelObject { parent: Some(ObjectIndex(0)), ..holder(ObjectType::Weapon, ObjectOrigin::Held { hand: 0 }) };
+        let held = |holder: LevelObject| held_by_opened_unit(&LevelObjects { objects: vec![holder, weapon.clone()], ..LevelObjects::default() }, ObjectIndex(1));
+        assert!(held(holder(ObjectType::Biped, ObjectOrigin::Opened)));
+        assert!(held(holder(ObjectType::Vehicle, ObjectOrigin::Opened)));
+        assert!(!held(holder(ObjectType::Scenery, ObjectOrigin::Opened)));
+        assert!(!held(holder(ObjectType::Biped, ObjectOrigin::Placed { created: 0, placement: 0 })));
+        let alone = LevelObjects { objects: vec![holder(ObjectType::Weapon, ObjectOrigin::Opened)], ..LevelObjects::default() };
+        assert!(!held_by_opened_unit(&alone, ObjectIndex(0)), "nobody holds it");
     }
 
     #[test]
@@ -2011,6 +2343,29 @@ mod tests {
             states.tick_time = 0.625;
             assert_eq!(snapshot.functions().get(FunctionName::POSITION).or_zero(), expected);
         }
+    }
+
+    /// An effect takes its object's ultimate parent's location: none is outside
+    /// every BSP (Halo 3 Sapien 0x1404F6DA0), but not for a sky object.
+    #[test]
+    fn an_effect_on_an_object_stands_where_its_ultimate_parent_does() {
+        let four = ClusterReference { bsp: 0, cluster: 4 };
+        let nine = ClusterReference { bsp: 0, cluster: 9 };
+        let root = |cluster| LevelObject { cluster, ..test_placed_object(0, "", IDENTITY_TRANSFORM) };
+        let child = LevelObject {
+            cluster: Some(nine),
+            parent: Some(ObjectIndex(0)),
+            attach: Some(AttachedTo { node: 0, local: IDENTITY_TRANSFORM }),
+            ..root(None)
+        };
+        let inside = states(GameId::Halo3, vec![root(Some(four)), child.clone()]);
+        assert_eq!(inside.effect_location(ObjectIndex(0)), PartLocation::Cluster(four));
+        assert_eq!(inside.effect_location(ObjectIndex(1)), PartLocation::Cluster(four), "the parent's, not its own");
+        let outside = states(GameId::Halo3, vec![root(None), child]);
+        assert_eq!(outside.effect_location(ObjectIndex(0)), PartLocation::Outside);
+        assert_eq!(outside.effect_location(ObjectIndex(1)), PartLocation::Outside);
+        let sky = states(GameId::Halo4, vec![LevelObject { origin: ObjectOrigin::Sky { index: 0 }, ..root(None) }]);
+        assert_eq!(sky.effect_location(ObjectIndex(0)), PartLocation::Unknown);
     }
 
     #[test]
@@ -2092,5 +2447,281 @@ mod tests {
         states.set_wall_clock(WallClock { minute: 45, ..stamp });
         assert_eq!(states.function(clock, FunctionName::TIME_MINUTES).value, 0.75);
         assert!(states.revision(clock) > revision);
+    }
+
+    /// The editor's switch for one sheet: it hides that sheet alone, counts
+    /// as a change of the row once, and leaves a sheet it never named shown.
+    #[test]
+    fn a_sheet_is_hidden_alone_and_shown_again() {
+        let mut states = states(GameId::HaloReach, vec![test_placed_object(0, "", IDENTITY_TRANSFORM)]);
+        let object = ObjectIndex(0);
+        assert!(states.sheet_shown(object, 0) && states.sheet_shown(object, 1));
+        let revision = states.revision(object);
+        states.set_sheet_shown(object, 1, false);
+        assert!(states.sheet_shown(object, 0), "the other sheet stays");
+        assert!(!states.sheet_shown(object, 1));
+        assert_eq!(states.revision(object), revision + 1);
+        states.set_sheet_shown(object, 1, false);
+        assert_eq!(states.revision(object), revision + 1, "no change, no new revision");
+        states.set_sheet_shown(object, 1, true);
+        assert!(states.sheet_shown(object, 1));
+        assert!(states.sheet_shown(ObjectIndex(7), 0), "an object out of the list hides nothing");
+    }
+
+    /// Halo 3 and later list an object by the sphere holding it and its
+    /// children, 0.1 wider (Halo 3 Sapien 0x140946E91); the object's own
+    /// family sphere keeps no margin. The control: Halo 2 lists by the
+    /// object's own sphere.
+    #[test]
+    fn attached_spheres_hold_the_children_about_the_parents_centre() {
+        let parent = test_placed_object(0, "", IDENTITY_TRANSFORM);
+        let child = LevelObject {
+            parent: Some(ObjectIndex(0)),
+            attach: Some(AttachedTo { node: 0, local: translation([3.0, 0.0, 0.0]) }),
+            ..test_placed_object(0, "", IDENTITY_TRANSFORM)
+        };
+        let halo3 = states(GameId::Halo3, vec![parent.clone(), child]);
+        let family = halo3.row(ObjectIndex(0)).sphere;
+        let attached = halo3.attached_sphere(ObjectIndex(0));
+        assert_eq!(attached.center, family.center);
+        assert!((attached.radius - (family.radius + 0.1)).abs() < 1e-6, "{attached:?} from {family:?}");
+        let alone = states(GameId::Halo2, vec![parent]);
+        assert_eq!(alone.attached_sphere(ObjectIndex(0)), alone.row(ObjectIndex(0)).sphere, "control: Halo 2 adds no margin");
+    }
+
+    /// Halo 2, Halo 3, ODST, Reach, Halo 4 and H2A lay a device's power clip at
+    /// its first frame until the power moves (`device_update`: Halo 2 Sapien
+    /// 0xA58BC0, Halo 3 0x1409DA0CD, ODST 0x140A80A1D, Reach 0x1411440F7,
+    /// Halo 4 0x1412BB502, H2A 0x1412B9CE2), whatever power it was placed
+    /// with; once it moves the clip follows it. Halo 5 keeps Halo 4's rule.
+    #[test]
+    fn a_device_rests_at_its_power_clips_first_frame_until_the_power_moves() {
+        let rest = DeviceRest { position: 0.0, power: 1.0, reversed: false };
+        let games = [GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp, GameId::Halo5];
+        for game in games {
+            assert_eq!(power_channel_clock(game, Some(rest), false), PlaybackClock::Ratio(0.0), "{game:?} at rest");
+            assert_eq!(power_channel_clock(game, Some(rest), true), PlaybackClock::Ratio(1.0), "{game:?} once moved");
+        }
+        let definition = DeviceDefinition {
+            kind: ObjectType::Machine,
+            position_rate: [1.0; 2],
+            position_acceleration: [0.0; 2],
+            power_rate: [1.0; 2],
+            power_acceleration: [0.0; 2],
+            delay: 0.0,
+            door_open_time: 0.0,
+            gear: None,
+            effects: Vec::new(),
+            power_effects: Vec::new(),
+            delay_effect: None,
+            position_clip: PositionClipRule::default(),
+        };
+        let mut device = rest;
+        let mut motion = DeviceMotion::default();
+        motion.request(device, None, Some(1.0), 0.0, 0.0);
+        motion.advance(&mut device, &definition, 0.0, 0.1, false);
+        assert!(!motion.power_moved, "asking for the power it has moves nothing");
+        motion.request(device, None, Some(0.0), 0.0, 0.0);
+        motion.advance(&mut device, &definition, 0.0, 0.1, false);
+        assert!(motion.power_moved);
+        assert!((device.power - 0.9).abs() < 1e-6);
+    }
+
+    /// Halo CE keeps no power channel: its device's node pass lays the power
+    /// clip at the power whether or not it has moved, at frame `frame count ·
+    /// power`, a frame past the last blending toward frame 0 (Sapien 0x63CC40
+    /// at 0x63CDAB, 0x58E240). Campaign Evolved is not read and keeps the
+    /// power as the ratio.
+    #[test]
+    fn a_halo_ce_device_lays_its_power_clip_at_its_power_over_the_whole_count() {
+        let rest = DeviceRest { position: 0.0, power: 0.75, reversed: false };
+        for moved in [false, true] {
+            assert_eq!(power_channel_clock(GameId::HaloCe, Some(rest), moved), PlaybackClock::SkyOverlay { phase: 0.75 }, "moved {moved}");
+        }
+        assert_eq!(power_channel_clock(GameId::HaloCe, None, false), PlaybackClock::SkyOverlay { phase: 1.0 });
+        assert_eq!(power_channel_clock(GameId::CampaignEvolved, Some(rest), false), PlaybackClock::Ratio(0.75));
+    }
+
+    /// A Halo CE device whose looping whole-frame position clip comes to a
+    /// frame past its last lays nothing there (0x58D9EC), so the default node
+    /// orientations Sapien sets first (0x4A7930 → 0x5822C0) stand: the
+    /// animator keeps the default pose for it. Other position clips always
+    /// lay a frame and need none.
+    #[test]
+    fn a_halo_ce_device_past_its_last_whole_frame_keeps_the_default_pose() {
+        let clip = ClipRef { graph: 0, clip: 0 };
+        let device = |position_clip| PreparedBase::Device { position: Some(clip), power: None, gear: None, position_clip };
+        let past = PositionClipRule { loops: true, whole_frames: true };
+        assert_eq!(past.clock(1.0, 10), None);
+        assert!(keeps_bind_pose(device(past)));
+        assert!(!keeps_bind_pose(device(PositionClipRule::default())));
+        assert!(!keeps_bind_pose(device(PositionClipRule { loops: false, whole_frames: true })));
+        assert!(keeps_bind_pose(PreparedBase::Device { position: None, power: None, gear: None, position_clip: PositionClipRule::default() }));
+    }
+
+    /// On a node turned a quarter about z and moved up, a place follows the
+    /// node's position whatever it follows; one with `use parent position but
+    /// world orientation` (`effect_get_node_matrix`) or `use world orientation`
+    /// keeps the world's axes.
+    #[test]
+    fn a_world_oriented_place_does_not_turn_with_its_node() {
+        let mut posed = test_placed_object(0, "", IDENTITY_TRANSFORM);
+        posed.pose = Some(Arc::from([[0.0, -1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 2.0]]));
+        let kit = documents(GameId::Halo3, Vec::new());
+        let model = ObjectModel {
+            nodes: Arc::from([crate::models::render_model_markers::RenderModelPreviewNode {
+                inverse_bind: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                ..Default::default()
+            }]),
+            ..ObjectModel::default()
+        };
+        let objects = LevelObjects { objects: vec![posed], models: vec![Arc::new(model)], ..LevelObjects::default() };
+        let states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&kit.tags()));
+        let at = |follow| states.marker(&MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: IDENTITY_TRANSFORM, follow });
+        let (turned, kept, world) = (at(Follow::Node), at(Follow::NodePosition), at(Follow::WorldPosition));
+        assert_eq!(position(&turned), [0.0, 0.0, 2.0]);
+        assert_eq!([position(&kept), position(&world)], [position(&turned); 2]);
+        assert_ne!(turned[0..3], [1.0, 0.0, 0.0], "the node's turn: {turned:?}");
+        for frame in [kept, world] {
+            assert_eq!((&frame[0..3], &frame[6..9]), (&[1.0, 0.0, 0.0][..], &[0.0, 0.0, 1.0][..]), "{frame:?}");
+        }
+    }
+
+    /// A place set off its node: on a node turned a quarter about up and moved
+    /// to x 5, one that follows the node is carried round by its turn; one
+    /// with `use parent position but world orientation` keeps its offset along
+    /// the world's axes from where the node's origin goes, as a world-oriented
+    /// emitter or system on the object's own marker does (WP19-a-S4-03); one
+    /// with `use world orientation` stands where the turn carries it.
+    #[test]
+    fn a_world_oriented_place_keeps_its_offset_from_the_node_origin() {
+        let turned = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 5.0, 0.0, 0.0];
+        let states = states(GameId::HaloReach, vec![test_placed_object(0, "", turned)]);
+        let at = |follow| states.marker(&MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: translation([1.0, 2.0, 0.0]), follow });
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+        let (node, kept, world) = (at(Follow::Node), at(Follow::NodePosition), at(Follow::WorldPosition));
+        assert!(near(position(&node), [3.0, 1.0, 0.0]), "{node:?}");
+        assert!(near(position(&kept), [6.0, 2.0, 0.0]), "the node's origin, then the offset unturned: {kept:?}");
+        assert!(near(position(&world), [3.0, 1.0, 0.0]), "{world:?}");
+        for frame in [kept, world] {
+            assert_eq!(&frame[0..3], &[1.0, 0.0, 0.0][..], "the world's axes: {frame:?}");
+        }
+    }
+
+    /// A Halo 2 cue of a later tick of a step reads its marker with the clip
+    /// put back where it stood as that tick began; the row keeps the step's
+    /// pose, and an object without a clip has no such marker.
+    #[test]
+    fn a_marker_is_read_with_the_clip_put_back_in_time() {
+        let model = ObjectModel {
+            nodes: Arc::from([crate::models::render_model_markers::RenderModelPreviewNode {
+                name: "root".to_owned(),
+                parent: -1,
+                bind_rotation: [0.0, 0.0, 0.0, 1.0],
+                bind_translation: [0.0; 3],
+                inverse_bind: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            }]),
+            ..ObjectModel::default()
+        };
+        let kit = documents(GameId::Halo2, Vec::new());
+        let objects = LevelObjects { game: GameId::Halo2, objects: vec![test_placed_object(0, "", IDENTITY_TRANSFORM)], models: vec![Arc::new(model)], ..LevelObjects::default() };
+        let mut states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&kit.tags()));
+        let at = MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: IDENTITY_TRANSFORM, follow: Follow::Node };
+        assert_eq!(states.marker_at_clip_time(&at, 0.0), None, "no clip");
+        let raised = |z: f32| RealOrientation { translation: RealPoint3d { x: 0.0, y: 0.0, z }, ..RealOrientation::IDENTITY };
+        let clip = ClipPose {
+            frames: 3,
+            nodes: 1,
+            loop_frame: 0,
+            transforms: Box::from([raised(0.0), raised(1.0), raised(2.0)]),
+            movement: RootMovement::default(),
+            solvers: Vec::new(),
+            offsets: None,
+            facial: None,
+        };
+        let frame = |frame: f64| frame / f64::from(AUTHORED_TICK_RATE);
+        let play = ClipPlay {
+            clip: Arc::new(clip),
+            nodes: Arc::new(NodeMap::SAME),
+            clock: PlaybackClock::Once,
+            time: frame(2.0),
+            overlays: Vec::new(),
+            muted: Arc::default(),
+            root_movement: false,
+            weapon_ik: Vec::new(),
+            hand_pose: None,
+        };
+        states.set_animation(ObjectIndex(0), ObjectAnimation::Clip(play));
+        assert!((position(&states.marker(&at))[2] - 2.0).abs() < 1e-5, "the step's pose");
+        let back = states.marker_at_clip_time(&at, frame(1.0)).expect("it plays a clip");
+        assert!((position(&back)[2] - 1.0).abs() < 1e-5, "as the tick began: {back:?}");
+        assert!((position(&states.marker(&at))[2] - 2.0).abs() < 1e-5, "the row keeps its pose");
+    }
+
+    /// Halo 2 updates every object, cue callbacks included, before it writes
+    /// any node matrices (Sapien `game_update` 0x5E9AB0: 0x9D9890 at
+    /// 0x5E9D02, then 0x9D8C20 at 0x5E9D21), so a child's cue reads its
+    /// parent as the tick began too: with both clips put back, the child's
+    /// marker stands on the parent's node as it was then; with its own alone,
+    /// on the parent as it stands.
+    #[test]
+    fn a_childs_marker_is_read_on_its_parent_put_back_in_time() {
+        let model = ObjectModel {
+            nodes: Arc::from([crate::models::render_model_markers::RenderModelPreviewNode {
+                name: "root".to_owned(),
+                parent: -1,
+                bind_rotation: [0.0, 0.0, 0.0, 1.0],
+                bind_translation: [0.0; 3],
+                inverse_bind: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            }]),
+            ..ObjectModel::default()
+        };
+        let kit = documents(GameId::Halo2, Vec::new());
+        let child = LevelObject {
+            parent: Some(ObjectIndex(0)),
+            attach: Some(AttachedTo { node: 0, local: translation([3.0, 0.0, 0.0]) }),
+            ..test_placed_object(0, "", IDENTITY_TRANSFORM)
+        };
+        let objects = LevelObjects {
+            game: GameId::Halo2,
+            objects: vec![test_placed_object(0, "", IDENTITY_TRANSFORM), child],
+            models: vec![Arc::new(model)],
+            ..LevelObjects::default()
+        };
+        let mut states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&kit.tags()));
+        let raised = |z: f32| RealOrientation { translation: RealPoint3d { x: 0.0, y: 0.0, z }, ..RealOrientation::IDENTITY };
+        let clip = Arc::new(ClipPose {
+            frames: 3,
+            nodes: 1,
+            loop_frame: 0,
+            transforms: Box::from([raised(0.0), raised(1.0), raised(2.0)]),
+            movement: RootMovement::default(),
+            solvers: Vec::new(),
+            offsets: None,
+            facial: None,
+        });
+        let frame = |frame: f64| frame / f64::from(AUTHORED_TICK_RATE);
+        let play = ClipPlay {
+            clip,
+            nodes: Arc::new(NodeMap::SAME),
+            clock: PlaybackClock::Once,
+            time: frame(2.0),
+            overlays: Vec::new(),
+            muted: Arc::default(),
+            root_movement: false,
+            weapon_ik: Vec::new(),
+            hand_pose: None,
+        };
+        let (parent, child) = (ObjectIndex(0), ObjectIndex(1));
+        states.set_animation(parent, ObjectAnimation::Clip(play.clone()));
+        states.set_animation(child, ObjectAnimation::Clip(play));
+        let at = MarkerAt { object: child, marker: None, node: 0, local: IDENTITY_TRANSFORM, follow: Follow::Node };
+        let now = position(&states.marker(&at));
+        assert!((now[0] - 3.0).abs() < 1e-5 && (now[2] - 4.0).abs() < 1e-5, "the step's pose: {now:?}");
+        let own = position(&states.marker_at_clip_time(&at, frame(1.0)).expect("it plays a clip"));
+        assert!((own[2] - 3.0).abs() < 1e-5, "its own clip put back, the parent as it stands: {own:?}");
+        let family = position(&states.marker_at_clip_times(&at, &|_| Some(frame(1.0))));
+        assert!((family[0] - 3.0).abs() < 1e-5 && (family[2] - 2.0).abs() < 1e-5, "both put back: {family:?}");
+        assert_eq!(position(&states.marker(&at)), now, "the rows keep their poses");
     }
 }

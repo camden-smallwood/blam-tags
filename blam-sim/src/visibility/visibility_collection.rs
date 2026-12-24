@@ -24,6 +24,7 @@ use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_pvs::ZoneSetPvs;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_seams::SeamMap;
+use crate::structures::structure_super_nodes_reach::StructureSuperNodes;
 use crate::visibility::visibility_portal_activation::DoorPortals;
 use crate::visibility::visibility_projections_and_volumes::VisibilityVolume;
 
@@ -154,6 +155,10 @@ pub struct BspPortals {
     pub import_checksum: Option<i32>,
     /// The flat index of the BSP's first portal in the graph.
     pub portal_base: usize,
+    /// Reach: the supernodes and the portals and seams in them, by which an
+    /// object finds its clusters
+    /// ([`structure_clusters_in_super_nodes`](crate::structures::cluster_partitions::structure_clusters_in_super_nodes)).
+    pub super_nodes: Option<Arc<StructureSuperNodes>>,
 }
 
 /// What the walk needs of one cluster.
@@ -386,15 +391,16 @@ pub struct VisibilityRules {
     pub weighted_sky: bool,
 }
 
-/// What shows with the camera in no cluster.
+/// What shows with the camera in no cluster. Every game's Sapien draws the
+/// collision outline over it (`debug_structure_automatic` is on in each: ODST
+/// `0x1416F730D`), so that is no rule of a game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutsideRule {
     /// The view stays in the last cluster it was in, and that cluster's sky
-    /// and flares with it. `outline`: the collision outline is drawn too.
-    LastCluster { outline: bool },
-    /// The walk goes on from the last cluster, but no sky and no flares draw,
-    /// and the collision outline does.
-    Outline,
+    /// and flares with it.
+    LastCluster,
+    /// The walk goes on from the last cluster, but no sky and no flares draw.
+    LastClusterWithoutSky,
 }
 
 /// How a level's instances fade.
@@ -429,7 +435,7 @@ impl VisibilityRules {
         audio: false,
         instance_volume_planes: 6,
         pvs_version: None,
-        outside: OutsideRule::LastCluster { outline: true },
+        outside: OutsideRule::LastCluster,
         instance_fade: InstanceFadeRule::None,
         weighted_sky: false,
     };
@@ -447,7 +453,7 @@ impl VisibilityRules {
             region_clusters: 128,
             volumes: 512,
         },
-        outside: OutsideRule::Outline,
+        outside: OutsideRule::LastClusterWithoutSky,
         ..Self::HALO1
     };
 
@@ -469,7 +475,7 @@ impl VisibilityRules {
         audio: true,
         instance_volume_planes: 6,
         pvs_version: Some(8),
-        outside: OutsideRule::LastCluster { outline: false },
+        outside: OutsideRule::LastCluster,
         instance_fade: InstanceFadeRule::Pixels {
             start: DEFAULT_INSTANCE_FADE_PIXELS.0,
             end: DEFAULT_INSTANCE_FADE_PIXELS.1,

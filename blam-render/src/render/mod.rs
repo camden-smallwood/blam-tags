@@ -113,6 +113,7 @@ pub mod screen_fxaa;
 pub mod screen_motion_blur;
 pub mod screen_picture_end;
 pub mod screen_postprocess;
+pub(crate) mod studio_camouflage;
 pub mod screen_postprocess_halo2;
 pub mod screen_postprocess_halo4;
 pub mod screen_postprocess_reach;

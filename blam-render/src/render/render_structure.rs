@@ -44,7 +44,7 @@ use crate::render::render_scene::Scene;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_surface_library::{SurfaceKey, SurfaceLibrary};
 use crate::render_methods::engine_rows::{ExternTexture, Halo4BspLight, Halo4PieceLight, PieceLight, PieceLights, SkyFollow};
-use crate::render_methods::material_build::{LightmapPages, MaterialBuild, SurfaceInputs};
+use crate::render_methods::material_build::{LightmapPages, MaterialBuild, SurfaceInputs, guarded_material};
 use crate::render_methods::material_pass_rules::Gen3Rules;
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId, StorageData};
 
@@ -336,11 +336,13 @@ impl<R: StructureRules> StructureDresser<R> {
 
         let ids = library.build(cx, sink, |key| {
             let inputs = by_key.get(key).and_then(|bsp| inputs.get(bsp)).cloned().unwrap_or_default();
-            if game == GameId::Halo2 {
-                H2StructureRules.materials(materials, key, &inputs)
-            } else {
-                self.rules.material(materials, key, inputs).into_iter().collect()
-            }
+            guarded_material(materials.tags, key.shader.as_ref(), || {
+                if game == GameId::Halo2 {
+                    H2StructureRules.materials(materials, key, &inputs)
+                } else {
+                    self.rules.material(materials, key, inputs).into_iter().collect()
+                }
+            })
         })?;
         layer.origins.materials.resize(sink.scene.materials.len(), None);
         for (request, ids) in by_request.into_iter().zip(&ids) {
@@ -428,7 +430,6 @@ fn collect_placements<'a>(
     let reach = level.assembly.reach().and_then(|reach| reach.bsp(index));
     let reach_lighting = reach.map(|bsp| bsp.lighting.as_ref());
     let halo4 = level.assembly.halo4().and_then(|halo4| halo4.bsp(index));
-    let halo4_samples = halo4.map(|h4| blam_sim::cubemaps::cubemap_reach::instance_cubemap_samples(level, bsp, &h4.cubemaps));
     let find_mesh = |mesh: u16| bsp.geometry.mesh(usize::from(mesh));
     let mut first_bucket = vec![None; structure.instances.len()];
     for (cluster, info) in (0u16..=u16::MAX).zip(&structure.clusters) {
@@ -463,7 +464,11 @@ fn collect_placements<'a>(
         let cubemap = match game {
             GameId::Halo3 | GameId::Halo3Odst => Some(instance_cubemap(info)),
             GameId::HaloReach => reach.and_then(|bsp| bsp.instance_cubemaps.get(at)?.as_ref()).map(|sample| sample.bitmap_index),
-            GameId::Halo4 | GameId::Halo2Amp => halo4_samples.as_ref().and_then(|samples| samples.get(at)?.as_ref()).map(|sample| sample.bitmap_index),
+            // Its stored `cubemap 0 bitmap index`, as stored: H2AMP Sapien
+            // 0x140C3AA40 reads the instance's +0x8A for the draw's image
+            // (0x140C22810 -> 0x140C9A500), which `MaterialSubmitDynamicCubemap`
+            // (0x140C259C0) binds; NONE leaves the material's binding.
+            GameId::Halo4 | GameId::Halo2Amp => info.cubemap_index.and_then(|index| u16::try_from(index).ok()),
             GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
         };
         let attachment = first_bucket[at].or_else(|| {
@@ -636,7 +641,7 @@ fn plan_pieces<'a>(
 }
 
 fn renderable(game: GameId, part: &RenderMeshPart) -> bool {
-    part.index_count != 0 && part.part_type != GeometryPartType::LightmapOnly && match game {
+    part.index_count != 0 && !part.part_type.is_for_lightmapper(game) && match game {
         GameId::Halo2 => part.part_type != GeometryPartType::OpaqueNotDrawn,
         // c_structure_renderer::render_cluster_mesh_part leaves these for water.
         GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => !part.flags.is_water_surface,
@@ -931,7 +936,7 @@ fn halo4_piece_lights(cx: &LoadCx<'_>, level: &LoadedLevel, origins: &SceneOrigi
         }).collect();
         shared.insert(bsp.index, bsps.len());
         bsps.push((bsp.index, Halo4BspLight {
-            sun: sun.map(|(travel, intensity)| (travel.map(|axis| -axis), intensity)),
+            sun,
             sharpening: baked.floating_shadow_sharpening, info, gobos,
         }));
     }

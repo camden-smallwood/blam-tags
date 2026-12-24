@@ -284,4 +284,59 @@ mod tests {
         let forward = transform_vector(&local, [1.0, 0.0, 0.0]);
         assert!((forward[0] + 1.0).abs() < 1e-6, "{forward:?}");
     }
+
+    /// The places of a location named `name` on an object at rest, hung on
+    /// its marker `marker`.
+    fn hung_on(model: &ObjectModel, marker: &str, attached: bool, name: &str) -> Vec<MarkerAt> {
+        let node = |_: u16| IDENTITY_TRANSFORM;
+        let at = MarkerAt { object: ObjectIndex(3), marker: None, node: 0, local: IDENTITY_TRANSFORM, follow: Follow::Node };
+        let wearer = Wearer { game: GameId::Halo3, rules: &EffectRules::HALO3, at, marker, model, permutations: &[], attached, node: &node };
+        wearer.places(&location(GameId::Halo3, name)).iter().filter_map(|place| place.marker().copied()).collect()
+    }
+
+    /// An attachment's location whose marker the model lacks is nowhere; one
+    /// that asks for the marker it hangs on stands there even when that is the
+    /// root, which the model has as no marker.
+    #[test]
+    fn a_looping_effect_needs_its_marker_unless_it_asks_for_the_root() {
+        let model = model(&["fire"]);
+        assert!(hung_on(&model, "root", true, "fx_vent").is_empty());
+        let root = hung_on(&model, "root", true, "replace");
+        assert_eq!(root.len(), 1, "{root:?}");
+        assert_eq!(transform_point(&root[0].local, [0.0; 3]), [0.0; 3], "at the object's origin");
+    }
+
+    /// An event's effect takes a marker the model has, even one named as a
+    /// vector, before the vector at the origin; only where it is missing does
+    /// the origin stand in.
+    #[test]
+    fn a_real_marker_of_that_name_wins() {
+        let with = hung_on(&model(&["up"]), "", false, "up");
+        assert_eq!(with.len(), 1);
+        assert_eq!(transform_point(&with[0].local, [0.0; 3]), [1.0, 0.0, 0.0], "the marker");
+        let without = hung_on(&model(&[]), "", false, "up");
+        assert_eq!(transform_point(&without[0].local, [0.0; 3]), [0.0; 3], "the control: the origin, facing up");
+        assert_eq!(transform_vector(&without[0].local, [1.0, 0.0, 0.0]), [0.0, 0.0, 1.0]);
+    }
+
+    /// No offset and no turn: the part is its location.
+    #[test]
+    fn a_part_with_no_placement_is_its_location() {
+        let place = PartPlacement { offset: [0.0; 3], yaw: 0.0, pitch: 0.0, face: PartFacing::Location };
+        assert_eq!(part_frame(&place), IDENTITY_TRANSFORM);
+        let location = PlaceAt::Host { local: frame([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], [1.0, 2.0, 3.0], 1.0), follow: Follow::Node };
+        assert_eq!(location.holding(&part_frame(&place)), location);
+    }
+
+    /// `matrix4x3_rotation_from_angles`: yaw turns forward toward left, pitch
+    /// toward up.
+    #[test]
+    fn yaw_turns_toward_left_and_pitch_toward_up() {
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let [forward, _, _] = part_rotation(quarter, 0.0);
+        assert!((forward[1] - 1.0).abs() < 1e-6 && forward[0].abs() < 1e-6, "{forward:?}");
+        let [forward, _, up] = part_rotation(0.0, quarter);
+        assert!((forward[2] - 1.0).abs() < 1e-6 && forward[0].abs() < 1e-6, "{forward:?}");
+        assert!((up[0] + 1.0).abs() < 1e-6, "{up:?}");
+    }
 }

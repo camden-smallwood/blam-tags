@@ -611,4 +611,51 @@ mod tests {
         assert_eq!((nodes.name.as_str(), nodes.stride, nodes.count), ("Nodes", 16, 210));
         assert_eq!(table.block(BlockLifetime::Draw), UniformBlock::default());
     }
+
+    /// The parameter `name` of the Reach kit's option `option`, by the extern
+    /// that answers it; `None` without the kit.
+    fn reach_option_extern(option: &str, name: &str) -> Option<blam_tags::render_method::RenderMethodExtern> {
+        use blam_tags::render_method::{RenderMethodExtern, RenderMethodOption};
+        let tags = blam_tags::test_kits::game_kit_tags(blam_tags::game::GameId::HaloReach)?;
+        let path = tags.join(format!("{option}.render_method_option"));
+        let tag = blam_tags::TagFile::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let option = RenderMethodOption::from_tag(&tag).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let parameter = option.parameters.iter().find(|parameter| parameter.parameter_name == name).unwrap_or_else(|| panic!("{} has no {name}", path.display()));
+        Some(parameter.source_extern.map_or(RenderMethodExtern::None, |source| source.get()))
+    }
+
+    /// The halogram's depth fade binds its two names to the externs the engine
+    /// answers (`depth constants`, `camera forward`), and those names are the
+    /// engine's rows; its `depth_buffer` is the `z target`.
+    #[test]
+    fn the_reach_kit_binds_the_depth_fade_externs() {
+        use blam_tags::render_method::RenderMethodExtern;
+        const OPTION: &str = "shaders/screen_options/illum_palettized_depth_fade";
+        let table = ConstantTable::of(ConstantFamily::Reach);
+        for (name, source, constant) in [
+            ("global_depth_constants", RenderMethodExtern::DepthConstants, EngineConstant::GlobalDepthConstants),
+            ("global_camera_forward", RenderMethodExtern::CameraForward, EngineConstant::GlobalCameraForward),
+        ] {
+            let Some(bound) = reach_option_extern(OPTION, name) else { return };
+            assert_eq!(bound, source, "{name}");
+            assert_eq!(table.named(&format!("UserParameter_{name}")).map(|row| row.constant), Some(constant), "{name}");
+        }
+        assert_eq!(reach_option_extern(OPTION, "depth_buffer"), Some(RenderMethodExtern::TextureGlobalTargetZ));
+    }
+
+    /// Every foliage material option binds `g_tree_animation_coeff` to the
+    /// `tree animation timer`, the engine's row of that name; the amplitude is
+    /// the method's own value.
+    #[test]
+    fn the_reach_kit_binds_the_tree_animation_timer() {
+        use blam_tags::render_method::RenderMethodExtern;
+        let table = ConstantTable::of(ConstantFamily::Reach);
+        assert_eq!(table.named("UserParameter_g_tree_animation_coeff").map(|row| row.constant), Some(EngineConstant::TreeAnimationCoeff));
+        for option in ["material_flat", "material_specular", "material_translucent"] {
+            let option = format!("shaders/foliage_options/{option}");
+            let Some(bound) = reach_option_extern(&option, "g_tree_animation_coeff") else { return };
+            assert_eq!(bound, RenderMethodExtern::TreeAnimationTimer, "{option}");
+            assert_eq!(reach_option_extern(&option, "animation_amplitude_horizontal"), Some(RenderMethodExtern::None), "{option}");
+        }
+    }
 }

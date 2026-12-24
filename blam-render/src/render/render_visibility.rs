@@ -12,8 +12,9 @@
 //!   many clusters list it.
 //! - An object is in every cluster its sphere reaches from the one that holds
 //!   it (`object_reconnect_to_map`, `cluster_partition_reconnect`,
-//!   `structure_clusters_in_sphere`), and its sphere is tested against the
-//!   volumes of those. One outside the map is in none and is not drawn.
+//!   `structure_clusters_in_sphere`; Reach through its BSPs' super node
+//!   trees, `object_clusters_in_sphere`), and its sphere is tested against
+//!   the volumes of those. One outside the map is in none and is not drawn.
 //! - A decal draws with its cluster, without a test of its own (Halo CE
 //!   `rasterizer_decals_draw`, haloce_mcc tag_test `0x842B50`; Halo 2 MCC
 //!   Sapien `0xA711E0`; Halo 3 `c_decal_system::submit`, halo3.dll
@@ -26,6 +27,7 @@
 //! Instances tagged [`DrawableTags::RIG`] are in no set: only the stages that
 //! were made for them draw them.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -36,7 +38,7 @@ use blam_sim::physics::collisions::{LeafLocator, LevelCollision};
 use blam_sim::render::render_view::{View, mat_vec, view_frame_of};
 use blam_sim::scenario::scenario_constants::{BspIndex, BspMask};
 use blam_sim::scenario::scenario_zone_state::Level;
-use blam_sim::structures::cluster_partitions::{MAXIMUM_CLUSTERS_PER_OBJECT, engine_point, structure_clusters_in_sphere};
+use blam_sim::structures::cluster_partitions::{MAXIMUM_CLUSTERS_PER_OBJECT, casts_lightmap_shadow, engine_point, object_clusters_in_sphere};
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structures::StructureBspModel;
 use blam_sim::visibility::visibility_collection::{
@@ -45,11 +47,12 @@ use blam_sim::visibility::visibility_collection::{
 use blam_sim::visibility::visibility_doors_level::LevelDoors;
 use blam_sim::visibility::visibility_portal_activation::PortalActivity;
 use blam_sim::visibility::visibility_portal_traversal::visibility_build_region;
+use blam_sim::visibility::visibility_portal_traversal_halo1::limit_volumes;
 use blam_sim::visibility::visibility_projections_and_volumes::{
     SphereTest, VisibilityProjection, VisibilityVolume, visibility_volume_test_sphere,
 };
 use blam_tags::game::GameFamily;
-use blam_tags::math::real_math::{Aabb, BoundingSphere, plane_distance, unit_or_unchanged};
+use blam_tags::math::real_math::{Aabb, BoundingSphere, dot, minus, plane_distance, unit_or_unchanged};
 use blam_tags::math::{RealPoint3d, RealVector3d};
 
 use crate::render::render_game_frame::ViewContext;
@@ -187,6 +190,9 @@ pub struct Walk {
     pub region: VisibilityRegion,
     pub projection: VisibilityProjection,
     pub far: Option<f32>,
+    /// Halo 2: the objects that hang on nothing and that the walk collected, in
+    /// that order, also those of which nothing draws. Empty for the others.
+    pub roots: Vec<ObjectIndex>,
 }
 
 /// How far the walk sees from this cluster, when that is nearer than the
@@ -261,8 +267,11 @@ impl LevelVisibility {
                 projection.z_far = None;
             }
         }
-        let region = visibility_build_region(&self.portals, self.rules, &projection, start, &self.activity);
-        Walk { region, projection, far: limit.far }
+        let mut region = visibility_build_region(&self.portals, self.rules, &projection, start, &self.activity);
+        if let Some(far) = limit.far.filter(|_| self.rules.family == GameFamily::Halo1) {
+            limit_volumes(&mut region, &projection, far);
+        }
+        Walk { region, projection, far: limit.far, roots: Vec::new() }
     }
 
     /// Placed structure instances draw only from the list of a cluster, so one
@@ -329,7 +338,7 @@ impl LevelVisibility {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         if !kept.index.is_of(world) {
             let index = RowIndex::new(world, self);
-            kept.objects = ObjectPartition::new(index.owners.len());
+            kept.objects = ObjectPartition { order: ListOrder::of(self.rules.family), ..ObjectPartition::new(index.owners.len()) };
             kept.index = Arc::new(index);
         }
         kept
@@ -339,8 +348,10 @@ impl LevelVisibility {
         Arc::clone(&self.kept(world).index)
     }
 
-    /// What `region` lets one see, each instance once.
-    fn collect(&self, world: WorldRef<'_>, input: &ViewInput, region: &VisibilityRegion, limit: WalkLimit, outside: bool) -> VisibleSet {
+    /// What `region` lets one see, each instance once, and [`Walk::roots`].
+    fn collect(
+        &self, world: WorldRef<'_>, input: &ViewInput, region: &VisibilityRegion, limit: WalkLimit, outside: bool,
+    ) -> (VisibleSet, Vec<ObjectIndex>) {
         let mut kept = self.kept(world);
         let Kept { index, objects, seen, owners_seen } = &mut *kept;
         let index: &RowIndex = index;
@@ -354,6 +365,7 @@ impl LevelVisibility {
             seen,
             instances: Vec::new(),
         };
+        let mut roots = Vec::new();
         let pieces_first = self.pieces_first();
         let nothing = ClusterRows::default();
         for reached in &region.clusters {
@@ -376,9 +388,15 @@ impl LevelVisibility {
                 found.row(slot, volumes);
             }
             for &at in objects.within(reached.cluster) {
-                let (slots, sphere) = (&index.owners[at as usize].slots, objects.places[at as usize].sphere);
+                let (Owner { object, slots }, sphere) = (&index.owners[at as usize], objects.places[at as usize].sphere);
                 if !owners_seen.contains(at) && found.sees(volumes, &sphere) {
                     owners_seen.insert(at);
+                    if objects.order == ListOrder::NewestFirst
+                        && world.objects.row(*object).shown
+                        && world.objects.objects().get(*object).is_some_and(|object| object.parent.is_none())
+                    {
+                        roots.push(*object);
+                    }
                     for &slot in slots {
                         found.add(slot, &sphere);
                     }
@@ -390,8 +408,8 @@ impl LevelVisibility {
         }
         if !region.clusters.is_empty() {
             let sky_shows = match self.rules.outside {
-                OutsideRule::LastCluster { .. } => true,
-                OutsideRule::Outline => !outside,
+                OutsideRule::LastCluster => true,
+                OutsideRule::LastClusterWithoutSky => !outside,
             };
             let sky = index.sky.iter().filter(|_| sky_shows);
             for &slot in index.decals.iter().chain(sky) {
@@ -399,7 +417,7 @@ impl LevelVisibility {
                 found.add(slot, &sphere);
             }
         }
-        VisibleSet::new(found.instances, Vec::new())
+        (VisibleSet::new(found.instances, Vec::new()), roots)
     }
 }
 
@@ -491,6 +509,14 @@ impl RowIndex {
                 clustered.insert(slot);
             }
         }
+        if ListOrder::of(level.rules.family) == ListOrder::NewestFirst {
+            // Halo 2 collects an object whether it has a model or not.
+            for (at, object) in objects.objects().iter().filter(|(at, object)| object.root == *at && object.definition.is_some()) {
+                if at.at() < objects.len() && object.parent.is_none() {
+                    owners.entry(at).or_default();
+                }
+            }
+        }
         out.owners = owners.into_iter().map(|(object, slots)| Owner { object, slots }).collect();
 
         let mut listed = SlotBits::default();
@@ -520,12 +546,38 @@ impl RowIndex {
     }
 }
 
+/// The order of the objects in a cluster's list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ListOrder {
+    #[default]
+    ByIndex,
+    /// Halo 2 keeps two lists for a cluster and walks "collideable object"
+    /// before "noncollideable object" (MCC Sapien 0x671700); an object with a
+    /// collision model is in the first (0x9CF08E to 0x9CF0A8, 0x9D11C2). An
+    /// object connects at the head of its list (0xA64348), so the one
+    /// connected last comes first. A level connects its objects as it creates
+    /// them, and one that moved connects anew ([`ObjectPartition::connect`]).
+    NewestFirst,
+}
+
+impl ListOrder {
+    fn of(family: GameFamily) -> Self {
+        match family {
+            GameFamily::Halo2 => Self::NewestFirst,
+            GameFamily::Halo1 | GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4 => Self::ByIndex,
+        }
+    }
+}
+
 /// Which clusters each object is seen from (`cluster_partition_reconnect`).
 #[derive(Debug, Default)]
 struct ObjectPartition {
+    order: ListOrder,
+    /// How many times an object was connected.
+    connections: u64,
     /// By index in [`RowIndex::owners`].
     places: Vec<ObjectPlace>,
-    /// Indices of owners, ascending.
+    /// Indices of owners, in [`Self::order`].
     by_cluster: HashMap<ClusterReference, Vec<u32>>,
 }
 
@@ -533,15 +585,43 @@ struct ObjectPartition {
 struct ObjectPlace {
     /// The object's when it was last looked at; `None` before the first time.
     revision: Option<u64>,
+    /// [`ObjectStates::set_down`] then.
+    set_down: u64,
     /// What [`Self::clusters`] was worked out from.
     from: Option<ClusterReference>,
     sphere: BoundingSphere,
     clusters: Vec<ClusterReference>,
+    /// The sphere it was last connected by, and which connection that was.
+    connected: Option<(BoundingSphere, u64)>,
+    /// Whether it has a collision model.
+    collides: bool,
 }
 
 impl ObjectPartition {
     fn new(owners: usize) -> Self {
-        Self { places: vec![ObjectPlace::default(); owners], by_cluster: HashMap::new() }
+        Self { places: vec![ObjectPlace::default(); owners], ..Self::default() }
+    }
+
+    /// Connects an object by `sphere`, and says whether it did: Halo 2 leaves
+    /// one connected as it is until its center is more than 0.1 away from
+    /// where it was connected or its radius is another (MCC Sapien 0x9C7870,
+    /// 0x9C7ADA to 0x9C7B52). `set_down`: an edit put it there, which
+    /// connects it anew however near (`object_set_position`, 0x9D5118 and
+    /// 0x9D523F). Nothing else that moves an object here runs through that:
+    /// the ticks of the game do for bodies its physics moves (0x9D25F0) and
+    /// for what lets go of its parent (0x9CBF12).
+    fn connect(&mut self, at: usize, sphere: BoundingSphere, set_down: bool) -> bool {
+        const MOVED_SQUARED: f32 = 0.01;
+        let place = &mut self.places[at];
+        if let Some((from, _)) = place.connected.filter(|_| !set_down) {
+            let away = minus(sphere.center, from.center);
+            if dot(away, away) <= MOVED_SQUARED && sphere.radius == from.radius {
+                return false;
+            }
+        }
+        self.connections += 1;
+        place.connected = Some((sphere, self.connections));
+        true
     }
 
     fn within(&self, cluster: ClusterReference) -> &[u32] {
@@ -551,31 +631,53 @@ impl ObjectPartition {
     /// Finds the clusters anew for the objects that changed place or size since
     /// the last call.
     fn update(&mut self, portals: &PortalGraph, objects: &ObjectStates, owners: &[Owner]) {
-        for (at, owner) in owners.iter().enumerate() {
-            let revision = Some(objects.revision(owner.object));
+        let changed: Vec<usize> = (0..owners.len())
+            .filter(|&at| {
+                let (object, place) = (owners[at].object, &self.places[at]);
+                (place.revision, place.set_down) != (Some(objects.revision(object)), objects.set_down(object))
+            })
+            .collect();
+        let changed = match self.order {
+            ListOrder::NewestFirst if !changed.is_empty() => {
+                let is_early = |at: &usize| objects.objects().definition_of(owners[*at].object).is_some_and(|definition| definition.early_mover);
+                let early: Vec<usize> = (0..owners.len()).filter(is_early).take(EARLY_MOVERS).collect();
+                // What is new is connected as it was created.
+                early_movers_first(changed, |at| self.places[at].revision.is_some() && early.binary_search(&at).is_ok())
+            }
+            _ => changed,
+        };
+        for at in changed {
+            let owner = &owners[at];
             let place = &mut self.places[at];
-            if place.revision == revision {
-                continue;
-            }
-            place.revision = revision;
+            // The first time it is connected as it was created.
+            let set_down = place.revision.is_some() && place.set_down != objects.set_down(owner.object) && self.order == ListOrder::NewestFirst;
+            place.revision = Some(objects.revision(owner.object));
+            place.set_down = objects.set_down(owner.object);
             let row = objects.row(owner.object);
-            if (place.from, place.sphere) == (row.cluster, row.sphere) {
+            let sphere = objects.attached_sphere(owner.object);
+            if (place.from, place.sphere) == (row.cluster, sphere) && !set_down {
                 continue;
             }
-            (place.from, place.sphere) = (row.cluster, row.sphere);
-            let BoundingSphere { center, radius } = row.sphere;
+            (place.from, place.sphere) = (row.cluster, sphere);
+            // Reach connects by its super node trees, a shadow caster by three
+            // times its radius (`object_clusters_in_sphere`).
+            let casts = casts_lightmap_shadow(objects.objects(), owner.object);
             let clusters = row.cluster.map_or_else(Vec::new, |start| {
-                structure_clusters_in_sphere(portals, start, engine_point(center), radius, MAXIMUM_CLUSTERS_PER_OBJECT)
+                object_clusters_in_sphere(portals, start, sphere, casts, MAXIMUM_CLUSTERS_PER_OBJECT)
             });
-            self.put(at, clusters);
+            let definition = objects.objects().definition_of(owner.object);
+            self.places[at].collides = definition.is_some_and(|definition| definition.collision.is_some());
+            let connected = self.connect(at, sphere, set_down);
+            self.put(at, clusters, connected);
         }
     }
 
-    fn put(&mut self, at: usize, clusters: Vec<ClusterReference>) {
+    /// `connected`: the object's place in the lists may be another.
+    fn put(&mut self, at: usize, clusters: Vec<ClusterReference>, connected: bool) {
         let owner = at as u32;
         let before = std::mem::replace(&mut self.places[at].clusters, clusters);
         let now = &self.places[at].clusters;
-        if before == *now {
+        if before == *now && !(connected && self.order == ListOrder::NewestFirst) {
             return;
         }
         for cluster in &before {
@@ -583,13 +685,34 @@ impl ObjectPartition {
                 list.retain(|listed| *listed != owner);
             }
         }
+        let key = |owner: u32| match self.order {
+            ListOrder::ByIndex => (false, Reverse(0), owner),
+            ListOrder::NewestFirst => {
+                let place = &self.places[owner as usize];
+                (!place.collides, Reverse(place.connected.map_or(0, |(_, connection)| connection)), owner)
+            }
+        };
         for &cluster in now {
             let list = self.by_cluster.entry(cluster).or_default();
-            if let Err(place) = list.binary_search(&owner) {
+            if let Err(place) = list.binary_search_by_key(&key(owner), |listed| key(*listed)) {
                 list.insert(place, owner);
             }
         }
     }
+}
+
+/// The objects the list of early movers has room for (MCC Halo 2 Sapien
+/// 0xA4075F).
+const EARLY_MOVERS: usize = 32;
+
+/// The order Halo 2 moves, and so connects, the objects `changed` in one tick
+/// (MCC Sapien 0x9D8C20): its list of early movers, which an object joins when
+/// it is created (0x9CFC0A) while that has room ([`EARLY_MOVERS`]), then the others
+/// as they were created.
+fn early_movers_first(changed: Vec<usize>, early: impl Fn(usize) -> bool) -> Vec<usize> {
+    let (mut first, rest): (Vec<usize>, Vec<usize>) = changed.into_iter().partition(|&at| early(at));
+    first.extend(rest);
+    first
 }
 
 /// What every cull asks of an instance.
@@ -776,9 +899,11 @@ pub fn walk_level(cx: &ViewContext<'_>, cluster: &mut CameraClusterState, limit:
         return VisibleLevel { outside, ..VisibleLevel::default() };
     };
     let limit = limit(start);
-    let walk = level.portal_region(view, start, limit);
+    let mut walk = level.portal_region(view, start, limit);
+    let (set, roots) = level.collect(world, input, &walk.region, limit, outside);
+    walk.roots = roots;
     VisibleLevel {
-        set: level.collect(world, input, &walk.region, limit, outside),
+        set,
         clusters: walk.region.clusters.iter().map(|reached| reached.cluster).collect(),
         start: Some(start),
         outside,
@@ -914,7 +1039,6 @@ mod tests {
     use blam_tags::game::GameId;
     use blam_tags::math::RealPlane3d;
     use blam_tags::math::matrix_math::translation;
-    use blam_tags::math::real_math::dot;
 
     /// A box of side 2: its sphere has the radius of the square root of 3.
     fn unit_mesh() -> MeshEntry {
@@ -1037,7 +1161,7 @@ mod tests {
 
     fn collected(world: &RenderWorld, rules: &'static VisibilityRules, region: &VisibilityRegion) -> Vec<u32> {
         let level = level(rules, PortalGraph::default(), None);
-        slots(&level.collect(parts(world), &input(view([0.0; 3])), region, WalkLimit::default(), false))
+        slots(&level.collect(parts(world), &input(view([0.0; 3])), region, WalkLimit::default(), false).0)
     }
 
     fn all(world: &RenderWorld, input: &ViewInput) -> VisibleSet {
@@ -1130,7 +1254,7 @@ mod tests {
             let mut index = RowIndex::new(parts(&world), &level);
             index.spheres = vec![stored, stored, stored, stored, None];
             *level.kept.lock().expect("no test panicked here") = Kept { index: Arc::new(index), ..Kept::default() };
-            let set = level.collect(parts(&world), &input(view([0.0; 3])), &region, WalkLimit::default(), false);
+            let (set, _) = level.collect(parts(&world), &input(view([0.0; 3])), &region, WalkLimit::default(), false);
             // 0 is in no list; 2 only in that of a cluster whose volume its
             // sphere is outside of; 3 fails there too and is seen through the
             // next. 4 is no placed instance and goes by its own cluster.
@@ -1195,7 +1319,7 @@ mod tests {
         let region = region(&[(0, &[])]);
         for (rules, shows) in [(&VisibilityRules::HALO1, true), (&VisibilityRules::HALO2, false), (&VisibilityRules::HALO3, true)] {
             let level = level(rules, PortalGraph::default(), None);
-            let sees = |outside| !level.collect(parts(&world), &input(view([0.0; 3])), &region, WalkLimit::default(), outside).instances.is_empty();
+            let sees = |outside| !level.collect(parts(&world), &input(view([0.0; 3])), &region, WalkLimit::default(), outside).0.instances.is_empty();
             assert!(sees(false));
             assert_eq!(sees(true), shows, "{:?}", rules.family);
         }
@@ -1243,6 +1367,34 @@ mod tests {
         let level = level(&VisibilityRules::HALO3, door_tunnel(), doors);
         Arc::make_mut(&mut world.assets).visibility = Some(Arc::new(level));
         world
+    }
+
+    /// Halo 2 collects what stands in a cluster whether anything of it draws
+    /// or not (MCC Sapien 0x6746F0 asks for the sphere alone), the one connected
+    /// last first; the order counts for the groups (0x6735D0).
+    #[test]
+    fn halo2_collects_objects_that_draw_nothing() {
+        let mut row = instance([3.0, 0.0, 0.0], DrawableTags::OBJECT, None);
+        row.object = Some(ObjectIndex(0));
+        let mut world = world_of(GameId::Halo2, vec![row]);
+        let object = |index| LevelObject {
+            model: None,
+            sphere: BoundingSphere { center: [3.0, 0.0, 0.0], radius: 0.25 },
+            cluster: Some(at(3)),
+            root: ObjectIndex(index),
+            ..test_placed_object(index, "", translation([3.0, 0.0, 0.0]))
+        };
+        let objects = LevelObjects { game: GameId::Halo2, objects: vec![object(0), object(1)], ..LevelObjects::default() };
+        let tags = test_kits::documents(GameId::Halo2, Vec::new()).tags();
+        world.objects = Arc::new(ObjectStates::new(Arc::new(objects), &ObjectClips::new(&tags)));
+        let region = region(&[(3, &[])]);
+        let collect = |rules: &'static VisibilityRules| {
+            let level = level(rules, door_tunnel(), None);
+            let (set, roots) = level.collect(parts(&world), &input(view([0.5, 0.0, 0.0])), &region, WalkLimit::default(), false);
+            (slots(&set), roots)
+        };
+        assert_eq!(collect(&VisibilityRules::HALO2), (vec![0], vec![ObjectIndex(1), ObjectIndex(0)]));
+        assert_eq!(collect(&VisibilityRules::HALO3), (vec![0], Vec::new()), "control: another game asks for none");
     }
 
     /// The walk from the middle of the tunnel's first cluster.
@@ -1297,13 +1449,40 @@ mod tests {
 
         // It leaves the clusters it no longer reaches.
         let mut partition = ObjectPartition::new(2);
-        partition.put(1, vec![at(3), at(4)]);
-        partition.put(0, vec![at(4)]);
+        partition.put(1, vec![at(3), at(4)], true);
+        partition.put(0, vec![at(4)], true);
         assert_eq!(partition.within(at(4)), [0, 1]);
-        partition.put(1, vec![at(5)]);
+        partition.put(1, vec![at(5)], true);
         assert!(partition.within(at(3)).is_empty());
         assert_eq!(partition.within(at(4)), [0]);
         assert_eq!(partition.within(at(5)), [1]);
+    }
+
+    /// Halo 2 walks a cluster's objects with a collision model first, then the
+    /// others, the one connected last first (MCC Sapien 0x671700, 0xA64348);
+    /// one that moved more than 0.1 connects anew (0x9C7B01). The control: the
+    /// other games' lists ascend.
+    #[test]
+    fn halo2_lists_the_object_connected_last_first() {
+        let mut lists = [ListOrder::of(GameFamily::Halo2), ListOrder::of(GameFamily::Halo3)]
+            .map(|order| ObjectPartition { order, ..ObjectPartition::new(3) });
+        let mut place = |owner: usize, x: f32, set_down: bool| {
+            lists.each_mut().map(|partition| {
+                partition.places[owner].collides = owner != 1;
+                let connected = partition.connect(owner, BoundingSphere { center: [x, 0.0, 0.0], radius: 1.0 }, set_down);
+                partition.put(owner, vec![at(4)], connected);
+                partition.within(at(4)).to_vec()
+            })
+        };
+        place(0, 0.0, false);
+        place(1, 0.0, false);
+        assert_eq!(place(2, 0.0, false), [vec![2, 0, 1], vec![0, 1, 2]]);
+        assert_eq!(place(0, 0.05, false), [vec![2, 0, 1], vec![0, 1, 2]], "a small move connects nothing");
+        assert_eq!(place(0, 0.2, false), [vec![0, 2, 1], vec![0, 1, 2]]);
+        assert_eq!(place(2, 0.01, true), [vec![2, 0, 1], vec![0, 1, 2]], "an edit connects it anew however near");
+        assert_eq!(place(0, 0.4, false), [vec![0, 2, 1], vec![0, 1, 2]]);
+        assert_eq!(early_movers_first(vec![0, 1, 2, 3], |at| at == 2 || at == 3), [2, 3, 0, 1], "an early mover moves first (0x9D8C20)");
+        assert_eq!(place(1, 5.0, false), [vec![0, 2, 1], vec![0, 1, 2]], "no collision model: always after the others");
     }
 
     #[test]
@@ -1315,7 +1494,7 @@ mod tests {
         let collect = |x| {
             let input = input(view([x, 0.0, 0.0]));
             let limit = WalkLimit { far: Some(2.0), portals: false };
-            slots(&level.collect(parts(&world), &input, &region, limit, false))
+            slots(&level.collect(parts(&world), &input, &region, limit, false).0)
         };
         assert_eq!(collect(3.0), [0]);
         let capacities = {
@@ -1360,6 +1539,25 @@ mod tests {
 
         let indoor = level.portal_region(&view, at(0), WalkLimit { far: Some(80.0), portals: true });
         assert_eq!((indoor.projection.z_far, indoor.far), (Some(80.0), Some(80.0)));
+    }
+
+    #[test]
+    fn a_ce_light_is_not_seen_past_the_far_plane_under_a_sky() {
+        // Halo CE's portals face their back cluster.
+        let mut tunnel = door_tunnel();
+        for portal in &mut tunnel.bsps[0].portals {
+            std::mem::swap(&mut portal.front, &mut portal.back);
+        }
+        let level = level(&VisibilityRules::HALO1, tunnel, None);
+        let walked = |limit| level.portal_region(&view([0.5, 0.0, 0.0]), at(0), limit).region;
+        let ahead = engine_point([4.5, 0.0, 0.0]);
+        let seen = |region: &VisibilityRegion, radius| region.clusters.iter().any(|row| region.test_sphere(row.cluster, ahead, radius));
+        assert!(seen(&walked(WalkLimit::default()), 0.1));
+        // The portals go on past it, a sphere has to reach back to it.
+        let limited = walked(WalkLimit { far: Some(2.0), portals: false });
+        assert_eq!(limited.clusters.len(), 6);
+        assert!(!seen(&limited, 0.1) && seen(&limited, 3.0));
+        assert!(limited.volumes.iter().all(|volume| volume.world_bounds.is_some()));
     }
 
     #[test]

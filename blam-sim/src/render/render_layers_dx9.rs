@@ -19,6 +19,10 @@ pub enum Dx9Layer {
     /// Precomputed radiance transfer, for the shaders with no lightmap pass.
     Prt,
     Environment,
+    /// Render layer 20, which the game draws after the environment map for
+    /// the world, its objects and a camouflage node (MCC Sapien `0x82E860`,
+    /// `0x81F1B0`).
+    Decal,
     SelfIllumination,
     Overlay,
     LightDiffuse,
@@ -42,13 +46,6 @@ pub enum Dx9Layer {
     /// The shore, whose alpha the water that is drawn next blends by.
     WaterEdgeBlend,
     Transparent,
-    /// A model's `shield damaged shader`, over all of it.
-    ShieldDamaged,
-    /// A model's `overshield shader`, over all of it.
-    Overshield,
-    /// A model's `hologram shader`'s bloom passes, over all of it while its
-    /// `hologram control function` is above nothing.
-    HologramBloom,
     /// A mask written to the frame's alpha, for the glow drawn from it.
     Bloom,
     /// What a surface draws into a shadow's map.
@@ -59,7 +56,7 @@ pub enum Dx9Layer {
     ShadowApply,
 }
 
-pub const DX9_LAYER_COUNT: usize = 29;
+pub const DX9_LAYER_COUNT: usize = 27;
 
 impl Dx9Layer {
     pub const ALL: [Self; DX9_LAYER_COUNT] = [
@@ -71,6 +68,7 @@ impl Dx9Layer {
         Self::LightmapPerVertex,
         Self::Prt,
         Self::Environment,
+        Self::Decal,
         Self::SelfIllumination,
         Self::Overlay,
         Self::LightDiffuse,
@@ -85,9 +83,6 @@ impl Dx9Layer {
         Self::ActiveCamo,
         Self::WaterEdgeBlend,
         Self::Transparent,
-        Self::ShieldDamaged,
-        Self::Overshield,
-        Self::HologramBloom,
         Self::Bloom,
         Self::ShadowCaster,
         Self::ShadowMask,

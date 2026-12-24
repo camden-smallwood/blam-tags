@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use blam_shade::stage::{ShaderId, ShaderStage};
 use blam_shade::uniform_writer::UniformValue;
+use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::render_view::View;
 
 use crate::rasterizer::{Gpu, GpuTexture, PassState};
@@ -250,16 +251,32 @@ pub struct DrawStage {
     /// Copies of the picture taken just before draws of this stage, one for
     /// each kind of copy.
     pub copy_before: Vec<CopyBefore>,
-    /// Atomic nodes of Halo 2's part sort. The group's stages execute in
-    /// order at the node's sorted position.
-    pub halo2_groups: Arc<[Halo2TransparentGroup]>,
+    /// Atomic nodes of the sort of Halo CE (`BackToFront`) and Halo 2
+    /// (`Halo2Transparents`). The group's stages execute in order at the
+    /// node's sorted position.
+    pub sorted_groups: Arc<[SortedGroup]>,
     /// Effect batches contribute their own live index ranges to this sort.
     pub effects: Vec<Arc<crate::effects::effect_feed::EffectStage>>,
+    /// An object page's Render Backfaces: a pass whose back-face culling is
+    /// the view's own ([`MaterialPasses::culls_by_frame`]) draws both sides.
+    /// A stage's [`Self::state_override`] keeps its own culling.
+    ///
+    /// [`MaterialPasses::culls_by_frame`]: crate::render_methods::render_method_submit::MaterialPasses::culls_by_frame
+    pub back_faces: bool,
+    /// An object page with its PRT switch off: a material that has the entry
+    /// [`without_transfer`] gives for [`Self::entry`] draws that one, its part
+    /// lit without the transfer baked into the vertices.
+    ///
+    /// [`without_transfer`]: crate::render_methods::gen3_entries::without_transfer
+    pub without_transfer: bool,
 }
 
 #[derive(Debug, Clone)]
-pub struct Halo2TransparentGroup {
+pub struct SortedGroup {
     pub center: [f32; 3],
+    /// World units added to the group's distance, positive farther, as a
+    /// material's `MaterialSort::offset`.
+    pub offset: f32,
     pub stages: Vec<StageDesc>,
 }
 
@@ -277,8 +294,10 @@ impl Default for DrawStage {
             mesh_indices: None,
             overrides: None,
             copy_before: Vec::new(),
-            halo2_groups: Arc::default(),
+            sorted_groups: Arc::default(),
             effects: Vec::new(),
+            back_faces: false,
+            without_transfer: false,
         }
     }
 }
@@ -316,6 +335,12 @@ pub struct DrawOverrides {
     /// own, relative to the mesh's indices as `MeshPart::index_start` is
     /// (thinned decorators of Reach and Halo 4).
     pub indices: Vec<(u32, u16, Range<u32>)>,
+    /// The object whose functions the material functions of a draw that has
+    /// no object of its own read by name. Halo 4's `RenderHolograms` hands the
+    /// first hologram object it gathers (or the player's, Sapien
+    /// `0x140C88740`) to the submit of its combine and composite
+    /// (`0x140C89B89`, `0x140C89E53`); with none, a name reads the clock.
+    pub functions_of: Option<ObjectIndex>,
 }
 
 impl DrawOverrides {
@@ -596,7 +621,8 @@ pub enum HdrFormat {
     /// Halo CE, Halo 2 and the plain look.
     #[default]
     Unused,
-    /// `Rgba16Float`.
+    /// `Rgba16Float`: [`HdrFormat::Packed`] for an object alone, which needs an
+    /// alpha to count its coverage in.
     Wide,
     /// 8-bit sRGB: Halo 3's and ODST's surface 15 (Halo 3 sapien table
     /// `0x141610F20`, ODST sapien `0x1416F7790`). It holds light up to 1, and
@@ -621,6 +647,57 @@ pub struct FrameDesc {
     pub hdr: HdrFormat,
     /// Reach: what the instance tests ask about.
     pub occlusion: Option<Arc<ReachInstanceOrder>>,
+    /// An object alone, whose light counts in its alpha how much each pixel
+    /// hides of the backdrop ([`PassState::counting_coverage`]).
+    ///
+    /// [`PassState::counting_coverage`]: crate::rasterizer::rasterizer_states::PassState::counting_coverage
+    pub coverage: bool,
+}
+
+impl FrameDesc {
+    /// Render Backfaces of an object page: every draw stage, those of the
+    /// sorted groups among them, draws both sides of a pass that culls by the
+    /// view's rule ([`DrawStage::back_faces`]).
+    pub fn show_back_faces(&mut self) {
+        show_back_faces(&mut self.stages);
+    }
+}
+
+impl FrameDesc {
+    /// The PRT switch of an object page off: every draw stage, those of the
+    /// sorted groups among them, asks for the entries without transfer
+    /// ([`DrawStage::without_transfer`]).
+    pub fn leave_out_transfer(&mut self) {
+        leave_out_transfer(&mut self.stages);
+    }
+}
+
+fn leave_out_transfer(stages: &mut [StageDesc]) {
+    for stage in stages {
+        let StageKind::Draw(draw) = &mut stage.kind else { continue };
+        draw.without_transfer = true;
+        if !draw.sorted_groups.is_empty() {
+            let mut groups = draw.sorted_groups.to_vec();
+            for group in &mut groups {
+                leave_out_transfer(&mut group.stages);
+            }
+            draw.sorted_groups = groups.into();
+        }
+    }
+}
+
+fn show_back_faces(stages: &mut [StageDesc]) {
+    for stage in stages {
+        let StageKind::Draw(draw) = &mut stage.kind else { continue };
+        draw.back_faces = true;
+        if !draw.sorted_groups.is_empty() {
+            let mut groups = draw.sorted_groups.to_vec();
+            for group in &mut groups {
+                show_back_faces(&mut group.stages);
+            }
+            draw.sorted_groups = groups.into();
+        }
+    }
 }
 
 /// Runs between passes with its declared targets ([`StageDesc::targets`],

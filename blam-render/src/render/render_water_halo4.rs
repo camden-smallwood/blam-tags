@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use blam_sim::geometry::water::{WaterCorner, WaterPart, water_corners_halo4};
 use blam_sim::render::render_view::{View, invert};
 use blam_sim::render_methods::surface_shader::SurfaceShader;
+use blam_tags::game::GameId;
 use blam_tags::math::real_math::Aabb;
 
 use crate::main::preview_load::LoadCx;
@@ -22,9 +23,9 @@ use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{DrawOverrides, OverrideValue, ViewIndices};
 use crate::render::render_structure::LightKind;
 use crate::render::render_visibility::WorldClipVolume;
-use crate::render_methods::gen3_entries::H4_WATER;
+use crate::render_methods::gen3_entries::{H2A_WATER, H4_WATER};
 use crate::render_methods::gen3_material::Gen3Material;
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, guarded_result};
 use crate::render_methods::material_refresh::MaterialOrigin;
 use crate::render_methods::render_method_submit::{MaterialEntry, StorageData};
 
@@ -78,7 +79,9 @@ pub(super) fn surface(
     let count = u32::try_from(indices.len()).ok()?;
     let vertex_count = u32::try_from(records.data.bytes().len() / records.table.stride as usize).ok()?;
     inputs.storage.push(("vertexInputTriangles", StorageData::new(Arc::from(records.data.bytes()))));
-    let passes = match Gen3Material::new(build, shader, H4_WATER, light, PrtKind::None, inputs) {
+    let shader_key = origin.as_ref().map(|origin| &origin.shader);
+    let entries = if build.game == GameId::Halo2Amp { H2A_WATER } else { H4_WATER };
+    let passes = match guarded_result(build.tags, shader_key, || Gen3Material::new(build, shader, entries, light, PrtKind::None, inputs)) {
         Ok(passes) => passes,
         Err(error) => { cx.note(error); return None; }
     };

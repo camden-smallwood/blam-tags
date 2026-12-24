@@ -884,4 +884,66 @@ mod tests {
         let hit = pick_among(&world, &all, Faces::BOTH, [0.25, 0.25, 10.0], DOWN).expect("a hit");
         assert_eq!(hit.instance, 3, "control: an object there is the hit");
     }
+
+    /// With `BLAM_TEST_HCEEK`: a10's `tubewire` scenery loops its animation on
+    /// the level clock (`object_update` makes its nodes each tick, and the
+    /// picking reads them): a pick along the posed triangle that moved the
+    /// most hits the wire there. Control: that triangle's bind-pose center
+    /// lies elsewhere. A still barricade has no pose.
+    #[test]
+    fn animated_scenery_is_bounded_picked_and_shadowed_posed() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_tags::game::GameId;
+
+        let game = GameId::HaloCe;
+        let Some(mut shot) = WorldShot::level(game, r"levels\a10\a10", None) else { return };
+        shot.advance_to(1.0);
+        let world = WorldRef { assets: &shot.preview.world.assets, instances: &shot.preview.world.instances, objects: &shot.preview.world.objects };
+        let objects = world.objects.objects();
+        let instance_of = |path: &str| {
+            world.instances.iter().find_map(|(slot, row)| {
+                let object = row.object?;
+                let named = objects.definition_of(object).is_some_and(|definition| definition.tag.path.eq_ignore_ascii_case(path));
+                (named && row.tags.intersects(DrawableTags::OBJECT) && !world.mesh(row.mesh).desc.nodes.is_empty()).then_some(slot)
+            })
+        };
+        let wire = instance_of(r"scenery\tubewire\tubewire").expect("a10's tubewire");
+        let row = world.instance(wire);
+        let desc = &world.mesh(row.mesh).desc;
+        let pose = pose_of(world, wire, desc).expect("the wire is posed");
+        let barricade = instance_of(r"scenery\h_barricade_large\h_barricade_large").expect("a barricade");
+        assert!(pose_of(world, barricade, &world.mesh(world.instance(barricade).mesh).desc).is_none(), "control: a still object has no pose");
+
+        let rule = WeightRule::of(game);
+        let posed = Vertices::of(desc, Some(pose), rule).expect("posed vertices");
+        let rest = Vertices::of(desc, None, rule).expect("bind-pose vertices");
+        let corners = |vertices: &Vertices<'_>, first: u32| -> Option<[[f32; 3]; 3]> {
+            let mut out = [[0.0; 3]; 3];
+            for (k, corner) in out.iter_mut().enumerate() {
+                *corner = transform_point(&row.transform, vertices.position(desc.indices.get(first + k as u32)?)?);
+            }
+            Some(out)
+        };
+        let center = |c: [[f32; 3]; 3]| std::array::from_fn::<f32, 3, _>(|k| (c[0][k] + c[1][k] + c[2][k]) / 3.0);
+        let distance = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
+        let (first, now, then) = (0..desc.indices.count / 3)
+            .filter_map(|triangle| {
+                let first = triangle * 3;
+                Some((first, corners(&posed, first)?, corners(&rest, first)?))
+            })
+            .max_by(|a, b| distance(center(a.1), center(a.2)).total_cmp(&distance(center(b.1), center(b.2))))
+            .expect("a triangle");
+        let gap = distance(center(now), center(then));
+        assert!(gap > 0.01, "control: the triangle's bind-pose center is elsewhere ({gap}, triangle at {first})");
+
+        let normal = cross(sub(now[1], now[0]), sub(now[2], now[0]));
+        let length = dot(normal, normal).sqrt();
+        let normal = normal.map(|v| v / length);
+        let origin = std::array::from_fn(|k| center(now)[k] + 2.0 * normal[k]);
+        let mut visible = VisibleSet::default();
+        visible.instances.push((wire, 1.0));
+        let hit = pick_drawn(world, &visible, origin, normal.map(|v| -v), &mut |_| Faces::BOTH).expect("a pick at the posed triangle hits the wire");
+        assert_eq!(hit.instance, wire);
+        assert!(hit.distance <= 2.0 + 1e-3, "it hits at or before the posed triangle: {}", hit.distance);
+    }
 }

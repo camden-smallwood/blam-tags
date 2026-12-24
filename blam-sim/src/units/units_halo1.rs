@@ -61,4 +61,48 @@ mod tests {
         assert_eq!(aiming_screen_of("stand rifle ar reload-1"), None);
         assert_eq!(aiming_screen_of("stand rifle throw-grenade"), None);
     }
+
+    /// The kit's units hold their weapons by the markers their graphs name:
+    /// the Warthog's gun, the empty pair a Scorpion's cannon leaves, the
+    /// cyborg's rifle in its right hand with the left on the rifle's own
+    /// marker; and an idle aims at the centre of its screens.
+    #[test]
+    fn a_unit_finds_its_weapons_markers_in_its_animations() {
+        use std::sync::Arc;
+        use blam_tags::game::GameId;
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::objects::object_definitions::ObjectDefinition;
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::HaloCe) else { return };
+        let tags = kit.tags();
+        let clips = ObjectClips::new(&tags);
+        let chain = |group: &[u8; 4], path: &str| -> Arc<AnimationGraphChain> {
+            let object = tags.runtime::<ObjectDefinition>((group, path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+            clips.chain(&object).unwrap_or_else(|| panic!("{path}: its graph"))
+        };
+        let warthog = chain(b"vehi", r"vehicles\warthog\warthog");
+        let scorpion = chain(b"vehi", r"vehicles\scorpion\scorpion");
+        let cyborg = chain(b"bipd", r"characters\cyborg\cyborg");
+        let marine = chain(b"bipd", r"characters\marine\marine");
+        let hand = |chain: &AnimationGraphChain, label| weapon_class(chain, label).map(|class| class.hand_marker.clone());
+        assert_eq!(hand(&warthog, "cg").as_deref(), Some("gun"));
+        assert_eq!(hand(&scorpion, "cannon").as_deref(), Some(""));
+        assert_eq!(hand(&scorpion, "nothing"), None);
+        let rifle = weapon_class(&cyborg, "ar").expect("the cyborg holds a rifle");
+        assert_eq!(rifle.label, "rifle");
+        assert_eq!(rifle.hand_marker, "right hand");
+        let points: Vec<_> = rifle.weapon_ik.iter().map(|point| (point.marker.as_str(), point.attach_to.as_str())).collect();
+        assert_eq!(points, [("left hand", "left hand cyborg")]);
+        assert_eq!(weapon_class(&marine, "ar").map(|class| class.label.as_str()), Some("rifle"));
+        assert!(weapon_class(&marine, "fb").is_none());
+
+        let idle = cyborg.find("stand rifle idle").expect("the cyborg's rifle idle");
+        let screens = resting_screens(&cyborg, idle);
+        let names: Vec<_> = screens.iter().map(|&(clip, frame)| (cyborg.clip(clip).name.as_str(), frame)).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(names[0], ("stand rifle aim-still", 4));
+        assert_eq!(names[1].0, "stand look");
+        // An action shuts the screens off.
+        let melee = cyborg.find("stand rifle melee").or_else(|| cyborg.find("stand rifle ar melee")).expect("the cyborg's rifle melee");
+        assert!(resting_screens(&cyborg, melee).is_empty());
+    }
 }

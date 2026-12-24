@@ -561,8 +561,8 @@ impl ObjectImposters {
         shown
             .filter_map(|&(slot, draw)| {
                 let row = &self.rows[self.rows.binary_search_by_key(&slot, |row| row.slot).ok()?];
-                let near = fade_byte(objects.choice.get(row.object.at())?.near);
-                Some(Drawn { slot, draw, near, shown: self.shown_now(row, cx.world.objects) })
+                objects.choice.get(row.object.at())?;
+                Some(Drawn { slot, draw, shown: self.shown_now(row, cx.world.objects) })
             })
             .collect()
     }
@@ -574,7 +574,7 @@ impl ObjectImposters {
         let mut drawn: Vec<Drawn> = models
             .map(|(row, model)| {
                 let every = model.parts.iter().flatten().copied().collect();
-                Drawn { slot: row.slot, draw: ImposterDraw { alpha: 1.0, mode }, near: 0, shown: model.parts_shown(Arc::default(), every) }
+                Drawn { slot: row.slot, draw: ImposterDraw { alpha: 1.0, mode }, shown: model.parts_shown(Arc::default(), every) }
             })
             .collect();
         drawn.sort_unstable_by_key(|drawn| drawn.slot);
@@ -715,8 +715,17 @@ impl LayerOutput for ObjectImposters {
 struct Drawn {
     slot: u32,
     draw: ImposterDraw,
-    near: u8,
     shown: Shown,
+}
+
+/// The byte Halo 4 hands the stipple for an imposter of alpha `alpha`: its
+/// own byte's complement, inverted (Halo 4 Sapien 0x140C7C980 calls
+/// 0x140C7E960 with bits 0xA0, which sets `set_fade_byte(255 − byte, 0xA0, 1)`
+/// at 0x140C7EA6B from the object's imposter byte). So the imposter keeps what
+/// the model's own stipple leaves while the model fades in, and thins out by
+/// itself past the imposter's own `begin`, until its byte is 0.
+fn halo4_stipple_byte(alpha: f32) -> u8 {
+    255 - fade_byte(alpha)
 }
 
 /// The stage of those of `drawn` that go by `mode`. `None`: there are none.
@@ -731,7 +740,7 @@ fn stage(view: &View, form: ImposterForm, mode: ImposterMode, drawn: &[Drawn], o
         ImposterForm::Reach => None,
         ImposterForm::Halo4 => Some(StippleDraw {
             mode: form.stipple(),
-            bytes: of_mode().filter(|drawn| drawn.near > 0).map(|drawn| (drawn.slot, drawn.near)).collect(),
+            bytes: of_mode().map(|drawn| (drawn.slot, halo4_stipple_byte(drawn.draw.alpha))).collect(),
         }),
     };
     let draw = DrawStage {
@@ -939,15 +948,16 @@ mod tests {
         assert!(blended_state(true).depth_write && !blended_state(false).depth_write);
     }
 
-    /// Halo 4 keeps the complement of the model's stipple: whole at alpha 1
-    /// (nibble 0 passes over any pattern value), nothing but the top value at
-    /// alpha 0's edge (nibble 15), bit 7 always stamped.
+    /// Halo 4 draws an imposter by its own alpha's complement (Sapien
+    /// 0x140C7EA6B): whole at alpha 1 (nibble 0 passes over any pattern
+    /// value), nothing but the top value at alpha 0's edge (nibble 15), bit 7
+    /// always stamped.
     #[test]
     fn imposter_references_complement_the_model() {
-        let reference = |near: f32| fade_reference(ImposterForm::Halo4.stipple(), fade_byte(near), IMPOSTER_STENCIL_BITS);
-        assert_eq!(reference(0.0), Some(stencil_reference(ImposterForm::Halo4)));
-        assert_eq!(reference(1.0), Some(0xAF));
-        assert_eq!(reference(0.5), Some(0xA0 | (127 >> 4)));
+        let reference = |alpha: f32| fade_reference(ImposterForm::Halo4.stipple(), halo4_stipple_byte(alpha), IMPOSTER_STENCIL_BITS);
+        assert_eq!(reference(1.0), Some(stencil_reference(ImposterForm::Halo4)));
+        assert_eq!(reference(0.0), Some(0xAF));
+        assert_eq!(reference(0.5), Some(0xA0 | ((255 - 127) >> 4)));
         let mode = whole_state(ImposterForm::Halo4).stencil.state();
         assert_eq!((mode.read_mask, mode.write_mask), (0x0F, 0xF0));
     }
@@ -989,6 +999,222 @@ mod tests {
         assert_eq!(visible.set.instances, [(101, 0.5), (102, 1.0)]);
     }
 
+    /// A Halo 4 object imposter follows its object through the walk: an object
+    /// the walk reached none of its clusters for keeps the whole choice that
+    /// `ObjectView::choose` starts every object with, so its imposter is left
+    /// out; the reached one past its imposter distance draws whole. Which
+    /// clusters reach an object: `an_object_is_in_every_cluster_its_sphere_reaches`.
+    #[test]
+    fn object_imposters_follow_the_walks_clusters() {
+        let unreached = ObjectLod { near: 1.0, far: 0.0, shadow: 1.0, level: 0, detail: [1.0; 2] };
+        let reached_far = ObjectLod { near: 0.0, far: 1.0, ..unreached };
+        let mut view = ObjectView::default();
+        view.choice = vec![unreached, reached_far].into();
+        let layer = layer(ImposterForm::Halo4, &[0, 1]);
+        let mut visible = VisibleLevel { set: VisibleSet::default(), clusters: Vec::new(), start: None, outside: false, overflowed: false, walk: None };
+        let shown = layer.select(&view, &mut visible);
+        assert_eq!(shown, [(1, ImposterDraw { alpha: 1.0, mode: ImposterMode::Whole })]);
+        assert_eq!(visible.set.instances, [(1, 1.0)]);
+    }
+
+    /// With the Reach kit: `generator_x_large` (its `.model` names an
+    /// imposter, policy `default`) loads its `impo` and hands its model over
+    /// as the camera backs away. Close by only the model is drawn; the
+    /// imposter never draws whole beside the model, and while it blends in
+    /// the model stays whole (`default` keeps the model until the imposter is
+    /// complete, the rule of `the_policy_hands_the_model_over`); farther on
+    /// the imposter alone is drawn, and its passes draw without an error.
+    /// Past the begin fade distance the imposter fades out with the whole
+    /// object (its alpha is the hand-over's times the object's, Sapien
+    /// `compute_lod_and_alpha` 0x140AE6EF0): there it falls and the model
+    /// stays gone, so only a rising imposter is one blending in.
+    #[test]
+    fn kit_generator_hands_its_model_to_its_imposter() {
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_layer_filter::Layer;
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::game::game_rules::GameRules;
+        use blam_sim::structures::cluster_partitions::engine_point;
+
+        let game = GameId::HaloReach;
+        let path = r"objects\props\human\unsc\generator_x_large\generator_x_large";
+        let Some(mut shot) = WorldShot::object(game, (b"mach", path)) else { return };
+        let world = &shot.preview.world;
+        let imposters: Vec<u32> = world.instances.iter().filter(|(_, row)| row.layer == Layer::Imposters).map(|(slot, _)| slot).collect();
+        let models: Vec<u32> = world.instances.iter().filter(|(_, row)| row.layer == Layer::Objects && row.object.is_some()).map(|(slot, _)| slot).collect();
+        assert!(!imposters.is_empty(), "the generator's imposter is placed");
+        assert!(!models.is_empty(), "the generator's model is placed");
+        let bounds = world.assets.bounds;
+        let center: [f32; 3] = std::array::from_fn(|axis| 0.5 * (bounds.min[axis] + bounds.max[axis]));
+        let radius = (0..3).map(|axis| bounds.max[axis] - bounds.min[axis]).fold(0.0_f32, f32::max);
+        let input_at = |shot: &WorldShot, distance: f32| {
+            let camera = FlyingCamera { position: engine_point([center[0] - distance, center[1], center[2]]), yaw: 0.0, pitch: 0.0, ..FlyingCamera::default() };
+            shot.input(camera.view(GameRules::of(Some(game)).camera, [640, 360]))
+        };
+
+        let mut distance = radius.max(1.0) * 2.0;
+        let mut first = None;
+        let mut handed_over = None;
+        let mut blended = false;
+        let mut previous = 0.0_f32;
+        while distance < 5000.0 {
+            let frame = shot.frame(&input_at(&shot, distance));
+            let fade_of = |slots: &[u32]| frame.visible.set.instances.iter().filter(|(slot, _)| slots.contains(slot)).map(|&(_, fade)| fade).fold(0.0_f32, f32::max);
+            let (model, imposter) = (fade_of(&models), fade_of(&imposters));
+            let seen = (model, imposter);
+            first.get_or_insert(seen);
+            assert!(!(imposter >= 1.0 && model > 0.0), "at {distance}: the imposter is whole beside the model: {seen:?}");
+            if imposter > previous && imposter < 1.0 {
+                assert_eq!(model, 1.0, "at {distance}: the model stays whole while the imposter blends in: {seen:?}");
+                blended = true;
+            }
+            if handed_over.is_some() {
+                assert_eq!(model, 0.0, "at {distance}: the model does not come back once handed over: {seen:?}");
+                assert!(imposter <= previous, "at {distance}: past the hand-over the imposter only fades out with the object: {seen:?}, before {previous}");
+            }
+            if imposter > 0.0 && model == 0.0 && handed_over.is_none() {
+                handed_over = Some(distance);
+            }
+            previous = imposter;
+            distance *= 1.03;
+        }
+        let first = first.expect("one view at least");
+        assert!(first.0 > 0.0 && first.1 == 0.0, "close by only the model: {first:?}");
+        let far = handed_over.expect("the model hands over to its imposter in the distance");
+        assert!(blended, "the imposter blends in over the model before the hand-over at {far}");
+        let picture = shot.draw(&input_at(&shot, far * 1.03));
+        assert_eq!(picture.stats.pipelines_failed, 0, "the imposter's passes: {:?}", picture.stats.errors);
+        assert!(picture.stats.errors.is_empty(), "{:?}", picture.stats.errors);
+    }
+
+    const GORE_VALLEY: &str = r"levels\multi\ca_gore_valley\ca_gore_valley";
+
+    /// The object imposter slots the frame's imposter stages draw, with their alphas.
+    fn imposter_stage_slots(frame: &crate::render::views::render_view_frame::ViewFrame) -> Vec<(u32, f32)> {
+        frame
+            .stages
+            .stages
+            .iter()
+            .filter(|stage| stage.id == StageId::ObjectImposters)
+            .filter_map(|stage| stage.view.as_ref()?.visible.as_ref())
+            .flat_map(|visible| visible.instances.iter().copied())
+            .collect()
+    }
+
+    /// Up to `count` of a Halo 4 level's object imposters, each with an input
+    /// from which it draws whole and its model is gone, and one nearer from
+    /// which only the model draws. The camera backs away from the object's
+    /// model along a slanted line.
+    fn far_imposters(
+        shot: &mut crate::harness::world_shot::WorldShot,
+        count: usize,
+    ) -> Vec<(u32, crate::render::views::render_view_frame::ViewInput, crate::render::views::render_view_frame::ViewInput)> {
+        use crate::render::render_layer_filter::Layer;
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::game::game_rules::GameRules;
+        use blam_sim::structures::cluster_partitions::engine_point;
+
+        let world = &shot.preview.world;
+        let game = world.assets.game.expect("a game");
+        let mut rows: Vec<(u32, Vec<u32>)> = world
+            .instances
+            .iter()
+            .filter(|(_, row)| row.layer == Layer::Imposters && row.tags.intersects(DrawableTags::IMPOSTER))
+            .filter_map(|(slot, row)| {
+                let object = row.object?;
+                let models: Vec<u32> = world.instances.iter().filter(|(_, model)| model.layer == Layer::Objects && model.object == Some(object)).map(|(at, _)| at).collect();
+                (!models.is_empty()).then_some((slot, models))
+            })
+            .collect();
+        let step = (rows.len() / count.max(1)).max(1);
+        rows = rows.into_iter().step_by(step).collect();
+        let mut found = Vec::new();
+        for (imposter, models) in rows {
+            let sphere = shot.preview.world.instances.sphere(models[0]);
+            let direction = [-0.55_f32, -0.35, 0.76];
+            let length = direction.iter().map(|d| d * d).sum::<f32>().sqrt();
+            let input_at = |shot: &crate::harness::world_shot::WorldShot, distance: f32| {
+                let eye: [f32; 3] = std::array::from_fn(|k| sphere.center[k] + direction[k] / length * (distance + sphere.radius));
+                let to: [f32; 3] = std::array::from_fn(|k| sphere.center[k] - eye[k]);
+                let yaw = to[1].atan2(to[0]);
+                let pitch = to[2].atan2((to[0] * to[0] + to[1] * to[1]).sqrt());
+                let camera = FlyingCamera { position: engine_point(eye), yaw, pitch, ..FlyingCamera::default() };
+                shot.input(camera.view(GameRules::of(Some(game)).camera, [640, 360]))
+            };
+            let mut near = None;
+            let mut distance = 1.0_f32;
+            while distance < 3000.0 {
+                let input = input_at(&*shot, distance);
+                let frame = shot.frame(&input);
+                let model = frame.visible.set.instances.iter().any(|(slot, _)| models.contains(slot));
+                let whole = imposter_stage_slots(&frame).iter().any(|&(slot, alpha)| slot == imposter && alpha >= 1.0);
+                if model && !whole && near.is_none() {
+                    near = Some(input);
+                } else if whole && !model {
+                    if let Some(near) = near.take() {
+                        found.push((imposter, input, near));
+                    }
+                    break;
+                }
+                distance *= 1.05;
+            }
+            if found.len() == count {
+                break;
+            }
+        }
+        found
+    }
+
+    /// With `BLAM_TEST_H4EK` and a GPU: `ca_gore_valley`'s objects whose
+    /// `.model` keeps its imposter draw it past the imposter distance, and it
+    /// changes the picture: the frame differs from the frame without the
+    /// object imposter stage. Controls: the stage with nothing visible equals
+    /// the frame without it (4 px at most), and nearer the same object shows
+    /// its model and no imposter.
+    #[test]
+    fn gore_valley_object_imposters_change_the_picture() {
+        use crate::harness::gates::compare;
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_stages::StageView;
+
+        let Some(mut shot) = WorldShot::level(GameId::Halo4, GORE_VALLEY, None) else { return };
+        let found = far_imposters(&mut shot, 6);
+        assert!(!found.is_empty(), "ca_gore_valley hands no object over to its imposter");
+        let mut best = 0;
+        for (imposter, far, near) in found {
+            assert!(!imposter_stage_slots(&shot.frame(&near)).iter().any(|(slot, _)| *slot == imposter), "control: near, no imposter");
+            let with = shot.draw(&far);
+            let bare = shot.draw_changed(&far, |frame| frame.stages.stages.retain(|stage| stage.id != StageId::ObjectImposters));
+            let empty = shot.draw_changed(&far, |frame| {
+                for stage in frame.stages.stages.iter_mut().filter(|stage| stage.id == StageId::ObjectImposters) {
+                    stage.view = stage.view.as_ref().map(|view| Arc::new(StageView { view: view.view, visible: Some(VisibleSet::default()), viewport: view.viewport }));
+                }
+            });
+            let agreed = compare(&empty.ldr, &bare.ldr, 1.0 / 255.0).differing;
+            assert!(agreed <= 4, "an empty object imposter stage changed the picture ({agreed} px)");
+            best = best.max(compare(&with.ldr, &bare.ldr, 1.0 / 255.0).differing);
+        }
+        assert!(best >= 50, "no camera saw an object imposter change the picture (best {best} px)");
+    }
+
+    /// With `BLAM_TEST_H4EK`: an object's imposter goes with its object when the
+    /// editor hides the object's type, and comes back with it.
+    #[test]
+    fn a_stand_in_goes_with_its_object() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::objects::object_placement::ObjectType;
+
+        let Some(mut shot) = WorldShot::level(GameId::Halo4, GORE_VALLEY, None) else { return };
+        let found = far_imposters(&mut shot, 1);
+        let Some((imposter, mut far, _)) = found.into_iter().next() else { panic!("ca_gore_valley hands no object over to its imposter") };
+        let drawn = |shot: &mut WorldShot, input: &crate::render::views::render_view_frame::ViewInput| imposter_stage_slots(&shot.frame(input)).iter().any(|(slot, _)| *slot == imposter);
+        assert!(drawn(&mut shot, &far), "the imposter draws");
+        far.hidden = ObjectType::creation_order(GameId::Halo4).into();
+        assert!(!drawn(&mut shot, &far), "the imposter of a hidden object still draws");
+        far.hidden = Default::default();
+        assert!(drawn(&mut shot, &far), "the imposter did not come back with its object");
+    }
+
     #[test]
     fn rebuilding_an_imposter_retires_its_old_row_and_installs_its_rebased_mesh() {
         use crate::render::render_object_layer::ObjectSlots;
@@ -1016,12 +1242,13 @@ mod tests {
         assert_eq!(layer.models[layer.rows[0].model].mesh, MeshId(9));
     }
 
-    /// Each stage lists only its own mode with that mode's parts; Halo 4 gives a
-    /// fading imposter the byte its model leaves.
+    /// Each stage lists only its own mode with that mode's parts; Halo 4 gives
+    /// every imposter the complement of its own byte, so one fades out past its
+    /// own `begin` where its model is gone (slot 5) rather than popping.
     #[test]
     fn a_stage_draws_one_mode() {
         let parts = |whole: u16, blended: u16| Shown { whole: Arc::from([whole]), blended: Arc::from([blended]), ..Shown::default() };
-        let drawn = |slot, alpha, near, mode| Drawn { slot, draw: ImposterDraw { alpha, mode }, near, shown: parts(1, 9) };
+        let drawn = |slot, alpha, mode| Drawn { slot, draw: ImposterDraw { alpha, mode }, shown: parts(1, 9) };
         let view = View::default();
         let opened = |stage: Option<StageDesc>| {
             let stage = stage.expect("something shows");
@@ -1029,7 +1256,7 @@ mod tests {
             (stage.targets, stage.reads, draw)
         };
 
-        let reach = [drawn(3, 1.0, 0, ImposterMode::Whole), drawn(4, 0.5, 127, ImposterMode::Blend)];
+        let reach = [drawn(3, 1.0, ImposterMode::Whole), drawn(4, 0.5, ImposterMode::Blend)];
         let (targets, reads, draw) = opened(stage(&view, ImposterForm::Reach, ImposterMode::Whole, &reach, None));
         assert_eq!((targets.color.len(), reads.len()), (2, 0));
         assert_eq!(draw.parts.map(|parts| parts.0.clone()), Some(vec![(3, Arc::from([1]))]));
@@ -1039,8 +1266,8 @@ mod tests {
         assert_eq!(draw.parts.map(|parts| parts.0.clone()), Some(vec![(4, Arc::from([9]))]));
         assert!(stage(&view, ImposterForm::Reach, ImposterMode::BlendWritesDepth, &reach, None).is_none());
 
-        let halo4 = [drawn(3, 1.0, 0, ImposterMode::Whole), drawn(4, 0.5, 127, ImposterMode::Whole)];
+        let halo4 = [drawn(3, 1.0, ImposterMode::Whole), drawn(4, 0.5, ImposterMode::Whole), drawn(5, 0.25, ImposterMode::Whole)];
         let (_, _, draw) = opened(stage(&view, ImposterForm::Halo4, ImposterMode::Whole, &halo4, None));
-        assert_eq!(draw.stipple.map(|stipple| stipple.bytes.to_vec()), Some(vec![(4, 127)]));
+        assert_eq!(draw.stipple.map(|stipple| stipple.bytes.to_vec()), Some(vec![(3, 0), (4, 128), (5, 192)]));
     }
 }

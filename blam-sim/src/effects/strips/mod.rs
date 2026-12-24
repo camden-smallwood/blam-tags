@@ -9,3 +9,5 @@ pub use load::*;
 mod contrail;
 pub(super) mod field;
 mod geometry;
+#[cfg(test)]
+mod tests;

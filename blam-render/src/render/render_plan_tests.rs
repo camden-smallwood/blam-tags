@@ -23,10 +23,10 @@ use super::render_frame_ids::{StageId, TargetId};
 use super::render_instance::{DrawableTags, Instance, InstanceLighting, InstanceTable, PartChoice, PickId};
 use super::render_layer_filter::{Layer, LevelLayers};
 use super::render_mesh::{MeshDesc, MeshEntry, MeshId, MeshPart, PartKind, SortPlane, SortPoint};
-use super::render_plan::{FramePlan, PlannedDraw, PlannedIndices, ResolvedPasses, left_out, linked_halo1_order, plan_on, posed_point};
+use super::render_plan::{FramePlan, PlannedDraw, PlannedIndices, PlannedStage, ResolvedPasses, left_out, linked_halo1_order, plan_on, posed_point, splice_groups};
 use super::render_stages::{
-    CopyBefore, CopyWhen, DrawOrder, DrawStage, FrameDesc, Halo2TransparentGroup, PassFilter, Select, StageDesc, StageParts, StageView, StippleDraw, StippleMode, TargetRef,
-    ViewIndices,
+    CopyBefore, CopyWhen, DrawOrder, DrawStage, FrameDesc, SortedGroup, PassFilter, Read, Select, StageDesc, StageKind, StageParts, StageView, StippleDraw, StippleMode,
+    TargetRef, ViewIndices,
 };
 use super::render_visibility::{VisibleLevel, VisibleSet};
 use super::render_world::{LevelAssets, WorldId, WorldKind, WorldRef};
@@ -36,7 +36,7 @@ use crate::effects::effect_feed::{EffectStage, EffectStageDraw};
 use crate::render::render_sort::SortKey;
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_states::{BlendKey, PassState, TargetSetId, VertexLayoutId};
+use crate::rasterizer::rasterizer_states::{BlendKey, CullKey, PassState, TargetSetId, VertexLayoutId};
 use crate::rasterizer::rasterizer_stencil_modes::{OdstStencilMode, StencilMode};
 use crate::rasterizer::rasterizer_stipple_odst::STIPPLE;
 use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
@@ -56,6 +56,8 @@ struct TestMaterial {
     sort: MaterialSort,
     reads: Vec<TargetRef>,
     asked: AtomicUsize,
+    /// What [`MaterialPasses::culls_by_frame`] answers.
+    frame_culled: bool,
 }
 
 impl MaterialPasses for TestMaterial {
@@ -70,6 +72,10 @@ impl MaterialPasses for TestMaterial {
 
     fn facts(&self, _: EntryName) -> EntryFacts {
         self.facts
+    }
+
+    fn culls_by_frame(&self, _: EntryName) -> bool {
+        self.frame_culled
     }
 
     fn bind(&self, _: EntryName, _: &DrawContext<'_>, _: &mut BindingWriter<'_>) {}
@@ -117,7 +123,7 @@ fn material(state: PassState) -> TestMaterial {
 }
 
 fn material_of(passes: Vec<(EntryName, PassRef)>) -> TestMaterial {
-    TestMaterial { revision: next_revision(), passes, facts: facts(), sort: MaterialSort::default(), reads: Vec::new(), asked: AtomicUsize::new(0) }
+    TestMaterial { revision: next_revision(), passes, facts: facts(), sort: MaterialSort::default(), reads: Vec::new(), asked: AtomicUsize::new(0), frame_culled: false }
 }
 
 fn glass() -> TestMaterial {
@@ -207,8 +213,10 @@ impl Level {
             clusters: Arc::default(),
             visibility: None,
             piece_lights: Arc::default(),
+            cubes: Arc::default(),
             interpolators: Arc::default(),
             origins: Arc::default(),
+            sheets: Default::default(),
             stores: None,
         };
         let tags = documents(GameId::Halo3, Vec::new()).tags();
@@ -235,7 +243,9 @@ impl Level {
             layers: LevelLayers::ALL_ON,
             game: GameView::Halo3(Box::default()),
             studio_light: None,
+            camouflaged: false,
             only: None,
+            hidden: Arc::default(),
             stages: FrameDesc { stages, ..FrameDesc::default() },
         }
     }
@@ -326,6 +336,25 @@ fn a_sky_objects_parts_sort_behind_the_rest() {
         let plan = level.plan_of(&frame, false, &mut ResolvedPasses::new(), 1);
         assert_eq!(drawn(&plan, 0), order, "{tags:?}");
     }
+}
+
+/// Halo 4's volume fog apply is a fog row like the patchy fog's and is queued
+/// by itself (QueueVolumeFog, Sapien 0x140C732F0): with volume fog parts
+/// queued and no patchy fog the row is drawn among the transparents. The
+/// control: with neither queued it is not.
+#[test]
+fn a_halo4_fog_row_draws_for_the_volume_fog_queue_alone() {
+    let fog = tagged(DrawableTags::SKY.union(DrawableTags::PATCHY_FOG), 0, 10.0);
+    let level = Level::new(GameId::Halo4, [glass()], vec![mesh(0, PartKind::Transparent)], vec![fog]);
+    let mut frame = level.frame(vec![described(stage(DrawOrder::BackToFront))], level.all());
+    frame.game = GameView::Halo4(Box::default());
+    let neither = level.plan_of(&frame, false, &mut ResolvedPasses::new(), 1);
+    assert!(drawn(&neither, 0).is_empty(), "nothing queued: {:?}", drawn(&neither, 0));
+    let GameView::Halo4(game) = &mut frame.game else { unreachable!() };
+    assert!(game.patchy.sort.is_none());
+    game.volume_fog.parts.push((0, [0, 0, 8, 8]));
+    let volume = level.plan_of(&frame, false, &mut ResolvedPasses::new(), 1);
+    assert_eq!(drawn(&volume, 0), [(0, 0)], "the volume fog queued alone");
 }
 
 #[test]
@@ -687,6 +716,65 @@ fn an_odst_pair_is_two_neighbors_or_nothing() {
     assert_eq!(marks.pass.key.state, PassState { stencil: mark, write_mask: [0; 4], ..own }, "only the color writes are off");
 }
 
+/// Render Backfaces draws both sides of a pass whose culling is the view's,
+/// and leaves a culling of the shader's own and a stage's state alone.
+#[test]
+fn render_backfaces_lifts_only_the_views_own_culling() {
+    let cull = |frame_culled, back_faces, state_override: Option<PassState>| {
+        let material = TestMaterial { frame_culled, ..material(PassState::opaque()) };
+        let level = Level::new(GameId::Halo3, [material], vec![mesh(0, PartKind::Opaque)], vec![place(0, 1.0)]);
+        let draw = DrawStage { back_faces, state_override, ..stage(DrawOrder::StateSorted) };
+        level.plan(vec![described(draw)], level.all()).stages[0].draws[0].pass.key.state.cull
+    };
+    assert_eq!(cull(true, false, None), CullKey::BACK, "the switch is off");
+    assert_eq!(cull(true, true, None), CullKey::NONE);
+    assert_eq!(cull(false, true, None), CullKey::BACK, "the shader's own culling");
+    assert_eq!(cull(true, true, Some(PassState::depth_only())), CullKey::BACK, "the stage's state");
+}
+
+/// The switch reaches the stages of the sorted groups too.
+#[test]
+fn render_backfaces_reaches_every_draw_stage() {
+    let inner = described(stage(DrawOrder::StateSorted));
+    let outer = DrawStage {
+        sorted_groups: vec![SortedGroup { center: [0.0; 3], offset: 0.0, stages: vec![inner.clone()] }].into(),
+        ..stage(DrawOrder::BackToFront)
+    };
+    let mut frame = FrameDesc { stages: vec![described(outer), inner], ..FrameDesc::default() };
+    frame.show_back_faces();
+    let back_faces = |stage: &StageDesc| matches!(&stage.kind, StageKind::Draw(draw) if draw.back_faces);
+    assert!(frame.stages.iter().all(back_faces));
+    let StageKind::Draw(outer) = &frame.stages[0].kind else { unreachable!() };
+    assert!(outer.sorted_groups.iter().flat_map(|group| &group.stages).all(back_faces));
+}
+
+/// The PRT switch off: a material with an entry without transfer draws it, one
+/// without such an entry draws the stage's own, and the switch reaches the
+/// stages of the sorted groups.
+#[test]
+fn the_prt_switch_off_draws_the_entries_without_transfer() {
+    use crate::render_methods::gen3_entries::{LIT, LIT_WITHOUT_TRANSFER};
+    let with = material_of(vec![(LIT, pass(PassState::opaque(), "transfer")), (LIT_WITHOUT_TRANSFER, pass(PassState::opaque(), "probe"))]);
+    let plain = material_of(vec![(LIT, pass(PassState::opaque(), "probe alone"))]);
+    let level = Level::new(GameId::Halo3, [with, plain], vec![mesh(0, PartKind::Opaque), mesh(1, PartKind::Opaque)], vec![place(0, 1.0), place(1, 1.0)]);
+    let entries = |without_transfer| {
+        let draw = DrawStage { entry: LIT, without_transfer, ..stage(DrawOrder::AsListed) };
+        let plan = level.plan(vec![described(draw)], level.all());
+        plan.stages[0].draws.iter().map(|draw| draw.pass.entry).collect::<Vec<_>>()
+    };
+    assert_eq!(entries(false), [LIT, LIT]);
+    assert_eq!(entries(true), [LIT_WITHOUT_TRANSFER, LIT]);
+
+    let inner = described(stage(DrawOrder::StateSorted));
+    let outer = DrawStage { sorted_groups: vec![SortedGroup { center: [0.0; 3], offset: 0.0, stages: vec![inner.clone()] }].into(), ..stage(DrawOrder::BackToFront) };
+    let mut frame = FrameDesc { stages: vec![described(outer), inner], ..FrameDesc::default() };
+    frame.leave_out_transfer();
+    let left_out = |stage: &StageDesc| matches!(&stage.kind, StageKind::Draw(draw) if draw.without_transfer);
+    assert!(frame.stages.iter().all(left_out));
+    let StageKind::Draw(outer) = &frame.stages[0].kind else { unreachable!() };
+    assert!(outer.sorted_groups.iter().flat_map(|group| &group.stages).all(left_out));
+}
+
 #[test]
 fn read_only_stages_draw_without_depth_writes() {
     let level = Level::new(GameId::Halo3, [material(PassState::opaque())], vec![mesh(0, PartKind::Opaque)], vec![place(0, 1.0)]);
@@ -717,17 +805,123 @@ fn copies_go_before_the_draws_that_read_them() {
 }
 
 #[test]
-fn halo2_groups_split_an_ordered_list_without_restarting_once_copies() {
+fn sorted_groups_split_an_ordered_list_without_restarting_once_copies() {
     let material = TestMaterial { facts: EntryFacts { copies_frame: Some(CopyWhen::Once), ..facts() }, ..glass() };
     let particle = |depth| Instance { tags: DrawableTags::PARTICLES, ..place(0, depth) };
     let level = Level::new(GameId::Halo2, [material], vec![mesh(0, PartKind::Transparent)], vec![particle(7.0), particle(2.0)]);
-    let group = Halo2TransparentGroup { center: [4.0, 0.0, 0.0], stages: vec![StageDesc::clear(StageId::Hologram)] };
+    let group = SortedGroup { center: [4.0, 0.0, 0.0], offset: 0.0, stages: vec![StageDesc::clear(StageId::Hologram)] };
     let copy = CopyBefore { from: TargetRef::Ldr, to: TargetRef::Frame(TargetId::SecondCopy), when: CopyWhen::Once };
-    let sorted = DrawStage { halo2_groups: Arc::from([group]), copy_before: vec![copy], ..stage(DrawOrder::Halo2Transparents) };
+    let sorted = DrawStage { sorted_groups: Arc::from([group]), copy_before: vec![copy], ..stage(DrawOrder::Halo2Transparents) };
     let plan = level.plan(vec![described(sorted)], level.all());
     assert_eq!(drawn_slots(&plan, 0), [0, 1]);
     assert_eq!(plan.stages[0].groups, [(1, 0)]);
     assert_eq!(plan.stages[0].draws.iter().map(|draw| draw.copy_before).collect::<Vec<_>>(), [1, 0]);
+}
+
+/// Halo CE queues a camouflaged object at its middle among the glass (MCC
+/// Sapien 0x620B82), so the glass behind it is in the picture it bends.
+#[test]
+fn a_halo1_group_sorts_between_the_glass_behind_it_and_the_glass_before_it() {
+    let level = Level::new(GameId::HaloCe, [glass()], vec![mesh(0, PartKind::Transparent)], vec![place(0, 2.0), place(0, 7.0)]);
+    let at = |depth: f32| SortedGroup { center: [depth, 0.0, 0.0], offset: 0.0, stages: vec![StageDesc::clear(StageId::Camo)] };
+    let groups = |depths: &[f32]| {
+        let sorted_groups = depths.iter().map(|&depth| at(depth)).collect();
+        level.plan(vec![described(DrawStage { sorted_groups, ..stage(DrawOrder::BackToFront) })], level.all())
+    };
+    let plan = groups(&[1.0, 4.0, 9.0]);
+    assert_eq!(drawn_slots(&plan, 0), [1, 0]);
+    assert_eq!(plan.stages[0].groups, [(0, 2), (1, 1), (2, 0)]);
+}
+
+/// Halo 3 and ODST add a camouflaged object to the see-through sort in the
+/// normal layer, with no offset, at its middle (Sapien `0x1408603D7`, ODST
+/// `0x1408D5246`, `add_element` `0x14084ADB0`): glass of the layer before it
+/// draws first however near, glass of the layer after it last however far, and
+/// the normal layer by distance.
+#[test]
+fn a_halo3_camouflage_group_sorts_by_layer_then_distance() {
+    let materials = [sorted(SortLayer::PRE, 0.0), sorted(SortLayer::NORMAL, 0.0), sorted(SortLayer::POST, 0.0)];
+    let meshes = vec![mesh(0, PartKind::Transparent), mesh(1, PartKind::Transparent), mesh(2, PartKind::Transparent)];
+    let rows = vec![place(0, 2.0), place(1, 9.0), place(1, 3.0), place(2, 9.0)];
+    let level = Level::new(GameId::Halo3, materials, meshes, rows);
+    let group = SortedGroup { center: [5.0, 0.0, 0.0], offset: 0.0, stages: vec![StageDesc::clear(StageId::Camo)] };
+    let list = DrawStage { sorted_groups: Arc::from([group]), ..stage(DrawOrder::BackToFront) };
+    let plan = level.plan(vec![described(list)], level.all());
+    assert_eq!(drawn_slots(&plan, 0), [0, 1, 2, 3]);
+    assert_eq!(plan.stages[0].groups, [(2, 0)]);
+}
+
+/// Reach adds an object's shields to the see-through sort at the normal
+/// layer, 0.05 nearer than their point (Sapien 0x140B9B3C0 with
+/// `dword_14196D67C` = -0.05, `add_element` 0x140BB51C0): a group 0.03 behind a
+/// glass part draws after it. The control: without the offset it draws first.
+/// The group is one element of Reach's list, never dropped by its buckets.
+#[test]
+fn a_reach_shield_group_sorts_by_its_offset() {
+    let level = Level::new(GameId::HaloReach, [sorted(SortLayer::NORMAL, 0.0)], vec![mesh(0, PartKind::Transparent)], vec![place(0, 5.0)]);
+    let groups = |offset: f32| {
+        let group = SortedGroup { center: [5.03, 0.0, 0.0], offset, stages: vec![StageDesc::clear(StageId::Shield)] };
+        let plan = level.plan(vec![described(DrawStage { sorted_groups: Arc::from([group]), ..stage(DrawOrder::BackToFront) })], level.all());
+        assert_eq!(drawn_slots(&plan, 0), [0]);
+        plan.stages[0].groups.clone()
+    };
+    assert_eq!(groups(-0.05), [(1, 0)], "nearer by its offset: after the glass");
+    assert_eq!(groups(0.0), [(0, 0)], "the control: behind the glass");
+}
+
+/// Halo 3 and ODST copy the picture behind camouflage once, at the first
+/// camouflage element the sort reaches (Sapien `0x14084BDD0`, armed by
+/// `0x14084BDA0`): the copy goes with whichever group the list draws first,
+/// though it leads the first group listed. A copy that leads every group (Halo
+/// CE's) stays with each.
+#[test]
+fn a_list_copy_goes_with_the_group_drawn_first() {
+    let behind = TargetRef::Frame(TargetId::Behind);
+    let reading = |id| StageDesc { reads: vec![(behind, Read::Sample)], ..StageDesc::clear(id) };
+    let copy = |id| StageDesc::copy(id, TargetRef::Hdr, behind);
+    let spliced = |children: Vec<StageDesc>, split: usize| {
+        let mut stages = vec![described(stage(DrawOrder::BackToFront))];
+        stages.extend(children);
+        let count = stages.len();
+        let mut planned: Vec<PlannedStage> = (0..count).map(|_| PlannedStage::default()).collect();
+        // The sort draws the second group before the first.
+        planned[0].groups = vec![(0, 1), (0, 0)];
+        let (stages, _) = splice_groups(stages, planned, vec![vec![1..split, split..count]]);
+        stages.iter().map(|stage| stage.id).collect::<Vec<_>>()
+    };
+    let once = vec![copy(StageId::BehindCopy), reading(StageId::Camo), reading(StageId::CamoDepth)];
+    assert_eq!(spliced(once, 3), [StageId::BehindCopy, StageId::CamoDepth, StageId::Camo]);
+    let each = vec![copy(StageId::FrameCopy), reading(StageId::Camo), copy(StageId::FrameCopy), reading(StageId::CamoDepth)];
+    assert_eq!(spliced(each, 3), [StageId::FrameCopy, StageId::CamoDepth, StageId::FrameCopy, StageId::Camo]);
+}
+
+/// What an object page lays after the copy for its backdrop (the clears, the
+/// copy of what was kept, the map of the picture) moves with the copy to the
+/// group drawn first; the group's own stages stay.
+#[test]
+fn what_follows_a_list_copy_moves_with_it() {
+    let behind = TargetRef::Frame(TargetId::Behind);
+    let reading = |id| StageDesc { reads: vec![(behind, Read::Sample)], ..StageDesc::clear(id) };
+    let kept = StageDesc::copy(StageId::BackdropKept, TargetRef::Frame(TargetId::BackdropKept), TargetRef::Frame(TargetId::BackdropKeptBehind));
+    let children = vec![
+        StageDesc::copy(StageId::BehindCopy, TargetRef::Hdr, behind),
+        StageDesc::clear(StageId::BackdropKeptClear),
+        kept,
+        StageDesc::clear(StageId::BackdropKeptClear),
+        StageDesc::clear(StageId::BackdropMap),
+        reading(StageId::Camo),
+        reading(StageId::CamoDepth),
+    ];
+    let mut stages = vec![described(stage(DrawOrder::BackToFront))];
+    stages.extend(children);
+    let count = stages.len();
+    let mut planned: Vec<PlannedStage> = (0..count).map(|_| PlannedStage::default()).collect();
+    // The sort draws the second group before the first.
+    planned[0].groups = vec![(0, 1), (0, 0)];
+    let (stages, _) = splice_groups(stages, planned, vec![vec![1..7, 7..count]]);
+    let ids: Vec<StageId> = stages.iter().map(|stage| stage.id).collect();
+    use StageId as S;
+    assert_eq!(ids, [S::BehindCopy, S::BackdropKeptClear, S::BackdropKept, S::BackdropKeptClear, S::BackdropMap, S::CamoDepth, S::Camo]);
 }
 
 #[test]
@@ -873,4 +1067,32 @@ fn a_plan_is_the_same_on_any_number_of_threads() {
     for threads in [2, 8] {
         assert_eq!(planned(threads), alone, "{threads} threads");
     }
+}
+
+/// On an object page a stage is drawn again into what is kept of the backdrop.
+/// Its effect batches' particles answer there as in the stage it copies, by the
+/// transparent entry, and only a pass that multiplies draws.
+#[test]
+fn a_kept_stage_asks_its_particles_as_the_stage_it_copies() {
+    use crate::render::render_transparents::TRANSPARENT_ENTRY;
+    let both = |src, dst| wgpu::BlendComponent { src_factor: src, dst_factor: dst, operation: wgpu::BlendOperation::Add };
+    let multiply = BlendKey::new(Some(wgpu::BlendState { color: both(wgpu::BlendFactor::Dst, wgpu::BlendFactor::Zero), alpha: both(wgpu::BlendFactor::Dst, wgpu::BlendFactor::Zero) }));
+    let particle = material_of(vec![(TRANSPARENT_ENTRY, pass(PassState::blended(multiply), "particle"))]);
+    let effect = Instance { parts: PartChoice::None, ..place(1, 1.0) };
+    let level = Level::new(GameId::Halo3, [glass(), particle], vec![mesh(0, PartKind::Transparent), mesh(1, PartKind::Transparent)], vec![place(0, 4.0), effect]);
+    let batch = EffectStage::new(vec![EffectStageDraw::new(1, 0..3, None)], vec![0, 1, 2], StorageData::new(Arc::from([0u8; 4])), Arc::default(), &ahead());
+    let sorted = described(DrawStage { effects: vec![Arc::new(batch)], ..stage(DrawOrder::BackToFront) });
+    let kept = StageDesc {
+        id: StageId::BackdropKept,
+        targets: super::render_stages::TargetSet { color: vec![TargetRef::Frame(TargetId::BackdropKept)], depth: None, inputs: Vec::new() },
+        depth_read_only: true,
+        ..sorted.clone()
+    };
+    let mut frame = level.frame(vec![sorted, kept], level.all());
+    frame.stages.coverage = true;
+    let plan = level.plan_of(&frame, false, &mut ResolvedPasses::new(), 1);
+    let mut light = drawn_slots(&plan, 0);
+    light.sort_unstable();
+    assert_eq!(light, [0, 1]);
+    assert_eq!(drawn_slots(&plan, 1), [1], "the glass leaves the backdrop to the coverage, the particle multiplies it");
 }

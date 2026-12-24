@@ -784,6 +784,47 @@ fn reconcile_keeps_the_owners_both_plans_have() {
     assert_eq!((snapshot.owners[0].owner, snapshot.owners[0].position), (kept, [-7.0, 0.0, 0.0]));
 }
 
+/// Halo 3: a pick that puts a marker on another node moves the loop there and
+/// leaves the one-shot. The loop asks for its attachment's marker at each
+/// refresh (Sapien 0x14050E6D0 → 0x140506570 → 0x14094C540); the one-shot
+/// keeps the node it found as it started (0x14050DE40, tracked by
+/// 0x1405051A0).
+#[test]
+fn a_halo_3_loop_finds_its_marker_again_and_a_one_shot_keeps_its_node() {
+    let at_node = |node: u16| PlannedMarker {
+        name: Arc::from("muzzle"),
+        at: Some(MarkerAt { object: ObjectIndex(0), marker: Some(node), node, local: translation(0.0, 0.0, 0.0), follow: Follow::Node }),
+    };
+    // The sounds are the same in both plans: a changed one would stop.
+    let mut sounds = SoundPlan::clone(&one_loop_plan(GAME, Vec::new()));
+    add_sound(&mut sounds, sound("sound\\fx_body", 1));
+    let planned_with = |markers: Vec<PlannedMarker>| {
+        let mut p = sounds.clone();
+        let cue = AnimationSoundCue { marker: Some("muzzle".to_owned()), ..cue_row("sound\\fx_body", 10) };
+        p.animation_sounds.insert(TagName::new("g"), cues(vec![cue]));
+        let attachments = vec![PlannedAttachment { marker: Some(0), ..attachment(0, "sound\\ac_loop") }];
+        p.owners = planned(vec![PlannedOwner { markers, attachments, ..animated(owner(0, [0.0; 3])) }]);
+        Arc::new(p)
+    };
+    let mut world = SoundWorld::new(world_id(), planned_with(vec![at_node(1)]));
+    let mut clock = WorldClock::new(60.0);
+    let at = |markers: &[(u16, f32)]| [OwnerPose { markers: markers.iter().map(|&(marker, z)| (marker, translation(0.0, 0.0, z))).collect(), ..pose(0, [0.0; 3]) }];
+    advance(&mut world, &mut clock, &at(&[(0, 2.0)]), &[]);
+    // Single ticks from here on: the sound is six long.
+    advance_events(&mut world, &mut clock, 1, &at(&[(0, 2.0)]), &[], vec![(0, crossed(10, AnimationCueTable::Sound))]);
+    // The marker of the name now, and the place it had.
+    world.reconcile(planned_with(vec![at_node(2), at_node(1)]));
+    advance_events(&mut world, &mut clock, 1, &at(&[(0, 9.0), (1, 3.0)]), &[], Vec::new());
+    let height = |path: &str| {
+        let live: Vec<_> = world.live.values().filter(|live| live.sound.path == path).collect();
+        assert_eq!(live.len(), 1, "{path} plays");
+        world.request_position(&live[0].kind, None, None)[2]
+    };
+    assert_eq!(height("sound\\fx_body"), 3.0, "on its first node, which has moved");
+    let looping = world.owners[0].loops.iter().flatten().next().expect("the loop plays");
+    assert_eq!(SoundWorld::owner_point(&world.owners[0], looping.marker)[2], 9.0, "on the marker found now");
+}
+
 /// An edit of a loop's gain reaches the voice that plays: its gain moves
 /// once, and nothing stops or starts.
 #[test]
@@ -1114,6 +1155,121 @@ fn animation_cues_pass_their_permission_checks() {
     }
 }
 
+/// Halo 2 plays a clip's frame events while the object updates, before the
+/// tick's node matrices are written (tag_test `game_update` 0x46B680:
+/// `objects_update` 0x87BDD0, whose callback 0x868CF0 reads the marker, then
+/// `objects_post_update` 0x87B160 → 0x86AE50; Sapien 0x5E9AB0 calls
+/// 0x9D9890, then 0x9D8C20): a cue sounds at its marker as the step began.
+/// The control is Halo 3, which takes the step's pose.
+#[test]
+fn a_halo_2_cue_sounds_where_its_marker_stood_before_the_step() {
+    for (game, distance) in [(GameId::Halo2, 2.0), (GameId::Halo3, 7.0)] {
+        let mut p = SoundPlan::empty(game);
+        add_sound(&mut p, sound_in(game, "sound\\fx_body", 3, None));
+        let cue = AnimationSoundCue { marker: Some("hand".to_owned()), ..cue_row("sound\\fx_body", 10) };
+        p.animation_sounds.insert(TagName::new("g"), cues(vec![cue]));
+        let mut unit = PlannedOwner { kind: Some(ObjectType::Biped), ..opened(animated(bare_owner(0, [0.0; 3]))) };
+        let hand = marker(&mut unit, "hand");
+        p.owners = planned(vec![unit]);
+        let mut world = SoundWorld::new(world_id(), Arc::new(p));
+        let mut clock = WorldClock::new(60.0);
+        let at = |z: f32| [OwnerPose { markers: vec![(hand, translation(0.0, 0.0, z))], ..pose(0, [0.0; 3]) }];
+        advance(&mut world, &mut clock, &at(2.0), &[]);
+        let batch = advance_events(&mut world, &mut clock, 1, &at(7.0), &[], vec![(0, crossed(10, AnimationCueTable::Sound))]);
+        let started = start_ops(&batch);
+        assert_eq!(started.len(), 1, "{game:?}: {:?}", batch.ops);
+        assert!((started[0].3.spatial.distance - distance).abs() < 1e-5, "{game:?}: at {}, not {distance}", started[0].3.spatial.distance);
+        // The owner keeps the step's pose for what follows.
+        let again = advance_events(&mut world, &mut clock, 1, &at(7.0), &[], vec![(0, crossed(10, AnimationCueTable::Sound))]);
+        let started = start_ops(&again);
+        assert!(started.iter().all(|op| (op.3.spatial.distance - 7.0).abs() < 1e-5), "{game:?}: the next step's cue at the pose it began with: {:?}", again.ops);
+    }
+}
+
+/// The markers of owner 0 at `marker` as `tick` began, as the host sends
+/// them with a step of several ticks.
+fn tick_markers(tick: u64, marker: u16, z: f32) -> crate::game::world_clock::TickMarkers {
+    crate::game::world_clock::TickMarkers { owner: ObjectIndex(0), tick: Tick(tick), markers: vec![(marker, translation(0.0, 0.0, z))] }
+}
+
+/// A Halo 2 cue reads the marker of the tick before the one it fires on
+/// (Sapien callback 0x9C67B0 inside the object update, 0x5E9D02, before the
+/// node matrices at 0x5E9D21), also when one step covers several ticks: a
+/// cue of the step's fourth tick sounds where the marker stood as that tick
+/// began, one of its first tick where it stood as the step began. Halo 3,
+/// the control, takes the step's pose for both.
+#[test]
+fn a_halo_2_cue_of_a_later_tick_sounds_where_its_marker_stood_as_that_tick_began() {
+    for (game, first, fourth) in [(GameId::Halo2, 2.0, 4.0), (GameId::Halo3, 7.0, 7.0)] {
+        let mut p = SoundPlan::empty(game);
+        add_sound(&mut p, sound_in(game, "sound\\fx_body", 3, None));
+        let cue = AnimationSoundCue { marker: Some("hand".to_owned()), ..cue_row("sound\\fx_body", 10) };
+        p.animation_sounds.insert(TagName::new("g"), cues(vec![cue]));
+        let mut unit = PlannedOwner { kind: Some(ObjectType::Biped), ..opened(animated(bare_owner(0, [0.0; 3]))) };
+        let hand = marker(&mut unit, "hand");
+        p.owners = planned(vec![unit]);
+        let mut world = SoundWorld::new(world_id(), Arc::new(p));
+        let mut clock = WorldClock::new(60.0);
+        let at = |z: f32| [OwnerPose { markers: vec![(hand, translation(0.0, 0.0, z))], ..pose(0, [0.0; 3]) }];
+        advance(&mut world, &mut clock, &at(2.0), &[]);
+        let step = step(&mut clock, 6);
+        let mut events = StepEvents::default();
+        events.push(event(0, step.from.0, crossed(10, AnimationCueTable::Sound)));
+        events.push(event(0, step.from.0 + 3, crossed(10, AnimationCueTable::Sound)));
+        events.tick_markers.push(tick_markers(step.from.0 + 3, hand, 4.0));
+        let owners = at(7.0);
+        let batch = world.advance(&SoundStep { owners: &owners, ..quiet(&world, step, &events) });
+        let mut started = start_ops(&batch);
+        started.sort_by_key(|op| op.2.tick);
+        assert_eq!(started.len(), 2, "{game:?}: {:?}", batch.ops);
+        for (op, distance) in started.iter().zip([first, fourth]) {
+            assert!((op.3.spatial.distance - distance).abs() < 1e-5, "{game:?}: the cue of tick {} at {}, not {distance}", op.2.tick.0, op.3.spatial.distance);
+        }
+    }
+}
+
+/// A Halo 2 effect cue makes its effect inside the cue's callback (Sapien
+/// 0x9C67B0 type 2 → 0x6FF3C0 → `effect_new` 0x6FEDE0), which places the
+/// effect on the object's markers (0x6FBC00 → 0x9CD0F0 → 0x9C5970) and
+/// runs its first update (0x7007B0) before the tick's new pose: the effect's
+/// undelayed sound plays where its location's marker stood as the cue's tick
+/// began. The callback passes no marker of the cue's (0x6FF3C0's creation
+/// data holds only `gravity` and `up`, at the object's origin, 0x9CD400), so
+/// the run stands at no cue marker. Halo 3, the control, takes the step's
+/// pose and keeps the cue's marker for the run.
+#[test]
+fn a_halo_2_effect_cue_starts_its_effect_at_the_pose_its_tick_began_with() {
+    for (game, distance, at_cue_marker) in [(GameId::Halo2, 4.0, false), (GameId::Halo3, 7.0, true)] {
+        let mut p = SoundPlan::empty(game);
+        add_sound(&mut p, sound_in(game, "sound\\shot", 1, None));
+        let part = EffectSound { delay_s: (0.0, 0.0), location: Some(Arc::from("muzzle")), ..effect_part("fx\\muzzle", 0, 0, "sound\\shot", false) };
+        add_effect(&mut p, "fx\\muzzle", &[(0.0, 0.5)], vec![part]);
+        let cue = AnimationSoundCue { animation_name: "fire".to_owned(), marker: Some("hand".to_owned()), ..cue_row("fx\\muzzle", 4) };
+        p.animation_sounds.insert(TagName::new("g"), Arc::new(AnimationSounds { effect_cues: vec![cue], ..AnimationSounds::default() }));
+        let mut unit = PlannedOwner { kind: Some(ObjectType::Biped), ..opened(animated(bare_owner(0, [0.0; 3]))) };
+        let muzzle = marker(&mut unit, "muzzle");
+        let hand = marker(&mut unit, "hand");
+        p.owners = planned(vec![unit]);
+        let mut world = SoundWorld::new(world_id(), Arc::new(p));
+        let mut clock = WorldClock::new(60.0);
+        let at = |z: f32| [OwnerPose { markers: vec![(muzzle, translation(0.0, 0.0, z)), (hand, translation(0.0, 0.0, 9.0))], ..pose(0, [0.0; 3]) }];
+        advance(&mut world, &mut clock, &at(2.0), &[]);
+        let step = step(&mut clock, 6);
+        let mut events = StepEvents::default();
+        events.push(event(0, step.from.0 + 3, crossed(4, AnimationCueTable::Effect)));
+        let mut began = tick_markers(step.from.0 + 3, muzzle, 4.0);
+        began.markers.push((hand, translation(0.0, 0.0, 9.0)));
+        events.tick_markers.push(began);
+        let owners = at(7.0);
+        let batch = world.advance(&SoundStep { owners: &owners, ..quiet(&world, step, &events) });
+        let started = start_ops(&batch);
+        assert_eq!(started.len(), 1, "{game:?}: {:?}", batch.ops);
+        assert_eq!(started[0].2.tick.0, step.from.0 + 3, "{game:?}: the cue's own tick");
+        assert!((started[0].3.spatial.distance - distance).abs() < 1e-5, "{game:?}: at {}, not {distance}", started[0].3.spatial.distance);
+        assert_eq!(world.effect_markers.values().any(|&m| m == hand), at_cue_marker, "{game:?}: the run stands at the cue's marker: {:?}", world.effect_markers);
+    }
+}
+
 /// F4: a footstep takes the owner's own table first; Halo CE and Halo 2
 /// (`0x8B22F0`: the biped's table alone) have no global fallback.
 #[test]
@@ -1193,6 +1349,110 @@ fn a_footstep_submits_every_slot() {
     let mut posted: Vec<&str> = start_ops(&batch).iter().map(|s| world.live[&s.0].sound.path.as_str()).collect();
     posted.sort_unstable();
     assert_eq!(posted, ["sound\\dust", "sound\\foley", "sound\\step"], "{:?}", batch.ops);
+}
+
+/// Halo 2 makes a footstep's effect inside the cue's callback (Sapien foot
+/// contact 0xA0D0D0 → 0xA0E860: the foot marker through 0x9CD0F0, the
+/// ground cast 0x5CD4D0, the effect at that point through 0x7D7620 →
+/// 0x6FF4D0), before the tick's new pose: its undelayed sound plays where
+/// the foot stood as the cue's tick began, as the footstep's own sounds do.
+/// Halo 3, the control, takes the step's pose.
+#[test]
+fn a_halo_2_footstep_effect_starts_at_the_pose_its_tick_began_with() {
+    for (game, distance) in [(GameId::Halo2, 4.0), (GameId::Halo3, 7.0)] {
+        let mut p = SoundPlan::empty(game);
+        // The point's own location in Halo 2, where a part with none plays
+        // nowhere.
+        let location = (game == GameId::Halo2).then(|| Arc::from("normal"));
+        add_sound(&mut p, sound_in(game, "sound\\dust", 1, None));
+        add_effect(&mut p, "fx\\dust", &[(0.0, 0.5)], vec![EffectSound { delay_s: (0.0, 0.0), location, ..effect_part("fx\\dust", 0, 0, "sound\\dust", false) }]);
+        p.owner_footsteps.insert((TagName::new("sound\\ac"), "dirt".to_owned(), 0), vec![FootstepPart { slot: 0, effect: true, tag: "fx\\dust".to_owned() }]);
+        let step_cue = AnimationSoundCue {
+            animation_name: "combat:walk".to_owned(),
+            flags: vec!["left foot".to_owned()],
+            footstep: true,
+            marker: Some("foot".to_owned()),
+            ..cue_row("", 10)
+        };
+        p.animation_sounds.insert(TagName::new("g"), cues(vec![step_cue]));
+        let mut unit = animated(bare_owner(0, [0.0; 3]));
+        let foot = marker(&mut unit, "foot");
+        p.owners = planned(vec![unit]);
+        p.settings.footstep_material = Some("dirt".to_owned());
+        let mut world = SoundWorld::new(world_id(), Arc::new(p));
+        let mut clock = WorldClock::new(60.0);
+        let at = |z: f32| [OwnerPose { markers: vec![(foot, translation(0.0, 0.0, z))], ..pose(0, [0.0; 3]) }];
+        advance(&mut world, &mut clock, &at(2.0), &[]);
+        let step = step(&mut clock, 6);
+        let mut events = StepEvents::default();
+        events.push(event(0, step.from.0 + 3, crossed(10, AnimationCueTable::Sound)));
+        events.tick_markers.push(tick_markers(step.from.0 + 3, foot, 4.0));
+        let owners = at(7.0);
+        let batch = world.advance(&SoundStep { owners: &owners, ..quiet(&world, step, &events) });
+        let started = start_ops(&batch);
+        assert_eq!(started.len(), 1, "{game:?}: {:?}", batch.ops);
+        assert!((started[0].3.spatial.distance - distance).abs() < 1e-5, "{game:?}: at {}, not {distance}", started[0].3.spatial.distance);
+    }
+}
+
+/// A Halo 2 footstep stays at the point of its contact: Sapien 0xA0E860 reads
+/// the foot marker once and gives 0x7D7620 the point alone. Its sounds play
+/// unattached (0x5B9B60 → 0x5BC650) and its effect has no object (0x6FF4D0),
+/// so an event that begins after the foot has moved on still plays at the
+/// contact, at whichever of the point's locations (0x6FAF10) its part names;
+/// a part at an object's marker has no location (0x6FBC00) and is silent.
+#[test]
+fn a_halo_2_footstep_stays_at_the_point_of_its_contact() {
+    let mut p = SoundPlan::empty(GameId::Halo2);
+    for path in ["sound\\step", "sound\\dust", "sound\\late", "sound\\lost"] {
+        add_sound(&mut p, sound_in(GameId::Halo2, path, 1, None));
+    }
+    let part = |event: u16, part: u16, sound: &str, location: &str| EffectSound {
+        delay_s: (0.0, 0.0),
+        location: Some(Arc::from(location)),
+        ..effect_part("fx\\dust", event, part, sound, false)
+    };
+    let sounds = vec![part(0, 0, "sound\\dust", "normal"), part(0, 1, "sound\\lost", "foot"), part(1, 0, "sound\\late", "up")];
+    add_effect(&mut p, "fx\\dust", &[(0.0, 0.5), (0.0, 0.5)], sounds);
+    p.owner_footsteps.insert(
+        (TagName::new("sound\\ac"), "dirt".to_owned(), 0),
+        vec![FootstepPart { slot: 0, effect: false, tag: "sound\\step".to_owned() }, FootstepPart { slot: 0, effect: true, tag: "fx\\dust".to_owned() }],
+    );
+    let cue = AnimationSoundCue {
+        animation_name: "combat:walk".to_owned(),
+        flags: vec!["left foot".to_owned()],
+        footstep: true,
+        marker: Some("foot".to_owned()),
+        ..cue_row("", 10)
+    };
+    p.animation_sounds.insert(TagName::new("g"), cues(vec![cue]));
+    let mut unit = animated(bare_owner(0, [0.0; 3]));
+    let foot = marker(&mut unit, "foot");
+    p.owners = planned(vec![unit]);
+    p.settings.footstep_material = Some("dirt".to_owned());
+    let mut world = SoundWorld::new(world_id(), Arc::new(p));
+    let mut clock = WorldClock::new(60.0);
+    let at = |z: f32| [OwnerPose { markers: vec![(foot, translation(0.0, 0.0, z))], ..pose(0, [0.0; 3]) }];
+    advance(&mut world, &mut clock, &at(2.0), &[]);
+
+    let mut played: Vec<(String, f32)> = Vec::new();
+    let mut take = |world: &SoundWorld, batch: &SoundBatch| {
+        for (request, _, _, voice) in start_ops(batch) {
+            let live = &world.live[&request];
+            assert!(matches!(live.kind, RequestKind::Impulse { owner: None, .. }), "{} follows nothing", live.sound.path);
+            assert_eq!(live.position, [0.0, 0.0, 2.0], "{}", live.sound.path);
+            played.push((live.sound.path.clone(), voice.spatial.distance));
+        }
+    };
+    let batch = advance_events(&mut world, &mut clock, 6, &at(7.0), &[], vec![(0, crossed(10, AnimationCueTable::Sound))]);
+    take(&world, &batch);
+    for _ in 0..8 {
+        let batch = advance(&mut world, &mut clock, &at(9.0), &[]);
+        take(&world, &batch);
+    }
+    played.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(played.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["sound\\dust", "sound\\late", "sound\\step"], "the part at the foot's marker has no location");
+    assert!(played.iter().all(|(_, distance)| (distance - 2.0).abs() < 1e-5), "all at the contact: {played:?}");
 }
 
 /// W6: an animation's effect cue (`AnimationCueTable::Effect`) passes the

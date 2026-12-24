@@ -362,6 +362,138 @@ mod tests {
         assert_eq!(Level::new(&pieces, &[&[0], &[1]], 1).drawn(&near), [1, 0], "the cluster does not know its group");
     }
 
+    /// Test support for the camera-path pop reproduction: every jump of a
+    /// grouped piece's fade by `jump` or more between two views that follow
+    /// each other, `(slot, step, before, after)`. The fade is the one
+    /// [`InstanceVisibility::arrange`] gives the piece (its own rule over the
+    /// tag's world sphere); a piece that an edit moved is left out, as there.
+    fn path_pops(pieces: &InstanceVisibility, instances: &InstanceTable, views: &[View], jump: f32) -> Vec<(u32, usize, f32, f32)> {
+        let mut out = Vec::new();
+        for (slot, piece) in (0u32..).zip(&pieces.pieces) {
+            let Some(piece) = piece else { continue };
+            let fade = instances.get(slot).fade;
+            if fade == FadeRange::default() || instances.row_revision(slot) != 0 {
+                continue;
+            }
+            let mut before: Option<f32> = None;
+            for (step, view) in views.iter().enumerate() {
+                let alpha = fade.drawn(view, &piece.sphere);
+                if let Some(last) = before.filter(|last| (alpha - last).abs() >= jump) {
+                    out.push((slot, step, last, alpha));
+                }
+                before = Some(alpha);
+            }
+        }
+        out
+    }
+
+    /// Test support: how far (world units along the distance it reads) `fade`
+    /// takes from whole to gone for `view`; `None` for the pixel rule alone. A
+    /// cut has a band of 0.
+    fn fade_band(fade: &FadeRange, view: &View) -> Option<f32> {
+        use blam_sim::visibility::visibility_collection::{DistanceFade, collection_lod_scale, instance_lod_scale};
+        Some(match fade.distance? {
+            DistanceFade::Transition { complete, lod } => (0.15 * complete * lod.map_or(1.0, |lod| instance_lod_scale(view, lod))).min(3.0),
+            DistanceFade::Linear { begin, disappear } | DistanceFade::LinearFrom { begin, disappear, .. } => disappear - begin,
+            DistanceFade::Halo3Decorator { .. } => 0.0,
+            DistanceFade::ObjectInstance { band, .. } => band / collection_lod_scale(view),
+        })
+    }
+
+    /// Test support: a straight camera path of `steps` views from `from` to
+    /// `to`, looking along it, at the game's own field of view.
+    fn straight_path(rules: &CameraRules, from: [f32; 3], to: [f32; 3], steps: usize, size: [u32; 2]) -> Vec<View> {
+        let d: [f32; 3] = std::array::from_fn(|axis| to[axis] - from[axis]);
+        let yaw = d[1].atan2(d[0]);
+        (0..=steps)
+            .map(|k| {
+                let t = k as f32 / steps.max(1) as f32;
+                let position = RealPoint3d { x: from[0] + d[0] * t, y: from[1] + d[1] * t, z: from[2] + d[2] * t };
+                FlyingCamera { position, yaw, pitch: 0.0, ..FlyingCamera::default() }.view(rules, size)
+            })
+            .collect()
+    }
+
+    /// The pop detector: a piece cut at 10 wu (begin = disappear) jumps from
+    /// whole to gone on a path that walks away from it in 0.25 wu steps; one
+    /// with the transition rule at 10 wu (a band of 1.5 wu before the view's
+    /// scale) never jumps by half over the same path.
+    #[test]
+    fn the_path_detector_finds_a_cut_and_not_a_band() {
+        use blam_sim::visibility::visibility_collection::DistanceFade;
+        let mut level = Level::new(&[(0.0, 0.5, Some(10.0)), (0.0, 0.5, Some(10.0))], &[&[0, 1]], 1);
+        let mut rows: Vec<Instance> = (0..2).map(|slot| level.rows.get(slot).clone()).collect();
+        rows[0].fade = FadeRange { distance: Some(DistanceFade::Linear { begin: 10.0, disappear: 10.0001 }), ..FadeRange::default() };
+        level.rows = InstanceTable::from_rows(rows);
+        let count = level.structure.instances.len() as u16;
+        let origins: Vec<_> = (0..count).map(|index| InstanceOrigin::Instance { bsp: BSP, index }).collect();
+        let cluster = StructureCluster { cluster: ClusterReference { bsp: BSP, cluster: 0 }, parts: Vec::new(), instances: (0..u32::from(count)).collect() };
+        let pieces = InstanceVisibility::of([(BSP, &level.structure, &level.groups)].into_iter(), &origins, &[cluster]);
+        let views = straight_path(&CameraRules::HALO4, [-2.0, 0.0, 0.0], [-20.0, 0.0, 0.0], 72, [640, 360]);
+        let pops = path_pops(&pieces, &level.rows, &views, 0.5);
+        assert_eq!(pops.len(), 1, "{pops:?}");
+        assert_eq!(pops[0].0, 0, "the cut pops, the band does not");
+        assert!(fade_band(&level.rows.get(0).fade, &views[0]).is_some_and(|band| band < 0.001), "the cut has no band");
+        assert!(fade_band(&level.rows.get(1).fade, &views[0]).is_some_and(|band| band > 1.0), "the transition has one");
+    }
+
+    /// With the Halo 4 kit (a GPU for the load): a camera at the game's own
+    /// field of view walks straight across `z11_valhalla` and `ca_gore_valley`
+    /// (corner to corner of the grouped pieces, mid height) in 0.25 wu steps.
+    /// Every piece whose fade jumps by half or more between two steps is a pop;
+    /// a pop whose rule has a band of at least 1 wu (four steps) at that view
+    /// cannot happen and fails the test. Cuts the game makes too (a band under
+    /// 1 wu) are printed. The control is
+    /// [`the_path_detector_finds_a_cut_and_not_a_band`].
+    #[test]
+    fn level_camera_paths_pop_only_where_the_game_cuts() {
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_structure::StructureCluster;
+        const SIZE: [u32; 2] = [1920, 1080];
+        const STEP: f32 = 0.25;
+        for scenario in [r"levels\multi\z11_valhalla\z11_valhalla", r"levels\multi\ca_gore_valley\ca_gore_valley"] {
+            let Some(shot) = WorldShot::level(GameId::Halo4, scenario, None) else { return };
+            let level = &shot.preview.level.as_ref().expect("a level").level;
+            let assets = &shot.preview.world.assets;
+            let clusters: Vec<StructureCluster> = assets
+                .clusters
+                .starts
+                .iter()
+                .map(|(cluster, _)| StructureCluster { cluster: *cluster, parts: Vec::new(), instances: assets.clusters.of(*cluster).to_vec() })
+                .collect();
+            let bsps = level.bsps.iter().filter_map(|bsp| Some((bsp.index, &bsp.structure, bsp.instance_groups.as_ref()?)));
+            let pieces = InstanceVisibility::of(bsps, &assets.origins.instances, &clusters);
+            let spheres: Vec<BoundingSphere> = pieces.pieces.iter().flatten().map(|piece| piece.sphere).collect();
+            assert!(!spheres.is_empty(), "{scenario}: no piece is found through its group");
+            let [mut low, mut high] = [[f32::MAX; 3], [f32::MIN; 3]];
+            for sphere in &spheres {
+                for axis in 0..3 {
+                    low[axis] = low[axis].min(sphere.center[axis] - sphere.radius);
+                    high[axis] = high[axis].max(sphere.center[axis] + sphere.radius);
+                }
+            }
+            let z = 0.5 * (low[2] + high[2]);
+            let (from, to) = ([low[0], low[1], z], [high[0], high[1], z]);
+            let length = ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2)).sqrt();
+            let steps = (length / STEP).ceil() as usize;
+            let views = straight_path(&CameraRules::HALO4, from, to, steps, SIZE);
+            let instances = &shot.preview.world.instances;
+            let pops = path_pops(&pieces, instances, &views, 0.5);
+            let unexpected: Vec<_> = pops
+                .iter()
+                .filter_map(|&(slot, step, before, after)| {
+                    let band = fade_band(&instances.get(slot).fade, &views[step])?;
+                    (band >= 4.0 * STEP).then_some((slot, step, before, after, band))
+                })
+                .collect();
+            println!("{scenario}: {steps} steps of {STEP} wu: {} pops, {} inside a band", pops.len(), unexpected.len());
+            for pop in unexpected.iter().take(10) {
+                println!("  unexpected: {pop:?}");
+            }
+            assert!(unexpected.is_empty(), "{scenario}: {} pops inside a fade band", unexpected.len());
+        }
+    }
+
     #[test]
     fn a_piece_that_was_moved_keeps_the_walks_answer() {
         let mut level = Level::new(&[(5.0, 0.5, None), (15.0, 0.5, None)], &[&[0, 1]], 1);

@@ -10,7 +10,7 @@ use blam_sim::models::models::{BatchOutline, LoadedRenderModel, RenderModelBatch
 use blam_sim::models::render_models::render_model_geometry;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render_methods::material_resolve::slots::TextureSlot as SurfaceSlot;
-use blam_sim::render_methods::surface_shader::surface_shader;
+use blam_sim::render_methods::surface_shader::surface_slots;
 use blam_sim::scenario::scenario_sky::visible_sky;
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::structures::instance_collector::CollectorRules;
@@ -20,11 +20,11 @@ use blam_sim::visibility::visibility_collection::{CameraClusterState, FadeRange}
 use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::Aabb;
-use blam_tags::render_model::GeometryPartType;
 use blam_tags::{TagLoadError, TagReferenceAt};
 
 use crate::cache::texture_table::TextureTable;
-use crate::main::preview_load::{GameLoad, LayerOutputs, LayerSpec, LoadCx, LoadError, ScenePart};
+use crate::main::preview_load::{GameLoad, LayerOutput, LayerOutputs, LayerSpec, LoadCx, LoadError, ScenePart};
+use crate::objects::cloth::ClothLayer;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::{DEPTH_CLEAR, PassState};
 use crate::render::render_debug::{overlay_stages, overlay_target};
@@ -69,12 +69,13 @@ impl GameLoad for PlainLoad {
         }
     }
 
-    fn finish(&self, cx: &LoadCx<'_>, scene: &mut Scene, _: LayerOutputs) -> Result<Box<dyn GameFrame>, LoadError> {
+    fn finish(&self, cx: &LoadCx<'_>, scene: &mut Scene, mut outputs: LayerOutputs) -> Result<Box<dyn GameFrame>, LoadError> {
         let mask = scene.instances.iter().fold(0, |mask, row| mask | row.layer.bit());
         let transparent = scene.meshes.iter().any(|mesh| mesh.desc.parts.iter().any(|part| part.kind != PartKind::Opaque));
         let mask = if transparent { mask | Layer::Transparents.bit() } else { mask };
         let skies = cx.level.and_then(|loaded| PlainSkies::of(&loaded.level, cx, scene));
-        Ok(Box::new(PlainFrame { game: cx.game, kind: cx.kind, layers: AvailableLayers { mask, visr: false }, skies }))
+        let cloth = outputs.take::<ClothLayer>(MODELS.name);
+        Ok(Box::new(PlainFrame { game: cx.game, kind: cx.kind, layers: AvailableLayers { mask, visr: false }, skies, cloth }))
     }
 }
 
@@ -83,6 +84,8 @@ pub struct PlainFrame {
     kind: WorldKind,
     layers: AvailableLayers,
     skies: Option<PlainSkies>,
+    /// The sheets objects wear, moved as with game shaders.
+    cloth: Option<ClothLayer>,
 }
 
 struct PlainSkies {
@@ -128,13 +131,18 @@ impl PlainSkies {
 }
 
 impl GameFrame for PlainFrame {
-    fn step(&mut self, _: &StepContext<'_>, _: &mut SimWorld) {}
+    fn step(&mut self, cx: &StepContext<'_>, sim: &mut SimWorld) {
+        if let Some(cloth) = &mut self.cloth {
+            cloth.follow(cx.world, sim);
+        }
+    }
 
     fn visible(&self, cx: &ViewContext<'_>, cluster: &mut CameraClusterState, _: &mut GameViewState) -> VisibleLevel {
         let mut visible = walk_level(cx, cluster, |_| WalkLimit::default());
         if let Some(skies) = &self.skies {
             skies.keep(cx, &mut visible);
         }
+        cx.world.assets.sheets.leave_out(&mut visible.set.instances, cx.world.objects);
         hide_layers(&mut visible, cx.world, cx.input.layers);
         visible
     }
@@ -215,7 +223,13 @@ fn picture(cx: &FrameContext<'_>, entry: EntryName, mode: RenderMode, warm: bool
     let mut stages = Vec::new();
     let overlays = overlay_stages(cx, TargetRef::Hdr);
     let depth_entry = if entries.contains(&MATERIAL) { TEXTURED_DEPTH } else { DEPTH };
-    let mut prepass = draw(StageId::PlainDepth, depth_entry, PassFilter::Opaque, DrawOrder::FrontToBack, depth, with_cull(depth_state()), None);
+    // The wireframe shading has no fill to hide the far side: its depth is
+    // only cleared, so every edge it does not cull draws.
+    let mut prepass = if warm || mode.draws_shading() {
+        draw(StageId::PlainDepth, depth_entry, PassFilter::Opaque, DrawOrder::FrontToBack, depth, with_cull(depth_state()), None)
+    } else {
+        StageDesc { targets: depth, ..StageDesc::clear(StageId::PlainDepth) }
+    };
     prepass.clear = Some(ClearValues { depth: Some(DEPTH_CLEAR), ..ClearValues::default() });
     stages.push(prepass);
     if warm && depth_entry == TEXTURED_DEPTH {
@@ -301,7 +315,7 @@ impl<'a> Materials<'a> {
         let mut material = PlainMaterial::new(color);
         let mut kind = PartKind::Opaque;
         if !lines && let Some(reference) = reference {
-            let shader = surface_shader(self.cx.tags, Some(reference));
+            let shader = surface_slots(self.cx.tags, Some(reference));
             if shader.sort().transparent {
                 material.color[3] = 0.5;
                 kind = PartKind::Transparent;
@@ -350,7 +364,7 @@ fn build_structure(cx: &LoadCx<'_>) -> Result<ScenePart, LoadError> {
                     let [min, max] = geometry.bounds;
                     let mut built = Vec::new();
                     for piece in &geometry.pieces {
-                        let parts: Vec<_> = piece.parts.iter().filter(|part| part.part_type != GeometryPartType::LightmapOnly && part.index_count != 0).map(|part| {
+                        let parts: Vec<_> = piece.parts.iter().filter(|part| !part.part_type.is_for_lightmapper(bsp.structure.game) && part.index_count != 0).map(|part| {
                             let index = part.material_index;
                             let (material, kind) = *bsp_materials.entry(index).or_insert_with(|| {
                                 let reference = bsp.structure.materials.get(usize::from(index)).and_then(|tag| Some(TagReferenceAt { group: tag.group?, name: &tag.path }));
@@ -508,7 +522,13 @@ fn build_objects(cx: &LoadCx<'_>) -> Result<ScenePart, LoadError> {
             }))
         });
     }
-    Ok(sink.into_part(None))
+    // The sheets the objects wear, in the plain materials of their shaders.
+    let mut sheet_material = |sink: &mut SceneSink, reference: Option<TagReferenceAt<'_>>| {
+        let (entry, kind) = materials.surface(reference, material_color(0), false, false);
+        (sink.material(entry), kind)
+    };
+    let cloth = ClothLayer::build_plain(cx, &mut sink, &mut sheet_material);
+    Ok(sink.into_part(cloth.map(|cloth| Box::new(cloth) as Box<dyn LayerOutput>)))
 }
 
 fn place(sink: &mut SceneSink, cx: &LoadCx<'_>, index: ObjectIndex, mesh: Option<MeshId>, layer: Layer) {
@@ -645,6 +665,37 @@ mod tests {
         }
     }
 
+    /// A model's vertices are 88-byte records in the object layout's order:
+    /// position, normal, texcoord, tangent, binormal, then the node indices
+    /// and the weights the shader reads.
+    #[test]
+    fn object_vertices_keep_the_preview_layout() {
+        let vertex = RenderModelVertex {
+            position: [1.0, 2.0, 3.0],
+            normal: [0.0, 0.0, 1.0],
+            texcoord: [0.5, 0.25],
+            tangent: [1.0, 0.0, 0.0],
+            binormal: [0.0, 1.0, 0.0],
+            node_indices: [3.0, 0.0, 0.0, 0.0],
+            node_weights: [1.0, 0.0, 0.0, 0.0],
+        };
+        let model = LoadedRenderModel {
+            game: Some(GameId::HaloCe),
+            vertices: Arc::from([vertex]),
+            nodes: vec![Default::default(); 4],
+            ..LoadedRenderModel::default()
+        };
+        let built = BuiltModel::new(model);
+        let bytes = built.vertices.bytes();
+        let layout = object_layout();
+        assert_eq!((bytes.len(), layout.stride), (88, 88));
+        let float = |at: u32| f32::from_le_bytes(bytes[at as usize..at as usize + 4].try_into().unwrap());
+        let offset = |location: u32| layout.attributes.iter().find(|attribute| attribute.location == location).map(|attribute| attribute.offset);
+        assert_eq!(offset(2), Some(24), "the texcoord");
+        assert_eq!((float(0), float(24), float(28)), (1.0, 0.5, 0.25), "position and texcoord");
+        assert_eq!((float(56), float(72)), (3.0, 1.0), "first index, first weight");
+    }
+
     #[test]
     fn a_mesh_without_a_kit_has_one_drawable_and_no_shader_programs() {
         let store = StoreId::of(std::path::Path::new("plain frame test"), None, None);
@@ -715,6 +766,28 @@ mod tests {
     }
 
     #[test]
+    fn plain_flag_draws_its_sheet_with_plain_materials() {
+        use crate::objects::cloth::CLOTH;
+        let Some(kit) = test_kits::kit(GameId::Halo3) else { return };
+        let tag = kit.tags().key((b"weap", r"objects\weapons\multiplayer\flag\flag")).expect("flag");
+        let shaders = ShaderLibrary::new(ShaderLibraryConfig::default());
+        let services = LoadServices {
+            kit, shaders: shaders.clone(), sink: None, cancel: Cancel::default(), progress: Arc::default(),
+            pool: LoadPool::single(),
+        };
+        let options = LoadOptions { game_shaders: false, ..LoadOptions::default() };
+        let object = PreviewLoad::new(services).object(ObjectRequest {
+            tag, settings: Default::default(), decorators: Default::default(), options, foreign: None,
+        }).expect("plain flag");
+        let sheets = object.world.instances.iter().filter(|(_, row)| row.tags.intersects(CLOTH)).count();
+        assert_eq!(sheets, 1, "the flag's sheet has its instance");
+        assert_eq!(object.world.sim.effects.carried().cloths.len(), 1, "the world runs the sheet");
+        assert_eq!(object.world.sim.effects.started.iter().count(), 0, "no effect starts");
+        assert_plain_materials(&object.world);
+        assert_eq!(shaders.stats().asked, 0);
+    }
+
+    #[test]
     fn turning_off_game_shaders_requests_no_game_shader_programs() {
         let Some(kit) = test_kits::kit(GameId::Halo3) else { return };
         let tag = kit.tags().key((b"vehi", r"objects\vehicles\warthog\warthog")).expect("warthog");
@@ -735,5 +808,143 @@ mod tests {
         assert_eq!(shaders.stats().asked, 0);
         assert!(!object.world.game.layers().has(Layer::Post));
         assert!(!level.world.game.layers().has(Layer::Post));
+    }
+
+    /// Game Shaders on and off, each a load of its own of the same object,
+    /// give different pictures; two loads with them off (the control) give
+    /// the same bytes.
+    #[test]
+    fn the_game_shaders_choice_changes_the_picture() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::game::game_rules::GameRules;
+        let Some(kit) = test_kits::kit(GameId::Halo3) else { return };
+        if crate::harness::device::gpu_for("the_game_shaders_choice_changes_the_picture").is_none() {
+            return;
+        }
+        let tag = kit.tags().key((b"bipd", r"objects\characters\masterchief\masterchief")).expect("the chief");
+        let shaders = ShaderLibrary::new(ShaderLibraryConfig::default());
+        let draw = |game_shaders: bool| {
+            let services = LoadServices {
+                kit: kit.clone(), shaders: shaders.clone(), sink: None, cancel: Cancel::default(), progress: Arc::default(),
+                pool: LoadPool::single(),
+            };
+            let options = LoadOptions { game_shaders, ..LoadOptions::default() };
+            let loaded = PreviewLoad::new(services).object(ObjectRequest {
+                tag: tag.clone(), settings: Default::default(), decorators: Default::default(), options, foreign: None,
+            }).expect("the chief loads");
+            let mut shot = WorldShot::of(loaded.world);
+            let view = shot.opening_camera().view(GameRules::of(Some(GameId::Halo3)).camera, [320, 240]);
+            let input = shot.input(view);
+            shot.draw(&input).ldr
+        };
+        let (plain, again, shaded) = (draw(false), draw(false), draw(true));
+        let changed = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x.iter().zip(*y).any(|(p, q)| p.abs_diff(*q) > 2)).count();
+        let (noise, toggled) = (changed(&plain, &again), changed(&plain, &shaded));
+        eprintln!("Game Shaders: {toggled} pixels changed; two plain loads differ at {noise}");
+        assert_eq!(noise, 0, "two plain loads agree");
+        assert!(toggled > 320 * 240 / 100, "Game Shaders changed only {toggled} pixels");
+    }
+
+    /// The frame of a lone triangle on its page, with the page's switches as
+    /// `change` leaves them.
+    fn triangle_frame(change: impl FnOnce(&mut crate::render::render_studio::StudioInput)) -> Arc<crate::render::views::render_view_frame::ViewFrame> {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::game::game_rules::GameRules;
+        let store = StoreId::of(std::path::Path::new("plain frame switches"), None, None);
+        let key = TagKey::kit_file(store, "test triangle");
+        let model = LoadedRenderModel {
+            vertices: Arc::from([
+                RenderModelVertex { position: [0.0, 0.0, 0.0], ..RenderModelVertex::default() },
+                RenderModelVertex { position: [1.0, 0.0, 0.0], ..RenderModelVertex::default() },
+                RenderModelVertex { position: [0.0, 1.0, 0.0], ..RenderModelVertex::default() },
+            ]),
+            indices: Arc::from([0, 1, 2]),
+            batches: vec![RenderModelBatch { index_count: 3, ..RenderModelBatch::default() }],
+            bounds_max: [1.0, 1.0, 0.0],
+            ..LoadedRenderModel::default()
+        };
+        let loaded = PreviewLoad::mesh(&key, Arc::new(model), &Cancel::default()).expect("standalone triangle");
+        let mut shot = WorldShot::of(loaded.world);
+        let view = shot.opening_camera().view(GameRules::of(shot.preview.world.assets.game).camera, [64, 64]);
+        let mut input = shot.input(view);
+        let mut studio = (*input.studio.clone().expect("an object's page")).clone();
+        change(&mut studio);
+        input.studio = Some(Arc::new(studio));
+        shot.frame(&input)
+    }
+
+    /// `(stage, entry, cull)` of each draw stage.
+    fn draws(frame: &crate::render::views::render_view_frame::ViewFrame) -> Vec<(StageId, EntryName, Option<CullKey>)> {
+        frame.stages.stages.iter()
+            .filter_map(|stage| match &stage.kind {
+                crate::render::render_stages::StageKind::Draw(draw) => Some((stage.id, draw.entry, draw.state_override.as_ref().map(|state| state.cull))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The background and Render Backfaces are read by the frame: on a dark
+    /// background the wire is light and back faces are culled; on a light
+    /// one the wire is dark, and with back faces shown nothing is culled.
+    #[test]
+    fn the_background_and_backfaces_are_read_live() {
+        let wire = |draws: &[(StageId, EntryName, Option<CullKey>)]| -> Vec<EntryName> {
+            draws.iter().filter(|(id, entry, _)| *id == StageId::Wireframe && *entry != LINES).map(|(_, entry, _)| *entry).collect()
+        };
+        let opaque_cull = |draws: &[(StageId, EntryName, Option<CullKey>)]| draws.iter().find(|(id, ..)| *id == StageId::PlainOpaque).and_then(|(.., cull)| *cull);
+        let dark = draws(&triangle_frame(|studio| {
+            studio.backdrop = Backdrop::Theme([0.1; 3]);
+            studio.switches.back_faces = false;
+            studio.mode = RenderMode::TexturedWireframe;
+        }));
+        assert_eq!(wire(&dark), [WIRE]);
+        assert_eq!(opaque_cull(&dark), Some(CullKey::BACK));
+        let light = draws(&triangle_frame(|studio| {
+            studio.backdrop = Backdrop::Theme([0.9; 3]);
+            studio.switches.back_faces = true;
+            studio.mode = RenderMode::TexturedWireframe;
+        }));
+        assert_eq!(wire(&light), [DARK_WIRE]);
+        assert_eq!(opaque_cull(&light), Some(CullKey::NONE));
+    }
+
+    /// The stages follow the render mode: a depth pass that clears depth
+    /// first, then the background's clear; Wireframe shades nothing, Solid
+    /// shades flat, Textured Wireframe shades with the material and lays the
+    /// wire over it; the picture is encoded after all of them.
+    #[test]
+    fn the_frame_follows_the_render_mode() {
+        let of = |mode: RenderMode| triangle_frame(|studio| {
+            studio.backdrop = Backdrop::Theme([0.1, 0.2, 0.3]);
+            studio.mode = mode;
+        });
+        let shaded = |frame: &crate::render::views::render_view_frame::ViewFrame| -> Vec<EntryName> {
+            draws(frame).into_iter().filter(|(id, ..)| *id == StageId::PlainOpaque).map(|(_, entry, _)| entry).collect()
+        };
+        let wired = |frame: &crate::render::views::render_view_frame::ViewFrame| draws(frame).iter().any(|(id, entry, _)| *id == StageId::Wireframe && *entry != LINES);
+
+        let wireframe = of(RenderMode::Wireframe);
+        assert!(shaded(&wireframe).is_empty() && wired(&wireframe));
+        // No fill hides the far side of the wireframe: its depth is only
+        // cleared, never drawn.
+        assert!(!draws(&wireframe).iter().any(|(id, ..)| *id == StageId::PlainDepth), "the wireframe writes no depth");
+        let first = &wireframe.stages.stages[0];
+        assert!(first.id == StageId::PlainDepth && matches!(first.kind, crate::render::render_stages::StageKind::Clear));
+        assert_eq!(first.clear.and_then(|clear| clear.depth), Some(DEPTH_CLEAR));
+        let solid = of(RenderMode::Solid);
+        assert_eq!(shaded(&solid), [SOLID]);
+        assert!(!wired(&solid));
+        let textured = of(RenderMode::TexturedWireframe);
+        assert_eq!(shaded(&textured), [MATERIAL]);
+        assert!(wired(&textured));
+
+        let stages = &textured.stages.stages;
+        assert_eq!(stages[0].id, StageId::PlainDepth);
+        assert_eq!(stages[0].clear.and_then(|clear| clear.depth), Some(DEPTH_CLEAR));
+        let clear = stages.iter().find(|stage| stage.id == StageId::PlainOpaque && matches!(stage.kind, crate::render::render_stages::StageKind::Clear)).expect("the background's clear");
+        let expected = [0.1, 0.2, 0.3].map(linear);
+        assert_eq!(clear.clear.and_then(|clear| clear.color), Some([f64::from(expected[0]), f64::from(expected[1]), f64::from(expected[2]), 0.0]));
+        let encode = stages.iter().position(|stage| stage.id == StageId::PlainEncode).expect("the encode");
+        assert!(stages[encode + 1..].iter().all(|stage| !matches!(stage.id, StageId::PlainDepth | StageId::PlainOpaque | StageId::PlainTransparents | StageId::Wireframe)));
     }
 }

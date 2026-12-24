@@ -809,8 +809,8 @@ fn halo1_clusters_keep_their_own_surfaces() {
     assert!(l.material_bitmaps.contains(&-1));
 }
 
-/// Halo 2 water is the BSP's `water definitions`: zanzibar's one is drawn
-/// (element 0, `fov` set) and holds no section, since the game builds the
+/// Halo 2 water is the BSP's `water definitions`: zanzibar's one has a field
+/// of view, so it has a grid, and holds no section, since the game builds the
 /// surface around the camera; ascension has none.
 #[test]
 fn halo2_water_definitions_are_read() {
@@ -822,7 +822,7 @@ fn halo2_water_definitions_are_read() {
     eprintln!("zanzibar water: {:?}; {} water parts, {sections} sections", m.water_definitions, m.water.len());
     assert_eq!(m.water_definitions.len(), 1);
     let w = &m.water_definitions[0];
-    assert!(w.drawn(0));
+    assert!(w.fov != 0.0);
     assert_eq!(w.height, -3.0);
     assert_eq!(w.shader.as_ref().map(|s| s.path.as_str()), Some("scenarios\\shaders\\multi\\zanzibar\\water_static"));
     // Every water part names a mesh the geometry has.

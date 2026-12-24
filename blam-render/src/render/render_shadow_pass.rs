@@ -20,7 +20,7 @@ use blam_shade::stage::ShaderStage;
 use blam_shade::uniform_writer::UniformValue;
 use blam_sim::animations::animation_pose::WeightRule;
 use blam_sim::objects::object_placement::ObjectIndex;
-use blam_sim::objects::object_states::ObjectStates;
+use blam_sim::objects::object_states::{ObjectLight, ObjectStates};
 use blam_sim::render::render_lightmap_shadows::{ShadowBox, caster_box_for};
 use blam_sim::render::render_view::{Mat4, View, invert};
 use blam_tags::game::GameId;
@@ -35,17 +35,20 @@ use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_game_frame::{FrameContext, StageList};
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, InstanceTable, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
-use crate::render::render_mesh::{MeshDesc, MeshId, MeshPart, PartKind};
+use crate::render::render_mesh::{MeshDesc, MeshEntry, MeshId, MeshPart, PartKind};
 use crate::render::render_picking::Picked;
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{
     ClearValues, DrawOverrides, DrawStage, OverrideValue, PassFilter, Select, StageDesc, StageParts, StageView, TargetRef, TargetSet,
 };
+use crate::render::render_studio::studio_light_direction;
 use crate::render::render_view_features::{FeatureGame, view_exposures};
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_volume_meshes::prism_mesh;
-use crate::render::render_world::WorldRef;
+use crate::render::render_world::{WorldKind, WorldRef};
+use crate::render::views::render_view_frame::ViewInput;
+use crate::render_methods::engine_rows::{LitBy, lit_by};
 use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialEntry, MaterialId};
 use crate::render_methods::shader_pass::ShaderPass;
 
@@ -160,7 +163,7 @@ impl CasterSet {
         let there: HashMap<u32, u32> =
             (0..).zip(instances).map(|(slot, row)| (source_of(row, slot), slot)).filter(|(source, slot)| source != slot).collect();
         let sources = instances.len() as u32;
-        let mut made = StandIns { rules, solid: &mut solid, meshes: HashMap::new(), solids: HashMap::new() };
+        let mut made = StandIns::new(rules, &mut solid, None);
         let mut set = Self { by_object: vec![Vec::new(); cx.states.len()], families: vec![Vec::new(); cx.states.len()], cells: Vec::new() };
         let mut grid: BTreeMap<[i32; 3], Vec<(u32, BoundingSphere)>> = BTreeMap::new();
         for source in 0..sources {
@@ -170,7 +173,7 @@ impl CasterSet {
             if !can_cast(tags) || tags.intersects(SHADOW_CASTER) || (!of_object && !structure) {
                 continue;
             }
-            let Some(slot) = there.get(&source).copied().or_else(|| made.stand_in(cx, sink, source)) else { continue };
+            let Some(slot) = there.get(&source).copied().or_else(|| made.stand_in(sink, source)) else { continue };
             if of_object {
                 if let Some(slots) = object.and_then(|object| set.by_object.get_mut(object.at())) {
                     slots.push(slot);
@@ -189,6 +192,9 @@ impl CasterSet {
             }
         }
         set.cells = grid.into_values().map(Cell::of).map(Arc::new).collect();
+        for why in made.notes {
+            cx.note(why);
+        }
         set
     }
 
@@ -320,53 +326,72 @@ impl Cell {
     }
 }
 
-/// What makes stand-ins during a load.
+/// What makes stand-ins: over the load, or over the rows an edit adds
+/// ([`EditStandIns`]).
 struct StandIns<'a> {
     rules: &'a dyn CasterRules,
     solid: &'a mut dyn FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String>,
+    /// The world's meshes and materials, below the sink's numbers; `None` over
+    /// the load, whose sink holds them all.
+    existing: Option<(&'a [MeshEntry], &'a [MaterialEntry])>,
     /// By an instance's mesh and kind. `None`: no part of it casts.
     meshes: HashMap<(MeshId, DrawableTags), Option<MeshId>>,
     /// The pass of all solid casters, by the layout of their vertices and
     /// whether they are posed. `None`: it can't be built, and that was said.
     solids: HashMap<(VertexLayoutId, bool), Option<MaterialId>>,
+    /// Why a solid pass could not be built.
+    notes: Vec<String>,
 }
 
-impl StandIns<'_> {
+impl<'a> StandIns<'a> {
+    fn new(
+        rules: &'a dyn CasterRules, solid: &'a mut dyn FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String>,
+        existing: Option<(&'a [MeshEntry], &'a [MaterialEntry])>,
+    ) -> Self {
+        Self { rules, solid, existing, meshes: HashMap::new(), solids: HashMap::new(), notes: Vec::new() }
+    }
+
     /// Adds what stands for `source`; its slot.
-    fn stand_in(&mut self, cx: &LoadCx<'_>, sink: &mut SceneSink, source: u32) -> Option<u32> {
+    fn stand_in(&mut self, sink: &mut SceneSink, source: u32) -> Option<u32> {
         let row = sink.scene.instances.get(source as usize)?.clone();
+        let stand_in = self.row_for(sink, source, &row)?;
+        Some(sink.instance(stand_in))
+    }
+
+    /// The row that stands for `row`, in `source`.
+    fn row_for(&mut self, sink: &mut SceneSink, source: u32, row: &Instance) -> Option<Instance> {
         let key = (row.mesh, row.tags);
         let mesh = match self.meshes.get(&key) {
             Some(known) => *known,
             None => {
-                let made = self.mesh(cx, sink, &row);
+                let made = self.mesh(sink, row);
                 self.meshes.insert(key, made);
                 made
             }
         }?;
         let kind = DrawableTags(row.tags.0 & CASTING.0);
-        Some(sink.instance(Instance {
+        Some(Instance {
             mesh,
             cluster: None,
             tags: SHADOW_CASTER.union(kind),
             pick: PickId::new(STAND_IN, source),
             // A stage that names no parts of its own must not draw it.
             parts: PartChoice::None,
-            ..row
-        }))
+            ..*row
+        })
     }
 
     /// `row`'s mesh as its casters need it: solid parts under the shared pass,
     /// parts that cast nothing without a triangle.
-    fn mesh(&mut self, cx: &LoadCx<'_>, sink: &mut SceneSink, row: &Instance) -> Option<MeshId> {
-        let mut desc = sink.scene.meshes.get(row.mesh.0 as usize)?.desc.clone();
-        let material = |sink: &SceneSink, part: &MeshPart| sink.scene.materials.get(part.material.0 as usize).cloned();
+    fn mesh(&mut self, sink: &mut SceneSink, row: &Instance) -> Option<MeshId> {
+        let (meshes, materials) = self.existing.unzip();
+        let mut desc = sink.mesh_desc(row.mesh, meshes)?.clone();
         let mut both_faces = vec![false; desc.parts.len()];
         for at in 0..desc.parts.len() {
-            let own = material(sink, &desc.parts[at]);
+            let own = sink.material_entry(desc.parts[at].material, materials).cloned();
             let shape = own.as_ref().and_then(|material| self.rules.shape(material, &desc.parts[at], row.tags));
             let drawn_with = match shape {
-                Some(CasterShape::Solid) => self.solid(cx, sink, &desc),
+                Some(CasterShape::Solid) => self.solid(sink, &desc),
                 Some(CasterShape::Cutout) => Some(desc.parts[at].material),
                 None => None,
             };
@@ -387,7 +412,7 @@ impl StandIns<'_> {
         Some(sink.mesh(desc))
     }
 
-    fn solid(&mut self, cx: &LoadCx<'_>, sink: &mut SceneSink, desc: &MeshDesc) -> Option<MaterialId> {
+    fn solid(&mut self, sink: &mut SceneSink, desc: &MeshDesc) -> Option<MaterialId> {
         let layout = desc.layout_id();
         let key = (layout, is_posed(desc));
         if let Some(known) = self.solids.get(&key) {
@@ -396,13 +421,81 @@ impl StandIns<'_> {
         let made = match (self.solid)(desc) {
             Ok(passes) => Some(sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false })),
             Err(why) => {
-                cx.note(format!("solid shadow casters: {why}"));
+                self.notes.push(format!("solid shadow casters: {why}"));
                 None
             }
         };
         self.solids.insert(key, made);
         made
     }
+}
+
+/// Stand-ins for the objects an edit makes, made as [`CasterSet::load`] makes
+/// them over the load: the same rules, the same shared solid pass. What the
+/// world already has is taken again, so an object of a model the level loaded
+/// adds no mesh and no pass; a new layout gets its one solid pass, as at the
+/// load. [`CasterSet::edited`] takes the stand-ins in place of their rows.
+pub(crate) struct EditStandIns<'a> {
+    made: StandIns<'a>,
+}
+
+impl<'a> EditStandIns<'a> {
+    /// Over the world `instances` and `assets` the edit is made from.
+    /// `solid`: the game's [`solid_caster_pass`], built.
+    pub(crate) fn new(
+        rules: &'a dyn CasterRules, solid: &'a mut dyn FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String>,
+        instances: &InstanceTable, meshes: &'a [MeshEntry], materials: &'a [MaterialEntry],
+    ) -> Self {
+        let mut made = StandIns::new(rules, solid, Some((meshes, materials)));
+        for (_, row) in instances.iter().filter(|(_, row)| row.tags.intersects(SHADOW_CASTER)) {
+            let Picked::Other(STAND_IN, source) = row.pick.decode() else { continue };
+            // A retired source keeps the mesh and tags it was stood for with.
+            let of = instances.get(source);
+            made.meshes.insert((of.mesh, of.tags), Some(row.mesh));
+            // A part the stand-in draws with another material than its
+            // source's draws with the shared solid pass.
+            let (Some(stand_in), Some(own)) = (meshes.get(row.mesh.0 as usize), meshes.get(of.mesh.0 as usize)) else { continue };
+            let (stand_in, own) = (&stand_in.desc, &own.desc);
+            let solid = stand_in.parts.iter().zip(&own.parts).find(|(drawn, own)| drawn.index_count > 0 && drawn.material != own.material);
+            if let Some((drawn, _)) = solid {
+                made.solids.entry((stand_in.layout_id(), is_posed(stand_in))).or_insert(Some(drawn.material));
+            }
+        }
+        Self { made }
+    }
+
+    /// The row that stands for `row`, which the edit puts in `slot`; `None`
+    /// when no part of it casts, or it is not an object's (the load gives
+    /// stand-ins to objects whatever casts in the level).
+    pub(crate) fn stand_in(&mut self, sink: &mut SceneSink, slot: u32, row: &Instance) -> Option<Instance> {
+        if !row.tags.intersects(DrawableTags::OBJECT) || !can_cast(row.tags) || row.tags.intersects(SHADOW_CASTER) {
+            return None;
+        }
+        self.made.row_for(sink, slot, &row.clone())
+    }
+
+    /// Why a solid pass could not be built, since the last call.
+    pub(crate) fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.made.notes)
+    }
+}
+
+/// The light an object's own shadow on a page falls by: the one its passes are
+/// drawn by ([`lit_by`]), so with the studio's light turned it turns too.
+/// `heading`: about the vertical, where the game's default light comes from;
+/// `toward`: [`studio_toward`]. `None`: the studio's light is off, or it is a
+/// piece of the level.
+pub(crate) fn shadow_light(game: GameId, heading: f32, toward: Option<[f32; 3]>, kind: WorldKind, own: &ObjectLight) -> Option<ObjectLight> {
+    match lit_by(game, heading, toward, Some(own), kind) {
+        LitBy::Object(light) => Some(light),
+        LitBy::Nothing | LitBy::Place => None,
+    }
+}
+
+/// Toward the studio's light in this view, as the frame's rows take it
+/// (`ViewFrame::studio_light`).
+pub(crate) fn studio_toward(input: &ViewInput) -> Option<[f32; 3]> {
+    input.studio.as_deref().and_then(|studio| studio_light_direction(studio, &input.view))
 }
 
 /// Whether the vertices follow the nodes of a model.
@@ -600,6 +693,9 @@ pub enum ShadowFilter {
     /// Halo 3 / ODST's Fancy filter (4x4 point taps), or the game's own
     /// equivalent. Captures in Halo 3 and ODST.
     Fancy,
+    /// Reach's `shadow apply hq` (`shadow_apply_hq.hlsl`, 8x8 point taps):
+    /// its captures.
+    HighQuality,
 }
 
 /// What a game's shadows give [`shadow_stages`].
@@ -615,8 +711,9 @@ pub struct ShadowPass<'a> {
 /// How casters are drawn into a map.
 pub struct ShadowGenerate {
     pub entry: EntryName,
-    /// In place of the state of each caster's own material.
-    pub state: PassState,
+    /// In place of the state of each caster's own material; `None` keeps
+    /// each material's own (Halo CE, whose casters cull by their shader).
+    pub state: Option<PassState>,
     pub clear: ClearValues,
 }
 
@@ -766,7 +863,7 @@ impl CasterMap<'_> {
                     // that cast themselves.
                     select: Select { tags: DrawableTags::ALL, pass: PassFilter::All },
                     entry: self.generate.entry,
-                    state_override: Some(self.generate.state.clone()),
+                    state_override: self.generate.state.clone(),
                     parts: Some(Arc::new(StageParts(parts))),
                     ..DrawStage::default()
                 },
@@ -777,9 +874,12 @@ impl CasterMap<'_> {
 
 /// The parts of `casters` that are there, by slot: of an object in view what the
 /// view shows of it, its far model at a distance; of one out of view what it
-/// shows at rest.
+/// shows at rest. A sheet the editor hides casts nothing, in view or not: its
+/// one switch is [`ObjectStates::sheet_shown`], read through the world's
+/// sheets as the views read it.
 fn shown_parts(cx: &FrameContext<'_>, casters: &[u32]) -> Vec<(u32, Arc<[u16]>)> {
     let set = &cx.visible.set;
+    let sheets = &cx.world.assets.sheets;
     let in_view: HashSet<ObjectIndex> = casters
         .iter()
         .filter_map(|&slot| {
@@ -792,6 +892,9 @@ fn shown_parts(cx: &FrameContext<'_>, casters: &[u32]) -> Vec<(u32, Arc<[u16]>)>
         .filter_map(|&slot| {
             let row = cx.world.instance(slot);
             let source = source_of(row, slot);
+            if sheets.hides(source, cx.world.objects) {
+                return None;
+            }
             let listed = if row.object.is_some_and(|object| in_view.contains(&object)) {
                 if !set.contains(source) {
                     return None;
@@ -1112,6 +1215,34 @@ pub(crate) mod tests {
         assert_valid(&box_wgsl(rows, fragment));
     }
 
+    /// On an object page the object has no light of its own: its self shadow
+    /// takes the one its passes are drawn by, which turns with the studio's
+    /// light, and none while that is off. A level's piece keeps its own.
+    #[test]
+    fn a_page_shadow_falls_away_from_the_studio_light() {
+        use blam_sim::render::render_lightmap_shadows::shadow_direction;
+        use blam_sim::render::render_objects_static_lighting::probe_heading;
+        use blam_sim::render::render_objects_static_lighting_reach::light_heading;
+        use crate::render::shadow_rules::ShadowRules;
+
+        let none = ObjectLight::None;
+        for (game, heading, rules) in [
+            (GameId::Halo3, probe_heading(), ShadowRules::HALO3.object),
+            (GameId::Halo3Odst, probe_heading(), ShadowRules::HALO3.object),
+            (GameId::HaloReach, light_heading(), ShadowRules::REACH.object),
+        ] {
+            let rules = rules.expect("object shadows");
+            assert!(shadow_light(game, heading, None, WorldKind::Object, &none).is_some(), "{game:?}: the studio's default");
+            assert!(shadow_light(game, heading, Some([0.0; 3]), WorldKind::Object, &none).is_none(), "{game:?}: the light is off");
+            assert!(shadow_light(game, heading, None, WorldKind::Level, &none).is_none(), "{game:?}: a level keeps its own");
+            for toward in [[1.0, 0.0, 0.5], [0.0, 1.0, 0.5], [-0.6, -0.8, 0.5]] {
+                let light = shadow_light(game, heading, Some(toward), WorldKind::Object, &none).expect("a light");
+                let falls = shadow_direction(&light, &rules);
+                assert!(falls[0] * toward[0] + falls[1] * toward[1] < 0.0, "{game:?}: {falls:?} away from {toward:?}");
+            }
+        }
+    }
+
     #[test]
     fn every_solid_caster_is_a_valid_shader() {
         for rule in [None, Some(WeightRule::AsStored), Some(WeightRule::FirstIsRest), Some(WeightRule::Normalized)] {
@@ -1178,5 +1309,27 @@ pub(crate) mod tests {
         assert_eq!(below(9.0), [100, 4, 9], "by slot, behind what was there");
         assert_eq!(below(100.0), [100, 4, 6, 9]);
         assert_eq!(below(-20.0), [100]);
+    }
+
+    /// Reach's casters (the engine pair 0.002 and 1.414 that its load step puts
+    /// in, `ShadowRules::REACH`) draw depth only and no color, back faces
+    /// culled, the slope bias negated for the depth that falls away from the
+    /// light, and the constant moving every depth away from the light.
+    #[test]
+    fn the_generate_state_negates_the_gl_biases() {
+        let bias = crate::render::shadow_rules::ShadowRules::REACH.apply.caster;
+        assert_eq!((bias.constant, bias.slope, bias.cull), (0.002, 1.414, CullKey::BACK));
+        let state = bias.state();
+        assert!(state.depth_write);
+        assert_eq!(state.cull, CullKey::BACK);
+        assert_eq!(state.write_mask, [0; 4], "no color");
+        assert_eq!(state.bias, DepthBiasKey::new(0, -1.414));
+        let mut projection: Mat4 = [[0.0; 4]; 4];
+        for (at, column) in projection.iter_mut().enumerate() {
+            column[at] = 1.0;
+        }
+        let moved = bias.camera(View { projection, ..View::default() });
+        assert_eq!(moved.projection[3][2], -0.002, "a depth at w = 1 moves by the constant");
+        assert_eq!(moved.projection[2][2], 1.0);
     }
 }

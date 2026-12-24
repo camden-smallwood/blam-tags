@@ -156,15 +156,16 @@ impl ParticleRules {
     /// Halo CE's effect particles have steppers of their own.
     pub const HALO1: Self = Self::PLAIN;
 
-    pub const HALO2: Self = Self { halo2_layout: true, lod_defaults: LodDefaults::HALO2, ..Self::PLAIN };
+    pub const HALO2: Self = Self { halo2_layout: true, lod_defaults: LodDefaults::HALO2, lod_scaling: LodScaling::DistanceBakedInverse, ..Self::PLAIN };
 
     pub const HALO3: Self = Self {
         system_streams: true,
         orphan_flags: true,
         swarm_avoidance_structure: true,
         // `effect_postprocess` (0x1405BFAF0) works every emitter's radius out
-        // again (`calc_bounding_radius`, 0x1406CC880).
-        emitter_radius: EmitterRadius::Worked { friction: FrictionParameter::Second, overridden: true },
+        // again (`calc_bounding_radius`, 0x1406CC880), over the estimate,
+        // whatever the `bounding radius override` says.
+        emitter_radius: EmitterRadius::Worked { friction: FrictionParameter::Second },
         // `calc_lod_amount` keeps `LOD in` and divides only the band above it by
         // `x_distance_lod_scale` (halo3.dll 0x180225298, Sapien 0x1406CC9F0).
         lod_scaling: LodScaling::Band,
@@ -209,7 +210,7 @@ impl ParticleRules {
         only_facing_still_particles_move: true,
         // 0x14063EBF0 through 0x14093CE20; `bounding radius override` is never
         // read.
-        emitter_radius: EmitterRadius::Worked { friction: FrictionParameter::ById, overridden: false },
+        emitter_radius: EmitterRadius::Worked { friction: FrictionParameter::ById },
         direction: DirectionBlend::Straight,
         pool: ParticlePool::REACH,
         ..Self::LATER
@@ -252,11 +253,11 @@ pub enum FrictionParameter {
 pub enum EmitterRadius {
     /// The tag's `bounding radius estimate`.
     Stored,
-    /// Worked out again, and with `overridden` a `bounding radius override`
-    /// that is not 0 stands in for it.
-    Worked { friction: FrictionParameter, overridden: bool },
+    /// Worked out again; the `bounding radius override` is never read (Halo 3
+    /// Sapien 0x1406CC880, Reach 0x14093CE20).
+    Worked { friction: FrictionParameter },
     /// Halo 4: worked out with the effect's size scale and the emitter's scale x
-    /// and y, then the override.
+    /// and y; the override is never read (Sapien 0x140A536A0, 0x140A5F88F).
     Scaled,
 }
 
@@ -314,14 +315,41 @@ pub struct LodDefaults {
     pub near_by_rate: bool,
     /// A feather left at nothing becomes 1.
     pub unset_feather_is_one: bool,
+    /// How each emitter's rate counts toward how busy the system is.
+    pub rate: LodRate,
+}
+
+/// How `near_by_rate` reads an emitter's `particle emission rate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LodRate {
+    /// The larger end of its mapping's range, constant or not, as it stands
+    /// (Halo 2 Sapien's block postprocess `0x782F90`: `0x78302E` to
+    /// `0x783055` through `0x6DED30` and `0x6DECD0`, summed, then less 2 and
+    /// over 3 at `0x783082` to `0x783092`).
+    Halo2,
+    /// `get_max` over 30 (Halo 3 MCC Sapien `0x1406CC6E3` to `0x1406CC726`,
+    /// `0x140741EA0`).
+    PerThirty,
+}
+
+impl LodRate {
+    /// What `rate` adds to the sum.
+    pub fn of(self, rate: &ParticleProperty) -> f32 {
+        match self {
+            Self::Halo2 => rate.h2_range_ends_most(),
+            Self::PerThirty => rate.range_most() / 30.0,
+        }
+    }
 }
 
 impl LodDefaults {
-    pub const HALO2: Self = Self { far: 30.0, feather_out: 10.0, near_by_rate: true, unset_feather_is_one: false };
+    /// Halo 2 Sapien `0x782F90`, the postprocess of
+    /// `particle_system_definition_block` (`0xF5E704`).
+    pub const HALO2: Self = Self { far: 30.0, feather_out: 10.0, near_by_rate: true, unset_feather_is_one: false, rate: LodRate::Halo2 };
 
     /// 20 and 5 in both MCC tools (Halo 3 0x1407E4A30, ODST 0x140828DE0); the
     /// tag's "defaults to 30.0 / 10.0" is Halo 2's text, carried over.
-    pub const HALO3: Self = Self { far: 20.0, feather_out: 5.0, near_by_rate: true, unset_feather_is_one: true };
+    pub const HALO3: Self = Self { far: 20.0, feather_out: 5.0, near_by_rate: true, unset_feather_is_one: true, rate: LodRate::PerThirty };
 
     /// ODST (atlas_tag_test 0x14067F1D0) keeps the feathers the gates use apart
     /// from their inverses, which `LodScaling::ScaledDistance` works out when it
@@ -332,10 +360,10 @@ impl LodDefaults {
     /// whatever the camera mode. The feathers stay as authored, nothing
     /// included: `calc_lod_amount` (the 360's 0x82EE59C8) tests `in + feather
     /// in` with the raw one, and only multiplies by the inverse it bakes.
-    pub const LATER: Self = Self { far: 20.0, feather_out: 5.0, near_by_rate: false, unset_feather_is_one: false };
+    pub const LATER: Self = Self { far: 20.0, feather_out: 5.0, near_by_rate: false, unset_feather_is_one: false, rate: LodRate::PerThirty };
 
     /// In, out, feather in and feather out, with these for what is nothing.
-    /// `rates` are the most each emitter emits a second.
+    /// `rates` are what each emitter adds to how busy it is ([`LodRate::of`]).
     pub fn baked(&self, raw: [f32; 4], any_camera: bool, rates: impl Iterator<Item = f32>) -> [f32; 4] {
         let empty = |value: f32| value.abs() < POSTPROCESS_EPSILON;
         let [mut near, mut far, mut feather_in, mut feather_out] = raw;
@@ -346,7 +374,7 @@ impl LodDefaults {
             feather_out = self.feather_out;
         }
         if any_camera && self.near_by_rate {
-            let busy = ((rates.map(|rate| rate / 30.0).sum::<f32>() - 2.0) / 3.0).clamp(0.0, 1.0);
+            let busy = ((rates.sum::<f32>() - 2.0) / 3.0).clamp(0.0, 1.0);
             if empty(near) {
                 near = busy * -0.1;
             }
@@ -513,12 +541,88 @@ mod tests {
     /// Halo 2's, Halo 3's and ODST's look at the rate.
     #[test]
     fn a_lod_of_nothing_takes_its_games_defaults() {
-        let baked = |defaults: LodDefaults, any| defaults.baked([0.0; 4], any, [150.0].into_iter());
+        let baked = |defaults: LodDefaults, any| defaults.baked([0.0; 4], any, [5.0].into_iter());
         assert_eq!(baked(LodDefaults::HALO2, false), [0.0, 30.0, 0.0, 10.0]);
+        assert_eq!(baked(LodDefaults::HALO2, true), [-0.1, 30.0, 3.0, 10.0]);
         assert_eq!(baked(LodDefaults::HALO3, false), [0.0, 20.0, 1.0, 5.0]);
         assert_eq!(baked(LodDefaults::ODST, false), [0.0, 20.0, 0.0, 5.0]);
         assert_eq!(baked(LodDefaults::HALO3, true), [-0.1, 20.0, 3.0, 5.0]);
         assert_eq!(baked(LodDefaults::LATER, true), [0.0, 20.0, 0.0, 5.0]);
         assert_eq!(LodDefaults::HALO3.baked([2.0, 9.0, 0.5, 0.25], true, std::iter::empty()), [2.0, 9.0, 0.5, 0.25]);
+    }
+
+    /// Halo 2 Sapien `0x782F90` sums each emitter's larger range end as it
+    /// stands; Halo 3 MCC Sapien `0x1406CC6E3` takes `get_max` over 30. An
+    /// emitter of 3.5 a second is half busy in Halo 2 and idle in Halo 3.
+    #[test]
+    fn halo_2_counts_an_emitters_rate_as_it_stands() {
+        let rate = ParticleProperty::fixed(3.5).expect("a fixed rate");
+        assert_eq!(LodRate::Halo2.of(&rate), 3.5);
+        assert!((LodRate::PerThirty.of(&rate) - 3.5 / 30.0).abs() < 1e-6);
+        let baked = |defaults: LodDefaults| defaults.baked([0.0; 4], true, std::iter::once(defaults.rate.of(&rate)));
+        let [near, _, feather_in, _] = baked(LodDefaults::HALO2);
+        assert!((near + 0.05).abs() < 1e-6 && (feather_in - 2.0).abs() < 1e-6, "{near} {feather_in}");
+        assert_eq!(baked(LodDefaults::HALO3)[..3], [-0.0, 20.0, 1.0]);
+    }
+
+    /// ODST and Reach nudge only what faces its velocity to a speed; Halo 3
+    /// nudges every particle.
+    #[test]
+    fn only_odst_and_reach_let_a_particle_that_faces_nothing_stay_still() {
+        let (halo3, odst, reach) = (&ParticleRules::HALO3, &ParticleRules::ODST, &ParticleRules::REACH);
+        assert!(still_particles_move(halo3, Billboard::ScreenFacing));
+        assert!(!still_particles_move(odst, Billboard::ScreenFacing));
+        assert!(still_particles_move(odst, Billboard::ScreenParallel));
+        assert!(still_particles_move(odst, Billboard::VelocityHorizontal));
+        assert!(!still_particles_move(reach, Billboard::ScreenFacing));
+        assert!(still_particles_move(reach, Billboard::ScreenPerpendicular));
+    }
+
+    #[test]
+    fn only_what_landed_slowly_rests() {
+        assert!(comes_to_rest(true, [0.2, 0.0, 0.0]));
+        assert!(!comes_to_rest(true, [0.3, 0.0, 0.0]));
+        assert!(!comes_to_rest(false, [0.0; 3]));
+    }
+
+    /// `decide_whether_cpu_or_gpu`: forcing the processor wins, then forcing
+    /// the card; otherwise the card takes a particle with no attachments whose
+    /// movement asks for nothing past `physics`, and a particle with no
+    /// attachments moves to the card when it rests unless something was forced.
+    #[test]
+    fn tool_puts_an_emitter_on_the_card_only_when_nothing_needs_the_processor() {
+        use ParticleUpdate::{Cpu, Gpu};
+        let named = |names: &'static [&'static str]| move |wanted: &str| names.contains(&wanted);
+        let decide = |system: &'static [&'static str], attachments, movement: &'static [&'static str]| {
+            particle_update(named(system), attachments, named(movement))
+        };
+        assert_eq!(decide(&[], false, &[]), (Gpu, true));
+        assert_eq!(decide(&[], false, &["physics"]), (Gpu, true));
+        assert_eq!(decide(&[], true, &["physics"]), (Cpu, false), "attachments play on the processor");
+        assert_eq!(decide(&[], false, &["physics", "collide with structure"]), (Cpu, true), "on to the card at rest");
+        assert_eq!(decide(&[], false, &["swarm"]), (Cpu, true));
+        assert_eq!(decide(&["force gpu updating"], true, &["wind"]), (Gpu, false));
+        assert_eq!(decide(&["force cpu updating"], false, &["collide with structure"]), (Cpu, false), "forced stays put");
+        let both: &'static [&'static str] = &["force cpu updating", "force gpu updating"];
+        assert_eq!(decide(both, false, &[]), (Cpu, false), "forcing the processor wins");
+    }
+
+    /// One movement for each flagged kind, in the table's order whatever order
+    /// the tag lists them in.
+    #[test]
+    fn movements_follow_the_flags_in_tools_order() {
+        use ParticleController::{Collider, Flock, Physics};
+        let named = |names: &'static [&'static str]| move |wanted: &str| names.contains(&wanted);
+        assert_eq!(flagged_controllers(named(&["collide with bipeds", "swarm", "physics"])), [Physics, Flock, Collider]);
+        assert_eq!(flagged_controllers(named(&[])), []);
+    }
+
+    /// Halo 4 births a vertically authored sprite a three-quarter turn round; a
+    /// random start wins, and nothing else turns.
+    #[test]
+    fn halo_4_vertical_sprites_start_three_quarters_round() {
+        assert_eq!(starting_rotation(false, true, || 0.3), 0.75);
+        assert_eq!(starting_rotation(true, true, || 0.3), 0.3);
+        assert_eq!(starting_rotation(false, false, || 0.3), 0.0);
     }
 }

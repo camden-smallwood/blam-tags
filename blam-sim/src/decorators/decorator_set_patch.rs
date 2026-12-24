@@ -11,7 +11,7 @@ use blam_tags::game::Game;
 use blam_tags_definitions::runtime::TagReference;
 
 use super::decorator_bake::{PlacedDecorators, PlacedSet, baked_light, decorator_patch_bake};
-use super::decorator_placement_reach::{Layout, scatter};
+use super::decorator_placement_reach::{Layout, shown_placements};
 use super::decorator_set_model::bake_placements;
 use super::decorator_tag_definitions::DecoratorSetDefinition;
 use super::decorator_tag_definitions_halo2::Halo2Set;
@@ -40,7 +40,7 @@ pub const HALO_2_DECORATOR_SET_GROUP: [u8; 4] = *b"DECR";
 /// nothing.
 pub fn decorator_patch(tag: &TagReference, layout: Layout, tags: &Tags) -> PlacedDecorators {
     let definition = tags.noted(tags.runtime::<DecoratorSetDefinition>(tag, &()));
-    let placements = definition.as_deref().map(|set| scatter(set, layout)).unwrap_or_default();
+    let placements = definition.as_deref().map(|set| shown_placements(set, layout)).unwrap_or_default();
     let light = baked_light().map(|channel| channel * layout.light);
     decorator_patch_bake(PlacedSet { tag: Some(tag.clone()), definition }, &placements, tags.rules().decorators, light)
 }
@@ -51,7 +51,7 @@ pub fn decorator_set_object(tag: &TagFile, path: &str, reference: &str, tags: &T
     let plain = || {
         let set = tags.runtime::<DecoratorSetDefinition>((&DECORATOR_SET_GROUP, path), &())?;
         let level = layout.level.min(set.levels.len().saturating_sub(1));
-        bake_placements(&set, &scatter(&set, layout), level, own_material(reference, DECORATOR_SET_GROUP), tags)
+        bake_placements(&set, &shown_placements(&set, layout), level, own_material(reference, DECORATOR_SET_GROUP), tags)
     };
     object(tag, (&DECORATOR_SET_GROUP, path), plain(), "This decorator set's types have no geometry to draw.", tags)
 }
@@ -111,6 +111,7 @@ mod tests {
 
     use super::*;
     use crate::decorators::decorator_bake::InstancePlacement;
+    use crate::decorators::decorator_placement_reach::{TypeSet, scatter};
     use crate::decorators::decorator_rules::DecoratorRules;
     use crate::decorators::decorator_tag_definitions::DecoratorType;
 
@@ -138,5 +139,63 @@ mod tests {
         assert_eq!(baked.instances.len(), count * 16);
         let (instances, _) = baked.instances.as_chunks::<16>();
         assert!(instances.iter().all(|plant| plant[7] == 1));
+    }
+
+    /// A type hidden on the Types card is not packed with Game Shaders on:
+    /// only the shown type's mesh is in the patch's instances. The control:
+    /// with nothing hidden both meshes are packed.
+    #[test]
+    fn a_hidden_type_is_left_out_of_the_packing() {
+        let mut set = DecoratorSetDefinition::of_types(vec![DecoratorType::default(); 2]);
+        set.type_meshes = vec![0, 1];
+        set.instance_placements = vec![InstancePlacement { position: [0.0; 3], scale: 1.0 }; 2];
+        let definition = Arc::new(set);
+        let layout = Layout { count: 40, size: 0.0, ..Layout::default() };
+        let packed = |layout: Layout| {
+            let plants = shown_placements(&definition, layout);
+            let patch = decorator_patch_bake(PlacedSet { tag: None, definition: Some(definition.clone()) }, &plants, &DecoratorRules::HALO3, [1.0; 3]);
+            let meshes: Vec<u8> = patch.bsps[0].sets.iter().flat_map(|set| set.instances.as_chunks::<16>().0.iter().map(|plant| plant[7])).collect();
+            meshes
+        };
+        let all = packed(layout);
+        assert!(all.contains(&0) && all.contains(&1), "control: {all:?}");
+        let mut hidden = TypeSet::default();
+        hidden.insert(1);
+        let shown = packed(Layout { hidden, ..layout });
+        assert!(!shown.is_empty() && shown.iter().all(|&mesh| mesh == 0), "{shown:?}");
+        assert_eq!(shown.len(), all.iter().filter(|&&mesh| mesh == 0).count());
+    }
+
+    /// A kit set opened on its own stands its plants on the patch: blocks in
+    /// one BSP, every plant packed, and no note. (Ported from Baboon
+    /// `next/games/halo3/object_decorators.rs` and
+    /// `next/games/halo4/object_decorators.rs`, whose GPU draw half stays with
+    /// the host.)
+    fn kit_set_stands_on_its_patch(game: blam_tags::game::GameId, path: &str) {
+        let Some(kit) = crate::tag_files::test_kits::kit(game) else { return };
+        let tags = kit.tags();
+        let tag = TagReference { group: Some(u32::from_be_bytes(DECORATOR_SET_GROUP)), path: path.to_owned() };
+        let patch = decorator_patch(&tag, Layout::default(), &tags);
+        let notes = tags.report().notes();
+        assert!(patch.sets.first().is_some_and(|set| set.definition.is_some()), "{path}: the set reads: {notes:?}");
+        assert_eq!(patch.bsps.len(), 1, "{path}");
+        let plants: usize = patch.bsps[0].sets.iter().map(|set| set.instances.len() / 16).sum();
+        let blocks: usize = patch.bsps[0].sets.iter().map(|set| set.blocks.len()).sum();
+        eprintln!("{path}: {plants} plants in {blocks} blocks, notes {notes:?}");
+        assert!(plants > 0 && blocks > 0, "{path}: nothing stands: {notes:?}");
+        assert!(notes.is_empty(), "{path}: {notes:?}");
+    }
+
+    #[test]
+    fn a_kit_halo3_set_builds_its_object_draw() {
+        kit_set_stands_on_its_patch(blam_tags::game::GameId::Halo3, "levels\\shared\\decorators\\outskirts_tall_grass\\isolation_deadgrass");
+    }
+
+    #[test]
+    fn a_kit_halo4_set_builds_its_object_draw() {
+        kit_set_stands_on_its_patch(
+            blam_tags::game::GameId::Halo4,
+            "levels\\multi\\ca_gore_valley\\decorators\\ca_longbow_juniper_bush\\ca_longbow_juniper_bush",
+        );
     }
 }

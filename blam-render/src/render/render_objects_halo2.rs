@@ -14,6 +14,7 @@ use blam_sim::scenario::scenario_lightmap::PerVertexBlock;
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_tags::render_geometry::{GeometryMesh, GeometryPiece, VertexRange, VertexStream};
 use blam_tags::TagReferenceAt;
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::rasterizer::VertexLayoutId;
 use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
@@ -24,7 +25,7 @@ use crate::render::render_surface_library::SurfaceKey;
 use crate::render::views::render_player_view_halo2::entries::{self, TRANSPARENT};
 use crate::render_methods::dressed::{Dressed, EntryRest};
 use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place, descriptions};
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, Unmade, made_or_stand_in};
 use crate::render_methods::material_refresh::MaterialOrigin;
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry};
 
@@ -101,7 +102,7 @@ impl ModelRules for H2ModelRules {
         let slot = key.shader.as_ref().map(|shader| TagReferenceAt { group: shader.group, name: shader.name.as_str() });
         let shader = surface_shader(cx.tags, slot);
         let piece = ObjectMaterial::from_key(key.place);
-        let material = h2_material(cx, key, &shader, self.place, piece.dx9(), SurfaceInputs::default())?;
+        let material = h2_geometry_material(cx, key, &shader, self.place, piece.dx9(), &SurfaceInputs::default())?;
         if self.place == Dx9Place::Sky {
             return Some(material);
         }
@@ -244,6 +245,43 @@ pub(super) fn h2_material(
     Some(MaterialEntry { passes, origin, wants_scope_camera: false })
 }
 
+/// [`h2_material`] for a material of a render model or a structure BSP. A
+/// shader whose turn we can't translate has no counterpart in the game, whose
+/// programs ship compiled; the nearest is a reference left NONE, and the
+/// game's `mode` and `sbsp` load steps put `shaders\invalid` there (MCC
+/// Sapien `0x61A740`: `[material+1Ch] == NONE` at `0x61A771`, the name set at
+/// `0x61A776`; called from the `sbsp` step at `0x5D2608` and the `mode` step
+/// at `0x6BE268`). So that turn draws `shaders\invalid`'s, by the rule every
+/// game shares ([`made_or_stand_in`]).
+pub(super) fn h2_geometry_material(
+    cx: &MaterialBuild<'_>,
+    key: &SurfaceKey,
+    shader: &SurfaceShader,
+    place: Dx9Place,
+    part: Dx9Part,
+    inputs: &SurfaceInputs,
+) -> Option<MaterialEntry> {
+    // `h2_material` notes why it made nothing.
+    made_or_stand_in(cx, key.shader.as_ref(), shader, |shader| {
+        h2_material(cx, key, shader, place, part, inputs.clone()).ok_or(Unmade::Failed)
+    })
+}
+
+/// A `.model`'s overlay shader as its cover draws it, one material for each
+/// turn. A cover's vertices carry no baked light. Empty has its note.
+pub(super) fn overlay_materials(cx: &MaterialBuild<'_>, shader: &TagReference) -> Vec<MaterialEntry> {
+    let Some(key) = cx.tags.noted(cx.tags.key(shader)) else { return Vec::new() };
+    let surface = surface_shader(cx.tags, Some(TagReferenceAt { group: key.group, name: key.name.as_str() }));
+    let place = Dx9Place::Object;
+    let part = ObjectMaterial { layout: 0, turn: 0, transparent: false };
+    let mut turns: Vec<u16> = descriptions(&surface, place, &part.dx9()).into_iter().map(|(turn, _)| turn).collect();
+    turns.sort_unstable();
+    turns.dedup();
+    let key = SurfaceKey { shader: Some(key), at: MethodPlace::Tag, place: part.key() };
+    let made = |turn| h2_material(cx, &key, &surface, place, ObjectMaterial { turn, ..part }.dx9(), SurfaceInputs::default());
+    turns.into_iter().filter_map(made).collect()
+}
+
 /// Keep only the entries that draw this copy of the triangles. Some stages,
 /// such as bloom, visit both queues and must not draw the part twice.
 pub(super) fn queue_material(mut material: MaterialEntry, transparent: bool) -> Option<MaterialEntry> {
@@ -271,7 +309,7 @@ pub(super) fn queue_material(mut material: MaterialEntry, transparent: bool) -> 
 }
 
 fn is_transparent_entry(entry: EntryName) -> bool {
-    entry == TRANSPARENT || Some(entry) == entries::hologram_group_entry(TRANSPARENT)
+    entry == TRANSPARENT || Some(entry) == entries::hologram_group_entry(TRANSPARENT) || Some(entry) == entries::camouflage_group_entry(TRANSPARENT)
 }
 
 #[cfg(test)]

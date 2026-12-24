@@ -146,3 +146,42 @@ impl FrameWind {
         self.direction.map(|axis| axis * self.scale.abs())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blam_tags::math::real_math::dot;
+    use crate::game::game_rules::MCC_TICK_RATE;
+
+    /// Halo 2's `cloth_update_wind` (Sapien 0xA55120) holds its scale to
+    /// ±0.1 and blows at `(|scale| + 0.0075) · 0.4 · 0.2` (0xA555BB..0xA555CB).
+    #[test]
+    fn the_halo_2_wind_stays_within_its_strength() {
+        let mut wind = HeldWind::default();
+        for tick in 0..5000 {
+            let push = wind.step(tick as f32);
+            assert!(dot(push, push).sqrt() <= (0.1 + 0.0075) * 0.4 * 0.2 + 1e-5);
+        }
+    }
+
+    /// Reach's wind (`tag_test` 0x140D9932B..0x140D9936B) is never stiller
+    /// than 0.05 nor stronger than 0.2.
+    #[test]
+    fn the_reach_wind_stays_between_its_least_and_most() {
+        let mut wind = FrameWind::default();
+        for frame in 1..5000 {
+            let push = wind.step(frame, frame as f32 * MCC_TICK_RATE);
+            let strength = dot(push, push).sqrt();
+            assert!((FRAME_WIND_LEAST - 1e-3..=FRAME_WIND_MOST + 1e-3).contains(&strength), "{strength}");
+        }
+    }
+
+    /// It moves once a drawn frame, however many ticks that frame runs.
+    #[test]
+    fn the_reach_wind_moves_only_on_a_new_frame() {
+        let mut wind = FrameWind::default();
+        let first = wind.step(1, 0.0);
+        assert_eq!(wind.step(1, 30.0), first, "the same frame");
+        assert_ne!(wind.step(2, 60.0), first);
+    }
+}

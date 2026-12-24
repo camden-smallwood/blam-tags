@@ -583,7 +583,11 @@ impl AssFile {
                 // in the scale, which loses nothing and needs no field
                 // the format does not already have.
                 let (rot, scale) = rotation_and_signed_scale(f, l, u, scale);
-                let name = inst.read_string_id("name").unwrap_or_else(|| format!("instance_{ii}"));
+                // Tool stores the name without the `%` that made the source
+                // instance instanced geometry (H3 MCC tool.exe
+                // `sub_140189700`); it goes back on, or tool would read the
+                // placement back as structure.
+                let name = format!("%{}", inst.read_string_id("name").unwrap_or_else(|| format!("instance_{ii}")));
                 instances.push(AssInstance {
                     object_index,
                     name,

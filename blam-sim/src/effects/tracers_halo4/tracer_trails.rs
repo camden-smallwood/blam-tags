@@ -46,6 +46,12 @@ pub struct RunningTracer {
     pub location: Option<[f32; 3]>,
     pub speed: f32,
     pub random: u32,
+    /// The initial colour, `[r, g, b, e]`, the profiles laid down now take:
+    /// a tracer `tint from lightmap` takes its effect lightprobe's
+    /// `effect_lightprobe_get_lightmap_tint_rgbe` (Halo 4 Sapien 0x1409BCAA9
+    /// into the profile's +0x38, through 0x1409B7EA0). `None`: white at an
+    /// exponent of 0 (0x1409BCAC5).
+    pub tint: Option<[f32; 4]>,
 }
 
 impl RunningTracer {
@@ -126,8 +132,7 @@ impl RunningTracer {
             length,
             lifespan: tracer.lifespan.scalar(&profile_state),
             initial_alpha: if opacity_from_a { state.effect_a } else { 1.0 },
-            // No lightmap: white at an exponent of 0.
-            initial_color: [1.0, 1.0, 1.0, 0.0],
+            initial_color: self.tint.unwrap_or([1.0, 1.0, 1.0, 0.0]),
             ..Default::default()
         };
         if !temporary {

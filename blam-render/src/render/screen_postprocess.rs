@@ -42,7 +42,7 @@ use crate::render::render_mesh::{MeshDesc, MeshPart};
 use crate::render::render_object_model::PrtKind;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{
-    Content, DrawOverrides, DrawStage, FullScreenShader, FullScreenStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageKind, StageView, TargetDesc,
+    Content, DrawOverrides, DrawStage, FullScreenBinding, FullScreenShader, FullScreenStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageKind, StageView, TargetDesc,
     TargetRef, TargetSet, TargetSize, TextureSlot,
 };
 use crate::render::render_structure::LightKind;
@@ -67,27 +67,57 @@ use crate::render_methods::shader_pass::{DrawSlots, ShaderPass, texture_index};
 pub(crate) struct ScreenPass {
     stage: Arc<ShaderStage>,
     rows: usize,
+    /// The rows are a read-only storage buffer of any length ([`Self::storage`]).
+    storage: bool,
 }
 
 impl ScreenPass {
     pub(crate) fn new(label: &'static str, inputs: usize, rows: usize, body: &str) -> Self {
+        let block = (rows > 0).then(|| format!("var<uniform> rows: array<vec4<f32>, {rows}>"));
+        Self::made(label, inputs, block, body, rows, false)
+    }
+
+    /// [`Self::new`] with its rows in a read-only storage buffer, as many as a
+    /// draw gives it: for more than a uniform block holds.
+    pub(crate) fn storage(label: &'static str, inputs: usize, body: &str) -> Self {
+        Self::made(label, inputs, Some("var<storage, read> rows: array<vec4<f32>>".to_owned()), body, 0, true)
+    }
+
+    fn made(label: &'static str, inputs: usize, block: Option<String>, body: &str, rows: usize, storage: bool) -> Self {
         let mut source = String::new();
         for i in 0..inputs {
             let _ = writeln!(source, "@group(0) @binding({i}) var input{i}: texture_2d<f32>;");
         }
-        if rows > 0 {
-            let _ = writeln!(source, "@group(0) @binding({inputs}) var<uniform> rows: array<vec4<f32>, {rows}>;");
+        if let Some(block) = block {
+            let _ = writeln!(source, "@group(0) @binding({inputs}) {block};");
         }
         source.push_str(BILINEAR_WGSL);
         source.push_str(body);
-        Self { stage: ShaderStage::wgsl(label, source, "fs_main"), rows }
+        Self { stage: ShaderStage::wgsl(label, source, "fs_main"), rows, storage }
+    }
+
+    /// Whether its rows are a storage buffer.
+    pub(crate) fn is_storage(&self) -> bool {
+        self.storage
     }
 
     pub(crate) fn stage(&self) -> &Arc<ShaderStage> {
         &self.stage
     }
 
-    /// How many rows of constants a draw gives it.
+    /// A pass whose rows are a storage buffer is named by its id, which the
+    /// frame finds among its shaders: the chain that makes it must list it.
+    pub(crate) fn shader(&self) -> FullScreenShader {
+        if self.storage {
+            let id = self.stage.id();
+            FullScreenShader::ByHdr { rgba: id, packed: id, binding: FullScreenBinding::Storage }
+        } else {
+            FullScreenShader::Pass(Arc::clone(&self.stage))
+        }
+    }
+
+    /// How many rows of constants a draw gives it; any number for a pass whose
+    /// rows are a storage buffer.
     pub(crate) fn rows(&self) -> usize {
         self.rows
     }
@@ -95,12 +125,12 @@ impl ScreenPass {
     /// The stage that fills `to` from `inputs`. `rows`: as many as the pass was
     /// made for.
     pub(crate) fn draw(&self, id: StageId, inputs: &[TargetRef], to: TargetRef, rows: &[[f32; 4]]) -> StageDesc {
-        debug_assert_eq!(rows.len(), self.rows, "{}", self.stage.label());
+        debug_assert!(if self.storage { !rows.is_empty() } else { rows.len() == self.rows }, "{}", self.stage.label());
         let constants = (!rows.is_empty()).then(|| Arc::from(rows));
         StageDesc {
             targets: TargetSet { color: vec![to], depth: None, inputs: inputs.to_vec() },
             content: Content::Overwrite,
-            ..StageDesc::full_screen(id, FullScreenStage { shader: FullScreenShader::Pass(self.stage.clone()), constants })
+            ..StageDesc::full_screen(id, FullScreenStage { shader: self.shader(), constants })
         }
     }
 

@@ -497,10 +497,18 @@ impl Halo1ViewFog {
         ]
     }
 
+    /// Whether an object with this bounding sphere draws with the planar fog
+    /// (`model_fogged.vsh`; MCC `0x852CA0`, `0x82FDE0`): the eye is under the
+    /// plane, or the fog has a plane and the object is not wholly above it.
+    pub fn planar_fog_reaches(&self, center: [f32; 3], radius: f32) -> bool {
+        let p = &self.planar;
+        let height = dot([p.plane[0], p.plane[1], p.plane[2]], center) - p.plane[3];
+        p.mode != 0 && (self.eye_height() < 0.0 || p.mode == 1 && height <= radius)
+    }
+
     /// One object's pixel fog constants `c_fog_color_correction_0`, `_E`,
     /// `_1` and `c_fog_color`, from its bounding-sphere center (the camera
-    /// itself for first person and the sky). An object wholly above the plane
-    /// needs no choice of its own: its vertices get no planar fog there.
+    /// itself for first person and the sky).
     pub fn object_fog_constants(&self, center: [f32; 3]) -> [[f32; 4]; 4] {
         let blend = self.blend();
         let span = self.atmospheric_end - self.atmospheric_start;
@@ -608,6 +616,21 @@ mod tests {
         let dense = view_fog(&inputs(AtmosphericFog { maximum_density: 1.0, ..atm }, None, [0.0; 3]));
         assert_eq!(dense.z_far, 110.0);
         assert_eq!(v.z_far, 1024.0);
+    }
+
+    #[test]
+    fn planar_fog_reaches_the_objects_not_wholly_above_its_plane() {
+        let valley = fog(20.0, 4.0);
+        let plane = RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d: 0.0 };
+        let at = |source, z: f32| view_fog(&inputs(AtmosphericFog::default(), Some((source, &valley)), [0.0, 0.0, z]));
+        let above = at(PlanarFogSource::Plane { plane, fog: 0 }, 10.0);
+        assert!(above.planar_fog_reaches([5.0, 0.0, -3.0], 1.0), "under the plane");
+        assert!(above.planar_fog_reaches([5.0, 0.0, 0.5], 1.0), "through the plane");
+        assert!(!above.planar_fog_reaches([5.0, 0.0, 1.5], 1.0), "wholly above");
+        let under = at(PlanarFogSource::Plane { plane, fog: 0 }, -1.0);
+        assert!(under.planar_fog_reaches([5.0, 0.0, 1.5], 1.0), "seen from under the plane");
+        let clear = view_fog(&inputs(AtmosphericFog::default(), None, [0.0, 0.0, 10.0]));
+        assert!(!clear.planar_fog_reaches([5.0, 0.0, -3.0], 1.0), "control: no planar fog");
     }
 
     #[test]

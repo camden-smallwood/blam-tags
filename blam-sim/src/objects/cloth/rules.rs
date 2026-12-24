@@ -56,7 +56,8 @@ pub struct ClothRules {
     pub clamps_properties: bool,
     /// How `cloth_render_opaque` frames each side.
     pub sheet_basis: ClothSheetBasis,
-    /// Whether the preview's region for a sheet keeps the tag's `.cloth`.
+    /// Whether the name the preview lists a sheet by keeps the tag's
+    /// `.cloth` ([`Self::sheet_name`]).
     pub region_keeps_extension: bool,
     /// `cloth_reset_flag_to_default_positions`: Halo 2 and 3 move the sheet up
     /// to its first pin; Reach's leaves it at the world's origin.
@@ -128,5 +129,31 @@ impl ClothRules {
     pub const HALO4: Self = Self::REACH;
     pub const H2A: Self = Self::HALO4;
     pub const PLAIN: Self = Self::REACH;
+
+    /// The name the preview lists the sheet of the tag at `path` by, beside
+    /// the model's regions; no game lists sheets. It is the tag's name; Reach's
+    /// keeps its `.cloth`, since Reach's models have variants that name regions
+    /// the render model lacks, one of them the flag's `flag`.
+    pub fn sheet_name(&self, path: &str) -> String {
+        let name = path.rsplit('\\').next().unwrap_or(path);
+        if self.region_keeps_extension { format!("{name}.cloth") } else { name.to_owned() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reach lists a sheet as its tag's whole name, apart from any region a
+    /// model's variant names; the others as the tag's name.
+    #[test]
+    fn a_reach_sheet_is_listed_by_its_tags_whole_name() {
+        let path = "objects\\weapons\\multiplayer\\flag\\flag";
+        assert_eq!(ClothRules::REACH.sheet_name(path), "flag.cloth");
+        assert_eq!(ClothRules::HALO4.sheet_name(path), "flag.cloth");
+        assert_eq!(ClothRules::HALO3.sheet_name(path), "flag");
+        assert_eq!(ClothRules::HALO2.sheet_name(path), "flag");
+        assert_eq!(ClothRules::HALO1.sheet_name("flag"), "flag");
+    }
 }
 

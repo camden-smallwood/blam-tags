@@ -569,6 +569,11 @@ pub struct SplineCompact {
 }
 
 impl SplineCompact {
+    /// Its constant term, where it has no other (`0x140475210`).
+    fn flat(&self) -> Option<f32> {
+        [self.i, self.j, self.k].iter().all(|&term| near_zero(term)).then_some(self.l)
+    }
+
     fn evaluate(&self, input: f32) -> f32 {
         let x2 = input * input;
         let x3 = x2 * input;
@@ -1100,7 +1105,65 @@ pub enum FunctionCurve {
     Unparsed(Vec<u8>),
 }
 
+/// How near two values are that the game's constant test
+/// (`c_function_definition::is_constant`, Halo 3 Sapien `0x140474A90`) takes
+/// for the same (`0x140D4B4A0`).
+const FLAT_EPSILON: f32 = 1e-4;
+
+fn near_zero(value: f32) -> bool {
+    value.abs() < FLAT_EPSILON
+}
+
 impl FunctionCurve {
+    /// Where the game's constant test (Halo 3 Sapien `0x140474A90`) finds the
+    /// curve flat, the level it compares a RANGE graph's with; `None` where it
+    /// varies. Each type by its own rule: a transition (`0x140475270`) or a
+    /// periodic (`0x1404751E0`) by equal amplitudes or a function of one or
+    /// zero (the level is then that 1 or 0, else the top amplitude); a
+    /// linear by no slope (level: the offset); a linear key by no rise after
+    /// its first point (`0x140475010`); a spline or a spline2 by no cubic,
+    /// square or linear term (`0x140475210`, level: the constant term); a
+    /// multi-part when every part is flat at the level of the one before
+    /// (`0x140475080`); an exponent by equal amplitudes, whatever its power.
+    /// A constant and an identity are the header's matter, a
+    /// `multi_linear_key` is never flat.
+    fn flat(&self) -> Option<f32> {
+        let part = |function: &MultiPartSubFunction| match function {
+            MultiPartSubFunction::Linear(linear) => near_zero(linear.slope).then_some(linear.offset),
+            MultiPartSubFunction::Spline(spline) => spline.flat(),
+            MultiPartSubFunction::Spline2(spline2) => spline2.spline.flat(),
+        };
+        match self {
+            Self::Identity | Self::Constant | Self::Unparsed(_) => None,
+            Self::Transition(transition) => match transition.function_index {
+                6 => Some(1.0),
+                7 => Some(0.0),
+                _ => near_zero(transition.amplitude_max - transition.amplitude_min).then_some(transition.amplitude_max),
+            },
+            Self::Periodic(periodic) => match periodic.function_index {
+                0 => Some(1.0),
+                1 => Some(0.0),
+                _ => near_zero(periodic.amplitude_max - periodic.amplitude_min).then_some(periodic.amplitude_max),
+            },
+            Self::Linear(linear) => near_zero(linear.slope).then_some(linear.offset),
+            Self::LinearKey(key) => key.y_delta_vector[1..].iter().all(|&rise| near_zero(rise)).then_some(key.y_delta_vector[0]),
+            Self::Spline(spline) => spline.flat(),
+            Self::Spline2(spline2) => spline2.spline.flat(),
+            Self::MultiSpline(multi) => {
+                let mut level = None;
+                for segment in &multi.parts {
+                    let own = part(&segment.function)?;
+                    if level.is_some_and(|level: f32| !near_zero(own - level)) {
+                        return None;
+                    }
+                    level = Some(own);
+                }
+                Some(level.unwrap_or(0.0))
+            }
+            Self::Exponent(exponent) => near_zero(exponent.amplitude_max - exponent.amplitude_min).then_some(exponent.amplitude_max),
+        }
+    }
+
     /// The `ftype` curve at the front of `data`, in `endian`. One that does
     /// not parse keeps the first `unparsed_len` bytes of `data` (all of them
     /// when there are fewer).
@@ -1557,41 +1620,51 @@ impl BlobFunction {
     /// scalar value for a constant material parameter. Returns `Some`
     /// for constant (and trivially-constant compact) functions, `None`
     /// for anything that genuinely depends on input.
+    ///
+    /// Whether it is constant is the game's own test,
+    /// `c_function_definition::is_constant` (Halo 3 Sapien `0x140474A90`):
+    /// each type's curve is flat by its own rule ([`FunctionCurve::flat`]),
+    /// a RANGE-flagged function only when both graphs are flat at the same
+    /// level, a constant only when it is not ranged, an identity or a
+    /// `multi_linear_key` never. The colour outputs' own short cuts (one
+    /// colour, or equal stops) are [`Self::is_constant`]'s: this is the
+    /// scalar.
     pub fn as_constant(&self) -> Option<f32> {
-        // A RANGE-flagged function genuinely depends on `range`, so it is
-        // never a compile-time constant — fall through to None.
-        if self.ranged_second.is_some() {
-            return None;
-        }
-        // This only decides whether the curve is flat; the value itself comes
-        // from `evaluate`, so exclusion re-expansion and the output map are
-        // applied exactly as they are for an animated read.
         let constant = match &self.curve {
             FunctionCurve::Constant => !self.header.flags.is_ranged(),
-            // A linear function with slope=0 is constant at `offset`. Same
-            // idea for other types whose compact data trivially collapses.
-            FunctionCurve::Linear(compact) => compact.slope == 0.0,
-            FunctionCurve::Spline(compact) => {
-                compact.i == 0.0 && compact.j == 0.0 && compact.k == 0.0
-            }
-            // Equal amplitudes flatten the curve only for a positive exponent:
-            // a negative one returns 1.0 at input 0 (the evaluator's guard)
-            // and the amplitude elsewhere.
-            FunctionCurve::Exponent(compact) => {
-                compact.exponent.abs() < EXPONENT_EPSILON
-                    || (compact.amplitude_min == compact.amplitude_max && compact.exponent > 0.0)
-            }
-            _ => false,
+            curve => match (curve.flat(), self.ranged_second.as_deref().map(FunctionCurve::flat)) {
+                (Some(_), None) => !self.header.flags.is_ranged(),
+                (Some(first), Some(Some(second))) => (first - second).abs() < FLAT_EPSILON,
+                (None, _) | (_, Some(None)) => false,
+            },
         };
-        constant.then(|| self.evaluate(0.0, 0.0))
+        // The value comes from `evaluate`, so exclusion re-expansion and the
+        // output map are applied exactly as they are for an animated read.
+        // An exponent is read at 1, away from its evaluator's guard at 0,
+        // which the game's test does not look at.
+        let input = if matches!(self.curve, FunctionCurve::Exponent(_)) { 1.0 } else { 0.0 };
+        constant.then(|| self.evaluate(input, 0.0))
     }
 
-    /// True if the function is constant for all inputs (used as a
-    /// fast-skip hint when building per-frame uniforms). Includes
-    /// unranged constant; identity is NOT constant since it varies
-    /// with input.
+    /// `c_function_definition::is_constant` whole (Halo 3 Sapien
+    /// `0x140474A90`): the scalar test ([`Self::as_constant`]), then the
+    /// colour output's own short cuts by `color_graph_type` (0x140474C8E):
+    /// one colour is constant whatever the curve does (0x140474CA8); two,
+    /// three and four colours are when the scalar is, or when the stops they
+    /// walk are one colour: the first and the last of two (0x140474FBC),
+    /// those and the second of three (0x140474F99), all four of four
+    /// (0x140474CC9). A scalar graph is the scalar test alone. Identity is
+    /// never constant.
     pub fn is_constant(&self) -> bool {
-        self.as_constant().is_some()
+        let scalar = self.as_constant().is_some();
+        let [first, second, third, last] = self.header.colors();
+        match self.header.color_graph_type {
+            ColorGraphType::Scalar => scalar,
+            ColorGraphType::OneColor => true,
+            ColorGraphType::TwoColor => scalar || first == last,
+            ColorGraphType::ThreeColor => scalar || (first == last && first == second),
+            ColorGraphType::FourColor => scalar || (first == last && first == second && first == third),
+        }
     }
 
     /// Color-output evaluator — interpolates the `m_colors[4]` ARGB
@@ -1987,8 +2060,13 @@ impl TagFunction {
         }
     }
 
+    /// The game's whole test for a Halo 3-on function
+    /// ([`BlobFunction::is_constant`]); Halo 2's has its own.
     pub fn is_constant(&self) -> bool {
-        self.as_constant().is_some()
+        match self {
+            Self::Blob(f) => f.is_constant(),
+            Self::H2(f) => f.is_constant(),
+        }
     }
 }
 
@@ -2620,15 +2698,116 @@ mod tests {
         assert!((f.as_constant().unwrap() - 0.7).abs() < 1e-6);
     }
 
+    /// The game's test (Halo 3 Sapien `0x140474BCB`) looks at the amplitudes
+    /// alone: equal ones are constant whatever the power, the evaluator's
+    /// guard at 0 left aside; the value is the amplitude.
     #[test]
-    fn an_exponent_with_equal_amplitudes_and_a_negative_power_is_not_constant() {
+    fn an_exponent_with_equal_amplitudes_is_constant_whatever_its_power() {
         let mut blob = header_with(9, 0.0, 1.0).to_vec();
         blob.extend_from_slice(&0.25f32.to_le_bytes());
         blob.extend_from_slice(&0.25f32.to_le_bytes());
         blob.extend_from_slice(&(-1.0f32).to_le_bytes());
         let f = BlobFunction::parse(&blob).unwrap();
         assert_ne!(f.evaluate(0.0, 0.0), f.evaluate(0.5, 0.0));
-        assert_eq!(f.as_constant(), None);
+        assert_eq!(f.as_constant(), Some(0.25));
+    }
+
+    /// `c_function_definition::is_constant` (Halo 3 Sapien `0x140474A90`)
+    /// covers every type with a compact by its own rule, within 1e-4, and a
+    /// RANGE function whose two graphs are flat at one level.
+    #[test]
+    fn the_constant_test_covers_every_type_as_the_game_does() {
+        let floats = |ftype: u8, values: &[f32]| {
+            let mut blob = header_with(ftype, 0.0, 1.0).to_vec();
+            for value in values {
+                blob.extend_from_slice(&value.to_le_bytes());
+            }
+            BlobFunction::parse(&blob).unwrap()
+        };
+        // Transition and periodic: equal amplitudes, or a function of one or
+        // zero.
+        let transition = |index: u8, min: f32, max: f32| {
+            let mut blob = header_with(2, 0.0, 1.0).to_vec();
+            blob.extend_from_slice(&[index, 0, 0, 0]);
+            blob.extend_from_slice(&min.to_le_bytes());
+            blob.extend_from_slice(&max.to_le_bytes());
+            BlobFunction::parse(&blob).unwrap()
+        };
+        assert_eq!(transition(0, 0.5, 0.5).as_constant(), Some(0.5));
+        assert_eq!(transition(0, 0.2, 0.8).as_constant(), None);
+        assert_eq!(transition(6, 0.2, 0.8).as_constant(), Some(0.8), "a function of one");
+        let periodic = |index: u8, min: f32, max: f32| {
+            let mut blob = header_with(3, 0.0, 1.0).to_vec();
+            blob.extend_from_slice(&[index, 0, 0, 0]);
+            for value in [1.0f32, 0.0, min, max] {
+                blob.extend_from_slice(&value.to_le_bytes());
+            }
+            BlobFunction::parse(&blob).unwrap()
+        };
+        assert_eq!(periodic(2, 0.3, 0.3).as_constant(), Some(0.3));
+        assert_eq!(periodic(2, 0.1, 0.9).as_constant(), None);
+        assert_eq!(periodic(1, 0.1, 0.9).as_constant(), Some(0.1), "a function of zero");
+        // A slope under the game's 1e-4 is none.
+        assert!(floats(4, &[0.00005, 0.5]).as_constant().is_some());
+        assert!(floats(4, &[0.001, 0.5]).as_constant().is_none());
+        // A spline with only its constant term.
+        assert!((floats(7, &[0.0, 0.0, 0.0, 0.4]).as_constant().unwrap() - 0.4).abs() < 1e-6);
+        assert!(floats(7, &[0.0, 0.0, 0.1, 0.4]).as_constant().is_none());
+    }
+
+    /// The colour tail of `c_function_definition::is_constant` (Halo 3
+    /// Sapien 0x140474C8E): one colour is constant over a moving curve; two,
+    /// three and four colours are when the stops they walk match, slots 0
+    /// and 3, then 1, then 2; a scalar graph goes by its curve alone.
+    #[test]
+    fn a_colour_output_is_constant_by_its_stops_as_the_game_tests_it() {
+        let moving = |graph: u8, colors: [u32; 4]| {
+            let mut blob = header_with(4, 0.0, 1.0).to_vec();
+            blob[2] = graph;
+            for (k, color) in colors.into_iter().enumerate() {
+                blob[4 + 4 * k..8 + 4 * k].copy_from_slice(&color.to_le_bytes());
+            }
+            blob.extend_from_slice(&1.0f32.to_le_bytes());
+            blob.extend_from_slice(&0.0f32.to_le_bytes());
+            BlobFunction::parse(&blob).unwrap()
+        };
+        let (red, blue) = (0xFFFF_0000, 0xFF00_00FF);
+        assert!(moving(1, [red, 0, 0, 0]).as_constant().is_none(), "the curve moves");
+        assert!(moving(1, [red, 0, 0, 0]).is_constant(), "one colour");
+        assert!(moving(2, [red, blue, blue, red]).is_constant(), "two: slots 0 and 3");
+        assert!(!moving(2, [red, red, red, blue]).is_constant());
+        assert!(moving(3, [red, red, blue, red]).is_constant(), "three: slots 0, 3 and 1");
+        assert!(!moving(3, [red, blue, red, red]).is_constant());
+        assert!(moving(4, [red, red, red, red]).is_constant());
+        assert!(!moving(4, [red, red, blue, red]).is_constant(), "four: slot 2 too");
+        assert!(!moving(0, [red, red, red, red]).is_constant(), "a scalar graph by its curve");
+        let still = |graph: u8| {
+            let mut blob = header_with(4, 0.0, 1.0).to_vec();
+            blob[2] = graph;
+            blob[4..8].copy_from_slice(&red.to_le_bytes());
+            blob.extend_from_slice(&0.0f32.to_le_bytes());
+            blob.extend_from_slice(&0.5f32.to_le_bytes());
+            BlobFunction::parse(&blob).unwrap()
+        };
+        assert!(still(2).is_constant(), "a flat curve over two stops");
+        assert!(TagFunction::Blob(moving(1, [red, 0, 0, 0])).is_constant());
+    }
+
+    /// A RANGE function is constant where both graphs are flat at one level
+    /// (Halo 3 Sapien `0x140474B64` to `0x140474C7D`).
+    #[test]
+    fn a_ranged_function_is_constant_when_both_graphs_are_flat_alike() {
+        let ranged = |second_offset: f32| {
+            let mut blob = header_with(4, 0.0, 1.0).to_vec();
+            blob[1] |= FunctionFlags::RANGE;
+            blob[28..32].copy_from_slice(&16i32.to_le_bytes());
+            for value in [0.0f32, 0.5, 0.0, second_offset] {
+                blob.extend_from_slice(&value.to_le_bytes());
+            }
+            BlobFunction::parse(&blob).unwrap()
+        };
+        assert!((ranged(0.5).as_constant().unwrap() - 0.5).abs() < 1e-6);
+        assert!(ranged(0.9).as_constant().is_none());
     }
 
     #[test]
@@ -2852,7 +3031,7 @@ mod tests {
         assert!(f.flags().is_ranged());
         // Confirm the header's compact_size field decoded as the total.
         assert_eq!(f.header().compact_size, 16);
-        // RANGE-flagged → not a compile-time constant.
+        // Two flat graphs at two levels: not constant.
         assert!(f.as_constant().is_none());
         // clamp_range [0,1] → map is identity; result == range-lerp == range.
         // input is irrelevant (both curves are constant), so probe at 0.42.

@@ -4,6 +4,7 @@ pub mod effect_rules;
 pub mod sort_bias;
 pub mod tag_image;
 pub mod effect_world;
+pub mod effect_lightprobe;
 pub mod trail_world;
 pub mod flare_world;
 pub mod classic_effects;
@@ -39,3 +40,5 @@ pub mod weather_particle_systems;
 
 #[cfg(test)]
 mod contrails_halo1_tests;
+#[cfg(test)]
+mod effect_world_tests;

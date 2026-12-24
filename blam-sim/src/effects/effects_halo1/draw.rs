@@ -1,6 +1,6 @@
 //! An effect particle's sprite and its basis.
 
-use crate::effects::classic_effects::{CeSprite, Screen};
+use crate::effects::classic_effects::{CeSprite, Screen, SpriteShader};
 use crate::effects::effects_halo1::particle::{CeParticle, MIRROR_U, MIRROR_V};
 use crate::render::render_blend_halo1::FramebufferBlend;
 use crate::render::render_view::ViewFrame;
@@ -119,6 +119,9 @@ pub(crate) fn particle_sprite(particle: &CeParticle, screen: &Screen, share: f32
         look: Arc::clone(look),
         key: particle.key,
         cluster: particle.cluster,
+        object: particle.stream.object,
         first_person: false,
+        // Not grown to the minimum size: summed at 0x6743A9, before that.
+        shader: Some(SpriteShader::of_particle(definition, radius)),
     })
 }

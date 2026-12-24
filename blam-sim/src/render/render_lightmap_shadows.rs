@@ -15,7 +15,9 @@ use blam_tags::math::real_math::{
 
 use blam_tags::{TagStruct, game::GameId};
 
+use crate::effects::effect_world::ByteAdds;
 use crate::objects::object_definitions::{LightmapShadowMode, ObjectShadow, ShadowKind};
+use crate::objects::object_lod_halo4::shadow_under_fade;
 use crate::objects::object_placement::{ObjectIndex, ObjectType};
 use crate::objects::object_states::{ObjectLight, ObjectStates};
 use crate::objects::placed_state::Life;
@@ -209,6 +211,36 @@ pub struct ShadowCandidate {
     pub contrast: f32,
     pub dead: bool,
     pub blob: bool,
+    /// Reach, Halo 4 and Halo 2 Anniversary: what camouflage does to its
+    /// shadow ([`CasterCamo`]).
+    pub camo: CasterCamo,
+    /// Halo 4 and Halo 2 Anniversary: the alphas of its model and of its
+    /// imposter, which cap the shadow before the camouflage does anything
+    /// (`shadow_under_fade`). Both 0 cap nothing; the other games read none.
+    pub seen: [f32; 2],
+}
+
+/// Reach's shadow byte under camouflage. The object's own active camo takes
+/// the fade down, gone at a fifth camouflaged (Reach Sapien 0x140AE722F into
+/// the render state's shadow byte, 0x140AE7327); then the running effects'
+/// camo parts add their shadow amounts to the byte (0x1405C8BC5), and the
+/// shadow is cast, at byte / 255, only above 10 (0x140BA8FAE, 0x140BA90DD).
+///
+/// Halo 4's and Halo 2 Anniversary's object prepare clears the render info
+/// (Halo 4 Sapien memset at 0x140ADF62E), writes the fade into the shadow byte
+/// +0x118 (0x140ADEAA4, from 0x140ADF981), the object's own camo as a byte
+/// into +0xE7 (0x140ADDE60), and with that byte not 0 scales the shadow byte
+/// by (255 − it) / 255 in floats, truncated (Halo 4 0x140ADFA2C..0x140ADFA71,
+/// H2A 0x140ADE15D..0x140ADE1A2). The view's render later in the frame
+/// (0x140743BA5, then 0x140743D0B → 0x140C707CF) submits the effects' camo
+/// parts, which add to the byte (0x140648552, H2A 0x140646442).
+/// Other games: none.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CasterCamo {
+    /// The object's own active camo, 0 to 1, before what effects add.
+    pub own: f32,
+    /// What the effects' camo parts do to the shadow byte.
+    pub shadow: ByteAdds,
 }
 
 /// One that does, in this view.
@@ -282,8 +314,15 @@ fn lobe_direction(lobes: &[[f32; 4]; 4]) -> [f32; 3] {
     std::array::from_fn(|axis| lobes[0][axis] * first + lobes[2][axis] * second)
 }
 
+/// `calculate_shadow_direction` (Reach Sapien `0x140B793A0`): away from the
+/// sum of both lobes, each by its color's brightness, and the analytical light
+/// by its color's brightness times the first lobe's mask (`terms[0][3]`).
 fn reach_direction(light: &ReachObjectLight) -> [f32; 3] {
-    lobe_direction(&light.terms).map(|axis| -axis)
+    let lobes = lobe_direction(&light.terms);
+    let (toward, color) = light.analytical.unwrap_or(([0.0; 3], [0.0; 3]));
+    let weight = brightness([color[0], color[1], color[2], 0.0]) * light.terms[0][3];
+    let sum: [f32; 3] = std::array::from_fn(|axis| lobes[axis] + toward[axis] * weight);
+    sum.map(|axis| -axis)
 }
 
 /// `calculate_shadow_direction` (Halo 4 Sapien `0x140BD6120`, H2A Sapien
@@ -419,18 +458,31 @@ fn halo3_alpha(distance: f32, full: f32, radius: f32, contrast: f32) -> u8 {
 }
 
 /// Reach's, by the distance from the caster's edge: gone at `end` world units,
-/// full until the last 15 % of that, at least 1.5 units; a byte of 10 or less is
-/// nothing.
-fn reach_alpha(distance: f32, end: f32) -> u8 {
+/// full until the last 15 % of that, at least 1.5 units; then camouflage
+/// ([`CasterCamo`]); a byte of 10 or less is nothing.
+fn reach_alpha(distance: f32, end: f32, camo: &CasterCamo) -> u8 {
     let left = (end - distance) / (0.15 * end).max(1.5);
-    let byte = (left.clamp(0.0, 1.0) * 255.0) as u8;
+    let own = f32::from((camo.own.clamp(0.0, 1.0) * 255.0) as u8) / 255.0;
+    let unseen = 1.0 - (own * 5.0).clamp(0.0, 1.0);
+    let byte = camo.shadow.apply((left.clamp(0.0, 1.0) * unseen * 255.0) as u8);
     if byte <= 10 { 0 } else { byte }
 }
 
-/// Halo 4's and Halo 2 Anniversary's (`0x140ADEA2A`).
-fn halo4_alpha(distance: f32, full: f32) -> u8 {
-    let left = 1.0 - (distance - full) / (1.25 * full).max(3.0);
-    (left.clamp(0.0, 1.0) * 255.0) as u8
+/// Halo 4's and Halo 2 Anniversary's (`0x140ADEA2A`), capped by the object's
+/// own fade `seen` before it is cut to a byte (`0x140ADEA7A` to `0x140ADEA9F`;
+/// H2A Sapien `0x140ADD13A` to `0x140ADD15F`).
+/// The shadow pass draws a byte above 0 (`0x140C3C245`, `0x140C3C281`).
+fn halo4_alpha(distance: f32, full: f32, seen: [f32; 2]) -> u8 {
+    let left = (1.0 - (distance - full) / (1.25 * full).max(3.0)).clamp(0.0, 1.0);
+    (shadow_under_fade(left, seen) * 255.0) as u8
+}
+
+/// Halo 4's and Halo 2 Anniversary's shadow byte under camouflage
+/// ([`CasterCamo`]): the own camo's byte scales it, then the effects add.
+fn halo4_camouflaged(byte: u8, camo: &CasterCamo) -> u8 {
+    let own = (camo.own.clamp(0.0, 1.0) * 255.0) as u8;
+    let byte = if own == 0 { byte } else { (f32::from(byte) * ((255.0 - f32::from(own)) / 255.0)) as u8 };
+    camo.shadow.apply(byte)
 }
 
 /// Halo CE's, by the caster's width in pixels and the darkness of its shadow.
@@ -467,9 +519,12 @@ fn alpha_of(view: &View, caster: &ShadowCandidate, rules: &ObjectShadowRules, sc
         ShadowAlpha::Halo3 => halo3_alpha(distance * scale, fade.start, radius, caster.contrast),
         ShadowAlpha::Reach => {
             let end = if unnamed { default_reach(radius) } else { fade.end.max(fade.start) };
-            reach_alpha((away - radius).max(0.0) * view.fov_scale, end * reach * scale)
+            reach_alpha((away - radius).max(0.0) * view.fov_scale, end * reach * scale, &caster.camo)
         }
-        ShadowAlpha::Halo4 => halo4_alpha(distance * scale, if unnamed { default_reach(radius) } else { fade.start }),
+        ShadowAlpha::Halo4 => {
+            let full = if unnamed { default_reach(radius) } else { fade.start };
+            halo4_camouflaged(halo4_alpha(distance * scale, full, caster.seen), &caster.camo)
+        }
     }
 }
 
@@ -600,11 +655,81 @@ mod tests {
     #[test]
     fn the_later_games_fade_by_their_own_distances() {
         // Halo 4: full to 10, gone 12.5 farther; at least 3.
-        assert_eq!([halo4_alpha(10.0, 10.0), halo4_alpha(16.25, 10.0), halo4_alpha(22.5, 10.0)], [255, 127, 0]);
-        assert_eq!([halo4_alpha(1.0, 1.0), halo4_alpha(2.5, 1.0), halo4_alpha(4.0, 1.0)], [255, 127, 0]);
+        let alpha = |distance, full| halo4_alpha(distance, full, [0.0; 2]);
+        assert_eq!([alpha(10.0, 10.0), alpha(16.25, 10.0), alpha(22.5, 10.0)], [255, 127, 0]);
+        assert_eq!([alpha(1.0, 1.0), alpha(2.5, 1.0), alpha(4.0, 1.0)], [255, 127, 0]);
         // Reach: gone at 20, the last 3 units a ramp.
-        assert_eq!([reach_alpha(17.0, 20.0), reach_alpha(18.5, 20.0), reach_alpha(20.0, 20.0)], [255, 127, 0]);
-        assert_eq!(reach_alpha(19.9, 20.0), 0, "a byte of 8 is nothing");
+        let none = CasterCamo::default();
+        assert_eq!([reach_alpha(17.0, 20.0, &none), reach_alpha(18.5, 20.0, &none), reach_alpha(20.0, 20.0, &none)], [255, 127, 0]);
+        assert_eq!(reach_alpha(19.9, 20.0, &none), 0, "a byte of 8 is nothing");
+    }
+
+    /// Reach Sapien 0x140AE722F: the own camo takes the fade down by five
+    /// times itself; 0x1405C8BC5: the effects' shadow amounts add to the byte
+    /// after; 0x140BA8FAE: 10 or less casts nothing.
+    #[test]
+    fn reach_camouflage_takes_the_shadow_down_and_effects_add_to_it() {
+        let camo = |own: f32, adds: &[i32]| CasterCamo { own, shadow: adds.iter().fold(ByteAdds::NONE, |shadow, add| shadow.then(*add)) };
+        assert_eq!(reach_alpha(0.0, 20.0, &camo(0.0, &[])), 255, "control");
+        assert!((129..=130).contains(&reach_alpha(0.0, 20.0, &camo(0.1, &[]))), "a tenth camouflaged (byte 25): about half");
+        assert_eq!(reach_alpha(0.0, 20.0, &camo(0.2, &[])), 0, "a fifth: none");
+        assert_eq!(reach_alpha(0.0, 20.0, &camo(0.0, &[-200])), 55);
+        assert_eq!(reach_alpha(0.0, 20.0, &camo(0.0, &[-250])), 0, "a byte of 5 is nothing");
+        assert_eq!(reach_alpha(0.0, 20.0, &camo(1.0, &[100])), 100, "an effect gives a camouflaged object its shadow back");
+        assert_eq!(reach_alpha(20.0, 20.0, &camo(0.0, &[300, -100])), 155, "held at 255 before the next add");
+    }
+
+    /// Halo 4 Sapien 0x140ADFA2C..0x140ADFA71 (H2A 0x140ADE15D..0x140ADE1A2):
+    /// the own camo's byte scales the shadow byte by (255 − it) / 255, nothing
+    /// at all for full camo; 0x140648552: the effects' shadow amounts add
+    /// after, held to 0..255.
+    #[test]
+    fn halo4_camouflage_scales_the_shadow_and_effects_add_to_it() {
+        let camo = |own: f32, adds: &[i32]| CasterCamo { own, shadow: adds.iter().fold(ByteAdds::NONE, |shadow, add| shadow.then(*add)) };
+        assert_eq!(halo4_camouflaged(255, &camo(0.0, &[])), 255, "control");
+        // 0.5 is byte 127: 200 · 128 / 255 = 100.4, truncated.
+        assert_eq!(halo4_camouflaged(200, &camo(0.5, &[])), 100);
+        assert_eq!(halo4_camouflaged(200, &camo(1.0, &[])), 0, "full camo: none");
+        assert_eq!(halo4_camouflaged(200, &camo(1.0, &[60])), 60, "an effect gives a camouflaged object its shadow back");
+        assert_eq!(halo4_camouflaged(100, &camo(0.0, &[-150])), 0);
+        assert_eq!(halo4_camouflaged(200, &camo(0.0, &[100, -50])), 205, "held at 255 before the next add");
+    }
+
+    /// Halo 4 Sapien 0x140ADEA7A..0x140ADEA9F caps the shadow by the object's
+    /// fade before the byte is cut, the camouflage scales it and the effects
+    /// add to it: an effect's add lifts a faded object's shadow past its fade.
+    #[test]
+    fn halo4_caps_the_shadow_by_its_fade_before_camouflage() {
+        let camo = |own: f32, adds: &[i32]| CasterCamo { own, shadow: adds.iter().fold(ByteAdds::NONE, |shadow, add| shadow.then(*add)) };
+        let byte = |seen, own, adds: &[i32]| halo4_camouflaged(halo4_alpha(0.0, 10.0, seen), &camo(own, adds));
+        assert_eq!(byte([0.0; 2], 0.0, &[]), 255, "control");
+        assert_eq!(byte([0.4, 0.0], 0.0, &[]), 102);
+        assert_eq!(byte([0.4, 0.0], 0.0, &[100]), 202, "the effect adds over the fade");
+        assert_eq!(byte([0.4, 0.0], 0.5, &[]), 51, "the camouflage scales what the fade left");
+        assert_eq!(byte([0.3, 0.7], 0.0, &[]), 255, "a hand-over is whole");
+    }
+
+    /// Reach Sapien `0x140B793A0` weighs the analytical light in, by its
+    /// brightness times the first lobe's mask: the lobes alone are not the way.
+    #[test]
+    fn a_reach_shadow_falls_away_from_the_lobes_and_the_analytical_light() {
+        use crate::render::render_objects_static_lighting::studio_light;
+        use crate::render::render_objects_static_lighting_reach::reach_shadow_direction_at;
+        let free = ObjectShadowRules { direction_floor: None, ..RULES };
+        for angle in [0.0, 1.0, -2.5] {
+            let got = shadow_direction(&studio_light(GameId::HaloReach, angle), &free);
+            let told = reach_shadow_direction_at(angle);
+            assert!((0..3).all(|axis| (got[axis] - told[axis]).abs() < 1e-5), "{got:?} {told:?}");
+        }
+        let ObjectLight::Reach(light) = studio_light(GameId::HaloReach, 0.0) else { unreachable!() };
+        let mut dark_lobes = *light;
+        for row in [1, 3] {
+            dark_lobes.terms[row] = [0.0; 4];
+        }
+        dark_lobes.terms[0][3] = 1.0;
+        dark_lobes.analytical = Some(([0.6, 0.0, 0.8], [1.0; 3]));
+        let got = shadow_direction(&ObjectLight::Reach(Arc::new(dark_lobes)), &free);
+        assert!((got[0] + 0.6).abs() < 1e-5 && got[1].abs() < 1e-5 && (got[2] + 0.8).abs() < 1e-5, "{got:?}");
     }
 
     #[test]
@@ -760,6 +885,8 @@ mod tests {
             contrast: 8.0,
             dead: false,
             blob: false,
+            camo: CasterCamo::default(),
+            seen: [0.0; 2],
         };
         let throttles = LevelThrottles {
             set: Default::default(),
@@ -790,6 +917,8 @@ mod tests {
             contrast: 8.0,
             dead: true,
             blob: false,
+            camo: CasterCamo::default(),
+            seen: [0.0; 2],
         };
         let of = |alpha, dead| alpha_of(&camera(), &caster, &ObjectShadowRules { alpha, dead, ..RULES }, 1.0);
         assert_eq!(of(ShadowAlpha::Halo3, DeadShadow::None), 0);
@@ -808,5 +937,36 @@ mod tests {
         assert!(ShadowCasterRules::halo4(ObjectType::Machine, &machine.root()).is_none());
         assert!(ShadowCasterRules::halo4(ObjectType::Crate, &crate_tag.root()).is_some_and(|rules| rules.blob));
         assert!(ShadowCasterRules::halo4(ObjectType::Biped, &biped.root()).is_some_and(|rules| !rules.blob));
+    }
+
+    /// With the Halo 4 kit: `ca_gore_valley`'s casting roots (crates and
+    /// vehicles, 89 by the census) take their light from the level's samples,
+    /// so their shadows fall by them: each a unit vector, some not straight
+    /// down. The control: an object without light falls straight down.
+    /// (Ported from Baboon `next/games/halo4/shadows.rs`.)
+    #[test]
+    fn gore_valley_casters_follow_their_samples() {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::objects::object_placement::CreationOptions;
+        use crate::scenario::scenario_zone_state::{LevelInputs, LoadedLevel};
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let scenario = "levels\\multi\\ca_gore_valley\\ca_gore_valley";
+        let inputs = LevelInputs { scenario, selection: None, creation: CreationOptions::default(), previous: None, threads: 4 };
+        let loaded = LoadedLevel::load(&tags, &inputs).unwrap_or_else(|error| panic!("{scenario}: {error}"));
+        let mut states = ObjectStates::new(Arc::clone(&loaded.objects), &ObjectClips::new(&tags));
+        loaded.lighter.light_all(&mut states);
+        // Halo 4 falls at least 0.4 down (Halo 4 Sapien 0x140BD6120).
+        let rules = ObjectShadowRules { direction_floor: Some(-0.4), ..RULES };
+        let casting: Vec<ObjectIndex> = loaded.objects.iter().filter(|(_, object)| object.parent.is_none() && object.casts_shadow).map(|(index, _)| index).collect();
+        let lit = casting.iter().filter(|&&index| matches!(states.row(index).light, ObjectLight::Halo4(_))).count();
+        let directions: Vec<[f32; 3]> = casting.iter().map(|&index| shadow_direction(&states.row(index).light, &rules)).collect();
+        let slanted = directions.iter().filter(|direction| direction[2] > -0.999).count();
+        eprintln!("ca_gore_valley: {} casting roots, {lit} lit by samples, {slanted} not straight down", casting.len());
+        assert!(casting.len() >= 50, "the census counts 89 casters");
+        assert!(lit > 0, "no caster is lit by the samples");
+        assert!(directions.iter().all(|d| ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() - 1.0).abs() < 1e-3));
+        assert!(slanted > 0, "every direction straight down: the samples did not reach the casters");
+        assert_eq!(shadow_direction(&ObjectLight::None, &rules), [0.0, 0.0, -1.0], "the control: no light, straight down");
     }
 }

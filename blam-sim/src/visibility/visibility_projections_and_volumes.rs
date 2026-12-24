@@ -9,6 +9,7 @@
 //! `plane3d_distance_to_point` convention, `n·p − d`, with outward normals:
 //! a point inside a volume is at a negative distance from every plane.
 
+use blam_tags::math::real_math::Aabb;
 use blam_tags::math::{RealPlane3d, RealPoint2d, RealPoint3d, RealRectangle2d, RealVector3d};
 
 use crate::scenario::scenario_constants::BspIndex;
@@ -102,6 +103,10 @@ pub struct VisibilityVolume {
     /// The plane of the portal it came through: BSP and collision plane
     /// index; `None` for the camera's own cluster.
     pub portal_plane: Option<(BspIndex, u32)>,
+    /// The box about [`Self::world_vertices`], which a sphere has to touch as
+    /// well. Halo CE alone tests it (Sapien `0x541780`, MCC tag_test
+    /// `0x82AB20`); `None` elsewhere.
+    pub world_bounds: Option<Aabb>,
 }
 
 /// Where a sphere lies against a volume.
@@ -118,6 +123,11 @@ pub enum SphereTest {
 /// `IntersectSphere6Planes2`, H3 MCC `0x18049AC30`; Reach
 /// `0x82766668` on 360 returns the same three answers).
 pub fn visibility_volume_test_sphere(v: &VisibilityVolume, c: RealPoint3d, r: f32) -> SphereTest {
+    if v.world_bounds.is_some_and(|bounds| {
+        [c.x, c.y, c.z].iter().enumerate().any(|(axis, at)| at - r > bounds.max[axis] || at + r < bounds.min[axis])
+    }) {
+        return SphereTest::Outside;
+    }
     let mut result = SphereTest::Inside;
     for plane in &v.planes {
         let distance = plane_distance(plane, c);
@@ -171,6 +181,7 @@ pub(crate) fn visibility_volume_build(basis: &ProjectionBasis, bounds: &RealRect
         region_cluster: 0,
         portal_nearest_z: 0.0,
         portal_plane: None,
+        world_bounds: None,
     })
 }
 

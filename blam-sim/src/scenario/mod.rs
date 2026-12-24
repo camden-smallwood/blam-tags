@@ -9,6 +9,7 @@
 // Ares names the file after its folder (`scenario/scenario.cpp`).
 #[allow(clippy::module_inception)]
 pub mod scenario;
+pub mod level_digest;
 pub mod level_edit;
 pub mod level_media;
 pub mod level_wind;

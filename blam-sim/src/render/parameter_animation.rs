@@ -220,7 +220,9 @@ impl Gen3Animation {
 
     fn clocked(&self, time: f64, phase: Option<f32>) -> f32 {
         match phase {
-            Some(phase) if self.holds_its_phase() => phase,
+            // Only its fraction (Sapien `0x140B5903E`): the function's curve
+            // runs from 0 to 1.
+            Some(phase) if self.holds_its_phase() => phase.fract(),
             phase => cycles(&self.function, time + f64::from(phase.unwrap_or(0.0)), self.period),
         }
     }
@@ -451,6 +453,13 @@ impl Dx9Animation {
         }
     }
 
+    /// This animation run as `kind`: the same function gives a number or a
+    /// color by what the pass reads (Halo 2 Sapien 0xA7CC41).
+    pub fn run_as(&self, kind: Dx9AnimationKind) -> Self {
+        let moves = if kind == self.kind { self.moves.clone() } else { OnceLock::new() };
+        Self { kind, moves, ..self.clone() }
+    }
+
     pub fn scalar(&self, time: f64, owner: AnimationOwner<'_>) -> f32 {
         self.function.evaluate(self.input(time, owner), self.range(owner))
     }
@@ -503,14 +512,13 @@ impl Dx9Animation {
     }
 }
 
-/// The last value or color of a parameter's animations, as they overwrite
-/// one another in the game.
+/// The first value or color of a parameter's animations: a draw reads the
+/// first of the parameter's overlays alone (Halo 2 Sapien 0xA80C06).
 pub fn animated_vector(animations: &[Dx9Animation], time: f64, owner: AnimationOwner<'_>) -> Option<[f32; 4]> {
     animations
         .iter()
-        .rev()
         .find(|animation| !animation.is_transform())
-        .map(|last| last.vector(time, owner))
+        .map(|first| first.vector(time, owner))
 }
 
 /// The bytes of a `mapping_function`, as the engine's H2 function.
@@ -684,12 +692,35 @@ mod tests {
         let shift = 7.0 * 1.37317f32;
         assert!(near(at(Gen3Clock::ScaledIndexShift, 4103.0, &MaterialRules::ODST), (0.5 + shift).fract()));
         assert!(near(at(Gen3Clock::PeriodicIndexShift, 0.0, &MaterialRules::REACH), 0.0));
+        assert!(near(at(Gen3Clock::PeriodicIndexShift, 7.0, &MaterialRules::REACH), shift.fract()), "a copy stays on the curve");
         assert!(!gen3("unique_id", Gen3Clock::PeriodicIndexShift).moves(true, &MaterialRules::REACH));
         assert!(gen3("unique_id", Gen3Clock::ScaledIndexShift).moves(true, &MaterialRules::ODST));
         // `time` is a clock to ODST's screen shaders alone.
         let screen = gen3("time", Gen3Clock::ScaledIndexScreen);
         assert!(screen.moves(false, &MaterialRules::ODST));
         assert!(!gen3("time", Gen3Clock::ScaledIndexShift).moves(false, &MaterialRules::ODST));
+    }
+
+    /// `evaluate_function` in Halo 3, ODST and Reach: a parameter that names
+    /// neither an input nor a range runs on the clock with a range of 0, on an
+    /// object as on a level part. The control: a named input on the object
+    /// reads the object's value.
+    #[test]
+    fn nothing_named_runs_on_time() {
+        let list = [(FunctionName::of("power"), 0.75)];
+        let object = AnimationOwner::Object { functions: FunctionsAt::fixed(&list), number: 0.0, interpolators: FunctionsAt::EMPTY };
+        for (clock, rules) in [
+            (Gen3Clock::IndexShift, &MaterialRules::HALO3),
+            (Gen3Clock::ScaledIndexShift, &MaterialRules::ODST),
+            (Gen3Clock::PeriodicIndexShift, &MaterialRules::REACH),
+        ] {
+            let unnamed = gen3("", clock);
+            for owner in [object, LEVEL] {
+                let (input, range) = unnamed.inputs(2.25, owner, rules);
+                assert!(near(input, 0.25) && range == 0.0, "{clock:?}: {input} {range}");
+            }
+            assert_eq!(gen3("power", clock).sample(2.25, object, rules), 0.75, "{clock:?}: control");
+        }
     }
 
     /// Halo 3 Sapien `0x1407F3C00` and `0x1407F4F00`.

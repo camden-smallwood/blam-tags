@@ -1037,14 +1037,15 @@ pub fn tag_stem(path: &str) -> String {
 /// `part_is_renderable` (halo3.dll 0x18069EB90; Ares
 /// `render/render_mesh.cpp:414-423`) refuses a lightmap-only part (the
 /// invisible surfaces baked only to feed the lightmapper), and a part whose
-/// render method is NONE or names no shader. It is the only part-type test on
+/// render method is NONE or names no shader. ODST Sapien's (0x1408BA090) refuses
+/// its light blockers too, a type Halo 3 does not have. It is the only part-type test on
 /// the structure, object and instance paths, so the not-drawn and
 /// shadow-only types still draw.
 pub fn part_draws(
     part: &RenderMeshPart,
     materials: &[RenderModelMaterial],
 ) -> bool {
-    part.part_type != GeometryPartType::LightmapOnly
+    !matches!(part.part_type, GeometryPartType::LightmapOnly | GeometryPartType::LightBlocker)
         && materials
             .get(usize::from(part.material_index))
             .is_some_and(|material| !material.shader_path.trim().is_empty())
@@ -1446,6 +1447,7 @@ mod tests {
         // Lightmap-only, an empty shader and a material past the end all
         // stay out; the not-drawn and shadow-only types still draw.
         assert!(!part_draws(&part(GeometryPartType::LightmapOnly, 0), &materials));
+        assert!(!part_draws(&part(GeometryPartType::LightBlocker, 0), &materials));
         assert!(!part_draws(&part(GeometryPartType::OpaqueShadowCasting, 1), &materials));
         assert!(!part_draws(&part(GeometryPartType::OpaqueShadowCasting, 2), &materials));
         assert!(part_draws(&part(GeometryPartType::OpaqueNotDrawn, 0), &materials));

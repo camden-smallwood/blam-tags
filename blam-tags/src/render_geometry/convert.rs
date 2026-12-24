@@ -1987,6 +1987,16 @@ fn halo2_weights(weights: [f32; 4]) -> [f32; 4] {
     [first, b, c, d].map(|byte| byte as f32 / 255.0)
 }
 
+/// A skinned section's vertex as Halo 2's vertex buffer holds it: its stored
+/// slots in their order, a NONE index as the section's first node
+/// ([`H2SectionSkin::slots`], Halo 2 MCC Sapien 0x61B0F0), the weights as
+/// [`halo2_weights`] makes them.
+pub(crate) fn halo2_skin(vertex: &mut VertexIn, skin: &H2SectionSkin, stored: [(i32, f32); 4]) {
+    let slots = skin.slots(stored);
+    vertex.nodes = slots.map(|(node, _)| u8::try_from(node).unwrap_or(0));
+    vertex.weights = halo2_weights(slots.map(|(_, weight)| weight));
+}
+
 /// The per-vertex color of a light, `value * 255` cut to a byte (0x61A900).
 fn halo2_light_color(color: [f32; 3]) -> [f32; 3] {
     color.map(|value| (value * 255.0).floor().clamp(0.0, 255.0) / 255.0)
@@ -2105,9 +2115,7 @@ impl MeshReader for Halo2Reader<'_> {
             lod_vertices.push([x, y, z, u, v]);
             vertex.color = halo2_light_color(vertex.color);
             if let Some(skin) = skin {
-                let influences = skin.resolve(halo2_influences(row));
-                vertex.nodes = influences.map(|(node, _)| u8::try_from(node).unwrap_or(0));
-                vertex.weights = halo2_weights(influences.map(|(_, weight)| weight));
+                halo2_skin(&mut vertex, skin, halo2_influences(row));
             }
             out.vertex(number as u32, &vertex);
         }
@@ -2670,6 +2678,40 @@ mod tests {
             }).collect();
             assert_eq!(originals, [0, 1, 2, 1, 2, 3]);
         }
+    }
+
+    /// The transfer stream follows the vertices through a palette split: each
+    /// corner of each piece reads the nine terms of the vertex it was copied
+    /// from, 36 bytes a vertex, a vertex shared by both pieces in each.
+    #[test]
+    fn the_prt_stream_follows_the_copies() {
+        let mut input = mesh(LevelVertexLayout::Halo4Skinned, 2, |at| (at % 2) as u8);
+        for (at, vertex) in input.vertices.iter_mut().enumerate() {
+            vertex.prt = std::array::from_fn(|term| (at * 10 + term) as f32);
+        }
+        input.plan.streams.push(VertexStream::PrtQuadratic);
+        input.indices = vec![0, 1, 2, 1, 2, 3];
+        input.plan.parts = vec![part(0, 3), part(3, 3)];
+        input.plan.node_maps = vec![[5, 6].into(), [8, 9].into()];
+        input.keep_source = true;
+        let (geometry, _) = build(&Meshes(vec![input]), &GeometryParams::model(2, false), 1);
+        let pieces = &geometry.meshes[0].pieces;
+        assert_eq!(pieces.len(), 2, "split by the palette");
+        let mut corners = 0;
+        for piece in pieces.iter() {
+            let source = piece.source_vertices.as_ref().expect("the piece keeps its sources");
+            let (_, range) = piece.streams.iter().find(|(stream, _)| *stream == VertexStream::PrtQuadratic).expect("the transfer stream");
+            let bytes = range.bytes();
+            for corner in piece.indices.iter() {
+                let corner = corner as usize;
+                let original = source.original(corner).expect("a copied vertex");
+                let terms: Vec<f32> = bytes[corner * 36..corner * 36 + 36].as_chunks::<4>().0.iter().map(|real| f32::from_le_bytes(*real)).collect();
+                let wanted: Vec<f32> = (0..9).map(|term| (original * 10 + term) as f32).collect();
+                assert_eq!(terms, wanted, "corner {corner} is vertex {original}");
+                corners += 1;
+            }
+        }
+        assert_eq!(corners, 6);
     }
 
     #[test]

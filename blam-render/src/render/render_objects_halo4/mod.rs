@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
 use blam_sim::render_methods::render_method_forms::{ExternTexture, FinishedMaterial, MethodPlace};
-use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
+use blam_sim::render_methods::surface_shader::{SurfaceShader, geometry_shader};
 use blam_sim::scenario::scenario_lightmap::LightmapKind;
 use blam_sim::scenario::scenario_lightmap_halo4::{Halo4BspLighting, Halo4Entry, MINIMUM_DIRECT_UNDER_SHADOW};
 use blam_tags::TagReferenceAt;
@@ -51,10 +51,14 @@ use crate::render::render_transparents::TRANSPARENT_ENTRY;
 use crate::render::views::game_views::Halo4Game;
 use crate::render_methods::dressed::{Dressed, EntryRest};
 use crate::render_methods::gen3_entries::{ALBEDO_DECAL, EntrySpec, FRINGE, H4_SHADOW_POLICY, halo4};
-use crate::render_methods::gen3_material::Gen3Material;
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::gen3_material::{Gen3Material, NO_PASSES_HERE};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, Unmade, made_or_stand_in};
 use crate::render_methods::material_refresh::MaterialOrigin;
-use crate::render_methods::render_method_submit::{MaterialEntry, MaterialPasses, MaterialTexture};
+use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
+use crate::render_methods::render_method_submit::{
+    DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, PassRef, Sharing, VertexKind, ViewVariant,
+    next_revision,
+};
 
 // ------------------------------------------------- what a material says of a part
 
@@ -140,21 +144,30 @@ impl<'a> H4Surface<'a> {
 /// The finished shader that `key` names.
 pub(super) fn keyed_shader(cx: &MaterialBuild<'_>, key: &SurfaceKey) -> SurfaceShader {
     let slot = key.shader.as_ref().map(|shader| TagReferenceAt { group: shader.group, name: shader.name.as_str() });
-    surface_shader(cx.tags, slot)
+    geometry_shader(cx.tags, slot)
 }
 
-/// `made` as the material of `key`; an error becomes a note.
-pub(super) fn material_entry(cx: &MaterialBuild<'_>, key: &SurfaceKey, made: Result<Arc<dyn MaterialPasses>, String>) -> Option<MaterialEntry> {
-    match made {
-        Ok(passes) => {
-            let origin = key.shader.clone().map(|shader| MaterialOrigin { shader, place: key.at.clone() });
-            Some(MaterialEntry { passes, origin, wants_scope_camera: false })
-        }
-        Err(why) => {
+/// What `make` makes of `shader` as the material of `key`; an error becomes a
+/// note. A material we fail to make draws `shaders\missing` in its place, by
+/// the rule the game keeps for one that is missing or can't be read (H4
+/// 0x140BFA110, [`geometry_shader`]); Halo 2 Anniversary's kit has none, and
+/// its part stays undrawn.
+pub(super) fn material_entry(
+    cx: &MaterialBuild<'_>,
+    key: &SurfaceKey,
+    shader: &SurfaceShader,
+    make: impl Fn(&SurfaceShader) -> Result<Arc<dyn MaterialPasses>, String>,
+) -> Option<MaterialEntry> {
+    let passes = made_or_stand_in(cx, key.shader.as_ref(), shader, |shader| {
+        H4Surface::of(shader).ok_or(Unmade::Nothing)?;
+        make(shader).map_err(|why| {
+            let unmade = if why == NO_PASSES_HERE { Unmade::Nothing } else { Unmade::Failed };
             cx.tags.note(why);
-            None
-        }
-    }
+            unmade
+        })
+    })?;
+    let origin = key.shader.clone().map(|shader| MaterialOrigin { shader, place: key.at.clone() });
+    Some(MaterialEntry { passes, origin, wants_scope_camera: false })
 }
 
 /// The material of a part in one of the two queues of see-through parts that
@@ -184,15 +197,62 @@ fn queued_with(
     prt: PrtKind,
     inputs: SurfaceInputs,
 ) -> Result<Arc<dyn MaterialPasses>, String> {
-    match Gen3Material::new(cx, shader, queue, light, prt, inputs.clone()) {
-        Ok(passes) => Ok(passes),
-        Err(why) => {
-            cx.tags.note(why);
-            let mut silent = Dressed::new(Gen3Material::new(cx, shader, own, light, prt, inputs)?);
+    let made = Gen3Material::new(cx, shader, queue, light, prt, inputs.clone());
+    Ok(queue_place(made, || Gen3Material::new(cx, shader, own, light, prt, inputs), |why| cx.tags.note(why)))
+}
+
+/// The material of a queued part: `queued` when its shader has the queue's
+/// technique, otherwise one that draws nothing. The part keeps its place in
+/// either case. Sapien's draw (S 0x140C29290) sets up the entry point it is
+/// asked for (0x140C4FCE0) and, when the shader lacks it, only reports "failed
+/// to load entry point" (0x140C298EF -> 0x140C29A6D) and draws nothing; it
+/// never tries another entry, so a shader with neither technique holds its
+/// place the same way.
+fn queue_place(
+    queued: Result<Arc<Gen3Material>, String>,
+    own: impl FnOnce() -> Result<Arc<Gen3Material>, String>,
+    mut note: impl FnMut(String),
+) -> Arc<dyn MaterialPasses> {
+    let why = match queued {
+        Ok(passes) => return passes,
+        Err(why) => why,
+    };
+    note(why);
+    match own() {
+        Ok(own) => {
+            let mut silent = Dressed::new(own);
             silent.rest = EntryRest::Nothing;
-            Ok(silent.build())
+            silent.build() as Arc<dyn MaterialPasses>
+        }
+        Err(why) => {
+            note(why);
+            Arc::new(PlaceHolder(next_revision())) as Arc<dyn MaterialPasses>
         }
     }
+}
+
+/// A queued part whose shader could make no material: it draws nothing and
+/// keeps its place in the queue.
+struct PlaceHolder(u64);
+
+impl MaterialPasses for PlaceHolder {
+    fn revision(&self) -> u64 {
+        self.0
+    }
+
+    fn pass(&self, _entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
+        None
+    }
+
+    fn facts(&self, _entry: EntryName) -> EntryFacts {
+        EntryFacts { sharing: Sharing::Draw, animates: false, variant: ViewVariant::default(), copies_frame: None, instanced: false }
+    }
+
+    fn bind(&self, _entry: EntryName, _draw: &DrawContext<'_>, _out: &mut BindingWriter<'_>) {}
+
+    fn images(&self, _visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {}
+
+    fn passes(&self, _visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {}
 }
 
 /// `material`, answering the sorted transparents with its soft edge and nothing
@@ -241,7 +301,7 @@ impl ModelRules for H4ModelRules {
 impl H4ModelRules {
     fn requests_with_ao(self, part: &PartRequest<'_>, ao: Option<Halo4Entry>, uv: bool) -> Vec<PartMaterial> {
         let slot = part.shader.and_then(|shader| Some(TagReferenceAt { group: shader.group?, name: &shader.path }));
-        let shader = surface_shader(part.tags, slot);
+        let shader = geometry_shader(part.tags, slot);
         let Some(surface) = H4Surface::of(&shader) else { return Vec::new() };
         let prt = PrtKind::of(self.game, part.mesh);
         let look = Look::of(surface);
@@ -266,13 +326,14 @@ impl H4ModelRules {
             (Some(lightmap), Some(entry)) => model_ao_inputs(cx, lightmap, entry),
             _ => SurfaceInputs::default(),
         };
-        let own = || Gen3Material::new(cx, &shader, entries, LightKind::Probe, prt, inputs.clone());
-        let made: Result<Arc<dyn MaterialPasses>, String> = match list {
-            EntryList::Own => own().map(|material| material as Arc<dyn MaterialPasses>),
-            EntryList::Queue => queued_with(cx, &shader, entries, halo4::object_shadow_policy(uv), LightKind::Probe, prt, inputs.clone()),
-            EntryList::SoftEdge => own().map(soft_edge),
-        };
-        material_entry(cx, key, made)
+        material_entry(cx, key, &shader, |shader| {
+            let own = || Gen3Material::new(cx, shader, entries, LightKind::Probe, prt, inputs.clone());
+            match list {
+                EntryList::Own => own().map(|material| material as Arc<dyn MaterialPasses>),
+                EntryList::Queue => queued_with(cx, shader, entries, halo4::object_shadow_policy(uv), LightKind::Probe, prt, inputs.clone()),
+                EntryList::SoftEdge => own().map(soft_edge),
+            }
+        })
     }
 }
 
@@ -576,6 +637,86 @@ mod tests {
         assert_eq!(drawn(blended, Transparent), [(Own, Transparent, PartRole::Drawn)]);
         for queue in [TransparentAsDecal, ShadowedTransparent] {
             assert_eq!(drawn(blended, queue), [(Queue, queue, PartRole::Drawn)], "only there");
+        }
+    }
+
+    /// Sapien's draw only reports a missing entry point (S 0x140C29290), so a
+    /// part whose shader has neither technique still holds its queue place.
+    #[test]
+    fn a_queued_part_with_neither_technique_keeps_its_place() {
+        let mut notes = Vec::new();
+        let held = queue_place(Err("no queue technique".into()), || Err("no own technique".into()), |why| notes.push(why));
+        assert_eq!(notes, ["no queue technique", "no own technique"]);
+        let mut drawn = 0;
+        held.passes(&mut |_, _, _| drawn += 1);
+        assert_eq!(drawn, 0, "it draws nothing");
+        let again = queue_place(Err(String::new()), || Err(String::new()), |_| {});
+        assert_ne!(held.revision(), again.revision(), "each is a material of its own");
+    }
+
+    /// With `BLAM_TEST_H4EK` (port of
+    /// `shadow_policy_resolution_keeps_a_material_with_no_preview_or_policy_pass`):
+    /// Valhalla's vines as an open document, blended, with each shadow policy,
+    /// on `forge_lightmap_postprocess`, a screen-only shader with neither an
+    /// object pass nor a policy pass. (The vines' tag carries the `Transparent
+    /// Shadow Policy` field; the leaves' older layout has none to set.) The part goes to the queue alone and its
+    /// material keeps the place there, drawing nothing (S 0x140C29290).
+    #[test]
+    fn a_queued_material_with_no_object_or_policy_pass_keeps_its_place() {
+        use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
+        use blam_sim::tag_files::{TagKit, test_kits};
+        use blam_tags::{OpenTag, OpenTags, TagFieldData, TagFile, TagReferenceData, TagStore, TagVersion};
+
+        use crate::cache::texture_table::TextureTable;
+        use crate::main::load_pool::RequestSink;
+        use crate::render::render_world::MaterialStores;
+        use crate::render_methods::material_build::PassStore;
+
+        const VINES: &str = r"levels\multi\z11_valhalla\materials\valhalla_plant_vines";
+        const SCREEN_ONLY: &str = r"shaders\material_shaders\explicit_shaders\lighting\forge_lightmap_postprocess";
+        let Some(kit) = test_kits::kit(GameId::Halo4) else { return };
+        let policies = [
+            ("render as decal (cheap)", TransparentShadowPolicy::RenderAsDecal, PartKind::TransparentAsDecal),
+            ("render with material (expensive)", TransparentShadowPolicy::RenderWithMaterial, PartKind::ShadowedTransparent),
+        ];
+        for (id, (option, policy, kind)) in (1u64..).zip(policies) {
+            let mut leaves = TagFile::clone(&kit.tags().raw((b"mat ", VINES)).unwrap_or_else(|why| panic!("{VINES}: {why}")));
+            {
+                let mut root = leaves.root_mut();
+                let shader = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"mats"), SCREEN_ONLY.to_owned())) };
+                root.field_mut("material shader").expect("its shader").set(TagFieldData::TagReference(shader)).expect("a reference");
+                root.field_mut("alpha blend mode").expect("its blend").set_option("alpha_blend").expect("alpha blend");
+                root.field_mut("Transparent Shadow Policy").expect("its policy").set_option(option).expect("a policy");
+            }
+            let open = OpenTags::default();
+            let key = kit.tags().key((b"mat ", VINES)).expect("a key");
+            open.set(key.clone(), OpenTag { tag: Arc::new(leaves), version: TagVersion::Document { id, revision: 0 } });
+            let store = TagStore::new(Arc::clone(kit.store().backend()), kit.store().instances().clone(), open);
+            let document = TagKit::new(store, kit.definitions_root().into(), kit.forms().clone());
+            let tags = document.tags();
+            let stores = MaterialStores {
+                shaders: ShaderLibrary::new(ShaderLibraryConfig::default()),
+                passes: PassStore::default(),
+                textures: TextureTable::new(document),
+                anisotropy_level: 1.0,
+                sink: RequestSink::none(),
+            };
+            let session = stores.session(&tags);
+            let cx = stores.build(GameId::Halo4, &tags, &session);
+
+            let place = ObjectPlace { list: EntryList::Queue, prt: PrtKind::None, uv: false, ao: None };
+            let key = SurfaceKey { shader: Some(key), at: MethodPlace::Tag, place: place.number() };
+            let shader = keyed_shader(&cx, &key);
+            let surface = H4Surface::of(&shader).unwrap_or_else(|| panic!("{option}: the document bakes"));
+            assert!(surface.shadow_policy() == policy, "{option}");
+            assert_eq!(drawn(Look::of(surface), kind), [(EntryList::Queue, kind, PartRole::Drawn)], "{option}: the queue alone");
+            let made = |entries| Gen3Material::new(&cx, &shader, entries, LightKind::Probe, PrtKind::None, SurfaceInputs::default()).is_ok();
+            assert!(!made(halo4::object_entries(None, false)), "{option}: no object pass");
+            assert!(!made(halo4::object_shadow_policy(false)), "{option}: no policy pass");
+            let entry = H4ModelRules { game: GameId::Halo4 }.material(&cx, &key).unwrap_or_else(|| panic!("{option}: the part keeps its place"));
+            let mut passes = 0;
+            entry.passes.passes(&mut |_, _, _| passes += 1);
+            assert_eq!(passes, 0, "{option}: and draws nothing");
         }
     }
 

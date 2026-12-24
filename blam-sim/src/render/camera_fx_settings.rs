@@ -1246,6 +1246,12 @@ impl Default for SelfIllum {
 }
 
 impl ExposureStops {
+    /// What self-illumination is held at under these stops: `2^(own stops −
+    /// stops)`. Halo 3 and ODST scale every dynamic light by it as well.
+    pub fn illum_scale(&self) -> f32 {
+        ((self.stops - self.illum.preferred) * self.illum.scale + self.illum.preferred - self.stops).exp2()
+    }
+
     pub fn exposure(&self) -> [f32; 4] {
         let exposure = self.stops.exp2();
         [exposure / 8.0, 8.0, exposure, 1.0]
@@ -1253,7 +1259,7 @@ impl ExposureStops {
 
     pub fn alt_exposure(&self) -> [f32; 4] {
         let [dark, _, exposure, _] = self.exposure();
-        let illum = ((self.stops - self.illum.preferred) * self.illum.scale + self.illum.preferred - self.stops).exp2();
+        let illum = self.illum_scale();
         [illum, illum * dark, exposure, 0.0]
     }
 }

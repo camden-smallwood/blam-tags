@@ -97,8 +97,16 @@ fn a_template_parameter_takes_the_animations_it_is_flagged_for() {
     }
     for property in ["bitmap scale z", "bitmap translation z"] {
         assert!(!flat.takes_animation(property) && volume.takes_animation(property), "{property}");
+        // A particle's postprocess (0x6C6000) skips 0x831990: only 0x837BF0
+        // stands between its 2D map and a volume's property.
+        assert!(flat.takes_animation_after(property, false), "{property}");
     }
     assert!(!volume.takes_animation("bitmap rotation axis x") && !volume.takes_animation("value"));
+    // Without the load step the compiler still wants `animated`, and a
+    // bitmap's own flags; a value or a color takes any property (0x837C84).
+    assert!(!flat.takes_animation_after("bitmap rotation axis x", false));
+    assert!(!parameter(ParameterKind::Color, 0, "2D", 0).takes_animation_after("color", false));
+    assert!(color.takes_animation_after("value", false) && value.takes_animation_after("bitmap translation x", false));
 }
 
 #[test]
@@ -233,4 +241,40 @@ fn pass_options_decode_by_name() {
     assert_eq!(ParameterKind::named(&shown("color")), Some(ParameterKind::Color));
     assert_eq!(ParameterKind::named(&shown("switch")), Some(ParameterKind::Switch));
     assert_eq!(ParameterKind::named(""), None);
+}
+
+fn halo2_pass(path: &str) -> Option<std::sync::Arc<H2ShaderPass>> {
+    let kit = crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo2)?;
+    Some(kit.tags().runtime::<H2ShaderPass>((b"spas", path), &()).unwrap_or_else(|error| panic!("{path}: {error}")))
+}
+
+/// The kit's `z_prepass` writes depth alone: its channels are `custom` and
+/// its `channel state` sets none, and its pixel shader is solid white, which
+/// would show through whatever is translucent over it.
+#[test]
+fn a_depth_prepass_writes_no_color() {
+    let Some(pass) = halo2_pass(r"shaders\shader_passes\z_prepass\z_prepass") else { return };
+    let implementation = pass.implementations.first().expect("an implementation");
+    assert_eq!(implementation.channels, ChannelMask::Custom);
+    assert_eq!(implementation.custom_channels, Some([false; 4]));
+}
+
+/// The kit's passes by their `cull state` (`cull_from_mode`): a lightmap
+/// pass with an empty block culls as the frame, the decorator's lightmap and
+/// `water_static` draw both sides, and `shadow_generate`'s implementations
+/// 1, 2 and 3 are CW, CCW, CW.
+#[test]
+fn kit_passes_carry_their_cull_state() {
+    for (path, implementation, expected) in [
+        (r"shaders\shader_passes\lightmap\lightmap_tex_detail", 0, Dx9Cull::Frame),
+        (r"shaders\shader_passes\lightmap\decorator", 0, Dx9Cull::None),
+        (r"shaders\shader_passes\water\water_static", 0, Dx9Cull::None),
+        (r"shaders\shader_passes\shadow\shadow_generate", 1, Dx9Cull::Frame),
+        (r"shaders\shader_passes\shadow\shadow_generate", 2, Dx9Cull::Front),
+        (r"shaders\shader_passes\shadow\shadow_generate", 3, Dx9Cull::Frame),
+    ] {
+        let Some(pass) = halo2_pass(path) else { return };
+        let read = pass.implementations.get(implementation).unwrap_or_else(|| panic!("{path} has no implementation {implementation}")).cull;
+        assert_eq!(read, expected, "{path} implementation {implementation}");
+    }
 }

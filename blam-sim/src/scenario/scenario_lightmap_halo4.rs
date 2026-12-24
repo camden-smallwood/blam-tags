@@ -17,7 +17,7 @@ use blam_tags::math::floating_point_tools::half_to_f32;
 use blam_tags::render_geometry::VertexRange;
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::geometry::geometry_sampling::StoredTexels;
+use crate::geometry::geometry_sampling::{StoredTexels, shade};
 use crate::geometry::lightprobe_definitions::StoredProbe;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{HALO4_TEXTURES, LightmapBsp, LightmapKind};
@@ -386,19 +386,25 @@ pub fn halo4_per_pixel_sample(t: &Halo4LightmapTexels, uv: [f32; 2]) -> Halo4Vmf
     DEFAULT_LIGHTING
 }
 
-/// The per-vertex probe of texel `index` (`sample_lightprobe_texture_565_vs`
-/// in `vmf.fxh`, decoded on the CPU `[inferred: the shader's decode]`):
-/// texel `(index % 1024, index / 1024)`; layers 0 / 1 the direct / indirect
-/// color, 2–4 `sh1..3`; directions `(sh1.r, sh2.r, sh3.r)·2 − 1` and
+/// The three channels of texel `index` of `layer`, counted along the rows.
+fn vertex_texel(map: &StoredTexels, layer: u32, index: i64) -> Option<[f32; 4]> {
+    let index = u32::try_from(index).ok()?;
+    map.texel_unorm565(layer, index.checked_rem(map.width)?, index.checked_div(map.width)?)
+}
+
+/// The per-vertex probe of texel `index` as the CPU sampler decodes it (Halo
+/// 2 Anniversary Sapien `0x1405938B0`, Halo 4 Sapien `0x140595900`; the
+/// shader's `sample_lightprobe_texture_565_vs` in `vmf.fxh` has the same
+/// layout): texel `(index % width, index / width)`; layers 0 / 1 the direct /
+/// indirect color, 2–4 `sh1..3`; directions `(sh1.r, sh2.r, sh3.r)·2 − 1` and
 /// `(sh1.b, sh2.b, sh3.b)·2 − 1`; intensity `exp(log(1/512)·sh3.g)` × the
 /// per-vertex scalar; sun `sh2.g`, AO `sh1.g`.
+///
+/// Without the bitmap, or with one of another depth than 5 or 6, the default
+/// lighting. `None`: the bitmap has no such texel.
 pub fn halo4_per_vertex_sample(t: &Halo4LightmapTexels, index: i64) -> Option<Halo4Vmf> {
-    let pv = t.per_vertex.as_ref()?;
-    if index < 0 || pv.layers < 5 {
-        return None;
-    }
-    let (x, y) = ((index % 1024) as u32, (index / 1024) as u32);
-    let l = |k: u32| pv.texel(k, x, y);
+    let Some(pv) = t.per_vertex.as_ref().filter(|map| matches!(map.layers, 5 | 6)) else { return Some(DEFAULT_LIGHTING) };
+    let l = |k: u32| vertex_texel(pv, k, index);
     let (c0, c1, s1, s2, s3) = (l(0)?, l(1)?, l(2)?, l(3)?, l(4)?);
     let s = |v: f32| v * 2.0 - 1.0;
     let dd = [s(s1[0]), s(s2[0]), s(s3[0])];
@@ -411,6 +417,36 @@ pub fn halo4_per_vertex_sample(t: &Halo4LightmapTexels, index: i64) -> Option<Ha
         [di[0], di[1], di[2], direction_w(di)],
         [c1[0] * ki, c1[1] * ki, c1[2] * ki, s1[1]],
     ])
+}
+
+/// The corner of a triangle whose per-vertex probe lights a point with these
+/// weights: the heaviest alone, nothing is blended (Halo 2 Anniversary Sapien
+/// `0x140593978`–`0x1405939B5`, Halo 4 Sapien `0x1405959C8`).
+pub fn halo4_nearest_corner([a, b, c]: [f32; 3]) -> usize {
+    if b >= c {
+        usize::from(b >= a)
+    } else if c >= a {
+        2
+    } else {
+        0
+    }
+}
+
+/// An instance's probe under the occlusion painted on its vertices (Halo 2
+/// Anniversary Sapien `0x140593DC9`): the texels of the three corners blended
+/// by the point's weights, both lobes' colors × twice the green
+/// (`0x140593F5B`), the red the analytic light and the blue the AO. Here the
+/// three corners are blended, unlike the per-vertex probes.
+///
+/// Without the bitmap, or with one of several layers, the default lighting.
+/// `None`: the bitmap has no such texel.
+pub fn halo4_per_vertex_ao_sample(t: &Halo4LightmapTexels, probe: &Halo4Vmf, corners: [i64; 3], [_, s, u]: [f32; 3]) -> Option<Halo4Vmf> {
+    let Some(map) = t.per_vertex_ao.as_ref().filter(|map| map.layers == 1) else { return Some(DEFAULT_LIGHTING) };
+    let [a, b, c] = corners.map(|index| vertex_texel(map, 0, index));
+    let (a, b, c) = (a?, b?, c?);
+    let [analytic, light, occlusion] = std::array::from_fn(|k| shade(a[k], b[k], c[k], s, u));
+    let color = |lobe: [f32; 4], w: f32| [lobe[0] * 2.0 * light, lobe[1] * 2.0 * light, lobe[2] * 2.0 * light, w];
+    Some([probe[0], color(probe[1], analytic), probe[2], color(probe[3], occlusion)])
 }
 
 /// Whether `game` is one this module reads.
@@ -441,6 +477,72 @@ mod tests {
         assert_eq!(CLEARED_VMF[3], [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(Halo4Entry::StaticPerPixelFloatingShadow.number(), 6);
         assert_eq!(Halo4Entry::VertexColorLighting.number(), 17);
+    }
+
+    fn words(words: &[u16]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    fn word(r: u16, g: u16, b: u16) -> u16 {
+        (r << 11) | (g << 5) | b
+    }
+
+    /// Two texels a row, two rows: texel 3 is `(1, 1)` of every layer.
+    #[test]
+    fn a_vertex_probe_divides_each_channel_by_its_own_largest_value() {
+        use blam_tags::bitmap::BitmapFormat;
+        let stored = [word(3, 5, 7), word(9, 11, 13), word(20, 33, 6), word(4, 17, 25), word(12, 10, 19)];
+        let bytes: Vec<u16> = stored.iter().flat_map(|word| [0, 0, 0, *word]).collect();
+        let t = Halo4LightmapTexels {
+            per_vertex: StoredTexels::from_raw(BitmapFormat::R5g6b5, 2, 2, 5, words(&bytes)),
+            per_vertex_scalars: [2.0, 3.0],
+            ..Default::default()
+        };
+        let got = halo4_per_vertex_sample(&t, 3).unwrap();
+        let e = hdr_exponent(10.0 / 63.0);
+        let signed = |v: f32| v / 31.0 * 2.0 - 1.0;
+        let (dd, di) = ([signed(20.0), signed(4.0), signed(12.0)], [signed(6.0), signed(25.0), signed(19.0)]);
+        let want = [
+            [dd[0], dd[1], dd[2], direction_w(dd)],
+            [3.0 / 31.0 * 2.0 * e, 5.0 / 63.0 * 2.0 * e, 7.0 / 31.0 * 2.0 * e, 17.0 / 63.0],
+            [di[0], di[1], di[2], direction_w(di)],
+            [9.0 / 31.0 * 3.0 * e, 11.0 / 63.0 * 3.0 * e, 13.0 / 31.0 * 3.0 * e, 33.0 / 63.0],
+        ];
+        for (got, want) in got.iter().flatten().zip(want.iter().flatten()) {
+            assert!((got - want).abs() < 1e-6, "{got} against {want}");
+        }
+        // The control: widened to bytes first, the same word is another number.
+        let widened = t.per_vertex.as_ref().unwrap().texel(0, 1, 1).unwrap();
+        assert!((widened[0] - 3.0 / 31.0).abs() > 1e-4, "{widened:?}");
+        assert_eq!(halo4_per_vertex_sample(&t, 4), None, "past the last texel");
+        assert_eq!(halo4_per_vertex_sample(&Halo4LightmapTexels::default(), 3), Some(DEFAULT_LIGHTING));
+    }
+
+    #[test]
+    fn the_heaviest_corner_lights_a_point_alone() {
+        assert_eq!(halo4_nearest_corner([0.5, 0.3, 0.2]), 0);
+        assert_eq!(halo4_nearest_corner([0.3, 0.5, 0.2]), 1);
+        assert_eq!(halo4_nearest_corner([0.2, 0.3, 0.5]), 2);
+        // Of equals the game takes the second corner before the first, and
+        // the third only where it is heavier than the second.
+        assert_eq!(halo4_nearest_corner([0.4, 0.4, 0.2]), 1);
+        assert_eq!(halo4_nearest_corner([0.4, 0.2, 0.4]), 2);
+        assert_eq!(halo4_nearest_corner([0.2, 0.4, 0.4]), 1);
+    }
+
+    #[test]
+    fn painted_occlusion_scales_the_instances_probe() {
+        use blam_tags::bitmap::BitmapFormat;
+        let texels = [word(0, 0, 0), word(31, 63, 0), word(0, 63, 31)];
+        let t = Halo4LightmapTexels { per_vertex_ao: StoredTexels::from_raw(BitmapFormat::R5g6b5, 3, 1, 1, words(&texels)), ..Default::default() };
+        let probe = [[0.0, 0.0, 1.0, 0.1], [1.0, 2.0, 3.0, 0.9], [0.0, 1.0, 0.0, 0.2], [4.0, 5.0, 6.0, 0.9]];
+        let got = halo4_per_vertex_ao_sample(&t, &probe, [0, 1, 2], [0.25, 0.5, 0.25]).unwrap();
+        // Green 0.75 of its largest: the colors by 1.5.
+        let want = [probe[0], [1.5, 3.0, 4.5, 0.5], probe[2], [6.0, 7.5, 9.0, 0.25]];
+        for (got, want) in got.iter().flatten().zip(want.iter().flatten()) {
+            assert!((got - want).abs() < 1e-5, "{got} against {want}");
+        }
+        assert_eq!(halo4_per_vertex_ao_sample(&Halo4LightmapTexels::default(), &probe, [0, 1, 2], [1.0, 0.0, 0.0]), Some(DEFAULT_LIGHTING));
     }
 
     #[test]

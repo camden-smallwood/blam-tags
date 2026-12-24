@@ -101,8 +101,15 @@ pub(super) fn shining(light: &RunningLight) -> Option<&ReachLitLight> {
 
 /// Whether what `object` carries shines in a view. The lights of a hidden type
 /// go with it; "only the selected" leaves all lights on.
-pub(in crate::render) fn carrier_shown(input: &ViewInput, objects: &LevelObjects, object: ObjectIndex) -> bool {
-    input.hidden.is_empty() || input.only.is_some() || !hidden_with(&input.hidden, objects, object)
+pub(crate) fn carrier_shown(input: &ViewInput, objects: &LevelObjects, object: ObjectIndex) -> bool {
+    carrier_shown_by(&input.hidden, input.only.is_some(), objects, object)
+}
+
+/// [`carrier_shown`] by a view's `hidden` types and whether it shows only
+/// the selected, for what has no [`ViewInput`] at hand (a material's draw:
+/// `ViewFrame::hidden`).
+pub(crate) fn carrier_shown_by(hidden: &[ObjectType], only: bool, objects: &LevelObjects, object: ObjectIndex) -> bool {
+    hidden.is_empty() || only || !hidden_with(hidden, objects, object)
 }
 
 /// The longest chain of things that hold things.
@@ -210,7 +217,7 @@ fn lamp_map(cx: &FrameContext<'_>, camera: View, casters: &[u32]) -> StageDesc {
     let ShadowRules { lamp, apply, .. } = ShadowRules::REACH;
     let bias = lamp.map_or(apply.caster, |lamp| CasterBias { constant: lamp.bias, slope: lamp.slope, ..apply.caster });
     let clear = ClearValues { color: None, depth: Some(DEPTH_CLEAR), stencil: None };
-    let generate = ShadowGenerate { entry: SHADOW_GENERATE, state: bias.state(), clear };
+    let generate = ShadowGenerate { entry: SHADOW_GENERATE, state: Some(bias.state()), clear };
     // The light compares with its own camera; only the casters stand back.
     let camera = bias.camera(camera);
     let side = camera.size[0];

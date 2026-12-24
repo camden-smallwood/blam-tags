@@ -151,3 +151,36 @@ impl ParticleSystemDefinition {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::effects::effect_world::PartKey;
+    use crate::effects::particles::emitter::Emitter;
+    use crate::effects::particles::property::ParticleProperty;
+    use crate::effects::particles::rules::{ParticlePool, ParticleRules};
+    use crate::effects::particles::sim::ParticleWorld;
+    use crate::effects::particles::system::ParticleSystemDefinition;
+    use crate::render::render_view::View;
+
+    /// A system's live particles are handed over every one, in one emitter at
+    /// its location, with their alpha whole. Whether a system draws them or its
+    /// own quads is the renderer's choice (blam-render's `expands_on_gpu`).
+    #[test]
+    fn a_material_system_hands_over_every_live_particle() {
+        let constant = |value: f32| ParticleProperty::fixed(value).expect("a constant");
+        let emitter = Emitter { rate: constant(60.0), lifespan: constant(2.0), ..Emitter::for_test() };
+        let system = ParticleSystemDefinition::for_test(&ParticleRules::HALO3, vec![emitter]);
+        let mut world = ParticleWorld::of_systems(ParticlePool::BY_EMITTER, vec![(system, [0.0; 3])]);
+        let eye = View { position: [-10.0, 0.0, 0.0], forward: [1.0, 0.0, 0.0], observer_scale: 1.0, ..View::default() };
+        world.step_alone(&[eye], 0.5, 1.0);
+        let key = PartKey { run: 0, slot: 0 };
+        let count = world.count(key);
+        assert!(count > 0, "the system emits");
+        let mut live = Vec::new();
+        world.live(key, &eye, &mut live);
+        assert_eq!(live.len(), 1, "one emitter at one location");
+        assert_eq!(live[0].particles.len(), count);
+        assert!(live[0].particles.iter().all(|particle| particle.color[3] == 1.0));
+        assert_eq!(live[0].to_world[3], [0.0; 3], "at the system's own place");
+    }
+}

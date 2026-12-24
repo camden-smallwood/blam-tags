@@ -18,7 +18,7 @@ use super::frame::{Shadows, Surfaces};
 use crate::decorators::decorator_layer::DecoratorLayer;
 use crate::decorators::decorators_reach::ReachDecoratorPass;
 use crate::effects::decals::{DecalLayer, ReachDecalRules};
-use crate::effects::effect_feed::EffectLayer;
+use crate::effects::effect_feed::{EffectLayer, effect_pvs_row};
 use crate::effects::effect_scenery::EffectFeatures;
 use crate::effects::rain_reach::ReachRain;
 use crate::main::preview_load::{LoadCx, LoadError};
@@ -48,8 +48,9 @@ use crate::render::render_structure::StructureLayer;
 use crate::render::render_visibility::{VisibleLevel, WalkLimit, cull_all, walk_level};
 use crate::render::render_visibility_reach::ReachInstanceOrder;
 use crate::render::render_water::WaterFeature;
-use crate::render::render_world::{SimWorld, WorldKind};
+use crate::render::render_world::SimWorld;
 use crate::render::screen_picture_end::PictureEnd;
+use crate::render::studio_camouflage::show_backdrop_through;
 use crate::render::views::game_views::{ReachGame, ReachView};
 use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
@@ -276,18 +277,18 @@ impl ReachFrame {
                 stage.reads.push((TargetRef::Frame(TargetId::ShadowMask), Read::Sample));
             }
         }
-        FrameDesc {
+        let mut frame = FrameDesc {
             targets,
             stages,
             shaders: pattern_shaders(),
             // The level's picture has no alpha to keep. An object's has: the
             // backdrop shows where nothing was drawn.
-            hdr: match cx.world.assets.kind {
-                WorldKind::Level => HdrFormat::Packed,
-                WorldKind::Object => HdrFormat::Wide,
-            },
+            hdr: if cx.input.studio.is_some() { HdrFormat::Wide } else { HdrFormat::Packed },
+            coverage: cx.input.studio.is_some(),
             occlusion: if warm { None } else { self.level.as_ref().map(|level| level.order.clone()) },
-        }
+        };
+        show_backdrop_through(&mut frame, cx.world, &cx.visible.set);
+        frame
     }
 
     /// Imposters of instances, then of objects (`c_imposter_renderer::render`,
@@ -363,6 +364,10 @@ impl GameFrame for ReachFrame {
             if let Some(level) = &self.level {
                 view.instance_order = Some(level.order.clone());
                 view.sky = visible_sky(&level.level, &visible.clusters);
+                // Sapien's `effect_update` (0x1405C49D0) marks an effect unseen
+                // when its location's cluster is not in the PVS (0x140432420,
+                // 0x140432520), the camera cluster's stored row (0x1404BB6C0).
+                view.effect_pvs = effect_pvs_row(&level.level.portals, visible.start, cx.input.all_clusters);
                 let start = || level.level.start.as_ref().and_then(|start| level.level.cluster_at(start.position));
                 let row = self.camera_effects_row(visible.start.or_else(start));
                 let rules = &ExposureRules::REACH;

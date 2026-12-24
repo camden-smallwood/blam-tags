@@ -1103,4 +1103,33 @@ mod tests {
         assert!((half - 1.0 / 240.0).abs() < 1e-5, "{half}");
         assert_eq!(alpha, [opacity_byte(0.03), opacity_byte(0.05)]);
     }
+
+    /// A background plate is kept between frames: the first frame is the
+    /// still, and a turn of the camera with the clock standing scrolls every
+    /// plate (the world at its distance slides past). The control: a second
+    /// frame from the same camera scrolls nothing. The plate's update is
+    /// `sub_6ABB70` (H2 Sapien, called at `0x6AC673`), read as
+    /// [`PlateLive`] says.
+    #[test]
+    fn a_plate_slides_when_the_camera_turns_with_the_clock_standing() {
+        let plate = WeatherBackgroundPlate {
+            plate_z: (5.0, 50.0),
+            depth_blend_z: (10.0, 60.0),
+            opacity: [1.0; 3],
+            flags: PLATE_AUTO_POSITION | PLATE_AUTO_SCALE,
+            tint: [[1.0; 3]; 3],
+            texture_scale: [0.3, 0.2, 0.03],
+            ..WeatherBackgroundPlate::default()
+        };
+        let ahead = PlateCamera::of(&camera(), 1024.0);
+        let mut live = PlateLive::new(&plate, 1);
+        let still = live.frame(&plate, &ahead, 1.0, [0.0; 3]);
+        assert_eq!(still.uv_offset, [[0.0; 2]; 3], "the first frame is the still");
+        assert_eq!(live.frame(&plate, &ahead, 1.0, [0.0; 3]).uv_offset, [[0.0; 2]; 3], "the control: the same camera scrolls nothing");
+        let (sin, cos) = 0.2f32.sin_cos();
+        let turned = PlateCamera { forward: [cos, sin, 0.0], ..ahead };
+        let after = live.frame(&plate, &turned, 1.0, [0.0; 3]);
+        assert!(after.uv_offset.iter().all(|offset| offset[0].abs() > 1e-3), "a turn scrolls: {:?}", after.uv_offset);
+        assert!(after.uv_offset.iter().all(|offset| offset[1].abs() < 1e-4), "a turn about up scrolls across: {:?}", after.uv_offset);
+    }
 }

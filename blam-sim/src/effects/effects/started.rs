@@ -24,12 +24,12 @@ use crate::devices::devices::{DeviceDefinition, DeviceRest};
 use crate::effects::effect_rules::EffectRules;
 use crate::effects::effect_world::{CarriedNow, PartKey};
 use crate::effects::effects::definition::{
-    CreateIn, EffectDefinition, EffectPart, EffectPartKind, EffectSetup, EffectTrigger, EventEffect, PartRun,
+    CreateIn, EffectDefinition, EffectPart, EffectPartKind, EffectSetup, EffectTrigger, EventEffect, PartFacing, PartRun,
 };
 use crate::effects::effects::placement::{MOST_MARKERS, ORIGIN, PlaceAt, Wearer, host_places, on_host, part_frame};
 use crate::effects::effects::projectiles::ProjectileDefinition;
 use crate::effects::effects::rolls::{EffectDraws, RolledPass};
-use crate::effects::effects::times::{EffectTimes, effect_seed};
+use crate::effects::effects::times::{EffectTimes, effect_seed, synchronized_value};
 use crate::effects::surroundings::Surroundings;
 use crate::game::game_rules::GameRules;
 use crate::game::world_clock::{
@@ -293,6 +293,23 @@ impl<'a> Start<'a> {
 }
 
 const UNSCALED: Scales = Scales { primary: FunctionName::NONE, secondary: FunctionName::NONE };
+
+/// The forward, left and up of a Halo 2 part that faces down: `global_down3d`,
+/// their cross, `global_forward3d` (H2 MCC Sapien 0x6FDCF1, 0xC90CF0 and
+/// 0xC90CA4).
+const FACE_DOWN_AXES: [f32; 9] = [0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0];
+
+/// Where a part that stays where it was made is left, `pose` being its place.
+/// Halo 2 turns the world frame a part is made in to face down when it asks
+/// (H2 MCC Sapien 0x6FDCF1); a light takes that frame only when it is made
+/// unattached (`light_new_unattached` without an object, 0x6FD9A7), and keeps
+/// its position. An attached one takes its location's own frame.
+fn left_pose(game: GameId, face: PartFacing, light: bool, mut pose: [f32; 12]) -> [f32; 12] {
+    if game == GameId::Halo2 && light && face == PartFacing::Down {
+        pose[..9].copy_from_slice(&FACE_DOWN_AXES);
+    }
+    pose
+}
 
 /// What an event made as it last began.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -732,6 +749,29 @@ impl StartedEffects {
         self.attach(objects, family, carried, tags, &mut BTreeSet::new());
     }
 
+    /// The objects of `changed` draw other permutations now: the effects of
+    /// their attachments find their markers and locations again, and run on
+    /// (`attachments_model_state_changed` gives each attached effect
+    /// `effect_refresh_locations`, Halo 3 Sapien 0x14094EA00 to 0x1404FA190,
+    /// which builds its locations anew). Other effects keep theirs.
+    pub(crate) fn follow(&mut self, states: &ObjectStates, changed: &[ObjectIndex]) {
+        let mut moved = Vec::new();
+        for hanger in self.hangers.iter_mut().filter(|hanger| matches!(hanger.hung, Hung::Attachment { .. })) {
+            let object = hanger.at.object;
+            if !changed.contains(&object) || object.at() >= states.len() {
+                continue;
+            }
+            hanger.at = find_marker_or_origin(states.objects(), object, &hanger.marker, &states.row(object).permutations);
+            moved.extend(hanger.run.map(|run| (run, hanger.at)));
+        }
+        for (id, at) in moved {
+            if let Some(run) = self.run_mut(id) {
+                run.effect.host = EffectHost::Object(at);
+                run.places = None;
+            }
+        }
+    }
+
     /// What tells a part whether it is under water.
     pub(crate) fn set_surroundings(&mut self, around: Arc<dyn Surroundings>) {
         self.around = Some(around);
@@ -837,6 +877,12 @@ impl StartedEffects {
         self.run(id).map(|run| &run.effect)
     }
 
+    /// What the systems of `id` with `use synchronized random seed` start their
+    /// streams from ([`synchronized_value`]).
+    pub(crate) fn synchronized_value(&self, id: RunId) -> u32 {
+        self.run(id).map_or(0, |run| synchronized_value(run.opened.setup.fixed_seed, run.effect.times.seed()))
+    }
+
     fn run(&self, id: RunId) -> Option<&Run> {
         let at = self.runs.binary_search_by_key(&id, |run| run.effect.id).ok()?;
         self.runs.get(at)
@@ -936,6 +982,12 @@ impl StartedEffects {
     /// markers: what has a location and is no [`EffectPart`].
     pub(crate) fn places(&self, id: RunId, location: u16) -> &[PlaceAt] {
         self.run(id).map(|run| run.places_at(location)).unwrap_or_default()
+    }
+
+    /// The markers location `location` of a run is placed at, those on an
+    /// object.
+    pub fn location_markers(&self, id: RunId, location: u16) -> Vec<MarkerAt> {
+        self.places(id, location).iter().filter_map(PlaceAt::marker).copied().collect()
     }
 
     /// Where a place of `run` is now.
@@ -1682,8 +1734,9 @@ impl Run {
                 let own = part_frame(&part.place);
                 let offset = matches!(part.kind, EffectPartKind::Light(_))
                     .then(|| self.effect.times.offset_radius(pass, part.index, part.radius)).flatten();
+                let light = matches!(part.kind, EffectPartKind::Light(_));
                 left.extend(places.iter().enumerate().take(MOST_MARKERS).map(|(marker, place)| {
-                    let mut pose = frame(&place.holding(&own));
+                    let mut pose = left_pose(definition.game, part.place.face, light, frame(&place.holding(&own)));
                     if let Some((around, radius)) = cx.around.zip(offset) {
                         let point = around.unobstructed_point([pose[9], pose[10], pose[11]], radius);
                         pose[9..12].copy_from_slice(&point);
@@ -1833,5 +1886,277 @@ mod tests {
         assert!(weapon.new_shots(&rows, &range).is_empty(), "a paused or repeated frame must not fire again");
         rows.push(shot(10.0));
         assert_eq!(weapon.new_shots(&rows, &range).len(), 1, "another shot at that time is distinct");
+    }
+
+    use crate::effects::cheap_particles_reach::{CheapEmitterDefinition, CheapTexels};
+    use crate::effects::effects::definition::{CameraMode, EffectLocation, PartConditions, PartPlacement, PartScales, ViolenceMode};
+    use crate::objects::object_markers::{MarkerRule, MarkerUse};
+    use blam_tags::TagFunction;
+    use blam_tags::tag_function::BlobFunction;
+
+    fn effect_tag(path: &str) -> TagReference {
+        TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: path.to_owned() }
+    }
+
+    /// An effect of `game` at `path` with one location, and its events: each
+    /// its delay, its duration and its parts.
+    fn opened(game: GameId, path: &str, events: Vec<([f32; 2], [f32; 2], Vec<EffectPart>)>) -> Arc<Opened> {
+        let location = EffectLocation { marker: String::new(), rule: *MarkerRule::of(game, MarkerUse::EffectLocation), follow: Follow::Node };
+        let events = events
+            .into_iter()
+            .map(|(delay, duration, parts)| EffectEvent { delay, duration, skip_fraction: 0.0, parts, ce_particles: Vec::new() })
+            .collect();
+        let definition = EffectDefinition {
+            tag: effect_tag(path),
+            game,
+            flags: EffectFlags { reuse_parts: true, ..EffectFlags::default() },
+            death_delay: [0.0; 2],
+            loop_start: None,
+            always_visible_distance: 0.0,
+            size_scale: 1.0,
+            locations: vec![location],
+            events,
+        };
+        let setup = EffectSetup::default();
+        let draws = Arc::new(EffectDraws::of(&definition, &setup));
+        let name = definition.tag.path.clone();
+        Arc::new(Opened { definition: Arc::new(definition), setup: Arc::new(setup), draws, name, unnamed: false })
+    }
+
+    /// Part `index` of an event, at the effect's one location.
+    fn part(index: u16, kind: EffectPartKind, conditions: PartConditions) -> EffectPart {
+        EffectPart {
+            index,
+            location: 0,
+            kind,
+            place: PartPlacement { offset: [0.0; 3], yaw: 0.0, pitch: 0.0, face: PartFacing::Location },
+            conditions,
+            scales_a: PartScales::default(),
+            scales_b: PartScales::default(),
+            detached: false,
+            every_pass: false,
+            make_every_tick: false,
+            draw_regardless_of_distance: false,
+            bind_scale_to_event: false,
+            type_specific: [false; 2],
+            count: [1.0; 2],
+            velocity: [0.0; 2],
+            angular_velocity: [0.0; 2],
+            cone_angle: 0.0,
+            radius: [0.0; 2],
+        }
+    }
+
+    /// A world that can play `effects` and places none of them.
+    fn library(effects: &[&Arc<Opened>]) -> StartedEffects {
+        let library = effects.iter().map(|opened| (key_of(&opened.definition.tag), Arc::clone(opened))).collect();
+        StartedEffects { library, ..StartedEffects::default() }
+    }
+
+    /// A world of `game` stepped once, and the time it stands at.
+    fn opened_world(game: GameId, effects: &[&Arc<Opened>]) -> (StartedEffects, WorldClock, f64) {
+        let (mut started, mut clock) = (library(effects), WorldClock::for_game(game));
+        clock.seek(Tick(600));
+        step(&mut started, &mut clock, 0);
+        let at = clock.seconds();
+        (started, clock, at)
+    }
+
+    const NOWHERE: EffectHost = EffectHost::World { frame: IDENTITY_TRANSFORM, cluster: None };
+
+    /// A cheap particle emitter that does nothing of note.
+    fn cheap_emitter() -> CheapEmitterDefinition {
+        let texels = || Arc::new(CheapTexels { width: 1, height: 1, texels: vec![[0.0; 4]] });
+        CheapEmitterDefinition {
+            correlate: false,
+            position_local: false,
+            velocity_local: false,
+            normalize: false,
+            rotate_up: false,
+            spawn_rate: Arc::new(TagFunction::Blob(BlobFunction::new_constant(1.0))),
+            input: FunctionName::NONE,
+            range: FunctionName::NONE,
+            lod: [0.0; 2],
+            parameters: [[0.0; 4]; 5],
+            lighting: [0.0; 4],
+            position: texels(),
+            velocity: texels(),
+        }
+    }
+
+    /// A cheap particle part is made out of the environment, violence and
+    /// camera it asks for, and kept out only when disabled; any other part
+    /// keeps all those tests.
+    #[test]
+    fn a_cheap_particle_part_skips_all_but_the_disabled_test() {
+        let emitter = || EffectPartKind::CheapEmitter(Arc::new(cheap_emitter()));
+        let other = || EffectPartKind::Other(TagReference { group: Some(u32::from_be_bytes(*b"ltvl")), path: r"fx\volume".to_owned() });
+        let all = PartConditions {
+            create_in: CreateIn::WaterOnly,
+            violence: ViolenceMode::NonviolentOnly,
+            camera: CameraMode::FirstPersonOnly,
+            never: false,
+        };
+        let parts = vec![
+            part(0, emitter(), all),
+            part(1, emitter(), PartConditions { never: true, ..PartConditions::default() }),
+            part(2, other(), PartConditions { create_in: CreateIn::WaterOnly, ..PartConditions::default() }),
+            part(3, other(), PartConditions { violence: ViolenceMode::NonviolentOnly, ..PartConditions::default() }),
+            part(4, other(), PartConditions { camera: CameraMode::FirstPersonOnly, ..PartConditions::default() }),
+            part(5, other(), PartConditions::default()),
+        ];
+        let effect = opened(GameId::HaloReach, r"fx\cheap", vec![([0.1; 2], [0.5; 2], parts)]);
+        let (mut started, mut clock, at) = opened_world(GameId::HaloReach, &[&effect]);
+        started.play(&effect.definition.tag, NOWHERE, EffectTrigger::Named, UNSCALED, at).expect("the effect is opened");
+        let mut made = Vec::new();
+        for _ in 0..60 {
+            step(&mut started, &mut clock, 1);
+            made.extend(started.events().iter().filter_map(|event| match &event.kind {
+                StepEventKind::EffectStarted { part, .. } if *part != NO_PART => Some(*part),
+                _ => None,
+            }));
+        }
+        assert_eq!(made, [0, 5]);
+    }
+
+    /// An event's part that names an effect starts it as the event begins, and
+    /// not before: where the game's parts play effects (Halo CE, Halo 4). Halo
+    /// 3's play none (`EffectRules::parts_play_effects`).
+    #[test]
+    fn a_nested_effect_waits_for_the_event_that_makes_it() {
+        for (game, plays) in [(GameId::HaloCe, true), (GameId::Halo3, false), (GameId::Halo4, true)] {
+            let inner = opened(game, r"fx\inner", vec![([0.0; 2], [0.5; 2], Vec::new())]);
+            let nested = part(0, EffectPartKind::Effect(effect_tag(r"fx\inner")), PartConditions::default());
+            let outer = opened(game, r"fx\outer", vec![([1.0; 2], [0.5; 2], vec![nested])]);
+            let (mut started, mut clock, at) = opened_world(game, &[&inner, &outer]);
+            started.play(&outer.definition.tag, NOWHERE, EffectTrigger::Named, UNSCALED, at).expect("the effect is opened");
+            let inner_runs = |started: &StartedEffects| -> Vec<f64> {
+                started.iter().filter(|run| run.definition.tag.path == r"fx\inner").map(|run| run.began).collect()
+            };
+            while clock.seconds() < at + 0.9 {
+                step(&mut started, &mut clock, 1);
+                assert!(inner_runs(&started).is_empty(), "{game:?}: begun before its event at {}", clock.seconds() - at);
+            }
+            while clock.seconds() < at + 1.5 {
+                step(&mut started, &mut clock, 1);
+            }
+            let began = inner_runs(&started);
+            if plays {
+                assert_eq!(began.len(), 1, "{game:?}: {began:?}");
+                assert!((began[0] - (at + 1.0)).abs() < 1e-3, "{game:?}: began {} after the play", began[0] - at);
+            } else {
+                assert!(began.is_empty(), "{game:?}: {began:?}");
+            }
+        }
+    }
+
+    /// H2 MCC Sapien 0x6FDCF1: a Halo 2 light that stays where it was made
+    /// and asks to face down looks down, its forward `global_down3d` and its
+    /// up `global_forward3d`, where it was made; one that asks nothing keeps
+    /// the frame it was made in.
+    #[test]
+    fn a_halo2_light_left_behind_faces_down_where_it_was_made() {
+        // Turned a quarter about z, at (1, 2, 3).
+        let made = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0];
+        let down = left_pose(GameId::Halo2, PartFacing::Down, true, made);
+        assert_eq!(down, [0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(left_pose(GameId::Halo2, PartFacing::Location, true, made), made);
+    }
+
+    /// H2 MCC Sapien 0x6FDB10: a part flagged `never attached to object` is
+    /// made unattached (bit 2 at 0x6FDC38), and `effect_generate_part`'s light
+    /// branch (0x6FD99F) then takes no object (0x6FD9A7): the light stays where
+    /// it was made while what made it moves on. Control: the same light
+    /// attached rides its place.
+    #[test]
+    fn a_halo2_unattached_light_stays_where_it_was_made() {
+        let light = blam_tags::TagFile::new(blam_tags::test_kits::definition("halo2_mcc/light.json")).expect("a light");
+        let lights = documents(GameId::Halo2, vec![(b"ligh", r"fx\lamp", light)]);
+        let light = lights.tags().runtime::<crate::objects::light_definitions::LightDefinition>((b"ligh", r"fx\lamp"), &()).expect("the light reads");
+        let lamp = |index, detached| EffectPart { detached, ..part(index, EffectPartKind::Light(Arc::clone(&light)), PartConditions::default()) };
+        let effect = opened(GameId::Halo2, r"fx\lamp", vec![([0.05; 2], [10.0; 2], vec![lamp(0, true), lamp(1, false)])]);
+        let (mut started, mut clock, at) = opened_world(GameId::Halo2, &[&effect]);
+        let kit = documents(GameId::Halo3, Vec::new());
+        let states = ObjectStates::new(Arc::default(), &ObjectClips::new(&kit.tags()));
+        let flight = |place| BTreeMap::from([(1, blam_tags::math::matrix_math::translation(place))]);
+        let host = EffectHost::Flight { projectile: 1 };
+        let id = started.play(&effect.definition.tag, host, EffectTrigger::Named, UNSCALED, at).expect("the effect is opened");
+        started.fly(flight([1.0, 2.0, 3.0]), &states);
+        step(&mut started, &mut clock, 4);
+        started.fly(flight([5.0, 6.0, 7.0]), &states);
+        step(&mut started, &mut clock, 1);
+        let places: Vec<(u16, [f32; 3])> = started
+            .parts()
+            .filter(|part| part.run.id == id)
+            .map(|part| {
+                let frame = started.now(&part, &states).frame;
+                (part.part.index, [frame[9], frame[10], frame[11]])
+            })
+            .collect();
+        assert_eq!(places, [(0, [1.0, 2.0, 3.0]), (1, [5.0, 6.0, 7.0])], "the unattached one stays, the other moves on");
+    }
+
+    /// A beam's far end is a location as its start is (`effect_build_locations`
+    /// builds every location of the effect, and the part's `secondary location
+    /// (beams)` names one of them): played on an object turned to (−y, −x, −z)
+    /// at (10, 20, 30), a beam at its marker `beam_start` with its far end at
+    /// `up`, which the model lacks, ends at the object's origin looking along
+    /// the event's up in the object's space, so along the world's −z; its start
+    /// stays at its marker. Control: a far end at the marker `beam_end` stands
+    /// there, and the start is the same.
+    #[test]
+    fn a_beams_far_end_is_placed_by_its_own_location() {
+        use crate::objects::object_definitions::ModelMarker;
+        use crate::objects::object_placement::test_placed_object;
+        use blam_tags::math::matrix_math::translation;
+        let turned = [0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 10.0, 20.0, 30.0];
+        let marker = |name: &str, at: [f32; 3]| ModelMarker {
+            group: name.to_owned(),
+            region: None,
+            permutation: None,
+            node: 0,
+            frame: translation(at),
+            local: translation(at),
+        };
+        let model = ObjectModel { markers: vec![marker("beam_start", [1.0, 0.0, 0.0]), marker("beam_end", [0.0, 2.0, 0.0])], ..ObjectModel::default() };
+        let objects = LevelObjects { objects: vec![test_placed_object(0, "", turned)], models: vec![Arc::new(model)], ..LevelObjects::default() };
+        let kit = documents(GameId::Halo3, Vec::new());
+        let states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&kit.tags()));
+        let beam = TagReference { group: Some(u32::from_be_bytes(*b"beam")), path: r"fx\beam".to_owned() };
+        // The beam and where its two ends are: (start, far end).
+        let ends = |end: u16| -> ([f32; 12], [f32; 12]) {
+            let base = opened(GameId::Halo3, r"fx\beam", vec![([0.05; 2], [10.0; 2], vec![part(0, EffectPartKind::Other(beam.clone()), PartConditions::default())])]);
+            let location = |name: &str| EffectLocation { marker: name.to_owned(), ..base.definition.locations[0].clone() };
+            let definition = EffectDefinition {
+                tag: base.definition.tag.clone(),
+                game: GameId::Halo3,
+                flags: base.definition.flags,
+                death_delay: [0.0; 2],
+                loop_start: None,
+                always_visible_distance: 0.0,
+                size_scale: 1.0,
+                locations: vec![location("beam_start"), location("beam_end"), location("up")],
+                events: vec![EffectEvent { delay: [0.05; 2], duration: [10.0; 2], skip_fraction: 0.0, parts: vec![part(0, EffectPartKind::Other(beam.clone()), PartConditions::default())], ce_particles: Vec::new() }],
+            };
+            let setup = EffectSetup { ends: vec![((0, 0), end)], ..EffectSetup::default() };
+            let draws = Arc::new(EffectDraws::of(&definition, &setup));
+            let effect = Arc::new(Opened { definition: Arc::new(definition), setup: Arc::new(setup), draws, name: base.name.clone(), unnamed: false });
+            let (mut started, mut clock, at) = opened_world(GameId::Halo3, &[&effect]);
+            let host = EffectHost::Object(MarkerAt { object: ObjectIndex(0), marker: None, node: 0, local: IDENTITY_TRANSFORM, follow: Follow::Node });
+            let id = started.play(&effect.definition.tag, host, EffectTrigger::Named, UNSCALED, at).expect("the effect is opened");
+            let step = clock.advance_ticks(6);
+            started.step(&states, &ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &[] });
+            let part = started.parts().find(|part| part.run.id == id && part.part.index == 0).expect("the beam is made");
+            let far = part.end.expect("it has a far end");
+            (started.frame(part.run, &part.place, &states), started.frame(part.run, &far, &states))
+        };
+        let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+        let (start, far) = ends(2);
+        assert!(close(&start[9..12], &[10.0, 19.0, 30.0]), "the start at its marker: {start:?}");
+        assert!(close(&far[9..12], &[10.0, 20.0, 30.0]), "the far end at the origin: {far:?}");
+        assert!(close(&far[0..3], &[0.0, 0.0, -1.0]), "looking along the object's up: {far:?}");
+        let (control_start, control_far) = ends(1);
+        assert!(close(&control_far[9..12], &[8.0, 20.0, 30.0]), "the control's far end at its marker: {control_far:?}");
+        assert!(close(&control_start, &start), "the start does not hang on the far end");
     }
 }

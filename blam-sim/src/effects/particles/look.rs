@@ -73,6 +73,10 @@ pub enum ParticleAlbedo {
     /// Reach's `palettized_2d_plasma`: the plasma's noises with no alpha
     /// term, looked up at the depth fade rather than the palette value.
     Palette2dPlasma = 12,
+    /// Halo 2's `particle_plasma`: two noise maps' difference, sharpened and
+    /// colored by its three colors, masked by the plain plasma and times the
+    /// particle's color.
+    H2Plasma = 13,
 }
 
 /// What ODST's three new albedo options read.
@@ -266,21 +270,30 @@ pub fn sprite_corner(
 
 /// `postprocess_frame_animation`: the quad from the first sequence's sprite at
 /// the starting frame, and the frames from `first + 1`'s, manual ones first.
-/// The sprite a starting frame `start` (a fraction of `count`) lands on,
-/// wrapped into `0..len`. A negative start counts back from the end, so it is
-/// wrapped as a signed number rather than cast to a huge index first.
-pub fn starting_sprite(count: usize, start: f32, len: usize) -> usize {
-    ((count as f32 * start).floor() as i64).rem_euclid(len.max(1) as i64) as usize
+/// The sprite a starting frame `start` (a fraction of `count`) lands on: Halo 3
+/// MCC Sapien (0x1405C23AF) floors `count · start`, rounds it half away from 0
+/// and takes the signed remainder by `len` (0x1405C23E6). None where that is
+/// negative: `tag_block_get_element` (0x140396FD0) then raises its halting
+/// assert, "#%d is not a valid sprite index" (0x80001EB6 at 0x140E40DB8, through
+/// 0x1403844E0), so Sapien never draws the particle. Reach MCC Sapien takes the
+/// same path (0x140641882 to 0x1406418BF); its element lookup (0x1403CD700)
+/// compares the index unsigned and raises `assert_handle_slim_dynamic`
+/// (0x1401D1C60), which reports and then reads before the block's start, so
+/// there is no sprite the game means to draw there either.
+pub fn starting_sprite(count: usize, start: f32, len: usize) -> Option<usize> {
+    let index = (count as f32 * start).floor() as i64 % len.max(1) as i64;
+    usize::try_from(index).ok()
 }
 
-/// Registration and UV frames from the plate itself.
+/// Registration and UV frames from the plate itself. None for a starting
+/// frame the game asserts on ([`starting_sprite`]).
 pub fn plate_frames(
     plate: &BitmapHeader,
     first: usize,
     offset: [f32; 2],
     start: f32,
     one_shot: bool,
-) -> (Vec<[f32; 4]>, [f32; 4]) {
+) -> Option<(Vec<[f32; 4]>, [f32; 4])> {
     let sequences = &plate.sequences;
     let (mut rect, mut center) = ([0.0, 1.0, 0.0, 1.0], [0.5, 0.5]);
     if let Some(sequence) = sequences.get(first % sequences.len().max(1)) {
@@ -290,10 +303,12 @@ pub fn plate_frames(
         } else {
             sprites.len()
         };
-        if let Some(sprite) = sprites.get(starting_sprite(count, start, sprites.len())) {
-            rect = sprite.rect();
-            center = sprite.registration_point;
-        }
+        // Sapien looks for no sprite at all with a count of 0 (0x1405C23AD).
+        if count > 0
+            && let Some(sprite) = sprites.get(starting_sprite(count, start, sprites.len())?) {
+                rect = sprite.rect();
+                center = sprite.registration_point;
+            }
     }
     let frames: Vec<[f32; 4]> = plate
         .gpu_frame_sequence(first)
@@ -307,7 +322,7 @@ pub fn plate_frames(
     } else {
         frames
     };
-    (frames, sprite_corner(rect, center, offset, plate_aspect(plate)))
+    Some((frames, sprite_corner(rect, center, offset, plate_aspect(plate))))
 }
 
 /// A sprite as a frame list keeps it: left, top, width and height.
@@ -446,10 +461,12 @@ fn particle_postprocess(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Pa
     if rules.actual_material {
         properties[3] = properties[3].clone().one_where_empty();
     }
+    // Halo 3 MCC Sapien's (0x1405C17E0) marks all seven's states too
+    // (0x140741F50), seeds the attachments' scales, then the seven (0x1405C1F80).
     let rule = if rules.postprocess_seeds {
         SeedRule::HighestFree
     } else {
-        SeedRule::InTurn
+        SeedRule::InTurnMarked
     };
     let used_states = allocate_seeds(&mut properties.iter_mut().collect::<Vec<_>>(), rule, 0);
     let [aspect, color, intensity, alpha, frame, rate, palette] = properties;
@@ -467,10 +484,16 @@ fn particle_postprocess(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Pa
         let native = Halo4ParticleLook::read(root, &sprite_shader, placement, bitmap.as_ref().map(|tag| tag.root()), model_strip)?;
         (native.sprites.clone(), native.sprite, Some(native))
     } else {
-        let (frames, corner) = plate.as_deref().map_or_else(
-            || (vec![[0.0, 0.0, 1.0, 1.0]], sprite_corner([0.0, 1.0, 0.0, 1.0], [0.5, 0.5], offset, 1.0)),
-            |plate| plate_frames(plate, first, offset, start, one_shot),
-        );
+        let (frames, corner) = match plate.as_deref() {
+            None => (vec![[0.0, 0.0, 1.0, 1.0]], sprite_corner([0.0, 1.0, 0.0, 1.0], [0.5, 0.5], offset, 1.0)),
+            Some(plate) => {
+                let Some(read) = plate_frames(plate, first, offset, start, one_shot) else {
+                    cx.note(format!("{}: its starting frame {start} falls before the first sprite, which the game asserts on", cx.key().name));
+                    return None;
+                };
+                read
+            }
+        };
         (frames, corner, None)
     };
     // `default_vs`: Reach's constant self-illumination is at `V_ILLUM_EXPOSURE`.
@@ -639,5 +662,144 @@ pub fn h2_system_color([lightmap_on, diffuse_on]: [bool; 2], lightmap: [f32; 3],
         (true, false) => lightmap,
         (false, true) => diffuse.map(|v| v * 0.5),
         (false, false) => [0.5; 3],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blam_tags::game::GameId;
+
+    #[test]
+    fn a_whole_sprite_sits_around_its_place_and_an_offset_pins_its_edge() {
+        let whole = [0.0, 1.0, 0.0, 1.0];
+        assert_eq!(sprite_corner(whole, [0.5, 0.5], [0.0, 0.0], 1.0), [-1.0, -1.0, 2.0, 2.0]);
+        // `blast_wave_half`: the left edge at the origin.
+        assert_eq!(sprite_corner(whole, [0.5, 0.5], [-0.5, 0.0], 1.0), [0.0, -1.0, 2.0, 2.0]);
+        // The sign of y is the other way.
+        assert_eq!(sprite_corner(whole, [0.5, 0.5], [0.0, -0.5], 1.0), [-1.0, -2.0, 2.0, 2.0]);
+    }
+
+    #[test]
+    fn a_narrow_sprite_narrows_and_a_wide_plate_widens() {
+        assert_eq!(sprite_corner([0.0, 0.5, 0.0, 1.0], [0.25, 0.5], [0.0, 0.0], 1.0), [-0.5, -1.0, 1.0, 2.0]);
+        assert_eq!(sprite_corner([0.0, 1.0, 0.0, 1.0], [0.5, 0.5], [0.0, 0.0], 2.0), [-2.0, -1.0, 4.0, 2.0]);
+    }
+
+    /// Halo 3 MCC Sapien 0x1405C23AF: the sprite is `floor(count · start)`,
+    /// `count` the sprites less one for a one-shot, the signed remainder by
+    /// the sprites (0x1405C23E6). A negative one goes to `tag_block_get_element`
+    /// (0x140396FD0), whose halting assert stops Sapien: no sprite.
+    #[test]
+    fn a_starting_frame_picks_the_sprite_its_fraction_floors_to() {
+        assert_eq!(starting_sprite(3, 0.0, 3), Some(0));
+        assert_eq!(starting_sprite(3, 0.5, 3), Some(1));
+        assert_eq!(starting_sprite(3, 1.0, 3), Some(0), "the whole way round is the first again");
+        assert_eq!(starting_sprite(2, 0.75, 3), Some(1), "a one-shot's count leaves out the last");
+        assert_eq!(starting_sprite(15, 0.25, 15), Some(3));
+        assert_eq!(starting_sprite(3, -0.25, 3), None, "never counted back from the last");
+        assert_eq!(starting_sprite(3, -1.0, 3), Some(0), "a whole turn back leaves no remainder");
+    }
+
+    /// Halo 2's system colour from the effect's two lighting samples.
+    #[test]
+    fn halo2_lit_particles_take_the_effects_samples() {
+        let (lightmap, diffuse) = ([0.8, 0.4, 0.2], [0.5, 1.0, 0.25]);
+        let near = |got: [f32; 3], want: [f32; 3]| got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6);
+        assert!(near(h2_system_color([true, true], lightmap, diffuse), [0.4, 0.4, 0.05]));
+        assert_eq!(h2_system_color([true, false], lightmap, diffuse), lightmap);
+        assert_eq!(h2_system_color([false, true], lightmap, diffuse), [0.25, 0.5, 0.125]);
+        assert_eq!(h2_system_color([false, false], lightmap, diffuse), [0.5; 3], "control: unlit");
+        assert_eq!(h2_system_color([true, true], [0.5; 3], [1.0; 3]).map(|v| v * 2.0), [1.0; 3], "the grey sample leaves a particle white");
+    }
+
+    /// With `BLAM_TEST_HREK`: blowing_paper names a model; pointed at one that
+    /// is not in the kit, the particle still reads, as quads, and a note
+    /// names the missing model.
+    #[test]
+    fn kit_a_particle_whose_model_is_missing_draws_as_quads_and_notes_why() {
+        use crate::tag_files::TagKit;
+        use crate::tag_files::runtime_tag::RuntimeTags;
+        use crate::tag_files::test_kits::{definitions_root, kit_root, kit_source_at, open_document};
+        use blam_tags::{OpenTags, TagFieldData, TagInstances, TagInstancesPolicy, TagReferenceData, TagStore};
+
+        const PATH: &str = r"fx\particles\models\debris\blowing_paper\blowing_paper";
+        const MISSING: &str = r"fx\particles\models\missing\missing";
+        let Some(root) = kit_root(GameId::HaloReach) else { return };
+        let open = OpenTags::default();
+        let kept = 256 << 20;
+        let store = TagStore::new(Arc::new(kit_source_at(root, GameId::HaloReach)), TagInstances::new(TagInstancesPolicy { kept_bytes: kept }), open.clone());
+        let kit = TagKit::new(store, definitions_root().into(), RuntimeTags::new(kept));
+
+        let stored = kit.tags().tag((b"prt3", PATH)).unwrap_or_else(|error| panic!("{PATH}: {error}"));
+        assert!(stored.root().reference("Model").is_some_and(|model| !model.name.is_empty()), "the kit particle has a model");
+        let mut tag = TagFile::clone(&stored);
+        drop(stored);
+        tag.root_mut()
+            .field_path_mut("Model")
+            .expect("a Model field")
+            .set(TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"pmdf"), MISSING.to_owned())) }))
+            .expect("a reference");
+        open_document(&kit, &open, *b"prt3", PATH, tag);
+
+        let tags = kit.tags();
+        let look = tags.runtime::<ParticleLook>((b"prt3", PATH), &()).expect("the particle was dropped");
+        assert!(look.model.is_none(), "a missing model drew as a model");
+        let notes = tags.report().notes();
+        assert!(notes.iter().any(|note| note.contains(MISSING)), "no note names the model: {notes:?}");
+    }
+
+    /// The runtime header of `path` in `game`'s kit, or none where the kit is
+    /// not set up.
+    fn plate(game: GameId, path: &str) -> Option<Arc<BitmapHeader>> {
+        let kit = crate::tag_files::test_kits::kit(game)?;
+        Some(kit.tags().runtime::<BitmapHeader>((b"bitm", path), &()).unwrap_or_else(|error| panic!("{path}: {error}")))
+    }
+
+    /// A sprite as the frame lists keep it: left, top, width and height.
+    fn frame([left, right, top, bottom]: [f32; 4]) -> [f32; 4] {
+        [left, top, right - left, bottom - top]
+    }
+
+    /// With `BLAM_TEST_HREK`: a particle's quad is the sprite `start` of the way
+    /// through its first sequence, and its frames the sequence after, here the
+    /// same one wrapped. fire_15fps has one sequence of 15 sprites on a 512 by
+    /// 256 plate (the kit's rects and registration points below). Halo 3 MCC
+    /// Sapien 0x1405C21C0 does the same: the quad from sequence `first`, the
+    /// frames from `first + 1`, at most 15.
+    #[test]
+    fn particle_frames_pick_the_starting_sprite_and_the_next_sequence() {
+        let Some(fire) = plate(GameId::HaloReach, r"fx\bitmaps\fire\fire_15fps") else { return };
+        let rects = [
+            [0.359_375, 0.472_656_25, 0.492_187_5, 0.976_562_5],
+            [0.587_890_6, 0.701_171_9, 0.492_187_5, 0.968_75],
+            [0.701_171_9, 0.816_406_25, 0.492_187_5, 0.964_843_75],
+            [0.230_468_75, 0.345_703_13, 0.0, 0.492_187_5],
+        ];
+        let (frames, corner) = plate_frames(&fire, 0, [0.0; 2], 0.0, false).expect("a starting sprite");
+        assert_eq!(frames.len(), 15);
+        assert_eq!(frames[..4], rects.map(frame));
+        assert_eq!(corner, sprite_corner(rects[0], [0.058_593_75, 0.238_281_25], [0.0; 2], 2.0));
+        let (_, later) = plate_frames(&fire, 0, [0.1, 0.2], 0.25, false).expect("a starting sprite");
+        assert_eq!(later, sprite_corner(rects[3], [0.060_546_875, 0.246_093_75], [0.1, 0.2], 2.0));
+    }
+
+    /// With `BLAM_TEST_H3EK`: rolling_smoke_plate has no sequences and one
+    /// manual sequence of four sprites; its quad keeps the whole image and its
+    /// frames are the manual sprites (Halo 3 MCC Sapien 0x1405C254D takes the
+    /// manual block first).
+    #[test]
+    fn particle_frames_list_manual_sequences_first() {
+        let Some(smoke) = plate(GameId::Halo3, r"fx\particles\atmospheric\_bitmaps\rolling_smoke_plate") else { return };
+        let (frames, corner) = plate_frames(&smoke, 0, [0.0; 2], 0.0, false).expect("a starting sprite");
+        assert_eq!(frames.len(), 4);
+        assert_eq!(
+            frames[..2],
+            [
+                frame([5.476_497_7, 5.826_497_6, 5.554_074_3, 5.904_074]),
+                frame([6.145_025_7, 5.795_026, 6.239_09, 5.889_09]),
+            ]
+        );
+        assert_eq!(corner, sprite_corner([0.0, 1.0, 0.0, 1.0], [0.5, 0.5], [0.0; 2], 1.0));
     }
 }

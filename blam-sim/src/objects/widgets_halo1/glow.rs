@@ -408,10 +408,14 @@ impl RunningGlow {
                 [a, b, c, u, v]
             };
             let [red, green, blue] = particle.color;
-            out.push(sprite.quad(
-                [corner(left, bottom), corner(right, bottom), corner(left, top), corner(right, top)],
-                [red, green, blue, particle.fade].map(|channel| channel.clamp(0.0, 1.0)),
-            ));
+            // The sprite's own origin, which the glow's sort point is the mean of.
+            out.push(CeSprite {
+                center: particle.position,
+                ..sprite.quad(
+                    [corner(left, bottom), corner(right, bottom), corner(left, top), corner(right, top)],
+                    [red, green, blue, particle.fade].map(|channel| channel.clamp(0.0, 1.0)),
+                )
+            });
         }
     }
 }
@@ -799,5 +803,27 @@ mod tests {
             assert!((0.0..total).contains(&w), "wrap({t}) = {w}");
             assert!((0.0..=total).contains(&b), "bounce({t}) = {b}");
         }
+    }
+
+    /// With `BLAM_TEST_HCEEK`: a glow draws its first sequence's first sprite,
+    /// as wide as the image it is cut from (`glow_new`, Halo CE MCC Sapien
+    /// 0x735A30: sprites only, sequence 0's sprite 0 through 0x57C740, its
+    /// `dimension` the sprite's share of that image's width, truncated).
+    #[test]
+    fn ce_glow_takes_the_first_sprite_and_its_pages_width() {
+        use blam_tags::game::GameId;
+        use crate::objects::widgets_halo1::WidgetDefinition;
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::HaloCe) else { return };
+        let tags = kit.tags();
+        let glow = tags
+            .runtime::<WidgetDefinition>((b"glw!", r"weapons\energy sword\c energy sword glow"), &())
+            .unwrap();
+        let WidgetDefinition::Glow(glow) = &*glow else { panic!("not a glow: {glow:?}") };
+        // `rasterizer\glow sprite`: one sprite filling its 64-texel image.
+        assert_eq!(glow.rect, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(glow.registration, [0.5, 0.515_625]);
+        assert_eq!(glow.image, 0);
+        assert_eq!(glow.image_width, 64.0);
+        assert_eq!(glow.dimension, 64.0);
     }
 }

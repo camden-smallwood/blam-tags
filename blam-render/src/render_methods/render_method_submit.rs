@@ -220,6 +220,12 @@ pub trait MaterialPasses: Any + Send + Sync {
     /// before deciding which attachments can be transient.
     fn frame_inputs(&self, _entry: EntryName, _visit: &mut dyn FnMut(TargetRef)) {}
 
+    /// The view's textures this entry binds (`engine_rows::view_texture`),
+    /// which are the frame's targets where the frame has them. Unlike
+    /// [`Self::frame_inputs`], one counts as sampled only where the stage
+    /// declares it.
+    fn view_inputs(&self, _entry: EntryName, _visit: &mut dyn FnMut(blam_sim::render_methods::render_method_forms::ExternTexture)) {}
+
     /// Writes made by this pass to CE's carried state, before it draws.
     fn ce_carry_writes(&self, _entry: EntryName, _draw: &DrawContext<'_>) -> crate::render_methods::dx9_material::CeCarryWrites {
         crate::render_methods::dx9_material::CeCarryWrites::default()
@@ -233,6 +239,15 @@ pub trait MaterialPasses: Any + Send + Sync {
 
     /// Whether this pass reads the carried vertex bank.
     fn reads_ce_vertex_bank(&self, _entry: EntryName) -> bool {
+        false
+    }
+
+    /// Whether the entry's back-face culling is the view's own, which an object
+    /// page's Render Backfaces turns off ([`DrawStage::back_faces`]). A cull
+    /// the shader asks for itself (a two-sided pair, a `CCW` pass) is not.
+    ///
+    /// [`DrawStage::back_faces`]: crate::render::render_stages::DrawStage::back_faces
+    fn culls_by_frame(&self, _entry: EntryName) -> bool {
         false
     }
 
@@ -264,6 +279,16 @@ pub trait MaterialPasses: Any + Send + Sync {
 
     /// Every image any entry may bind, animated frames too, for preloading.
     fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind));
+
+    /// The images `entry` binds: [`Self::images`], unless the material tells
+    /// its entries' images apart. A material that answers for fewer entries
+    /// than the one it wraps (a queue's [`Dressed`]) must, or a frame target
+    /// of an entry it dropped counts as read by one it kept.
+    ///
+    /// [`Dressed`]: crate::render_methods::dressed::Dressed
+    fn entry_images(&self, _entry: EntryName, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+        self.images(visit);
+    }
 
     /// Every pass, for preloading (`entry` and vertex kinds the material was
     /// built for).

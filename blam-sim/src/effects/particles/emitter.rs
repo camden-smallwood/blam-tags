@@ -288,18 +288,21 @@ pub(crate) struct EmitterScales {
 /// velocity's, `a` the self-acceleration's less the `get_min` of the physics
 /// movement's friction, and `life` the lifespan's, shortened to `v / −a` where
 /// `a` is negative. Halo 4's takes the effect's size scale and the larger of the
-/// emitter's scale x and y too. A `bounding radius override` that is not 0 then
-/// stands in for it, but not in Reach.
+/// emitter's scale x and y too. The `bounding radius override` stands in for it
+/// in no game: each load writes the worked radius over the estimate for every
+/// emitter, and `submit` adds that to its location's radius. Halo 3:
+/// `effect_postprocess` 0x1405BFD97 calls 0x1406CC880, which stores +8 (the
+/// estimate), and `submit` reads +8 (0x1407A2222); the override, at +0Ch, is
+/// on neither path. ODST 0x1407538A0 stores its estimate the same way. Halo 4
+/// Sapien 0x1406B55DD to 0x140A536A0 stores +2Ch, and `submit` adds +2Ch
+/// (0x140A5F88F); H2A 0x1406B3DBD to 0x140A51F80; the override, at +30h, is on
+/// neither path.
 fn bounding_radius(emitter: TagStruct<'_>, read: &Emitter, scales: EmitterScales, rule: EmitterRadius) -> f32 {
-    let (friction, overridden) = match rule {
+    let friction = match rule {
         EmitterRadius::Stored => return emitter.real("bounding radius estimate"),
-        EmitterRadius::Worked { friction, overridden } => (friction, overridden),
-        EmitterRadius::Scaled => (FrictionParameter::ById, true),
+        EmitterRadius::Worked { friction } => friction,
+        EmitterRadius::Scaled => FrictionParameter::ById,
     };
-    let stated = emitter.real("bounding radius override");
-    if overridden && stated != 0.0 {
-        return stated;
-    }
     let least_friction = read.physics.as_ref().map_or(0.0, |physics| {
         let second = match friction {
             FrictionParameter::Second => second_physics_parameter(emitter),
@@ -334,9 +337,12 @@ fn second_physics_parameter(emitter: TagStruct<'_>) -> Option<ParticleProperty> 
 
 /// Whether the view, or an earlier step's, sees an emitter at `at`:
 /// `visibility_volume_test_sphere` with its bounding radius and its location's
-/// (`c_particle_emitter::submit`: Halo 3 0x1407A2020, ODST 0x1408267F0, Reach
-/// 0x140968160, Halo 4 0x140A5F630). One test for the draw and for what the next
-/// step does off the screen.
+/// (`c_particle_emitter::submit`: Halo 3 Sapien 0x1407A2020, test at
+/// 0x1407A2204; ODST 0x140826FB0, 0x140827157; Reach 0x140968160, 0x140968349;
+/// Halo 4 0x140A5F630, 0x140A5F847; Halo 2 Anniversary 0x140A5DF10,
+/// 0x140A5E156). The six planes of the view's projection are all it asks: no
+/// cluster, PVS or portal. One test for the draw and for what the next step
+/// does off the screen.
 pub(crate) fn emitter_in_view(planes: &[[f32; 4]], emitter: &Emitter, at: [f32; 3], location_radius: f32) -> bool {
     let radius = emitter.bounding_radius + location_radius;
     planes.iter().all(|plane| plane[0] * at[0] + plane[1] * at[1] + plane[2] * at[2] - plane[3] <= radius)
@@ -364,9 +370,10 @@ const EMITTER_PROPERTIES: [&str; 18] = [
     "particle alpha black point",
 ];
 
-/// `emission axis angle`'s place in [`EMITTER_PROPERTIES`]. Reach's
-/// `effect_postprocess` (tool 0x140DD5070) gives seeds in tag order; Halo 3's and
-/// ODST's come to this one last.
+/// `emission axis angle`'s place in [`EMITTER_PROPERTIES`]. Every game's
+/// `effect_postprocess` gives seeds in tag order (Reach tool 0x140DD5070, Halo 3
+/// MCC Sapien 0x1405BFAF0, ODST 0x140645E30).
+#[cfg(test)]
 const AXIS_ANGLE: usize = 4;
 
 /// Reach's emitter `axis scale`, which tool's postprocess makes ones when it
@@ -388,7 +395,7 @@ fn allocate(
     if rules.postprocess_seeds {
         // `get_used_particle_states` (tool 0x140DD9B40) of the movement, the
         // emitter's own postprocess (0x140AE36E0), then its particle's.
-        let taken = movements.allocate_apart() | apart | look.used_states;
+        let taken = movements.allocate_apart(SeedRule::HighestFreeEach) | apart | look.used_states;
         let mut own: Vec<_> = properties.iter_mut().collect();
         if let Some(terms) = terms {
             if let Some([x, y]) = &mut terms.scale {
@@ -399,11 +406,14 @@ fn allocate(
         allocate_seeds(&mut own, SeedRule::HighestFree, taken);
         return;
     }
-    let mut every: Vec<_> = properties.iter_mut().collect();
-    let axis_angle = every.remove(AXIS_ANGLE);
-    every.push(axis_angle);
-    every.extend(movements.in_block_order());
-    allocate_seeds(&mut every, SeedRule::InTurn, 0);
+    // Halo 3 MCC Sapien's `effect_postprocess` (0x1405BFAF0; ODST 0x140645E30)
+    // starts the emitter's mask from its particle's (`or [rbx], r13d`, from the
+    // particle's +0x170) and seeds the eighteen properties in tag order. The
+    // movement controllers are seeded by their own postprocess (0x1405C2DF0,
+    // ODST 0x140649110), each with a mask of its own that the emitter's does
+    // not see.
+    movements.allocate_apart(SeedRule::InTurnEach);
+    allocate_seeds(&mut properties.iter_mut().collect::<Vec<_>>(), SeedRule::InTurn, look.used_states);
 }
 
 impl Emitter {
@@ -653,6 +663,33 @@ mod tests {
         assert!(near(velocity, [-0.90242, -3.36788, -0.30505]), "{velocity:?}");
     }
 
+    /// Halo 3 (and ODST, by its rules) lets no `bounding radius override` stand
+    /// in for the worked radius: `calc_bounding_radius` (Sapien 0x1406CC880,
+    /// called at 0x1405BFD97) stores +8 over the estimate and `submit` reads +8
+    /// (0x1407A2222); the override, at +0Ch, is read by neither. An emitter
+    /// with an override of 9 works its radius out as one without.
+    #[test]
+    fn halo3_emitters_never_read_the_bounding_radius_override() {
+        use blam_tags::{TagFieldData, TagFile};
+        let mut tag = TagFile::new(blam_tags::test_kits::definition("halo3_mcc/effect.json")).expect("the effect layout");
+        for block in ["events", "events[0]/particle systems", "events[0]/particle systems[0]/emitters"] {
+            let mut root = tag.root_mut();
+            let mut field = root.field_path_mut(block).expect(block);
+            field.as_block_mut().expect(block).add_element();
+        }
+        let scales = EmitterScales { effect: 1.0, system: 1.0, particle: std::f32::consts::FRAC_1_SQRT_2 };
+        let radius = |tag: &TagFile| {
+            let emitter = tag.root().elements("events")[0].elements("particle systems")[0].elements("emitters")[0];
+            bounding_radius(emitter, &Emitter::for_test(), scales, ParticleRules::HALO3.emitter_radius)
+        };
+        let worked = radius(&tag);
+        let path = "events[0]/particle systems[0]/emitters[0]/bounding radius override";
+        tag.root_mut().field_path_mut(path).expect(path).set(TagFieldData::Real(9.0)).expect(path);
+        assert_eq!(radius(&tag), worked, "the override is not read");
+        assert!((worked - (1.0 + std::f32::consts::FRAC_1_SQRT_2)).abs() < 1e-6, "life times speed and the particle's own: {worked}");
+        assert_eq!(ParticleRules::ODST.emitter_radius, ParticleRules::HALO3.emitter_radius);
+    }
+
     /// Two opposite angles meet halfway in the turn between them, where two
     /// directions meet in a point.
     #[test]
@@ -668,5 +705,150 @@ mod tests {
         let vectors = [[1.0, 0.0, 0.0], [0.0, 3.0, 0.0]];
         let straight = forward(vectors, 0.5, DirectionBlend::Straight);
         assert!(near(straight, clamped_unit([0.5, 1.5, 0.0])), "{straight:?}");
+    }
+
+    #[test]
+    fn a_custom_shape_picks_its_point_by_radius_and_strays_by_angle() {
+        let mut random = Random(1);
+        let point = |x: f32| CustomPoint { position: [x, 0.0, 0.0], normal: [0.0, 0.0, 1.0] };
+        let points = [point(1.0), point(2.0), point(3.0), point(4.0)];
+        assert_eq!(emit_from_points(&points, 0.0, 0.0, &mut random), (point(1.0).position, [0.0, 0.0, 1.0]));
+        assert_eq!(emit_from_points(&points, 0.5, 0.0, &mut random).0, point(3.0).position);
+        assert_eq!(emit_from_points(&points, 1.0, 0.0, &mut random).0, point(4.0).position, "the last, not past it");
+        assert_eq!(emit_from_points(&points, -1.0, 0.0, &mut random).0, point(1.0).position);
+        let (_, strayed) = emit_from_points(&points, 0.0, 90.0, &mut random);
+        assert_ne!(strayed, [0.0, 0.0, 1.0]);
+        assert_eq!(emit_from_points(&[], 0.5, 0.0, &mut random), ([0.0; 3], [0.0; 3]));
+    }
+
+    #[test]
+    fn a_line_runs_along_y_and_a_breakable_has_nothing_of_its_own() {
+        use crate::effects::particles::sim::emit;
+        let mut random = Random(3);
+        let (place, _) = emit(EmissionShape::Line, 2.0, 0.0, false, &mut random);
+        assert_eq!(place[0], 0.0);
+        assert!(place[1].abs() <= 2.0 && place[1] != 0.0, "{place:?}");
+        assert_eq!(emit(EmissionShape::Breakable, 2.0, 30.0, false, &mut random), ([0.0; 3], [0.0; 3]));
+    }
+
+    #[test]
+    fn a_reference_axis_rotates_the_picked_axis_round() {
+        let mut random = Random(1);
+        assert_eq!(ParticleAxis::Constant.pick(0, 0.0, &mut random), [1.0, 0.0, 0.0]);
+        assert_eq!(ParticleAxis::Constant.pick(1, 0.0, &mut random), [0.0, 1.0, 0.0]);
+        assert_eq!(ParticleAxis::Constant.pick(2, 0.0, &mut random), [0.0, 0.0, 1.0]);
+    }
+
+    /// The cone's turn about the axis is drawn before its tilt.
+    #[test]
+    fn a_cone_axis_draws_its_turn_first() {
+        let mut draws = Random(31);
+        let turn = draws.range(0.0, std::f32::consts::TAU);
+        let cone = draws.range(0.0, 40f32.to_radians());
+        let axis = ParticleAxis::Cone.pick(0, 40.0, &mut Random(31));
+        assert_eq!(axis, [cone.cos(), turn.sin() * cone.sin(), turn.cos() * cone.sin()]);
+    }
+
+    /// An `axis scale` of all nothing is ones after the postprocess.
+    #[test]
+    fn reachs_axis_scale_of_nothing_is_ones() {
+        assert_eq!(later_axis_scale([0.0; 3]), [1.0; 3]);
+        assert_eq!(later_axis_scale([0.0, 2.0, 2.0]), [0.0, 2.0, 2.0]);
+    }
+
+    /// An unranged property that reads `particle random`.
+    fn random_property() -> ParticleProperty {
+        use blam_tags::TagFunction;
+        use blam_tags::tag_function::{FunctionType, H2Function};
+        use crate::effects::particles::property::ParticleInput;
+        let mut function = H2Function::new(FunctionType::Identity);
+        function.set_clamp_range(0.0, 1.0).expect("a scalar function");
+        ParticleProperty {
+            input: ParticleInput::Random,
+            range: ParticleInput::Other,
+            adds: None,
+            modifier: ParticleInput::Other,
+            function: std::sync::Arc::new(TagFunction::H2(function)),
+            ends: [[0.0; 3]; 2],
+            scale: 1.0,
+        }
+    }
+
+    /// The seeds an emitter's eighteen random properties get, in tag order.
+    fn seeded(rules: &ParticleRules) -> Vec<crate::effects::particles::property::ParticleInput> {
+        let mut properties: [ParticleProperty; 18] = std::array::from_fn(|_| random_property());
+        allocate(&mut properties, &mut ParticleMovements::default(), None, &ParticleLook::for_test(), rules, 0);
+        properties.iter().map(|property| property.input).collect()
+    }
+
+    /// Every game seeds an emitter's properties in tag order, the axis angle
+    /// fifth. Reach (tool 0x140DD5070, Sapien 0x1409290E0) hands out the highest
+    /// free state, so the fifth gets state 7. Halo 3 MCC Sapien's
+    /// `effect_postprocess` (0x1405BFAF0) calls the allocator (0x1406DD320)
+    /// for the properties at +0x18, +0x50, +0x88, +0xA8, +0xC8 (`emission axis
+    /// angle`), +0xE8 on, and ODST's (0x140645E30, allocator 0x14076C980) for
+    /// +0x28 on in the same order: the state after the highest taken, so
+    /// the fifth gets the fifth seed.
+    #[test]
+    fn every_game_seeds_the_emission_axis_angle_fifth() {
+        use crate::effects::particles::property::ParticleInput::Seed;
+        assert_eq!(EMITTER_PROPERTIES[AXIS_ANGLE], "emission axis angle");
+        assert_eq!(seeded(&ParticleRules::REACH)[4], Seed(3), "the fifth: state 7");
+        for rules in [&ParticleRules::HALO3, &ParticleRules::ODST] {
+            let seeds = seeded(rules);
+            assert_eq!(seeds[..8], [Seed(0), Seed(1), Seed(2), Seed(3), Seed(4), Seed(5), Seed(6), Seed(7)], "in tag order");
+            assert_eq!(seeds[AXIS_ANGLE], Seed(4));
+        }
+    }
+
+    /// The first emitter of `effect`'s first system in `game`'s kit.
+    fn kit_emitter(tags: &Tags, effect: &str) -> std::sync::Arc<Emitter> {
+        use crate::effects::particles::system::ParticleSystemDefinition;
+        let tag = tags.tag((b"effe", effect)).unwrap_or_else(|error| panic!("{effect}: {error}"));
+        let event = tag.root().elements("events")[0];
+        let system = event.elements("particle systems")[0];
+        let read = ParticleSystemDefinition::read(system, event, 1.0, tags).expect("a particle system that reads");
+        std::sync::Arc::clone(&read.emitters[0])
+    }
+
+    /// With `BLAM_TEST_H3EK`: plain physics goes on the card, colliding stays
+    /// on the processor, and a template's movements need the emitter's own
+    /// flags. halochunk_impact's emitter flags `physics` alone and its particle
+    /// has no attachments; its physics parameters are clamped from 0, 2 and 1;
+    /// tentacle_erupt's flags `collide with structure`; flood_spew's flags
+    /// nothing, under the `_default` template.
+    #[test]
+    fn kit_emitters_update_where_tool_puts_them_and_move_as_their_flags_say() {
+        use crate::effects::particles::property::ParticleState;
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let plain = kit_emitter(&tags, r"fx\cinematics\120lc_activation\02\shot_03\halochunk_impact");
+        assert_eq!(plain.update, ParticleUpdate::Gpu);
+        assert_eq!(plain.controllers, [ParticleController::Physics]);
+        let state = ParticleState { system_age: 0.5, effect_a: 1.0, effect_b: 1.0, lod: 1.0, ..Default::default() };
+        let physics = plain.physics.as_ref().map(|physics| physics.on_card(&state, 1.0));
+        assert_eq!(physics, Some([0.0, 2.0, 1.0]), "gravity, air and rotational friction");
+
+        let colliding = kit_emitter(&tags, r"fx\cinematics\100ld_confront_truth\07\shot_04\tentacle_erupt");
+        assert_eq!(colliding.update, ParticleUpdate::Cpu);
+        assert!(colliding.controllers.contains(&ParticleController::Collider));
+
+        let unflagged = kit_emitter(&tags, r"fx\cinematics\040lb_cov_flee\08\shot_4\flood_spew");
+        assert!(unflagged.controllers.is_empty(), "{:?}", unflagged.controllers);
+        assert!(unflagged.physics.is_none(), "the template's physics is not the emitter's");
+    }
+
+    /// With `BLAM_TEST_HREK`: fly_swarm's one emitter is a `plane` of axis scale
+    /// (0, 2, 2) whose movement flags `physics` and `turbulence`, and its
+    /// particle has no attachments, so it runs on the card with its turbulence.
+    #[test]
+    fn kit_reach_swarm_emits_from_a_flattened_plane_with_turbulence() {
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let plane = kit_emitter(&tags, r"fx\fx_library\ambient\nature\bug_swarm\fly_swarm");
+        assert_eq!(plane.shape, EmissionShape::Plane);
+        assert_eq!(plane.axis_scale, [0.0, 2.0, 2.0]);
+        assert_eq!(plane.update, ParticleUpdate::Gpu);
+        assert!(plane.turbulence.is_some(), "its turbulence");
     }
 }

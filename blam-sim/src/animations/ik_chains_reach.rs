@@ -248,4 +248,58 @@ mod tests {
         let chains = ReachIkChains(vec![track(0, "grip", vec![1.0])].into());
         assert!(chains.bind(&[], &nodes).is_none(), "no weapon is held");
     }
+
+    /// The kit clip `name` of the unit `path`: its graph and those it
+    /// inherits, the clip's index in the first, and the clip's bytes.
+    fn kit_clip(game: blam_tags::game::GameId, path: &str, name: &str) -> Option<(Vec<Arc<ModelAnimationGraph>>, usize, Vec<u8>)> {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::objects::object_definitions::ObjectDefinition;
+        let kit = crate::tag_files::test_kits::kit(game)?;
+        let tags = kit.tags();
+        let unit = tags.runtime::<ObjectDefinition>((b"bipd", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let chain = ObjectClips::new(&tags).chain(&unit).unwrap_or_else(|| panic!("{path}: its graph"));
+        let clip = chain.find(name).unwrap_or_else(|| panic!("{path}: no '{name}'"));
+        let entry = chain.clip(clip);
+        let at = entry.data.at.as_ref().unwrap_or_else(|| panic!("{name}: no data"));
+        let range = entry.data.range.start as usize..entry.data.range.end as usize;
+        let bytes = kit.read_data(&at.part(range)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        Some((chain.graphs[usize::from(clip.graph)..].to_vec(), usize::from(clip.clip), bytes.to_vec()))
+    }
+
+    /// The kit's Spartan rifle idle (`ik chain events`: `left_arm` and
+    /// `right_arm`, both on the primary weapon's `left_hand_spartan` and
+    /// `right_hand_spartan`) holds both hands to the weapon through its 156
+    /// frames, the left arm first by rank, at full weight.
+    #[test]
+    fn the_spartans_rifle_idle_reaches_for_its_primary_weapon() {
+        let Some((graphs, clip, bytes)) = kit_clip(blam_tags::game::GameId::HaloReach, r"objects\characters\spartans\spartans", "combat:rifle:idle") else { return };
+        let chains = ReachIkChains::of(&graphs, clip, &bytes).expect("the idle's chains");
+        let mut tracks: Vec<_> = chains.0.iter().collect();
+        tracks.sort_by_key(|track| track.rank);
+        let names = &graphs[0].nodes.nodes;
+        let summary: Vec<_> = tracks.iter().map(|track| {
+            (track.rank, names[track.effector].name.as_str(), track.marker.as_str(), track.holder)
+        }).collect();
+        assert_eq!(summary, [
+            (2, "b_l_hand", "left_hand_spartan", IkHolder::Weapon(1)),
+            (3, "b_r_hand", "right_hand_spartan", IkHolder::Weapon(1)),
+        ]);
+        assert!(tracks.iter().all(|track| track.weights.iter().all(|weight| (weight - 1.0).abs() < 1e-3)));
+        assert!(tracks.iter().all(|track| track.effector_frames.len() == 156), "a target a frame");
+    }
+
+    /// Halo 4's AR reload: its chain events, whose unused data indices are
+    /// 0xFF, become chain tracks on the held weapon, with finite targets.
+    #[test]
+    fn h4_chief_reload_reads_its_ik_chains() {
+        let Some((graphs, clip, bytes)) = kit_clip(blam_tags::game::GameId::Halo4, r"objects\characters\storm_masterchief\storm_masterchief", "combat:rifle:ar:reload_1") else { return };
+        let chains = ReachIkChains::of(&graphs, clip, &bytes).expect("the reload's chains");
+        assert!(chains.0.iter().any(|track| track.holder == IkHolder::Weapon(1)), "{chains:?}");
+        for track in chains.0.iter() {
+            assert!(track.weights.iter().all(|weight| weight.is_finite()));
+            assert!(track.effector_frames.iter().all(|(turn, place)| {
+                [turn.i, turn.j, turn.k, turn.w, place.x, place.y, place.z].iter().all(|value| value.is_finite())
+            }));
+        }
+    }
 }

@@ -516,3 +516,79 @@ impl H2Volume {
             }));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blam_tags::game::GameId;
+    use blam_tags::tag_function::{FunctionType, H2Function};
+
+    use crate::effects::light_volumes::light_volume_definitions::LightVolumeDefinition;
+    use crate::tag_files::test_kits;
+
+    /// With one pass the samples stay where they start, even, and those are
+    /// the offsets, not a table left at 0.
+    #[test]
+    fn a_single_pass_solve_spaces_the_sprites_evenly() {
+        let radius = TagFunction::from(H2Function::new(FunctionType::Identity));
+        let solver = Solver { min_fraction: 0.25, spacing: 2, min_iterations: 1, max_iterations: 1, tolerance: 0.01 };
+        let table = solve_offsets(&radius, 5, &solver, (0.0, 1.0));
+        for (sprite, entry) in table.iter().enumerate() {
+            let even = sprite as f32 / 4.0;
+            assert!((entry[0] - even).abs() < 1e-6 && (entry[1] - even).abs() < 1e-6, "{table:?}");
+        }
+    }
+
+    /// `sub_94C8C0`: geometric places run from 0 to 1, closer at the small end.
+    #[test]
+    fn geometric_sprites_run_from_the_start_to_the_end() {
+        let geometric = Geometric { first: 0.5, ratio: 2.0f32.powf(1.0 / 3.0), scale: 2.0, shift: -1.0 };
+        assert!(geometric.place(0).abs() < 1e-6);
+        assert!((geometric.place(3) - 1.0).abs() < 1e-5, "r0 0.5 to r1 1.0 over four sprites");
+        assert!(geometric.place(1) < 1.0 / 3.0, "the small end packs closer");
+    }
+
+    /// With `BLAM_TEST_H2EK`: every table tool's solver leaves a light volume
+    /// climbs from the start toward the end, within 0 to 1.
+    #[test]
+    fn every_solved_table_climbs() {
+        let Some(root) = test_kits::kit_root(GameId::Halo2) else { return };
+        let Some(kit) = test_kits::kit(GameId::Halo2) else { return };
+        let mut tables = 0;
+        for name in test_kits::tags_under(&root, &root, "light_volume") {
+            let Ok(definition) = kit.tags().runtime::<LightVolumeDefinition>((b"MGS2", name.as_str()), &()) else { continue };
+            let LightVolumeDefinition::Halo2(definition) = &*definition else { panic!("{name}: not a Halo 2 volume") };
+            for volume in &definition.volumes {
+                let Spacing::Table(table) = &volume.spacing else { continue };
+                tables += 1;
+                for range in 0..2 {
+                    let column: Vec<f32> = table.iter().map(|entry| entry[range]).collect();
+                    assert!(column.windows(2).all(|pair| pair[1] >= pair[0] - 1e-5), "{name}: {column:?}");
+                    assert!(column.iter().all(|x| (0.0..=1.0 + 1e-5).contains(x)), "{name}: {column:?}");
+                }
+            }
+        }
+        assert!(tables > 0, "no volume needed the solver");
+    }
+
+    /// Whole nearer than the falloff distance, gone past the cutoff, and
+    /// between them in a line; no range is no fade.
+    #[test]
+    fn a_volume_goes_out_between_its_camera_distances() {
+        assert_eq!(camera_fade([90.0, 100.0], 80.0), 1.0);
+        assert_eq!(camera_fade([90.0, 100.0], 95.0), 0.5);
+        assert_eq!(camera_fade([90.0, 100.0], 120.0), 0.0);
+        assert_eq!(camera_fade([0.0, 0.0], 500.0), 1.0, "no range is no fade");
+    }
+
+    /// `sub_94BE80`: none end on, all side on, none short of the threshold, and
+    /// the exponent on the share past it.
+    #[test]
+    fn the_aspect_comes_in_as_the_axis_turns_side_on() {
+        assert_eq!(aspect_amount(0.0, 1.0, 1.0), 0.0, "end on, none");
+        assert!((aspect_amount(0.0, 1.0, 0.0) - 1.0).abs() < 1e-5, "side on, all");
+        assert_eq!(aspect_amount(std::f32::consts::FRAC_PI_4, 1.0, 0.9), 0.0, "short of the threshold");
+        let half = aspect_amount(0.0, 2.0, std::f32::consts::FRAC_PI_4.cos());
+        assert!((half - 0.25).abs() < 1e-5, "{half}");
+    }
+}

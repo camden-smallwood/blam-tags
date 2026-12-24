@@ -14,10 +14,11 @@ use crate::render::render_mesh::PartKind;
 use crate::render::render_object_model::{ModelRules, ModelSpec, PartMaterial, PartRequest, PartRole, PrtKind};
 use crate::render::render_structure::LightKind;
 use crate::render::render_surface_library::SurfaceKey;
+use crate::render::render_world::WorldKind;
 use crate::render_methods::dressed::Dressed;
-use crate::render_methods::gen3_entries::{EntrySpec, REACH_OBJECT, ShaderEntry, StateRule};
-use crate::render_methods::gen3_material::Gen3Material;
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render_methods::gen3_entries::{EntrySpec, FUR_LIT_WITHOUT_TRANSFER, REACH_OBJECT, REACH_OBJECT_PAGE, ShaderEntry, StateRule};
+use crate::render_methods::gen3_material::{Gen3Material, unmade};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, Unmade, made_or_stand_in};
 use crate::render_methods::material_refresh::MaterialOrigin;
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry};
 
@@ -31,12 +32,16 @@ const FUR_STENCIL: u32 = u32::from_be_bytes(*b"rmfs");
 
 pub(super) const FUR_ALBEDO: EntryName = EntryName("reach_fur_albedo");
 pub(super) const FUR_MASK: EntryName = EntryName("reach_fur_mask");
-pub(super) const FUR_LIT: EntryName = EntryName("reach_fur_lit");
+pub(crate) const FUR_LIT: EntryName = EntryName("reach_fur_lit");
 
 /// `c_object_renderer` uses the mesh's transfer data, or its painted color
 /// stream on a sky, to select lighting (Sapien 0x140B9DE90).
 #[derive(Debug, Clone, Copy)]
-pub struct ReachModelRules;
+pub struct ReachModelRules {
+    /// An object page builds the parts lit without transfer for its PRT
+    /// switch; a level never draws them and builds none.
+    pub world: WorldKind,
+}
 
 impl ModelRules for ReachModelRules {
     fn spec(&self) -> &ModelSpec {
@@ -56,12 +61,14 @@ impl ModelRules for ReachModelRules {
     fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey) -> Option<MaterialEntry> {
         let (light, prt) = ObjectLight::from_number(key.place).binding();
         let group = key.shader.as_ref().map(|shader| shader.group);
-        let (entries, state): (&'static [EntrySpec], _) = match group {
-            Some(FUR) => (&*FUR_ENTRIES, Some(fur_depth as fn(EntryName, PassState) -> PassState)),
-            Some(FUR_STENCIL) => (&*MASK_ENTRIES, None),
-            _ => (REACH_OBJECT, None),
+        let (entries, state): (&'static [EntrySpec], _) = match (group, self.world) {
+            (Some(FUR), WorldKind::Level) => (&FUR_ENTRIES[..FUR_LEVEL_ROWS], Some(fur_depth as fn(EntryName, PassState) -> PassState)),
+            (Some(FUR), WorldKind::Object) => (&*FUR_ENTRIES, Some(fur_depth as fn(EntryName, PassState) -> PassState)),
+            (Some(FUR_STENCIL), _) => (&*MASK_ENTRIES, None),
+            (_, WorldKind::Level) => (REACH_OBJECT, None),
+            (_, WorldKind::Object) => (REACH_OBJECT_PAGE, None),
         };
-        let mut material = surface_material(cx, key, entries, light, prt, SurfaceInputs::default())?;
+        let mut material = surface_material(cx, key, entries, light, prt, &SurfaceInputs::default())?;
         if let Some(state) = state {
             let mut dressed = Dressed::new(Arc::clone(&material.passes));
             dressed.state = Some(state);
@@ -72,41 +79,44 @@ impl ModelRules for ReachModelRules {
 }
 
 pub(super) fn surface_material(
-    cx: &MaterialBuild<'_>, key: &SurfaceKey, entries: &'static [EntrySpec], light: LightKind, prt: PrtKind, inputs: SurfaceInputs,
+    cx: &MaterialBuild<'_>, key: &SurfaceKey, entries: &'static [EntrySpec], light: LightKind, prt: PrtKind, inputs: &SurfaceInputs,
 ) -> Option<MaterialEntry> {
     let slot = key.shader.as_ref().map(|shader| TagReferenceAt { group: shader.group, name: shader.name.as_str() });
     let shader = surface_shader(cx.tags, slot);
-    let wants_scope_camera = match &shader {
-        SurfaceShader::Method(form) => {
-            let flags = form.method.flags;
-            if flags.contains(GlobalRenderMethodFlags::OnlyRenderForShields) {
-                return None;
-            }
-            flags.contains(GlobalRenderMethodFlags::CalculateZCamera)
-        }
-        SurfaceShader::Material(_) | SurfaceShader::Halo1(_) | SurfaceShader::Halo2(_) => false,
-        SurfaceShader::Failed { .. } => return None,
-    };
-    match Gen3Material::new(cx, &shader, entries, light, prt, inputs) {
-        Ok(passes) => {
-            let origin = key.shader.clone().map(|shader| MaterialOrigin { shader, place: key.at.clone() });
-            Some(MaterialEntry { passes, origin, wants_scope_camera })
-        }
-        Err(why) => {
-            cx.tags.note(why);
-            None
-        }
+    if let SurfaceShader::Method(form) = &shader
+        && form.method.flags.contains(GlobalRenderMethodFlags::OnlyRenderForShields)
+    {
+        return None;
     }
+    // A shader we fail to make draws its group's stand-in, as the game draws
+    // one it can't load.
+    made_or_stand_in(cx, key.shader.as_ref(), &shader, |shader| {
+        let wants_scope_camera = match shader {
+            SurfaceShader::Method(form) => form.method.flags.contains(GlobalRenderMethodFlags::CalculateZCamera),
+            SurfaceShader::Material(_) | SurfaceShader::Halo1(_) | SurfaceShader::Halo2(_) => false,
+            SurfaceShader::Failed { .. } => return Err(Unmade::Nothing),
+        };
+        let passes = unmade(cx, Gen3Material::new(cx, shader, entries, light, prt, inputs.clone()))?;
+        let origin = key.shader.clone().map(|shader| MaterialOrigin { shader, place: key.at.clone() });
+        Ok(MaterialEntry { passes, origin, wants_scope_camera })
+    })
 }
 
 /// Sapien 0x140BDEA90 submits the coat in stencil mode 0x1D and then its mask
 /// in mode 0x1E. Later passes submit only the coat again, at equal depth.
-static FUR_ENTRIES: LazyLock<[EntrySpec; 4]> = LazyLock::new(|| [
+///
+/// With the PRT switch of an object page off, a coat with transfer is lit as one
+/// without it ([`FUR_LIT_WITHOUT_TRANSFER`]). Those rows come last: a level
+/// takes the first [`FUR_LEVEL_ROWS`] alone.
+static FUR_ENTRIES: LazyLock<[EntrySpec; 6]> = LazyLock::new(|| [
     fur_entry(FUR_ALBEDO, "albedo", StateRule::Stencil(0x1D)),
     EntrySpec { when: |case| case.prt == PrtKind::Ambient, ..fur_entry(FUR_LIT, "static_prt_ambient", StateRule::Lit) },
     fur_entry(FUR_LIT, "static_sh", StateRule::Lit),
     fur_entry(FUR_LIT, "static_per_vertex", StateRule::Lit),
+    EntrySpec { when: |case| case.prt == PrtKind::Ambient, ..fur_entry(FUR_LIT_WITHOUT_TRANSFER, "static_sh", StateRule::Lit) },
+    EntrySpec { when: |case| case.prt == PrtKind::Ambient, ..fur_entry(FUR_LIT_WITHOUT_TRANSFER, "static_per_vertex", StateRule::Lit) },
 ]);
+const FUR_LEVEL_ROWS: usize = 4;
 static MASK_ENTRIES: LazyLock<[EntrySpec; 1]> = LazyLock::new(|| [fur_entry(FUR_MASK, "default", StateRule::Stencil(0x1E))]);
 
 fn fur_entry(entry: EntryName, name: &'static str, state: StateRule) -> EntrySpec {
@@ -114,7 +124,7 @@ fn fur_entry(entry: EntryName, name: &'static str, state: StateRule) -> EntrySpe
 }
 
 fn fur_depth(entry: EntryName, state: PassState) -> PassState {
-    if entry == FUR_LIT {
+    if entry == FUR_LIT || entry == FUR_LIT_WITHOUT_TRANSFER {
         PassState { depth_compare: CompareKey::new(wgpu::CompareFunction::Equal), ..state }
     } else {
         state
@@ -176,5 +186,70 @@ mod tests {
         assert_eq!(light(MeshLighting::VertexColor, PrtKind::Ambient), (LightKind::PerVertex, PrtKind::None));
         assert_eq!(light(MeshLighting::Prt(Transfer::Ambient), PrtKind::Ambient), (LightKind::Probe, PrtKind::Ambient));
         assert_eq!(light(MeshLighting::Prt(Transfer::Quadratic), PrtKind::Quadratic), (LightKind::Probe, PrtKind::None));
+    }
+
+    /// The PRT switch is an object page's: a level's objects and fur coats
+    /// build nothing lit without transfer, an object page's do.
+    #[test]
+    fn only_an_object_page_builds_the_parts_without_transfer() {
+        use crate::render_methods::gen3_entries::{LIT_WITHOUT_TRANSFER, TRANSPARENT_WITHOUT_TRANSFER};
+        let without = [LIT_WITHOUT_TRANSFER, TRANSPARENT_WITHOUT_TRANSFER, FUR_LIT_WITHOUT_TRANSFER];
+        let has_any = |list: &[EntrySpec]| list.iter().any(|spec| without.contains(&spec.entry));
+        assert!(!has_any(REACH_OBJECT), "a level's objects");
+        assert!(has_any(REACH_OBJECT_PAGE), "an object page's");
+        assert!(!has_any(&FUR_ENTRIES[..FUR_LEVEL_ROWS]), "a level's fur");
+        assert!(FUR_ENTRIES[FUR_LEVEL_ROWS..].iter().all(|spec| spec.entry == FUR_LIT_WITHOUT_TRANSFER), "an object page's fur");
+        let rest = REACH_OBJECT_PAGE.iter().filter(|spec| !without.contains(&spec.entry)).count();
+        assert_eq!(rest, REACH_OBJECT.len(), "everything else is the same");
+    }
+
+    /// With `BLAM_TEST_HREK`: a part whose shader is `only render for shields`
+    /// is the shield's alone (`render_model_postprocess` makes it a shield
+    /// part), so the ordinary passes build no material for it, in a level and
+    /// on an object page alike. The shader is the Spartan armor's, as an open
+    /// document with the flag set; the control is the same shader without it.
+    #[test]
+    fn a_shields_parts_leave_the_ordinary_passes_once_materials_are_known() {
+        use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
+        use blam_sim::tag_files::{TagKit, test_kits};
+        use blam_tags::{OpenTag, OpenTags, TagFile, TagStore, TagVersion};
+
+        use crate::cache::texture_table::TextureTable;
+        use crate::main::load_pool::RequestSink;
+        use crate::render::render_world::MaterialStores;
+        use crate::render_methods::material_build::PassStore;
+
+        const SPARTAN: &str = r"objects\characters\spartans\shaders\spartan_armor";
+        let Some(kit) = test_kits::kit(GameId::HaloReach) else { return };
+        let original = kit.tags().raw((b"rmsh", SPARTAN)).unwrap_or_else(|why| panic!("{SPARTAN}: {why}"));
+        let key = kit.tags().key((b"rmsh", SPARTAN)).expect("a key");
+        for (id, shield_only) in [(1u64, false), (2, true)] {
+            let mut shader = TagFile::clone(&original);
+            {
+                let mut root = shader.root_mut();
+                let mut method = root.field_mut("render_method").expect("the render method it inherits");
+                let mut method = method.as_struct_mut().expect("a struct");
+                assert_eq!(method.set_flags("shader flags", &["only render for shields"], shield_only), 1, "the flag is written");
+            }
+            let open = OpenTags::default();
+            open.set(key.clone(), OpenTag { tag: Arc::new(shader), version: TagVersion::Document { id, revision: 0 } });
+            let store = TagStore::new(Arc::clone(kit.store().backend()), kit.store().instances().clone(), open);
+            let document = TagKit::new(store, kit.definitions_root().into(), kit.forms().clone());
+            let tags = document.tags();
+            let stores = MaterialStores {
+                shaders: ShaderLibrary::new(ShaderLibraryConfig::default()),
+                passes: PassStore::default(),
+                textures: TextureTable::new(document),
+                anisotropy_level: 1.0,
+                sink: RequestSink::none(),
+            };
+            let session = stores.session(&tags);
+            let cx = stores.build(GameId::HaloReach, &tags, &session);
+            let surface = SurfaceKey { shader: Some(key.clone()), at: MethodPlace::Tag, place: ObjectLight::Probe.number() };
+            for world in [WorldKind::Level, WorldKind::Object] {
+                let made = ReachModelRules { world }.material(&cx, &surface);
+                assert_eq!(made.is_none(), shield_only, "{world:?}: shield only {shield_only}");
+            }
+        }
     }
 }

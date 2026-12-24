@@ -34,12 +34,13 @@ use crate::render::render_frame_slots::Halo1Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext};
 use crate::render::render_instance::{PartChoice, pick_kind};
 use crate::render::render_layer_filter::Layer;
+use crate::render::render_lights_reach::carrier_shown;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{DrawOrder, DrawStage, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_world::SimWorld;
 use crate::render::views::game_views::Halo1Game;
-use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::material_build::{MaterialBuild, guarded_material};
 use crate::render_methods::render_method_submit::{EntryFacts, ObjectRows, Pass, PassRows, Sharing, StorageData, ViewVariant, next_revision};
 use blam_shade::engine_constants::ConstantFamily;
 use blam_shade::interface::{BlockLifetime, TextureKind};
@@ -295,10 +296,18 @@ fn material(
     MaterialEntry { passes: Arc::new(CeDecalMaterial { revision: next_revision(), layer: key.layer, blend: key.blend_function, pass, texture, live }), origin: None, wants_scope_camera: false }
 }
 
+/// [`material`], or `None` with a note when making it panics: that costs the
+/// decals of `key` alone.
+fn guarded_decal_material(build: &MaterialBuild<'_>, key: &LiveDecalKey, live: bool) -> Option<MaterialEntry> {
+    let bitmap = key.map.as_ref().and_then(|map| build.tags.key((b"bitm", map.as_str())).ok());
+    guarded_material(build.tags, bitmap.as_ref(), || Some(material(build, key, live)))
+}
+
 /// Halo CE's placed and effect decals.
 pub struct CeDecalLayer {
     rows: HashMap<(ClusterReference, u8), Vec<u32>>,
-    live_slots: Vec<(u32, u8)>,
+    /// By live key; `None`: its material could not be made.
+    live_slots: Vec<Option<(u32, u8)>>,
     live: CeLiveDecals,
     inputs: Halo1DecalInputs,
     level: blam_sim::scenario::scenario_zone_state::LoadedLevel,
@@ -335,11 +344,15 @@ impl CeDecalLayer {
         let live_vertices = VertexRange::from(vec![0u8; 12]);
         let live_indices = IndexRange::from(vec![0u32, 1, 2]);
         for ((key, cell), at) in live.keys() {
-            let id = sink.material(material(build, &key, true));
+            debug_assert_eq!(at, live_slots.len());
+            let Some(entry) = guarded_decal_material(build, &key, true) else {
+                live_slots.push(None);
+                continue;
+            };
+            let id = sink.material(entry);
             let desc = MeshDesc::new(crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout(), live_vertices.clone(), live_indices.clone(), vec![MeshPart::new(0, 3, id)], bounds);
             let mesh = sink.mesh(desc);
-            debug_assert_eq!(at, live_slots.len());
-            live_slots.push((sink.instance(decal_instance(mesh, cell, PickId::NONE)), key.layer));
+            live_slots.push(Some((sink.instance(decal_instance(mesh, cell, PickId::NONE)), key.layer)));
         }
 
         let mut placed: Vec<_> = assembly.decals.meshes.iter().rev()
@@ -357,7 +370,8 @@ impl CeDecalLayer {
         }) {
             let first = run[0];
             let key = LiveDecalKey::of(first);
-            let id = *materials.entry(key.clone()).or_insert_with(|| sink.material(material(build, &key, false)));
+            let made = *materials.entry(key.clone()).or_insert_with(|| guarded_decal_material(build, &key, false).map(|entry| sink.material(entry)));
+            let Some(id) = made else { continue };
             let start = indices.len() as u32;
             let mut bounds = Aabb::EMPTY;
             for mesh in run {
@@ -397,7 +411,7 @@ impl CeDecalLayer {
                 let mut draws = Vec::new();
                 draws.extend(self.rows.iter().filter(|((_, number), _)| *number == layer).flat_map(|(_, rows)| rows).map(|&slot| (slot, 1.0)));
                 draws.sort_unstable_by_key(|&(slot, _)| slot);
-                draws.extend(self.live_slots.iter().filter(|(_, number)| *number == layer).map(|&(slot, _)| (slot, 1.0)));
+                draws.extend(self.live_slots.iter().flatten().filter(|(_, number)| *number == layer).map(|&(slot, _)| (slot, 1.0)));
                 (draws, Vec::new())
             } else {
                 (Vec::new(), self.ordered(cx, layer).into_iter().map(Arc::new).collect())
@@ -431,8 +445,8 @@ impl CeDecalLayer {
             }
         };
         for &cluster in &cx.visible.clusters {
-            self.live.in_cluster(cluster, |key, records| {
-                let Some(&(slot, number)) = self.live_slots.get(key) else { return };
+            self.live.in_cluster(cluster, |object| carrier_shown(cx.input, cx.world.objects.objects(), object), |key, records| {
+                let Some(&Some((slot, number))) = self.live_slots.get(key) else { return };
                 if number != layer {
                     return;
                 }
@@ -460,7 +474,7 @@ impl LayerOutput for CeDecalLayer {
         for slot in self.rows.values_mut().flatten() {
             *slot += at.instance;
         }
-        for (slot, _) in &mut self.live_slots {
+        for (slot, _) in self.live_slots.iter_mut().flatten() {
             *slot += at.instance;
         }
     }
@@ -511,6 +525,102 @@ mod tests {
 
         assert!(Halo1Slot::DecalsLight < Halo1Slot::StructureDiffuse);
         assert!(Halo1Slot::StructureDiffuse < Halo1Slot::DecalsPrimary);
+    }
+
+    /// The framebuffer blend functions (`rasterizer_set_framebuffer_blend_function`,
+    /// MCC 0x840350): each one's factors and operation, RGBA written for the
+    /// two multiplies only.
+    #[test]
+    fn blends_follow_the_framebuffer_table() {
+        use wgpu::{BlendFactor as F, BlendOperation as O, ColorWrites};
+        let rgb = (ColorWrites::RED | ColorWrites::GREEN | ColorWrites::BLUE).bits() as u8;
+        for (function, (src, dst, operation), mask) in [
+            (0, (F::SrcAlpha, F::OneMinusSrcAlpha, O::Add), rgb),
+            (1, (F::Dst, F::Zero, O::Add), ColorWrites::ALL.bits() as u8),
+            (2, (F::Dst, F::Src, O::Add), ColorWrites::ALL.bits() as u8),
+            (3, (F::One, F::One, O::Add), rgb),
+            (4, (F::One, F::One, O::ReverseSubtract), rgb),
+            (5, (F::One, F::One, O::Min), rgb),
+            (6, (F::One, F::One, O::Max), rgb),
+            (7, (F::One, F::OneMinusSrcAlpha, O::Add), rgb),
+        ] {
+            let (blend, written) = decal_blend(function);
+            let component = wgpu::BlendComponent { src_factor: src, dst_factor: dst, operation };
+            assert_eq!((blend.color, blend.alpha, written), (component, component, mask), "function {function}");
+        }
+        assert_ne!(decal_blend(0).0, decal_blend(3).0, "alpha blend is not add");
+    }
+
+    /// `set_decal_shader` (MCC 0x85B750): pixel c0 selects the branch by
+    /// function, c1.x is the alpha reference by layer and atmosphere; the
+    /// layers draw in their passes; a batch tests depth without writing it,
+    /// biased toward the camera, and culls as the structure's passes.
+    #[test]
+    fn constants_follow_set_decal_shader() {
+        assert_eq!(decal_branch(0), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(decal_branch(1), [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(decal_branch(5), decal_branch(1));
+        assert_eq!(decal_branch(2), [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(decal_branch(3), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(decal_branch(4), decal_branch(3));
+        assert_eq!(decal_branch(6), decal_branch(3));
+        assert_eq!(decal_branch(7), [0.0; 4]);
+        assert!((decal_alpha_reference(3, 0.0) - (127.0 / 255.0 + 0.001)).abs() < 1e-6);
+        assert_eq!(decal_alpha_reference(0, 1.0), 0.001);
+        assert_eq!(decal_alpha_reference(0, 0.5), 0.0);
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(decal_entry),
+            [DECAL_LATE, DECAL_LATE, DECAL_EARLY, DECAL_EARLY, DECAL_WATER]
+        );
+        let state = decal_state(3);
+        assert!(!state.depth_write);
+        assert_eq!(state.depth_compare, CompareKey::new(CompareFunction::GreaterEqual));
+        assert_eq!(state.bias, DepthBiasKey::new(DECAL_DEPTH_BIAS, 0.0));
+        assert_eq!(state.cull, crate::rasterizer::rasterizer_states::CullKey::FRONT);
+    }
+
+    /// 36-byte records: position, the `(a, r, g, b)` color bytes as RGBA,
+    /// texcoord; the layout ends where a record does.
+    #[test]
+    fn decal_records_carry_rgba() {
+        use blam_sim::structures::structure_runtime_decals_halo1::Halo1DecalVertex;
+        use blam_tags_definitions::runtime::TagReference;
+        let mesh = Halo1DecalMesh {
+            runtime_decal: 0,
+            scenario_decal: 0,
+            definition: TagReference { group: Some(u32::from_be_bytes(*b"deca")), path: "d".to_owned() },
+            bsp: 0,
+            cluster: 2,
+            layer: 0,
+            blend_function: 1,
+            map: None,
+            sequence: 0,
+            bitmap_index: 0,
+            color: [255, 51, 102, 0],
+            vertices: vec![Halo1DecalVertex { position: [1.0, 2.0, 3.0], texcoord: [0.5, 0.25] }],
+            indices: vec![0, 0, 0],
+            triangle_planes: vec![[0.0, 0.0, 1.0, 0.0]],
+            against_polygon: 0,
+            wrapped_polygons: 0,
+            radius: 1.0,
+            intensity: 255,
+            lifetime: 0.0,
+            decay: 0.0,
+            pages: 0,
+            cache_id: None,
+            locked: true,
+        };
+        assert_eq!(decal_color(&mesh), [0.2, 0.4, 0.0, 1.0]);
+        let bytes = decal_vertices(&mesh);
+        assert_eq!(bytes.len(), DECAL_STRIDE as usize);
+        let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            [0, 4, 8, 12, 16, 20, 24, 28, 32].map(float),
+            [1.0, 2.0, 3.0, 0.2, 0.4, 0.0, 1.0, 0.5, 0.25]
+        );
+        let layout = decal_layout();
+        let end = layout.attributes.iter().map(|attribute| attribute.offset + attribute.format.size()).max().unwrap();
+        assert_eq!(end, layout.stride);
     }
 }
 

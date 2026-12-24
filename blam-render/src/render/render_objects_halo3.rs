@@ -25,9 +25,10 @@ use blam_tags_definitions::runtime::TagReference;
 use crate::render::render_object_model::{ModelRules, ModelSpec, PartMaterial, PartRequest, PartRole, PrtKind};
 use crate::render::render_structure::LightKind;
 use crate::render::render_surface_library::SurfaceKey;
-use crate::render_methods::gen3_entries::{EntrySpec, HALO3_OBJECT, ODST_OBJECT};
-use crate::render_methods::gen3_material::Gen3Material;
-use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
+use crate::render::render_world::WorldKind;
+use crate::render_methods::gen3_entries::{EntrySpec, HALO3_OBJECT, HALO3_OBJECT_PAGE, ODST_OBJECT, ODST_OBJECT_PAGE};
+use crate::render_methods::gen3_material::{Gen3Material, unmade};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, Unmade, made_or_stand_in};
 use crate::render_methods::material_refresh::MaterialOrigin;
 use crate::render_methods::render_method_submit::MaterialEntry;
 
@@ -42,6 +43,9 @@ const DECAL_GROUP: u32 = u32::from_be_bytes(*b"rmd ");
 #[derive(Debug, Clone, Copy)]
 pub struct Halo3ModelRules {
     pub odst: bool,
+    /// An object page builds the parts lit without transfer for its PRT
+    /// switch; a level never draws them and builds none.
+    pub world: WorldKind,
 }
 
 impl Halo3ModelRules {
@@ -50,7 +54,12 @@ impl Halo3ModelRules {
     }
 
     fn entries(self) -> &'static [EntrySpec] {
-        if self.odst { ODST_OBJECT } else { HALO3_OBJECT }
+        match (self.odst, self.world) {
+            (false, WorldKind::Level) => HALO3_OBJECT,
+            (false, WorldKind::Object) => HALO3_OBJECT_PAGE,
+            (true, WorldKind::Level) => ODST_OBJECT,
+            (true, WorldKind::Object) => ODST_OBJECT_PAGE,
+        }
     }
 }
 
@@ -69,23 +78,20 @@ impl ModelRules for Halo3ModelRules {
     fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey) -> Option<MaterialEntry> {
         let slot = key.shader.as_ref().map(|shader| TagReferenceAt { group: shader.group, name: shader.name.as_str() });
         let shader = surface_shader(cx.tags, slot);
-        let wants_scope_camera = match &shader {
-            SurfaceShader::Method(form) => form.method.flags.contains(GlobalRenderMethodFlags::CalculateZCamera),
-            SurfaceShader::Material(_) | SurfaceShader::Halo1(_) | SurfaceShader::Halo2(_) => false,
-            // It has its note.
-            SurfaceShader::Failed { .. } => return None,
-        };
         let light = ObjectLight::from_place(key.place);
-        match Gen3Material::new(cx, &shader, self.entries(), light.kind(), light.prt(), SurfaceInputs::default()) {
-            Ok(passes) => {
-                let origin = key.shader.clone().map(|shader| MaterialOrigin { shader, place: key.at.clone() });
-                Some(MaterialEntry { passes, origin, wants_scope_camera })
-            }
-            Err(why) => {
-                cx.tags.note(why);
-                None
-            }
-        }
+        // A shader we fail to make draws its group's stand-in, as the game
+        // draws one it can't load.
+        made_or_stand_in(cx, key.shader.as_ref(), &shader, |shader| {
+            let wants_scope_camera = match shader {
+                SurfaceShader::Method(form) => form.method.flags.contains(GlobalRenderMethodFlags::CalculateZCamera),
+                SurfaceShader::Material(_) | SurfaceShader::Halo1(_) | SurfaceShader::Halo2(_) => false,
+                // It has its note.
+                SurfaceShader::Failed { .. } => return Err(Unmade::Nothing),
+            };
+            let passes = unmade(cx, Gen3Material::new(cx, shader, self.entries(), light.kind(), light.prt(), SurfaceInputs::default()))?;
+            let origin = key.shader.clone().map(|shader| MaterialOrigin { shader, place: key.at.clone() });
+            Ok(MaterialEntry { passes, origin, wants_scope_camera })
+        })
     }
 }
 
@@ -201,10 +207,25 @@ mod tests {
 
     #[test]
     fn each_game_draws_from_its_own_list() {
-        let [halo3, odst] = [false, true].map(|odst| Halo3ModelRules { odst });
+        let [halo3, odst] = [false, true].map(|odst| Halo3ModelRules { odst, world: WorldKind::Level });
         assert_eq!([halo3.game(), odst.game()], [GameId::Halo3, GameId::Halo3Odst]);
         let has = |rules: Halo3ModelRules, entry| rules.entries().iter().any(|spec| spec.entry == entry);
         let stipple = crate::rasterizer::rasterizer_stipple_odst::STIPPLE;
         assert!(has(odst, stipple) && !has(halo3, stipple));
+    }
+
+    /// The PRT switch is an object page's: only its list builds the parts lit
+    /// without transfer, so a level's load makes none of them.
+    #[test]
+    fn only_an_object_page_builds_the_parts_without_transfer() {
+        use crate::render_methods::gen3_entries::LIT_WITHOUT_TRANSFER;
+        let has = |rules: Halo3ModelRules, entry| rules.entries().iter().any(|spec| spec.entry == entry);
+        for odst in [false, true] {
+            let [level, page] = [WorldKind::Level, WorldKind::Object].map(|world| Halo3ModelRules { odst, world });
+            assert!(!has(level, LIT_WITHOUT_TRANSFER), "odst {odst}: a level");
+            assert!(has(page, LIT_WITHOUT_TRANSFER), "odst {odst}: an object page");
+            let rest = |rules: Halo3ModelRules| rules.entries().iter().filter(|spec| spec.entry != LIT_WITHOUT_TRANSFER).count();
+            assert_eq!(rest(level), rest(page), "odst {odst}: everything else is the same");
+        }
     }
 }

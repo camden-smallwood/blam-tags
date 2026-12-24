@@ -77,6 +77,23 @@ pub struct EffectFlags {
     pub world_orientation: bool,
     /// Sample light at the effect even when its parent has a cached probe.
     pub force_own_lightprobe: bool,
+    /// `lightprobe only sample airprobes` (Halo 4, Halo 2 Anniversary): when
+    /// it samples its own light, from the placed air probes alone
+    /// ([`crate::effects::effect_lightprobe`]).
+    pub airprobes_only: bool,
+    /// `can penetrate walls (expensive)`, and Halo 4's and Halo 2
+    /// Anniversary's `play effect even outside bsps (expensive)`: the stored
+    /// PVS never hides it. `effect_update` keeps such an effect visible before
+    /// it tests its location (Halo 3 Sapien 0x1404FB33B, ODST 0x140562F7B,
+    /// Reach 0x1405C4B27, Halo 4 0x140653B01, Halo 2 Anniversary 0x1406519E1).
+    pub through_walls: bool,
+    /// Halo 4's and Halo 2 Anniversary's `play effect even outside bsps
+    /// (expensive)` alone: its particle systems draw outside every BSP, which
+    /// those of an effect that only penetrates walls never do
+    /// (`c_particle_system::submit`: Halo 4 Sapien 0x1409BAD25, Halo 2
+    /// Anniversary 0x1409B9305; the system's bit 12 comes from the effect's at
+    /// 0x140656770).
+    pub outside_bsps: bool,
     /// No `effect` tag of the seven games can say so; false.
     pub synchronized: bool,
     /// Its delays, durations, skips and offsets come from the game's global
@@ -121,8 +138,11 @@ pub struct EffectPart {
     pub conditions: PartConditions,
     pub scales_a: PartScales,
     pub scales_b: PartScales,
-    /// `never attached to object`, and from Halo 3 on `offset origin away from
-    /// geometry (lights)`: it stays where it was made.
+    /// `never attached to object` or `offset origin away from geometry
+    /// (lights)`: it stays where it was made. Halo 2 too leaves an offset part
+    /// unattached after the ray that moves it (H2 Sapien 0x6FDB10: bit 2 at
+    /// 0x6FDC38, bit 1 at 0x6FDD1E casts at 0x6FDDA3 and sets unattached at
+    /// 0x6FDDAB whatever the ray hit).
     pub detached: bool,
     /// `create even when event loops back to self` (Reach, Halo 4 and Halo 2
     /// Anniversary): a light, too, is made again on a pass that follows its own
@@ -397,6 +417,9 @@ impl RuntimeTag for EffectDefinition {
             reuse_parts: !flag("do not re-use parts when looping"),
             world_orientation: flag("use parent position but world orientation"),
             force_own_lightprobe: flag("force use own lightprobe"),
+            airprobes_only: flag("lightprobe only sample airprobes"),
+            through_walls: flag("can penetrate walls (expensive)") || flag("play effect even outside bsps (expensive)"),
+            outside_bsps: flag("play effect even outside bsps (expensive)"),
             synchronized: false,
             must_be_deterministic: must_be_deterministic(cx, game)?,
             dark_casings: false,
@@ -1046,5 +1069,223 @@ mod tests {
         assert_eq!(trigger_of("firing effect", inside), EffectTrigger::Fire { barrel: 1, slot: 2 });
         assert_eq!(trigger_of("misfire effect", inside), EffectTrigger::Named);
         assert_eq!(trigger_of("activate effect", Inside { equipment: true, ..Inside::default() }), EffectTrigger::Equipment);
+    }
+
+    use crate::effects::effects::rolls::{EffectDraws, PartDraw};
+    use blam_tags::{StringIdData, TagFile, TagReferenceData};
+
+    /// A new element at the end of the block at `path`.
+    fn add_element(tag: &mut TagFile, path: &str) {
+        let mut root = tag.root_mut();
+        let mut field = root.field_path_mut(path).unwrap_or_else(|| panic!("{path}"));
+        field.as_block_mut().unwrap_or_else(|| panic!("{path}: a block")).add_element();
+    }
+
+    fn set(tag: &mut TagFile, path: &str, value: TagFieldData) {
+        let mut root = tag.root_mut();
+        root.field_path_mut(path).unwrap_or_else(|| panic!("{path}")).set(value).unwrap_or_else(|error| panic!("{path}: {error:?}"));
+    }
+
+    /// A string id, in the form the field at `path` stores one.
+    fn set_name(tag: &mut TagFile, path: &str, name: &str) {
+        let string = StringIdData { string: name.to_owned() };
+        let value = match tag.root().field_path(path).and_then(|field| field.value()) {
+            Some(TagFieldData::OldStringId(_)) => TagFieldData::OldStringId(string),
+            _ => TagFieldData::StringId(string),
+        };
+        set(tag, path, value);
+    }
+
+    fn reference(group: [u8; 4], path: &str) -> TagFieldData {
+        TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(group), path.to_owned())) })
+    }
+
+    /// An effect of `folder`'s layout with one event of one sound part at its
+    /// one location, with `fields` of the part set to an option's number, as
+    /// the load reads it.
+    fn one_part(game: GameId, folder: &str, fields: &[(&str, i16)]) -> Arc<EffectDefinition> {
+        one_flagged_part(game, folder, fields, &[])
+    }
+
+    /// [`one_part`] with the part's `flags` options named in `flags` set.
+    fn one_flagged_part(game: GameId, folder: &str, fields: &[(&str, i16)], flags: &[&str]) -> Arc<EffectDefinition> {
+        let definitions = |group: &str| TagFile::new(blam_tags::test_kits::definition(&format!("{folder}/{group}.json"))).expect("a definition");
+        let mut tag = definitions("effect");
+        for block in ["locations", "events", "events[0]/parts"] {
+            add_element(&mut tag, block);
+        }
+        set(&mut tag, "events[0]/parts[0]/type", reference(*b"snd!", r"fx\boom"));
+        {
+            let mut root = tag.root_mut();
+            let mut location = root.field_path_mut("events[0]/parts[0]/location").expect("location");
+            let first = location.as_ref().value().and_then(|value| value.with_int(0)).expect("an index");
+            location.set(first).expect("location 0");
+        }
+        for (field, value) in fields {
+            set(&mut tag, &format!("events[0]/parts[0]/{field}"), TagFieldData::ShortEnum { value: *value, name: None });
+        }
+        for flag in flags {
+            let mut root = tag.root_mut();
+            let mut field = root.field_path_mut("events[0]/parts[0]/flags").expect("flags");
+            field.flag_mut(flag).unwrap_or_else(|| panic!("{folder}: {flag}")).set(true).unwrap_or_else(|error| panic!("{flag}: {error:?}"));
+        }
+        let kit = crate::tag_files::test_kits::documents(game, vec![(b"effe", r"fx\test", tag), (b"snd!", r"fx\boom", definitions("sound"))]);
+        kit.tags().runtime::<EffectDefinition>((b"effe", r"fx\test"), &()).expect("the effect reads")
+    }
+
+    /// A part asked to be nonviolent is not made, whether it says so in its
+    /// `violence mode` or, in Halo 2, in its second `create in`
+    /// (halo2_tag_test 0x515FC0 reads the part's second short). Control: Halo
+    /// 2's first `create in` is the environment.
+    #[test]
+    fn a_nonviolent_part_is_not_made_in_either_naming() {
+        for (game, folder, violence) in [(GameId::Halo2, "halo2_mcc", "create in#1"), (GameId::Halo3, "halo3_mcc", "violence mode")] {
+            for (value, mode, made) in [(2, ViolenceMode::NonviolentOnly, false), (1, ViolenceMode::ViolentOnly, true), (0, ViolenceMode::Either, true)] {
+                let effect = one_part(game, folder, &[(violence, value)]);
+                let part = effect.events[0].parts.first().unwrap_or_else(|| panic!("{game:?}: the part is kept"));
+                assert_eq!(part.conditions.violence, mode, "{game:?}: {violence} {value}");
+                assert_eq!(part.conditions.runs(&PartRun::OUTSIDE), made, "{game:?}: {violence} {value}");
+            }
+        }
+        let effect = one_part(GameId::Halo2, "halo2_mcc", &[("create in", 2)]);
+        let conditions = effect.events[0].parts[0].conditions;
+        assert_eq!((conditions.create_in, conditions.violence), (CreateIn::WaterOnly, ViolenceMode::Either), "the control");
+    }
+
+    /// Halo 2 leaves a part unattached for `never attached to object` and for
+    /// `offset origin away from geometry (lights)` alike (H2 Sapien 0x6FDC38,
+    /// 0x6FDDAB). Control: a part with neither, or only `face down`, rides its
+    /// marker.
+    #[test]
+    fn a_halo2_part_offset_from_geometry_stays_where_it_was_made() {
+        let detached = |flags: &[&str]| one_flagged_part(GameId::Halo2, "halo2_mcc", &[], flags).events[0].parts[0].detached;
+        assert!(detached(&["never attached to object"]));
+        assert!(detached(&["offset origin away from geometry (lights)"]));
+        assert!(!detached(&[]), "the control");
+        assert!(!detached(&["face down regardless of location (decals)"]), "the control");
+    }
+
+    /// An instant response's effect plays at the marker its response names:
+    /// `effect marker name`, in ODST the delay effect's own, in Reach the
+    /// generic or the specific effect marker.
+    #[test]
+    fn an_instant_responses_effect_takes_the_marker_named_beside_it() {
+        for (folder, effect, marker) in [
+            ("halo2_mcc", "transition effect", "effect marker name"),
+            ("halo3_mcc", "transition effect (generic)", "effect marker name"),
+            ("halo3_mcc", "transition effect (specific)", "effect marker name"),
+            ("halo3odst_mcc", "delay effect", "delay effect marker name"),
+            ("haloreach_mcc", "transition effect (generic)", "generic effect marker"),
+            ("haloreach_mcc", "transition effect (specific)", "specific effect marker"),
+        ] {
+            let mut tag = TagFile::new(blam_tags::test_kits::definition(&format!("{folder}/model.json"))).expect("a model");
+            // Reach's `damage info` is a struct of the model; the others keep
+            // theirs as the one element of the `new damage info` block.
+            let info = if folder == "haloreach_mcc" { "damage info".to_owned() } else { add_element(&mut tag, "new damage info"); "new damage info[0]".to_owned() };
+            for block in [format!("{info}/damage sections"), format!("{info}/damage sections[0]/instant responses")] {
+                add_element(&mut tag, &block);
+            }
+            let response = format!("{info}/damage sections[0]/instant responses[0]");
+            set(&mut tag, &format!("{response}/{effect}"), reference(EFFECT, r"fx\boom"));
+            set_name(&mut tag, &format!("{response}/{marker}"), "damage_marker");
+            let mut found = Vec::new();
+            collect_event_effects(tag.root(), Inside::default(), &mut found);
+            let found = found.iter().find(|found| found.field == effect).unwrap_or_else(|| panic!("{folder}: {effect}"));
+            assert_eq!(found.marker, "damage_marker", "{folder}: {effect}");
+        }
+    }
+
+    /// The `effect` `path` of `game`'s kit.
+    fn kit_effect(game: GameId, path: &str) -> Option<Arc<EffectDefinition>> {
+        let kit = crate::tag_files::test_kits::kit(game)?;
+        Some(kit.tags().runtime::<EffectDefinition>((b"effe", path), &()).unwrap_or_else(|error| panic!("{path}: {error}")))
+    }
+
+    /// With `BLAM_TEST_HREK`: an effect with a light part must be deterministic
+    /// in Reach (`effect_part_deterministic`, `EffectRules::REACH`): m10's
+    /// warthog fire. 35_island's heat vent, whose part is a light volume, is
+    /// not, and its location draws a speed, a cone fraction (its cone is 0: no
+    /// direction) and a seed.
+    #[test]
+    fn kit_reach_deterministic_effects_and_location_draws() {
+        let Some(fire) = kit_effect(GameId::HaloReach, r"levels\solo\m10\fx\warthog_fire\warthog_fire") else { return };
+        assert!(fire.flags.must_be_deterministic, "a light part");
+        let vent = kit_effect(GameId::HaloReach, r"objects\levels\multi\35_island\covy_heat_vent\fx\gravlift").expect("kit");
+        assert!(!vent.flags.must_be_deterministic, "a light volume part is not deterministic");
+        let draws = EffectDraws::of(&vent, &EffectSetup::default());
+        assert_eq!(draws.events[0].part_draws, vec![PartDraw::Location { cone: false }]);
+    }
+
+    /// With `BLAM_TEST_HREK`: the MCC Reach tool's scrubber (tool.exe
+    /// 0x140DD6520, 0x140DD62C0) marks an effect deterministic for a part
+    /// whose base group is `obje` (the mine tank's `bloc`) and for an event
+    /// with an acceleration (the ghost's firing), and deletes systems without a
+    /// location: the jet pack's draw no seed. Controls: the heat vent's light
+    /// volume is not deterministic; the jet pack's tag has its three systems.
+    #[test]
+    fn kit_reach_tool_scrub_marks_object_parts_and_accelerations() {
+        let Some(tank) = kit_effect(GameId::HaloReach, r"objects\scenery\human\industrial\mine_tank_small\fx\destruction_tank") else { return };
+        assert!(tank.flags.must_be_deterministic, "a `bloc` part is an `obje`");
+        let ghost = kit_effect(GameId::HaloReach, r"objects\vehicles\covenant\ghost\fx\weapon\firing").expect("kit");
+        assert!(ghost.flags.must_be_deterministic, "an acceleration");
+        let vent = kit_effect(GameId::HaloReach, r"objects\levels\multi\35_island\covy_heat_vent\fx\gravlift").expect("kit");
+        assert!(!vent.flags.must_be_deterministic, "the control: a light volume part");
+        let path = r"objects\equipment\jet_pack\feedback\jet_pack_activate";
+        let jet = kit_effect(GameId::HaloReach, path).expect("kit");
+        assert!(EffectDraws::of(&jet, &EffectSetup::default()).events[0].systems.is_empty(), "no location: deleted");
+        let kit = crate::tag_files::test_kits::kit(GameId::HaloReach).expect("kit");
+        let stored = kit.tags().raw((b"effe", path)).expect("the jet pack");
+        assert_eq!(stored.root().elements("events")[0].elements("particle systems").len(), 3, "the control: stored, it has them");
+    }
+
+    /// With `BLAM_TEST_H3EK`: Halo 3's tool marks an effect deterministic
+    /// (flag 0x800, `effect_validate_event_parts`, MCC tool.exe 0x140A82B20)
+    /// for a part whose base group is `obje` (100lc's window `bloc`), but not
+    /// for a light (010la's cigar light), which only Reach counts.
+    #[test]
+    fn kit_halo3_tool_marks_object_parts_but_not_lights() {
+        let rules = crate::game::game_rules::GameRules::of(Some(GameId::Halo3)).effects;
+        assert!(!rules.deterministic_groups.contains(b"ligh"));
+        let Some(window) = kit_effect(GameId::Halo3, r"fx\cinematics\100lc_miranda\01\shot_2\window_destroyed_topright") else { return };
+        assert!(window.flags.must_be_deterministic, "a `bloc` part");
+        let cigar = kit_effect(GameId::Halo3, r"fx\cinematics\010la_jungle_intro\02\light_cigar").expect("kit");
+        assert!(!cigar.flags.must_be_deterministic, "a light alone");
+    }
+
+    /// `can penetrate walls (expensive)` (bit 5) keeps an effect visible in
+    /// every game's `effect_update` (Halo 3 Sapien 0x1404FB33B, ODST
+    /// 0x140562F7B, Reach 0x1405C4B27, Halo 4 0x140653B01, Halo 2 Anniversary
+    /// 0x1406519E1), and so does Halo 4's and Halo 2 Anniversary's `play effect
+    /// even outside bsps (expensive)` (bit 12). An effect without either is
+    /// tested by the PVS. Only the second lets particles draw outside every BSP
+    /// (Halo 4 0x1409BAD25, Halo 2 Anniversary 0x1409B9305).
+    #[test]
+    fn an_effect_that_penetrates_walls_is_seen_through_them() {
+        use crate::tag_files::test_kits;
+        let read = |game: GameId, folder: &str, option: Option<&str>| {
+            let mut tag = TagFile::new(blam_tags::test_kits::definition(&format!("{folder}/effect.json"))).expect("a definition");
+            if let Some(option) = option {
+                let mut root = tag.root_mut();
+                let mut flags = root.field_path_mut("flags").expect("the effect's flags");
+                flags.flag_mut(option).unwrap_or_else(|| panic!("{folder}: no {option}")).set(true).expect("set");
+            }
+            let kit = test_kits::documents(game, vec![(b"effe", r"fx\walls", tag)]);
+            let effect = kit.tags().runtime::<EffectDefinition>((b"effe", r"fx\walls"), &()).unwrap_or_else(|error| panic!("{folder}: {error}"));
+            (effect.flags.through_walls, effect.flags.outside_bsps)
+        };
+        for (game, folder) in [
+            (GameId::Halo3, "halo3_mcc"),
+            (GameId::Halo3Odst, "halo3odst_mcc"),
+            (GameId::HaloReach, "haloreach_mcc"),
+            (GameId::Halo4, "halo4_mcc"),
+            (GameId::Halo2Amp, "halo2amp_mcc"),
+        ] {
+            assert_eq!(read(game, folder, None), (false, false), "{folder}: no flag");
+            assert_eq!(read(game, folder, Some("run events in parallel")), (false, false), "{folder}: another flag");
+            assert_eq!(read(game, folder, Some("can penetrate walls (expensive)")), (true, false), "{folder}");
+        }
+        for (game, folder) in [(GameId::Halo4, "halo4_mcc"), (GameId::Halo2Amp, "halo2amp_mcc")] {
+            assert_eq!(read(game, folder, Some("play effect even outside bsps (expensive)")), (true, true), "{folder}");
+        }
     }
 }

@@ -2,9 +2,11 @@
 //! the materials (Ares `rasterizer/rasterizer_global_shaders.cpp`), and the
 //! HUD's. Whoever draws one adds its row here.
 //!
-//! A row says which file, which entry and on which vertices. It holds no
-//! number of `rasterizer_globals`: one number is another shader in another
-//! game.
+//! A row says which file, which entry and on which vertices. Halo 3, ODST and
+//! Reach take the file by its name. Halo 4 and Halo 2 Anniversary take it
+//! from `rasterizer_globals`, as the game does: the row holds the place in
+//! its `explicit shaders` ([`EngineShader::explicit`]), so a kit or a mod that
+//! names another shader there draws that one.
 
 use crate::engine_constants::PassScope;
 use crate::hlsl::emit::ScreenCoordinates;
@@ -43,6 +45,12 @@ pub struct EngineShader {
     /// Textures read with four loads and mixed by hand where the game filters
     /// them: a depth texture cannot be filtered in wgpu.
     pub loaded: &'static [&'static str],
+    /// Halo 4 and Halo 2 Anniversary: the field of `globals\rasterizer_globals`
+    /// that names the shader the game draws, `explicit shaders[n]/explicit
+    /// pixel shader` (the vertex shader is the same tag in every row). Its
+    /// `file` is what the kits name there. `None`: a shader no row of the tag
+    /// names, which is found by `file`.
+    pub explicit: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +62,9 @@ pub enum EngineVertex {
     /// empty, the technique's pass for the type is taken.
     Own { entry: &'static str, vertex: VertexType },
 }
+
+/// The tag whose `explicit shaders` name Halo 4's rows' files.
+pub const RASTERIZER_GLOBALS: &str = "globals\\rasterizer_globals";
 
 /// The name in [`EngineShader::cases`] that picks a technique.
 pub const TECHNIQUE: &str = "technique";
@@ -151,7 +162,15 @@ const fn row(dialect: Gen3Dialect, file: &'static str, vertex: EngineVertex, pix
         scope: PassScope::Screen,
         screen: ScreenCoordinates::Native,
         loaded: &[],
+        explicit: None,
     }
+}
+
+/// [`EngineShader::explicit`] of place `n`.
+macro_rules! explicit {
+    ($index:literal) => {
+        Some(concat!("explicit shaders[", $index, "]/explicit pixel shader"))
+    };
 }
 
 /// Techniques by place: case `n` is the `n`th one of the source.
@@ -326,88 +345,89 @@ engine_shaders! {
     REACH_CHUD_TEXTURE_CAM = Reach "chud\\chud_texture_cam", CHUD, "default_ps", screen: ROWS;
     REACH_CHUD_TURBULENCE = Reach "chud\\chud_turbulence", CHUD, "default_ps", screen: ROWS;
 
-    // Halo 4 and Halo 2 Anniversary: `shaders\material_shaders\<file>`. The
-    // shadow applies are named by their number, which is the same in both
-    // games' `rasterizer_globals`.
-    HALO4_SHADOW_GEOMETRY = Halo4 "explicit_shaders\\shadows\\shadow_geometry", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_53 = Halo4 "explicit_shaders\\shadows\\shadow_apply", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_76 = Halo4 "explicit_shaders\\shadows\\shadow_apply_point", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_77 = Halo4 "explicit_shaders\\shadows\\shadow_apply_bilinear", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_78 = Halo4 "explicit_shaders\\shadows\\shadow_apply_fancy", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_79 = Halo4 "explicit_shaders\\shadows\\shadow_apply_faster", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_84 = Halo4 "explicit_shaders\\shadows\\shadow_apply_variance", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_86 = Halo4 "explicit_shaders\\shadows\\shadow_apply_blob", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_87 = Halo4 "explicit_shaders\\shadows\\shadow_apply_variance_no_normal_test", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_161 = Halo4 "explicit_shaders\\shadows\\shadow_apply_gaussian", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_162 = Halo4 "explicit_shaders\\shadows\\shadow_apply_poisson", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_181 = Halo4 "explicit_shaders\\shadows\\shadow_apply_poisson_8", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_APPLY_182 = Halo4 "explicit_shaders\\shadows\\shadow_apply_poisson_6", pass(VertexType::TinyPosition), "_default";
-    HALO4_SHADOW_SINGLE_PASS_APPLY = Halo4 "explicit_shaders\\shadows\\shadow_single_pass_apply", SCREEN, "_default";
+    // Halo 4 and Halo 2 Anniversary: `shaders\material_shaders\<file>`, as
+    // both kits' `rasterizer_globals` name it at the place `explicit!` gives;
+    // the places are the same in both games. The shadow applies are named by
+    // theirs.
+    HALO4_SHADOW_GEOMETRY = Halo4 "explicit_shaders\\shadows\\shadow_geometry", pass(VertexType::TinyPosition), "_default", explicit: explicit!(52);
+    HALO4_SHADOW_APPLY_53 = Halo4 "explicit_shaders\\shadows\\shadow_apply", pass(VertexType::TinyPosition), "_default", explicit: explicit!(53);
+    HALO4_SHADOW_APPLY_76 = Halo4 "explicit_shaders\\shadows\\shadow_apply_point", pass(VertexType::TinyPosition), "_default", explicit: explicit!(76);
+    HALO4_SHADOW_APPLY_77 = Halo4 "explicit_shaders\\shadows\\shadow_apply_bilinear", pass(VertexType::TinyPosition), "_default", explicit: explicit!(77);
+    HALO4_SHADOW_APPLY_78 = Halo4 "explicit_shaders\\shadows\\shadow_apply_fancy", pass(VertexType::TinyPosition), "_default", explicit: explicit!(78);
+    HALO4_SHADOW_APPLY_79 = Halo4 "explicit_shaders\\shadows\\shadow_apply_faster", pass(VertexType::TinyPosition), "_default", explicit: explicit!(79);
+    HALO4_SHADOW_APPLY_84 = Halo4 "explicit_shaders\\shadows\\shadow_apply_variance", pass(VertexType::TinyPosition), "_default", explicit: explicit!(84);
+    HALO4_SHADOW_APPLY_86 = Halo4 "explicit_shaders\\shadows\\shadow_apply_blob", pass(VertexType::TinyPosition), "_default", explicit: explicit!(86);
+    HALO4_SHADOW_APPLY_87 = Halo4 "explicit_shaders\\shadows\\shadow_apply_variance_no_normal_test", pass(VertexType::TinyPosition), "_default", explicit: explicit!(87);
+    HALO4_SHADOW_APPLY_161 = Halo4 "explicit_shaders\\shadows\\shadow_apply_gaussian", pass(VertexType::TinyPosition), "_default", explicit: explicit!(161);
+    HALO4_SHADOW_APPLY_162 = Halo4 "explicit_shaders\\shadows\\shadow_apply_poisson", pass(VertexType::TinyPosition), "_default", explicit: explicit!(162);
+    HALO4_SHADOW_APPLY_181 = Halo4 "explicit_shaders\\shadows\\shadow_apply_poisson_8", pass(VertexType::TinyPosition), "_default", explicit: explicit!(181);
+    HALO4_SHADOW_APPLY_182 = Halo4 "explicit_shaders\\shadows\\shadow_apply_poisson_6", pass(VertexType::TinyPosition), "_default", explicit: explicit!(182);
+    HALO4_SHADOW_SINGLE_PASS_APPLY = Halo4 "explicit_shaders\\shadows\\shadow_single_pass_apply", SCREEN, "_default", explicit: explicit!(144);
     /// A light over the picture. The case is the technique
     /// (`MAKE_SS_LIGHT_TECHNIQUE`): 1 with a gobo, 2 with a shadow, 4 a spot,
     /// 8 with a highlight.
     HALO4_SCREEN_LIGHT = Halo4 "explicit_shaders\\lighting\\gobo_specular", SCREEN, "0",
-        cases: techniques!("0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "10" "11" "12" "13" "14" "15");
+        cases: techniques!("0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "10" "11" "12" "13" "14" "15"), explicit: explicit!(187);
     /// The same for a physically correct light.
     HALO4_SCREEN_LIGHT_PHYSICAL = Halo4 "explicit_shaders\\lighting\\pointphysicallycorrect", SCREEN, "0",
-        cases: techniques!("0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "10" "11" "12" "13" "14" "15");
-    HALO4_LENS_FLARE = Halo4 "explicit_shaders\\fx\\lens_flare", pass(VertexType::Screen), "0";
-    HALO4_PATCHY_FOG = Halo4 "explicit_shaders\\effects\\patchy_fog", pass(VertexType::Screen), "_default";
+        cases: techniques!("0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "10" "11" "12" "13" "14" "15"), explicit: explicit!(204);
+    HALO4_LENS_FLARE = Halo4 "explicit_shaders\\fx\\lens_flare", pass(VertexType::Screen), "0", explicit: explicit!(46);
+    HALO4_PATCHY_FOG = Halo4 "explicit_shaders\\effects\\patchy_fog", pass(VertexType::Screen), "_default", explicit: explicit!(56);
     /// The two buffers the fog reads.
-    HALO4_PATCHY_FOG_ALBEDO = Halo4 "explicit_shaders\\effects\\patchy_fog", pass(VertexType::Screen), "albedo";
+    HALO4_PATCHY_FOG_ALBEDO = Halo4 "explicit_shaders\\effects\\patchy_fog", pass(VertexType::Screen), "albedo", explicit: explicit!(56);
     /// Cases 0 to 3 draw the fog table, 4 and 5 the fog over the picture.
     HALO4_SCREEN_ATMOSPHERIC_FOG = Halo4 "explicit_shaders\\postprocess\\screen_atmospheric_fog", pass(VertexType::Screen), "0",
-        cases: techniques!("0" "1" "2" "3" "4" "5"), screen: ROWS, loaded: &["ps_depth_sampler"];
-    HALO4_VOLUME_FOG = Halo4 "explicit_shaders\\effects\\volume_fog", SCREEN, "_default";
+        cases: techniques!("0" "1" "2" "3" "4" "5"), screen: ROWS, loaded: &["ps_depth_sampler"], explicit: explicit!(128);
+    HALO4_VOLUME_FOG = Halo4 "explicit_shaders\\effects\\volume_fog", SCREEN, "_default", explicit: explicit!(25);
     /// The depth where volumes overlap (`correct_fog_depth_vs`).
-    HALO4_VOLUME_FOG_SHADOW_GENERATE = Halo4 "explicit_shaders\\effects\\volume_fog", pass(VertexType::Screen), "shadow_generate";
+    HALO4_VOLUME_FOG_SHADOW_GENERATE = Halo4 "explicit_shaders\\effects\\volume_fog", pass(VertexType::Screen), "shadow_generate", explicit: explicit!(25);
     /// Case 0 takes the bright sky (`LightShaftNearMaskPS`), case 1 draws the
     /// shafts (`LightShaftRenderPS`).
     HALO4_LIGHT_SHAFTS = Halo4 "explicit_shaders\\postprocess\\volumetric_light_shafts", SCREEN, "0", cases: techniques!("0" "1"),
         screen: ScreenCoordinates::FlippedHalfResolution { source: "source_sampler", depth: "depth_sampler" };
     /// `add_three_ps`.
-    HALO4_ADD_THREE = Halo4 "explicit_shaders\\copy\\add", SCREEN, "1";
-    HALO4_BLOOM_DOWNSAMPLE = Halo4 "explicit_shaders\\postprocess\\downsample_block_bloom_2x2", SCREEN, "3";
+    HALO4_ADD_THREE = Halo4 "explicit_shaders\\copy\\add", SCREEN, "1", explicit: explicit!(10);
+    HALO4_BLOOM_DOWNSAMPLE = Halo4 "explicit_shaders\\postprocess\\downsample_block_bloom_2x2", SCREEN, "3", explicit: explicit!(159);
     /// The fog of a camera under water, Halo 2 Anniversary (number 58, as the
     /// water ripple shader of the games before it).
-    HALO4_WATER_RIPPLE = Halo4 "explicit_shaders\\water\\ca_under_water", pass(VertexType::TinyPosition), "_default", screen: ROWS;
+    HALO4_WATER_RIPPLE = Halo4 "explicit_shaders\\water\\ca_under_water", pass(VertexType::TinyPosition), "_default", screen: ROWS, explicit: explicit!(58);
     /// Halo 4's rings: case 0 into the height target, case 1 heights to
     /// slopes.
-    HALO4_RIPPLE_RENDER = Halo4 "explicit_shaders\\water\\d3d11_ripple_render", pass(VertexType::Ripple), "0", cases: techniques!("0" "1"), screen: ROWS;
+    HALO4_RIPPLE_RENDER = Halo4 "explicit_shaders\\water\\d3d11_ripple_render", pass(VertexType::Ripple), "0", cases: techniques!("0" "1"), screen: ROWS, explicit: explicit!(241);
     /// Cases 0 to 2 the picture, 3 and 4 with the frame before mixed in.
-    HALO4_COMPOSITE = Halo4 "explicit_shaders\\postprocess\\final_composite", SCREEN, "0", cases: techniques!("0" "1" "2" "3" "4");
+    HALO4_COMPOSITE = Halo4 "explicit_shaders\\postprocess\\final_composite", SCREEN, "0", cases: techniques!("0" "1" "2" "3" "4"), explicit: explicit!(18);
     /// Its texture coordinates follow from the position, so the picture is
     /// copied row by row whichever way the rows run.
-    HALO4_DISTORTION_APPLY = Halo4 "explicit_shaders\\copy\\displacement", pass(VertexType::Screen), "_default", screen: ROWS;
-    HALO4_FXAA = Halo4 "explicit_shaders\\postprocess\\fxaa", pass(VertexType::Screen), "0", cases: techniques!("0" "1" "2" "3" "4" "5" "6" "7");
-    HALO4_STENCIL_STIPPLE = Halo4 "explicit_shaders\\copy\\stencil_stipple", pass(VertexType::Screen), "_default";
-    HALO4_SNIPER_SCOPE = Halo4 "explicit_shaders\\effects\\sniper_scope", SCREEN, "_default";
-    HALO4_HUD_CAMERA_NIGHTVISION = Halo4 "explicit_shaders\\chud\\hud_camera_nightvision", SCREEN, "_default";
+    HALO4_DISTORTION_APPLY = Halo4 "explicit_shaders\\copy\\displacement", pass(VertexType::Screen), "_default", screen: ROWS, explicit: explicit!(37);
+    HALO4_FXAA = Halo4 "explicit_shaders\\postprocess\\fxaa", pass(VertexType::Screen), "0", cases: techniques!("0" "1" "2" "3" "4" "5" "6" "7"), explicit: explicit!(212);
+    HALO4_STENCIL_STIPPLE = Halo4 "explicit_shaders\\copy\\stencil_stipple", pass(VertexType::Screen), "_default", explicit: explicit!(45);
+    HALO4_SNIPER_SCOPE = Halo4 "explicit_shaders\\effects\\sniper_scope", SCREEN, "_default", explicit: explicit!(60);
+    HALO4_HUD_CAMERA_NIGHTVISION = Halo4 "explicit_shaders\\chud\\hud_camera_nightvision", SCREEN, "_default", explicit: explicit!(93);
     /// The hologram's picture out of its own targets.
     HALO4_FINAL_COMPOSITE_HOLOGRAM = Halo4 "explicit_shaders\\postprocess\\final_composite_hologram", SCREEN, "0";
     /// And over the frame.
     HALO4_HOLOGRAM_COMPOSITE = Halo4 "explicit_shaders\\effects\\hologram_composite", SCREEN, "0", cases: techniques!("0" "1" "2");
-    HALO4_SHIELD_IMPACT = Halo4 "explicit_shaders\\effects\\shield_impact", pass(VertexType::Skinned), "0", scope: PassScope::Surface;
+    HALO4_SHIELD_IMPACT = Halo4 "explicit_shaders\\effects\\shield_impact", pass(VertexType::Skinned), "0", scope: PassScope::Surface, explicit: explicit!(61);
     HALO4_SHIELD_IMPACT_PROCEDURAL_UV = Halo4 "explicit_shaders\\effects\\shield_impact_procedural_uv", pass(VertexType::Skinned), "0",
-        scope: PassScope::Surface;
-    HALO4_RENDER_INSTANCE_IMPOSTER = Halo4 "explicit_shaders\\imposters\\render_instance_imposter", pass(VertexType::InstanceImposter), "_default";
-    HALO4_RENDER_INSTANCE_IMPOSTER_ALBEDO = Halo4 "explicit_shaders\\imposters\\render_instance_imposter", pass(VertexType::InstanceImposter), "albedo";
+        scope: PassScope::Surface, explicit: explicit!(119);
+    HALO4_RENDER_INSTANCE_IMPOSTER = Halo4 "explicit_shaders\\imposters\\render_instance_imposter", pass(VertexType::InstanceImposter), "_default", explicit: explicit!(117);
+    HALO4_RENDER_INSTANCE_IMPOSTER_ALBEDO = Halo4 "explicit_shaders\\imposters\\render_instance_imposter", pass(VertexType::InstanceImposter), "albedo", explicit: explicit!(117);
     HALO4_RENDER_IMPOSTER = Halo4 "explicit_shaders\\imposters\\render_imposter", pass(VertexType::ObjectImposter), "_default",
-        scope: PassScope::Surface;
+        scope: PassScope::Surface, explicit: explicit!(116);
     HALO4_RENDER_IMPOSTER_ALBEDO = Halo4 "explicit_shaders\\imposters\\render_imposter", pass(VertexType::ObjectImposter), "albedo",
-        scope: PassScope::Surface;
+        scope: PassScope::Surface, explicit: explicit!(116);
     HALO4_RENDER_IMPOSTER_ACTIVE_CAMO = Halo4 "explicit_shaders\\imposters\\render_imposter", pass(VertexType::ObjectImposter), "active_camo",
-        scope: PassScope::Surface;
+        scope: PassScope::Surface, explicit: explicit!(116);
     HALO4_RENDER_IMPOSTER_SHADOW_GENERATE = Halo4 "explicit_shaders\\imposters\\render_imposter", pass(VertexType::ObjectImposter), "shadow_generate",
-        scope: PassScope::Surface;
+        scope: PassScope::Surface, explicit: explicit!(116);
     // A placement's position is one `uint` here too.
-    HALO4_DECORATOR_WIND_BILLBOARD = Halo4 "explicit_shaders\\decorators\\decorator_wind_billboard", pass(VertexType::Decorator), "_default";
-    HALO4_DECORATOR_STATIC_BILLBOARD = Halo4 "explicit_shaders\\decorators\\decorator_static_billboard", pass(VertexType::Decorator), "_default";
-    HALO4_DECORATOR_MESH = Halo4 "explicit_shaders\\decorators\\decorator_mesh", pass(VertexType::Decorator), "_default";
-    HALO4_DECORATOR_FAR_OBJECT = Halo4 "explicit_shaders\\decorators\\decorator_far_object", pass(VertexType::Decorator), "_default";
-    HALO4_DECORATOR_UNDERWATER = Halo4 "explicit_shaders\\decorators\\decorator_underwater", pass(VertexType::Decorator), "_default";
-    HALO4_DECORATOR_VOLUME = Halo4 "explicit_shaders\\decorators\\decorator_volume", pass(VertexType::Decorator), "_default";
-    HALO4_DECORATOR_WIND_VOLUME = Halo4 "explicit_shaders\\decorators\\decorator_wind_volume", pass(VertexType::Decorator), "_default";
+    HALO4_DECORATOR_WIND_BILLBOARD = Halo4 "explicit_shaders\\decorators\\decorator_wind_billboard", pass(VertexType::Decorator), "_default", explicit: explicit!(47);
+    HALO4_DECORATOR_STATIC_BILLBOARD = Halo4 "explicit_shaders\\decorators\\decorator_static_billboard", pass(VertexType::Decorator), "_default", explicit: explicit!(70);
+    HALO4_DECORATOR_MESH = Halo4 "explicit_shaders\\decorators\\decorator_mesh", pass(VertexType::Decorator), "_default", explicit: explicit!(71);
+    HALO4_DECORATOR_FAR_OBJECT = Halo4 "explicit_shaders\\decorators\\decorator_far_object", pass(VertexType::Decorator), "_default", explicit: explicit!(72);
+    HALO4_DECORATOR_UNDERWATER = Halo4 "explicit_shaders\\decorators\\decorator_underwater", pass(VertexType::Decorator), "_default", explicit: explicit!(73);
+    HALO4_DECORATOR_VOLUME = Halo4 "explicit_shaders\\decorators\\decorator_volume", pass(VertexType::Decorator), "_default", explicit: explicit!(82);
+    HALO4_DECORATOR_WIND_VOLUME = Halo4 "explicit_shaders\\decorators\\decorator_wind_volume", pass(VertexType::Decorator), "_default", explicit: explicit!(203);
 }
 
 #[cfg(test)]
@@ -442,6 +462,21 @@ mod tests {
             let of_object = row.file.contains("shield_impact") || row.file.ends_with("\\render_imposter");
             assert_eq!(row.scope == PassScope::Surface, of_object, "{}", row.file);
             assert!(!row.cases.is_empty(), "{}", row.file);
+        }
+    }
+
+    /// A Halo 4 row is found where both kits' `rasterizer_globals` name its
+    /// file; the hologram and light shaft composites are `material`s there,
+    /// read from the tag by their layers.
+    #[test]
+    fn a_halo_4_row_names_its_place_in_rasterizer_globals() {
+        assert_eq!(HALO4_SCREEN_LIGHT.row().explicit, Some("explicit shaders[187]/explicit pixel shader"));
+        assert_eq!(HALO4_VOLUME_FOG.row().explicit, Some("explicit shaders[25]/explicit pixel shader"));
+        assert_eq!(HALO4_SHADOW_APPLY_161.row().explicit, Some("explicit shaders[161]/explicit pixel shader"));
+        assert_eq!(HALO4_LIGHT_SHAFTS.row().explicit, None);
+        for id in EngineShaderId::all() {
+            let row = id.row();
+            assert_eq!(row.explicit.is_some(), row.dialect == Gen3Dialect::Halo4 && !row.file.contains("hologram") && id != HALO4_LIGHT_SHAFTS, "{}", row.file);
         }
     }
 

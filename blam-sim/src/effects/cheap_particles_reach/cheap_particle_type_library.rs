@@ -307,3 +307,7 @@ impl CheapLibrary {
             .map_or([0.0; 4], |found| found.rows[row])
     }
 }
+
+#[cfg(test)]
+#[path = "cheap_particle_type_library_tests.rs"]
+mod tests;

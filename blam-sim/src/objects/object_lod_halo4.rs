@@ -38,6 +38,19 @@ pub(super) fn shadow_alpha(fade: f32, distance: f32) -> f32 {
     (1.0 - (distance - fade) / (1.25 * fade).max(3.0)).clamp(0.0, 1.0)
 }
 
+/// The shadow's alpha under the object's own fade (Sapien 0x140ADEA7A to
+/// 0x140ADEA96, before the byte is cut at 0x140ADEA9F): no more than the
+/// model's and the imposter's alphas together, unless both are 0, which leave
+/// it as it is. The camouflage and the effects come after
+/// ([`CasterCamo`](crate::render::render_lightmap_shadows::CasterCamo)).
+/// Halo 2 Anniversary does the same in the same order (H2A Sapien
+/// 0x140ADCCB0: the cap at 0x140ADD13A..0x140ADD156, the byte at
+/// 0x140ADD15A..0x140ADD164, before the camouflage at 0x140ADE15D).
+pub(crate) fn shadow_under_fade(shadow: f32, [model, imposter]: [f32; 2]) -> f32 {
+    let seen = imposter + model;
+    if seen == 0.0 || shadow < seen { shadow } else { seen }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +100,16 @@ mod tests {
             assert_eq!(alphas(&never, distance, 1.0), [model, 0.0]);
             assert_eq!(alphas(&always, distance, 1.0), [0.0, model]);
         }
+    }
+
+    /// The model's and the imposter's alphas together cap the shadow; none at
+    /// all caps nothing.
+    #[test]
+    fn the_objects_fade_caps_its_shadow() {
+        assert_eq!(shadow_under_fade(1.0, [0.3, 0.7]), 1.0, "a hand-over is whole");
+        assert_eq!(shadow_under_fade(0.8, [0.5, 0.0]), 0.5);
+        assert_eq!(shadow_under_fade(0.4, [0.0, 0.5]), 0.4);
+        assert_eq!(shadow_under_fade(0.6, [0.0, 0.0]), 0.6, "nothing seen leaves it");
     }
 
     #[test]

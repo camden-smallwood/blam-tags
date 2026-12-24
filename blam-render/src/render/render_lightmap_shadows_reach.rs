@@ -18,7 +18,9 @@
 //! - **How many.** The throttle's `max shadow casting objects`: while more cast,
 //!   the distance at which shadows end shrinks, a step a frame (X `0x82734530`).
 //! - **Side.** Not rounded to a step, twice as large at the game's best setting
-//!   (S `0x140B77C30`, `0x140B793A0`).
+//!   (S `0x140BA9591`).
+//! - **Way.** Away from the light the object is lit by
+//!   (`calculate_shadow_direction`, S `0x140B793A0`); on a page, the studio's.
 //! - **Bias.** Each `model`'s own (X `0x831E9CF8`).
 //!
 //! The box is drawn into the mask by the minimum, in red and alpha (blend 17,
@@ -37,7 +39,8 @@ use blam_sim::objects::object_distances::ObjectDistances;
 use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex};
 use blam_sim::objects::placed_state::Life;
 use blam_sim::render::rasterizer_performance_throttles::{DistanceRange, LevelThrottles};
-use blam_sim::render::render_lightmap_shadows::{OCTAGON_QUADS, ObjectShadowRules, ShadowBox, ShadowCandidate, caster_box, choose_shadows, shadow_direction};
+use blam_sim::render::render_lightmap_shadows::{CasterCamo, OCTAGON_QUADS, ObjectShadowRules, ShadowBox, ShadowCandidate, caster_box, choose_shadows, shadow_direction};
+use blam_sim::render::render_objects_static_lighting_reach::light_heading;
 use blam_sim::render::render_view::{View, mat_vec};
 use blam_sim::scenario::scenario_level_assembly::LevelLightKind;
 use blam_tags::game::GameId;
@@ -57,11 +60,13 @@ use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_shadow_pass::{
     BOX_ROWS, CasterBias, CasterRules, CasterSet, CasterShape, SHADOW_APPLY, SHADOW_GENERATE, ShadowBoxes, ShadowDraw, ShadowFilter, ShadowGenerate, ShadowKeys,
-    ShadowMode, ShadowPass, box_pass, box_rows, shadow_stages,
+    ShadowMode, ShadowPass, box_pass, box_rows, shadow_light, shadow_stages, studio_toward,
 };
 use crate::render::render_ssao_reach::ssao_definition;
 use crate::render::render_stages::{ClearValues, Read, StageDesc, TargetDesc, TargetRef, TargetSet};
+use crate::render::render_studio::StudioSwitches;
 use crate::render::render_view_features::ReachShadowsView;
+use crate::render::render_world::WorldKind;
 use crate::render::screen_postprocess::ScreenPass;
 use crate::render::shadow_rules::ShadowRules;
 use crate::render::views::game_views::{ReachGame, ReachView, ReachViewState};
@@ -79,10 +84,21 @@ const MASK_CLEAR: [f64; 4] = [1.0, 128.0 / 255.0, 128.0 / 255.0, 1.0];
 /// `render_shadow_apply`'s `CHANNEL_TRANSFORM` in a scenario without a `global
 /// ssao`: scales of red and alpha, then their offsets.
 const DEFAULT_CHANNELS: [f32; 4] = [1.0, 1.0, 0.2, 1.0];
-/// A caster this many pixels wide has the best filter, one of a share up to
-/// [`POINT_SHARE`] the poorest (X `0x82736498`).
+/// A caster this many pixels wide has the best filter of its size, one of a
+/// share up to [`POINT_SHARE`] the point one (X `0x82736498`, S `0x140BA9043`).
 const FULL_PIXELS: f32 = 512.0;
 const POINT_SHARE: f32 = 0.18;
+/// The filters by the game's shadow modes: explicit shaders 76
+/// `shadow_apply_point`, 79 `shadow_apply_faster`, 77 `shadow_apply_bilinear`,
+/// 78 `shadow_apply_fancy`, 170 `shadow apply hq` (table S `0x141B48FE8`).
+const MODES: [ShadowFilter; 5] = [ShadowFilter::Point, ShadowFilter::Faster, ShadowFilter::Bilinear, ShadowFilter::Fancy, ShadowFilter::HighQuality];
+/// What the mode the size chose becomes (table S `0x141B49308`, `0x140BA8311`),
+/// under the two flags `0x1423C3548` and `0x1423C3549`. Both are 1 from the
+/// start and nothing in MCC Sapien writes them, so it always applies: faster
+/// is never drawn.
+const MODE_REMAP: [usize; 4] = [0, 2, 3, 4];
+/// The mode before the remap of a capture (S `0x140BA82F4`).
+const CAPTURE_MODE: usize = 3;
 
 // ---------------------------------------------------------------------------
 // What the mask takes
@@ -110,7 +126,8 @@ pub(super) fn darker_state() -> PassState {
 
 /// Rows of a box: [`box_rows`]; then x the shadow's alpha, y the filter (0
 /// `sample_percentage_closer_point`, 1 `_PCF_3x3_block` with bilinear weights,
-/// 2 `_PCF_5x5_block_predicated`); then the channels.
+/// 2 `_PCF_5x5_block_predicated`, 3 `_PCF_2x2_block`, 4
+/// `_PCF_9x9_block_predicated`); then the channels.
 const APPLY_ROWS: usize = BOX_ROWS + 2;
 
 const APPLY_TEXTURES: &[TextureKind] = &[TextureKind::D2, TextureKind::D2, TextureKind::D2];
@@ -157,8 +174,42 @@ fn closer_fancy(p: vec2<f32>, depth: f32, side: f32) -> f32 {
     return sum / 9.0;
 }
 
+// `shadow_apply_hq.hlsl`: 8x8 texels, the outer ones by how far the place is
+// into its texel. The sixth column and row are the game's `offset_5`, -1 and a
+// half texel, as the fourth: so the kit has it.
+fn closer_hq(p: vec2<f32>, depth: f32, side: f32) -> f32 {
+    let b = fract(p + vec2<f32>(0.5));
+    var offsets = array<f32, 8>(-3.5, -2.5, -1.5, -0.5, 0.5, -0.5, 2.5, 3.5);
+    var sum = 0.0;
+    for (var row = 0; row < 8; row++) {
+        var down = 1.0;
+        if (row == 0) { down = 1.0 - b.y; } else if (row == 7) { down = b.y; }
+        for (var column = 0; column < 8; column++) {
+            var across = 1.0;
+            if (column == 0) { across = 1.0 - b.x; } else if (column == 7) { across = b.x; }
+            sum += across * down * lit(p + vec2<f32>(offsets[column], offsets[row]), depth, side);
+        }
+    }
+    return sum / 49.0;
+}
+
+// `shadow_apply_faster.hlsl`: four texels half a texel off, alike.
+fn closer_faster(p: vec2<f32>, depth: f32, side: f32) -> f32 {
+    var sum = 0.0;
+    for (var row = 0; row < 2; row++) {
+        for (var column = 0; column < 2; column++) {
+            sum += lit(p + vec2<f32>(f32(column) - 0.5, f32(row) - 0.5), depth, side);
+        }
+    }
+    return sum * 0.25;
+}
+
 fn closer(p: vec2<f32>, depth: f32, side: f32, quality: f32) -> f32 {
-    if (quality > 1.5) {
+    if (quality > 3.5) {
+        return closer_hq(p, depth, side);
+    } else if (quality > 2.5) {
+        return closer_faster(p, depth, side);
+    } else if (quality > 1.5) {
         return closer_fancy(p, depth, side);
     } else if (quality > 0.5) {
         return closer_bilinear(p, depth, side);
@@ -253,15 +304,33 @@ impl CasterRules for ReachCasters {
     }
 }
 
-/// How the map of a caster is read, by how wide it is on the screen.
-fn filter(pixels: f32, quality: f32) -> ShadowFilter {
-    let share = pixels.trunc() * quality / FULL_PIXELS;
-    if share >= 1.0 {
-        ShadowFilter::Fancy
+/// How the map of a caster is read, by how wide it is on the screen: its share
+/// of [`FULL_PIXELS`] (S `0x140BA9043`, `0x140BA9062`), doubled at the best
+/// shadow quality (`0x140BA9593`), from 1 on mode 2, over [`POINT_SHARE`] mode
+/// 1, else 0 (`0x140BA82DB`); then [`MODE_REMAP`], and the modes' shaders
+/// (`0x140BA8565`): fancy, bilinear, point.
+fn filter(pixels: f32, quality: f32, high_quality: bool) -> ShadowFilter {
+    let share = pixels.trunc() * quality / FULL_PIXELS * if high_quality { 2.0 } else { 1.0 };
+    let mode = if share >= 1.0 {
+        2
     } else if share > POINT_SHARE {
-        ShadowFilter::Bilinear
+        1
     } else {
-        ShadowFilter::Point
+        0
+    };
+    MODES[MODE_REMAP[mode]]
+}
+
+impl ReachShadowsView {
+    /// A capture's maps are read by `shadow apply hq`: Sapien takes mode 3
+    /// before the sizes count (S `0x140BA82F4`), which the remap makes 4. The
+    /// sides of the maps stay.
+    pub(crate) fn for_snapshot(&mut self) {
+        for draw in &mut self.draws {
+            if matches!(draw.mode, ShadowMode::Compare(_)) {
+                draw.mode = ShadowMode::Compare(MODES[MODE_REMAP[CAPTURE_MODE]]);
+            }
+        }
     }
 }
 
@@ -269,8 +338,10 @@ fn filter(pixels: f32, quality: f32) -> ShadowFilter {
 fn filter_row(mode: ShadowMode) -> f32 {
     match mode {
         ShadowMode::Compare(ShadowFilter::Point) => 0.0,
-        ShadowMode::Compare(ShadowFilter::Bilinear | ShadowFilter::Faster) => 1.0,
+        ShadowMode::Compare(ShadowFilter::Bilinear) => 1.0,
         ShadowMode::Compare(ShadowFilter::Fancy) => 2.0,
+        ShadowMode::Compare(ShadowFilter::Faster) => 3.0,
+        ShadowMode::Compare(ShadowFilter::HighQuality) => 4.0,
         // Of other games.
         ShadowMode::Variance { .. } | ShadowMode::Projected => 0.0,
     }
@@ -323,6 +394,7 @@ fn candidates(cx: &ViewContext<'_>, rules: &ObjectShadowRules) -> Vec<ShadowCand
     let objects = states.objects();
     let planes = cx.input.view.frustum();
     let walk = cx.visible.and_then(|visible| visible.walk.as_deref());
+    let toward = studio_toward(cx.input);
     let mut found = Vec::new();
     for (object, row) in objects.iter() {
         if row.parent.is_some() {
@@ -342,6 +414,14 @@ fn candidates(cx: &ViewContext<'_>, rules: &ObjectShadowRules) -> Vec<ShadowCand
         {
             continue;
         }
+        // On a page the object is lit by the studio's light, and its shadow
+        // falls by it (`calculate_shadow_direction`, S `0x140B793A0`, of the
+        // sample the object is lit by, `0x140B780A7`).
+        let light = match shadow_light(GameId::HaloReach, light_heading(), toward, cx.world.assets.kind, &state.light) {
+            Some(light) => light,
+            None if toward == Some([0.0; 3]) => continue,
+            None => state.light.clone(),
+        };
         let end = match objects.definition_of(object).map(|definition| &definition.distances) {
             Some(ObjectDistances::Reach(distances)) => distances.shadow_fade,
             Some(ObjectDistances::None | ObjectDistances::Pixels { .. } | ObjectDistances::Halo2 { .. } | ObjectDistances::Halo3 { .. }) | None => 0.0,
@@ -349,14 +429,25 @@ fn candidates(cx: &ViewContext<'_>, rules: &ObjectShadowRules) -> Vec<ShadowCand
         found.push(ShadowCandidate {
             object,
             sphere: state.sphere,
-            bounds: caster_box(states, object, shadow_direction(&state.light, rules)),
+            bounds: caster_box(states, object, shadow_direction(&light, rules)),
             fade: DistanceRange { start: 0.0, end },
             contrast: 1.0,
             dead: state.placed.life == Life::PlacedDead,
             blob: false,
+            // The object's own camo takes its shadow down, then its effects'
+            // camo parts add to the shadow byte (Reach Sapien 0x140AE722F,
+            // 0x1405C8BC5; read by the shadow pass at 0x140BA8FAE).
+            camo: CasterCamo { own: cx.input.camouflage(state), shadow: cx.sim.effects.camo_bytes(object)[1] },
+            seen: [0.0; 2],
         });
     }
     found
+}
+
+/// On an object page the Self Shadow switch says whether the object casts; the
+/// objects of a level always do.
+fn objects_cast(kind: WorldKind, switches: Option<&StudioSwitches>) -> bool {
+    kind == WorldKind::Level || switches.is_some_and(|switches| switches.self_shadow)
 }
 
 /// The shadows of a world's objects, and all that is in the mask before the
@@ -408,7 +499,7 @@ impl ReachShadows {
         let pass = ShadowPass {
             map: TargetId::ShadowMap,
             format: wgpu::TextureFormat::Depth32Float,
-            generate: ShadowGenerate { entry: SHADOW_GENERATE, state: bias.state(), clear },
+            generate: ShadowGenerate { entry: SHADOW_GENERATE, state: Some(bias.state()), clear },
             blur: &|_| Vec::new(),
             apply: &|draw| {
                 let mut rows = box_rows(view, &draw.bounds, draw.side);
@@ -444,6 +535,9 @@ impl FrameFeature<ReachGame> for ReachShadows {
     /// goes where it comes to rest in its first.
     fn view(&self, cx: &ViewContext<'_>, state: &mut ReachViewState, out: &mut ReachView) {
         let Some(rules) = self.rules() else { return };
+        if !objects_cast(cx.world.assets.kind, cx.input.studio.as_deref().map(|studio| &studio.switches)) {
+            return;
+        }
         let states = cx.world.objects;
         let view = &cx.input.view;
         let candidates = candidates(cx, &rules);
@@ -463,7 +557,7 @@ impl FrameFeature<ReachGame> for ReachShadows {
                 side: chosen.side,
                 bounds: caster.bounds,
                 alpha: chosen.alpha,
-                mode: ShadowMode::Compare(filter(view.sphere_pixels(&caster.sphere), self.throttles.shadow_quality)),
+                mode: ShadowMode::Compare(filter(view.sphere_pixels(&caster.sphere), self.throttles.shadow_quality, self.high_quality)),
                 casters,
             });
         }
@@ -571,8 +665,47 @@ mod tests {
 
     #[test]
     fn a_wide_caster_has_the_better_filter() {
-        assert_eq!([90.0, 100.0, 511.9, 512.0].map(|pixels| filter(pixels, 1.0)), [ShadowFilter::Point, ShadowFilter::Bilinear, ShadowFilter::Bilinear, ShadowFilter::Fancy]);
-        assert_eq!(filter(300.0, 2.0), ShadowFilter::Fancy, "the throttle's quality counts");
+        // Reach Sapien 0x140BA82DB: from 1 of 512 mode 2, over 0.18 mode 1;
+        // the remap 0x141B49308 makes them fancy and bilinear.
+        assert_eq!(
+            [92.0, 93.0, 511.9, 512.0].map(|pixels| filter(pixels, 1.0, false)),
+            [ShadowFilter::Point, ShadowFilter::Bilinear, ShadowFilter::Bilinear, ShadowFilter::Fancy]
+        );
+        assert_eq!(filter(300.0, 2.0, false), ShadowFilter::Fancy, "the throttle's quality counts");
+        assert_eq!(filter(256.0, 1.0, true), ShadowFilter::Fancy, "the best quality doubles the share");
+        assert!((0..2048).all(|pixels| filter(pixels as f32, 1.0, false) != ShadowFilter::Faster), "the remap leaves faster out");
+        assert_eq!(
+            [0.0, 1.0, 2.0, 3.0, 4.0],
+            [ShadowFilter::Point, ShadowFilter::Bilinear, ShadowFilter::Fancy, ShadowFilter::Faster, ShadowFilter::HighQuality]
+                .map(|filter| filter_row(ShadowMode::Compare(filter)))
+        );
+    }
+
+    /// A capture reads every map with `shadow apply hq` (mode 3, remapped to
+    /// 4), at the sides the sizes chose.
+    #[test]
+    fn a_snapshot_reads_the_maps_with_the_high_quality_filter() {
+        let bounds = blam_sim::render::render_lightmap_shadows::shadow_box([0.0; 3], [0.0, 0.0, -1.0], 1.0, 1.0);
+        let draw = |side, mode| ShadowDraw {
+            object: None, slot: 0, view: bounds.camera(side), side, bounds, alpha: 1.0, mode, casters: Vec::new(),
+        };
+        let mut view = ReachShadowsView { draws: vec![draw(16, ShadowMode::Compare(ShadowFilter::Point)), draw(512, ShadowMode::Compare(ShadowFilter::Fancy))] };
+        view.for_snapshot();
+        assert_eq!(view.draws.iter().map(|draw| (draw.mode, draw.side)).collect::<Vec<_>>(), [
+            (ShadowMode::Compare(ShadowFilter::HighQuality), 16),
+            (ShadowMode::Compare(ShadowFilter::HighQuality), 512),
+        ]);
+    }
+
+    #[test]
+    fn the_self_shadow_switch_decides_on_an_object_page() {
+        let on = StudioSwitches { self_shadow: true, ..StudioSwitches::default() };
+        let off = StudioSwitches { self_shadow: false, ..on };
+        assert!(objects_cast(WorldKind::Object, Some(&on)));
+        assert!(!objects_cast(WorldKind::Object, Some(&off)));
+        assert!(!objects_cast(WorldKind::Object, None));
+        assert!(objects_cast(WorldKind::Level, None), "a level's objects cast");
+        assert!(objects_cast(WorldKind::Level, Some(&off)));
     }
 
     #[test]

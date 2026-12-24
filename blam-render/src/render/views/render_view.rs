@@ -220,6 +220,25 @@ mod tests {
         assert_eq!(pressure.action(held, held + 1, false), TrimAction::Wait, "pressure went away before the trim");
         assert!(!pressure.nudged);
     }
+
+    /// What a whole frame was drawn without, in the view's report: failed
+    /// pipelines and errors together; nothing for a clean frame. A frame that
+    /// goes on clears a fatal problem and keeps a partial one.
+    #[test]
+    fn the_failure_note_reads_the_frame_stats() {
+        assert_eq!(left_out(&FrameStats { draws: 4, ..FrameStats::default() }), None);
+        let failed = FrameStats { pipelines_failed: 2, errors: vec!["bad".to_owned()], ..FrameStats::default() };
+        assert_eq!(left_out(&failed), Some(ViewProblem::Partial("2 draws cannot be drawn; bad".to_owned())));
+        let errors_only = FrameStats { errors: vec!["one".to_owned(), "two".to_owned()], ..FrameStats::default() };
+        assert_eq!(left_out(&errors_only), Some(ViewProblem::Partial("one; two".to_owned())));
+
+        let mut report = ViewReport { problem: Some(ViewProblem::Fatal("no".to_owned())), ..ViewReport::default() };
+        goes_on(&mut report);
+        assert_eq!(report.problem, None);
+        report.problem = Some(ViewProblem::Partial("some".to_owned()));
+        goes_on(&mut report);
+        assert_eq!(report.problem, Some(ViewProblem::Partial("some".to_owned())));
+    }
 }
 
 /// All GPU state of the previews, kept by the app beside its painter.
@@ -1191,6 +1210,7 @@ struct Look {
     layers: LevelLayers,
     exposure: ExposureValue,
     studio_light: Option<[f32; 3]>,
+    camouflaged: bool,
     only: Option<Arc<[u32]>>,
     stages: usize,
     overlay: u64,
@@ -1207,6 +1227,7 @@ impl Look {
             layers: frame.layers,
             exposure: frame.exposure,
             studio_light: frame.studio_light,
+            camouflaged: frame.camouflaged,
             only: frame.only.clone(),
             stages: frame.stages.stages.len(),
             overlay: packet.overlay.revision,
@@ -1221,6 +1242,7 @@ impl Look {
             && self.layers == next.layers
             && self.exposure == next.exposure
             && self.studio_light == next.studio_light
+            && self.camouflaged == next.camouflaged
             && self.stages == next.stages
             && self.overlay == next.overlay
             && self.only == next.only

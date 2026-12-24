@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use blam_sim::models::models::{BatchOutline, InstancedRenderMesh, LoadedRenderModel, ModelVariant, RenderModelBatch};
 use blam_sim::objects::object_definitions::{ModelRegion, ObjectDefinition, ObjectModel};
-use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
+use blam_sim::render_methods::surface_shader::{SurfaceShader, geometry_shader};
 use blam_sim::scenario::par_map::par_map;
 use blam_sim::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecord};
 use blam_sim::scenario::scenario_lightmap_halo4::Halo4Entry;
@@ -52,7 +52,7 @@ use crate::render::render_mesh::{CePartLink, MeshDesc, MeshId, MeshPart, PartKin
 use crate::render::render_objects_halo2::SceneryBucket;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_surface_library::{SurfaceKey, SurfaceLibrary};
-use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::material_build::{MaterialBuild, guarded_material, shader_name};
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId};
 
 /// Puts the reusable pieces of a standalone mesh into the scene. Each piece
@@ -506,9 +506,11 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
             .flat_map(Prepared::surfaces)
             .filter(|(key, _)| self.library.known(key).is_none() && seen.insert(*key))
             .collect();
-        let made = par_map(&missing, threads, |(key, lightmap)| match lightmap {
-            Some(lightmap) => self.rules.lightmapped_material(cx, &key.surface, lightmap),
-            None => self.rules.material(cx, &key.surface),
+        let made = par_map(&missing, threads, |(key, lightmap)| {
+            guarded_material(cx.tags, key.surface.shader.as_ref(), || match lightmap {
+                Some(lightmap) => self.rules.lightmapped_material(cx, &key.surface, lightmap),
+                None => self.rules.material(cx, &key.surface),
+            })
         });
         // A reader answers a cancelled job with errors, so what was made of
         // them is not the material.
@@ -517,7 +519,7 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
         }
         for ((key, _), entry) in missing.into_iter().zip(made) {
             if entry.is_none() {
-                cx.tags.note(format!("{}: no material could be made, its parts are not drawn", shader_name(cx.tags, &key.surface)));
+                cx.tags.note(format!("{}: no material could be made, its parts are not drawn", shader_name(cx.tags, key.surface.shader.as_ref())));
             }
             self.library.add(sink, key, entry);
         }
@@ -575,17 +577,6 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
 /// for the pipeline workers.
 fn worker_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |threads| threads.get().saturating_sub(2).max(1))
-}
-
-/// The shader of a request, as a note names it.
-fn shader_name(tags: &Tags, key: &SurfaceKey) -> String {
-    match &key.shader {
-        None => "a material without a shader".to_owned(),
-        Some(shader) => match tags.group_name(shader.group) {
-            Some(group) => format!("{}.{group}", shader.name),
-            None => shader.name.to_string(),
-        },
-    }
 }
 
 /// An answer about a tag that cannot be used is a note and `None`; an error
@@ -1512,7 +1503,7 @@ impl<R: ModelRules> Planner<'_, '_, R> {
         }
         let tags = self.cx.tags;
         let slot = reference.and_then(|shader| Some(TagReferenceAt { group: shader.group?, name: &shader.path }));
-        let surface = surface_shader(tags, slot);
+        let surface = geometry_shader(tags, slot);
         let policy = match &surface {
             SurfaceShader::Material(material) => material.material.transparent_shadow_policy,
             SurfaceShader::Method(_) | SurfaceShader::Halo1(_) | SurfaceShader::Halo2(_) | SurfaceShader::Failed { .. } => {
@@ -1661,8 +1652,8 @@ fn ce_part_link(game: GameId, kind: PartKind, place: &MeshPlace, geometry: u32, 
 /// renderers of their own, and the rule set answers for them.
 fn part_draws(game: GameId, kind: GeometryPartType, has_shader: bool, listed: bool) -> bool {
     match game {
-        GameId::Halo3 => kind != GeometryPartType::LightmapOnly && has_shader,
-        GameId::Halo3Odst => kind != GeometryPartType::LightmapOnly && listed,
+        GameId::Halo3 => !kind.is_for_lightmapper(game) && has_shader,
+        GameId::Halo3Odst => !kind.is_for_lightmapper(game) && listed,
         GameId::HaloCe
         | GameId::Halo2
         | GameId::HaloReach
@@ -2134,6 +2125,7 @@ mod tests {
         assert!(!part_draws(GameId::Halo3, kind, false, true));
         assert!(part_draws(GameId::Halo3Odst, kind, false, true), "an empty reference is black there");
         assert!(!part_draws(GameId::Halo3Odst, GeometryPartType::LightmapOnly, true, true));
+        assert!(!part_draws(GameId::Halo3Odst, GeometryPartType::LightBlocker, true, true));
         assert!(part_draws(GameId::HaloReach, kind, false, true), "the rules answer");
     }
 }

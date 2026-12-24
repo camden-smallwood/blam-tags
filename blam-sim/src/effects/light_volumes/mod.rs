@@ -7,10 +7,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use blam_tags::game::GameId;
 use blam_tags::math::real_math::{BoundingSphere, clamped_unit, cross, length};
 
-use crate::effects::effect_world::{CarriedNow, PartKey, RunningPart, WorldStep};
+use crate::effects::effect_world::{CarriedNow, PartKey, PartLocation, RunningPart, WorldStep};
 use crate::effects::effects::definition::EffectPartKind;
 use crate::effects::effects::started::{EffectHost, PartAt};
 use crate::game::game_clock::{TimeWrap, game_time_input};
@@ -19,7 +18,6 @@ use crate::objects::object_attachments::{Carried, CarriedThings, Scales};
 use crate::objects::object_functions::names::{FunctionName, FunctionValue, FunctionsAt};
 use crate::objects::object_placement::ObjectIndex;
 use crate::render::render_view::{View, view_frame_of};
-use crate::structures::structure_bsp_constants::ClusterReference;
 
 use self::light_volume_definitions::ProfileCache;
 use self::light_volume_definitions_reach::lod_amount;
@@ -50,37 +48,43 @@ pub(super) struct VolumeLocation {
     time: f64,
     age: f32,
     made_by_effect: bool,
-    pub(super) cluster: Option<ClusterReference>,
+    pub(super) location: PartLocation,
+    /// Its effect can be seen through walls.
+    through_walls: bool,
 }
 
 impl VolumeLocation {
-    fn new(now: CarriedNow<'_>, names: Scales, cluster: Option<ClusterReference>) -> Self {
+    fn new(now: CarriedNow<'_>, names: Scales, location: PartLocation) -> Self {
         let CarriedNow { object, frame, functions, change_color, scales, time, age, made_by_effect } = now;
         let functions = [names.primary, names.secondary].map(|name| (name, functions.get(name).or_zero()));
-        Self { object, frame, functions, change_color, scales, time, age, made_by_effect, cluster }
+        Self { object, frame, functions, change_color, scales, time, age, made_by_effect, location, through_walls: false }
     }
 
     pub(super) fn attached<D>(carried: &Carried<D>, cx: &WorldStep<'_>) -> Option<Self> {
         let row = cx.states.row(carried.at.object);
-        row.shown.then(|| Self::new(cx.states.now(carried), carried.scales, row.cluster))
+        row.shown.then(|| Self::new(cx.states.now(carried), carried.scales, PartLocation::known(row.cluster)))
     }
 
     pub(super) fn event(part: &PartAt<'_>, cx: &WorldStep<'_>) -> Self {
         let mut now = cx.started.now(part, cx.states);
         now.frame = part.left.unwrap_or(now.frame);
-        let cluster = match &part.run.host {
+        let known = match &part.run.host {
             EffectHost::Object(at) => {
                 now.object = Some(at.object);
-                cx.states.row(at.object).cluster
+                cx.states.effect_location(at.object)
             }
-            EffectHost::World { cluster, .. } => *cluster,
-            EffectHost::Flight { .. } => None,
-        }.or_else(|| cx.around.cluster([now.frame[9], now.frame[10], now.frame[11]]));
-        Self::new(now, part.run.scales, cluster)
+            EffectHost::World { cluster, .. } => PartLocation::known(*cluster),
+            EffectHost::Flight { .. } => PartLocation::Unknown,
+        };
+        let location = match known {
+            PartLocation::Cluster(_) | PartLocation::Outside => known,
+            PartLocation::Unknown => PartLocation::found(cx.around.cluster([now.frame[9], now.frame[10], now.frame[11]])),
+        };
+        Self { through_walls: part.run.definition.flags.through_walls, ..Self::new(now, part.run.scales, location) }
     }
 
     pub(super) fn now(&self) -> CarriedNow<'_> {
-        let &Self { object, frame, ref functions, change_color, scales, time, age, made_by_effect, cluster: _ } = self;
+        let &Self { object, frame, ref functions, change_color, scales, time, age, made_by_effect, location: _, through_walls: _ } = self;
         CarriedNow { object, frame, functions: FunctionsAt::fixed(functions), change_color, scales, time, age, made_by_effect }
     }
 
@@ -89,7 +93,14 @@ impl VolumeLocation {
     }
 
     pub(super) fn part<'a, D>(&'a self, key: PartKey, definition: &'a Arc<D>, radius: f32) -> RunningPart<'a, D> {
-        RunningPart { key, definition, now: self.now(), cluster: self.cluster, bounds: BoundingSphere { center: origin(&self.frame), radius } }
+        RunningPart {
+            key,
+            definition,
+            now: self.now(),
+            location: self.location,
+            bounds: BoundingSphere { center: origin(&self.frame), radius },
+            through_walls: self.through_walls,
+        }
     }
 }
 
@@ -127,6 +138,14 @@ impl VolumeWorld {
         self.runs.retain(|_, run| run.location.object.is_none_or(|object| !family.contains(&object)));
     }
 
+    /// What `family` hangs on itself is now `volumes`: it draws other
+    /// permutations. What its effects made stays.
+    pub(crate) fn rehang(&mut self, family: &[ObjectIndex], volumes: Vec<Carried<LightVolumeDefinition>>) {
+        self.attached.retain(|item| !family.contains(&item.at.object));
+        self.attached.extend(volumes);
+        self.runs.retain(|key, _| !family.iter().any(|object| key.run == attachment_key(*object, 0).run));
+    }
+
     pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
         for run in self.runs.values_mut() {
             run.touched = false;
@@ -153,8 +172,7 @@ impl VolumeWorld {
                 for (scale, selected) in location.scales.iter_mut().zip(part.part.type_specific) {
                     if !selected { *scale = FunctionValue::ON; }
                 }
-                let fades = part.run.times.duration(part.event).is_some_and(|seconds| seconds > 0.033_433_337);
-                if fades { progress } else { 0.0 }
+                halo2_progress(part.run.times.duration(part.event), progress)
             } else {
                 progress
             };
@@ -172,12 +190,13 @@ impl VolumeWorld {
             seeds: volume_seeds(Random::seeded(&[key.run, key.slot])),
             progress, radius: 0.0, touched: true,
         });
-        // ODST 0x140775F40 stores the evaluated length at +24; the
-        // submission at 0x140776A50 uses that field as the sphere radius.
+        // Each update stores the evaluated length at +24, and the submission
+        // tests a sphere of that radius at the marker: Halo 3 0x1406E70E0, ODST
+        // 0x140778E90, Reach 0x140937C60, Halo 4 0x1409C4440 and 0x1409C4FE0.
         run.radius = match &**definition {
-            LightVolumeDefinition::Later(volume) if volume.game == GameId::Halo3Odst =>
+            LightVolumeDefinition::Later(volume) =>
                 volume.length.scalar(&volume_state(&location.now(), progress, run.seeds)).max(0.0),
-            LightVolumeDefinition::Halo2(_) | LightVolumeDefinition::Later(_) => 0.0,
+            LightVolumeDefinition::Halo2(_) => 0.0,
         };
         (run.location, run.progress, run.touched) = (location, progress, true);
     }
@@ -236,6 +255,9 @@ pub struct VolumeLayout {
 }
 
 /// `c_light_volume_gpu::render`'s count, and the two sizes the shaders get.
+/// Halo 3 draws `trunc(length × density)` (0x14084EE16..0x14084EE20), and
+/// the profiles past the 8 rows the shader is given are not drawn
+/// ([`MOST_PROFILES`]).
 pub fn profile_layout(length: f32, density: f32) -> (i32, f32, f32) {
     if length <= 0.0 || density <= 0.0 {
         return (0, 0.0, 0.0);
@@ -375,5 +397,65 @@ impl Gen3VolumeDefinition {
                 image: 0,
             });
         }
+    }
+}
+
+/// How far through its event Halo 2 dims an effect's light volume, its tint
+/// then times 1 less this (H2 MCC Sapien 0x6FCDD0: the fade at 0x6FD045,
+/// shared with the lens flares; the volume's color times it at 0x6FD1B5,
+/// skipped for an event of no duration at 0x6FD17F). An event longer than a
+/// tick, or one that is through, fades as it ages; a shorter one and one of no
+/// duration stay whole.
+fn halo2_progress(duration: Option<f32>, progress: f32) -> f32 {
+    let fades = duration.is_some_and(|seconds| seconds != 0.0 && (seconds > 0.033_433_337 || progress >= 1.0));
+    if fades { progress.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Halo 2 volume of an event of two seconds is at three quarters of its
+    /// tint a quarter of the way in and out at its end; an event of a tick
+    /// stays whole while it runs, and one of no duration always.
+    #[test]
+    fn a_halo2_light_volume_fades_over_its_event() {
+        assert_eq!(halo2_progress(Some(2.0), 0.0), 0.0);
+        assert_eq!(halo2_progress(Some(2.0), 0.25), 0.25);
+        assert_eq!(halo2_progress(Some(2.0), 1.0), 1.0);
+        assert_eq!(halo2_progress(Some(0.02), 0.5), 0.0, "a tick's event is not faded while it runs");
+        assert_eq!(halo2_progress(Some(0.02), 1.0), 1.0, "but is once it is through");
+        assert_eq!(halo2_progress(Some(0.0), 1.0), 0.0, "no duration, no fade");
+        assert_eq!(halo2_progress(None, 0.5), 0.0);
+    }
+
+    /// `c_light_volume_gpu::render`: the count truncates, while the shaders
+    /// keep the whole product; at most 128, none at no length or density.
+    #[test]
+    fn the_count_truncates_while_the_shaders_keep_the_whole_product() {
+        assert_eq!(profile_layout(1.5, 5.0), (7, 7.5, 0.2));
+        assert_eq!(profile_layout(0.0, 5.0).0, 0);
+        assert_eq!(profile_layout(1.0, 0.0).0, 0);
+        assert_eq!(profile_layout(-1.0, 5.0).0, 0);
+        assert_eq!(profile_layout(100.0, 100.0).0, MOST_PROFILES);
+        assert_eq!(profile_layout(100.0, 100.0).1, 10_000.0, "the product is not held");
+    }
+
+    #[test]
+    fn the_last_profile_can_fall_short_of_the_end() {
+        let (count, profiles, _) = profile_layout(1.5, 5.0);
+        assert!(percentile(count - 1, profiles) < 1.0);
+        assert_eq!(percentile(0, profiles), 0.0);
+        assert_eq!(percentile(0, 1.0), 0.0, "a row of one divides by nothing");
+        assert_eq!(percentile(3, 4.0), 1.0, "a whole row ends at 1");
+    }
+
+    /// Head on the spacing vanishes and every profile stacks; from the side,
+    /// as many as overlap.
+    #[test]
+    fn overdraw_is_every_profile_head_on_and_what_overlaps_from_the_side() {
+        assert_eq!(overdraw(10.0, 0.5, 0.0), 10.0);
+        assert_eq!(overdraw(10.0, 0.5, 0.1), 5.0);
+        assert_eq!(overdraw(4.0, 0.5, 0.1), 4.0);
     }
 }

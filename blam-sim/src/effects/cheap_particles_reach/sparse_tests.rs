@@ -286,3 +286,31 @@ fn an_oversized_submission_advances_the_shared_ring_only_by_its_remainder() {
     world.vertices(&view, &mut vertices);
     assert_eq!(vertices.len(), MOST_PARTICLES * 6);
 }
+
+/// The pool is shared by every view: a view that hides an object's type
+/// leaves out what that object's emitters spawned, and keeps the rest and
+/// what no object spawned. Control: shown, all are drawn.
+#[test]
+fn a_hidden_objects_cheap_particles_leave_that_views_quads() {
+    let library = library(false);
+    let emitter = emitter(&library);
+    let mut random = Random::seeded(&[7]);
+    let mut field = field();
+    for owner in [Some(ObjectIndex(1)), Some(ObjectIndex(2)), None] {
+        field.owner = owner;
+        field.spawn(&library, &emitter, &AT, 2, 1.0 / 60.0, &mut random);
+    }
+    let quads = |shown: &dyn Fn(ObjectIndex) -> bool| {
+        let mut out = Vec::new();
+        field.vertices_where(&library, &VIEW, shown, &mut out);
+        out.len() / 6
+    };
+    let all = quads(&|_| true);
+    assert!(all > 0);
+    let mut control = Vec::new();
+    field.vertices(&library, &VIEW, &mut control);
+    assert_eq!(control.len() / 6, all, "control: everything");
+    let without_one = quads(&|object| object != ObjectIndex(1));
+    assert!(without_one < all && without_one > 0, "{without_one} of {all}");
+    assert!(quads(&|_| false) < without_one, "only what no object spawned stays");
+}

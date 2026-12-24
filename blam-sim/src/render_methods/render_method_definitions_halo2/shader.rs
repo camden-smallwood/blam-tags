@@ -63,6 +63,10 @@ pub struct Halo2ShaderLevel {
     /// [`Dx9Layer::ActiveCamo`] holds the passes of the engine's own
     /// camouflage shader, but for a shader flagged `no active camo`.
     pub layers: [Box<[Dx9Pass]>; DX9_LAYER_COUNT],
+    /// Bit n for each render layer the template's passes of this level draw
+    /// in, loaded or not: what a part drawn at this level is drawn in (Sapien
+    /// 0x82CBE7 takes the drawn level's bits).
+    pub available_layers: u32,
 }
 
 /// Two scales every pass of a shader reads through the externs, for objects
@@ -86,6 +90,13 @@ const ACTIVE_CAMO_BUMP_MAP: &str = "active_camo_bump_map";
 const BUMP_MAP: &str = "bump_map";
 
 impl Halo2Shader {
+    /// Whether its `flags` have `water`: a section drawn with it reads the
+    /// active BSP's first water definition in vertex registers c21 to c25
+    /// (MCC Sapien `0xAA7C20`, `[shader+22h] & 1` before `0x812340`).
+    pub fn water(&self) -> bool {
+        SHADER_FLAGS.iter().position(|name| *name == "water").is_some_and(|bit| self.flags & (1 << bit) != 0)
+    }
+
     /// Whether it draws in a layer other than the transparent one, so that its
     /// parts go on the opaque list.
     pub fn opaque_layers(&self) -> bool {
@@ -269,10 +280,41 @@ fn scale_at_rest(animations: &[Dx9Animation], inherited: f32) -> [f32; 2] {
         .map(|axis| at_rest(axis).or(uniform).filter(|scale| *scale > 0.0).unwrap_or(inherited))
 }
 
+/// What the compiler makes of a value's or a color's `properties`, each with
+/// whether it is one of the parameter's own `kind`: the number or the color
+/// at rest where they give one, and the animation that runs.
+///
+/// A parameter is animated only if one of its functions varies (0x838578 asks
+/// 0x6DF0F0). Then the draw runs the first property, varying or not, as the
+/// kind the pass reads (0xA80C06 takes the first overlay, 0xA7CC41 its kind),
+/// and the result stays a number. Else the first property of its own kind is
+/// read once, at 0 (0x83D212 for a color, 0x83D2DC for a value), and becomes
+/// the parameter's constant, which a pixel stage gets in bytes.
+fn compiled_animation(properties: Vec<(bool, Dx9Animation)>, kind: Dx9AnimationKind) -> (Option<[f32; 3]>, Vec<Dx9Animation>) {
+    if properties.iter().any(|(_, animation)| !animation.function.is_constant()) {
+        return (None, properties.into_iter().take(1).map(|(_, animation)| animation).collect());
+    }
+    let own = properties.iter().find(|(own, _)| *own).map(|(_, animation)| {
+        if kind == Dx9AnimationKind::Color {
+            let color = animation.function.evaluate_color(0.0, 0.0);
+            [color.red, color.green, color.blue]
+        } else {
+            [animation.function.evaluate(0.0, 0.0); 3]
+        }
+    });
+    (own, Vec::new())
+}
+
 /// What the shader `root` hands its passes, after the step that deletes every
 /// parameter and animation its template and light response don't take
 /// (0x831990).
 fn shader_values(root: TagStruct<'_>, listed: &ListedParameters<'_>) -> ShaderValues {
+    shader_values_in(root, listed, ShaderFields::SHADER)
+}
+
+/// [`shader_values`] with the shader's parameters in the block
+/// `fields.parameters`, after the load step only where `fields.load_step`.
+fn shader_values_in(root: TagStruct<'_>, listed: &ListedParameters<'_>, fields: ShaderFields) -> ShaderValues {
     const PLAIN: [f32; 2] = [1.0; 2];
     let mut values = ShaderValues {
         parameters: Parameters::new(),
@@ -307,7 +349,7 @@ fn shader_values(root: TagStruct<'_>, listed: &ListedParameters<'_>) -> ShaderVa
     }
     let mut hidden = false;
     let emblem = FunctionName::of(EMBLEM_INPUT);
-    for parameter in root.elements("parameters") {
+    for parameter in root.elements(fields.parameters) {
         let name = parameter.string_id("name");
         let Some(kind) = ParameterKind::named(&parameter.option("type")) else { continue };
         let Some(taken) = listed.get(name, kind) else { continue };
@@ -315,12 +357,22 @@ fn shader_values(root: TagStruct<'_>, listed: &ListedParameters<'_>) -> ShaderVa
             continue;
         }
         let mut animations = Vec::new();
+        // A value's or a color's animations run as its own kind, each with
+        // whether it was written for that kind.
+        let own = match kind {
+            ParameterKind::Value => Some((Dx9AnimationKind::Value, "value")),
+            ParameterKind::Color => Some((Dx9AnimationKind::Color, "color")),
+            ParameterKind::Bitmap | ParameterKind::Switch => None,
+        };
+        let mut numbers = Vec::new();
         for property in parameter.elements("animation properties") {
             let drives = property.option("type");
-            if !taken.takes_animation(&drives) {
+            if !taken.takes_animation_after(&drives, fields.load_step) {
                 continue;
             }
-            if drives == "bitmap index" {
+            if let Some((own, name)) = own {
+                numbers.extend(read_animation(property, own).map(|animation| (drives == name, animation)));
+            } else if drives == "bitmap index" {
                 if let Some(animation) = read_animation(property, Dx9AnimationKind::Value) {
                     values.image_animations.entry(name.to_owned()).or_insert(animation);
                 }
@@ -332,13 +384,24 @@ fn shader_values(root: TagStruct<'_>, listed: &ListedParameters<'_>) -> ShaderVa
             values.scales.insert(name.to_owned(), scale_at_rest(&animations, taken.inherited_scale()));
         }
         // Only a player has an emblem, which a preview's object is not.
-        let shows_emblem = animations.iter().any(|animation| animation.held_input == Some(emblem));
+        let shows_emblem = numbers.iter().map(|(_, animation)| animation).chain(&animations).any(|animation| animation.held_input == Some(emblem));
         hidden |= shows_emblem;
+        let mut value = parameter.real("const value");
+        let mut color = parameter.rgb("const color");
+        if let Some((own, _)) = own {
+            let (rest, runs) = compiled_animation(numbers, own);
+            animations = runs;
+            match (rest, own) {
+                (Some(rest), Dx9AnimationKind::Color) => color = rest,
+                (Some([rest, ..]), _) => value = rest,
+                (None, _) => {}
+            }
+        }
         let level = ParameterLevel {
             kind: Some(kind),
             bitmap: bitmap_reference(parameter, "bitmap").map(|bitmap| bitmap.name.to_owned()).unwrap_or_default(),
-            value: if shows_emblem { 0.0 } else { parameter.real("const value") },
-            color: parameter.rgb("const color"),
+            value: if shows_emblem { 0.0 } else { value },
+            color,
             animations,
         };
         values.parameters.insert(name.to_owned(), level);
@@ -491,11 +554,44 @@ fn camouflage_passes(bump: Option<String>, missing: &mut Missing<'_, '_>) -> Res
     Ok(drawn)
 }
 
+/// Where a tag that is drawn with a template keeps its shader: a `shader`'s
+/// `template` and `parameters`, a sprite `.particle`'s `shader template` and
+/// `shader parameters` (the same `global_shader_parameter_block`). Both build
+/// their postprocess from them with the same step (Sapien 0x818960, from the
+/// shader's 0x8314B0 at 0x8316A5 and the particle's 0x6C6000 at 0x6C607B).
+#[derive(Debug, Clone, Copy)]
+struct ShaderFields {
+    template: &'static str,
+    parameters: &'static str,
+    /// Whether the active camo layer is made: a particle has no such layer.
+    camouflage: bool,
+    /// Whether the shader's load step (0x831990) runs before the postprocess.
+    /// A shader's does (0x80B82B); a particle's 0x6C6000 hands its parameters
+    /// to 0x818960 as they are, so only what the compiler refuses is left out
+    /// ([`H2TemplateParameter::takes_animation_after`]).
+    load_step: bool,
+}
+
+impl ShaderFields {
+    const SHADER: Self = Self { template: "template", parameters: "parameters", camouflage: true, load_step: true };
+    const PARTICLE: Self = Self { template: "shader template", parameters: "shader parameters", camouflage: false, load_step: false };
+}
+
+/// A Halo 2 sprite `.particle`'s shader: its template's passes with its own
+/// `shader parameters`, as a shader's are made ([`ShaderFields`]).
+pub fn particle_shader_halo2(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Result<Halo2Shader, TagLoadError> {
+    shader_postprocess_with(cx, root, ShaderFields::PARTICLE)
+}
+
 /// `shader_postprocess` (Sapien 0x80B7C0) with what the compiler makes of its
 /// result: the shader of `cx`, whose tag is `root`, brought together with its
 /// template and its passes.
 fn shader_postprocess_halo2(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Result<Halo2Shader, TagLoadError> {
-    let named: TagReferenceAt<'_> = root.reference("template").ok_or_else(|| not_usable(cx, TagLoadError::NoReference))?;
+    shader_postprocess_with(cx, root, ShaderFields::SHADER)
+}
+
+fn shader_postprocess_with(cx: &BuildContext<'_>, root: TagStruct<'_>, fields: ShaderFields) -> Result<Halo2Shader, TagLoadError> {
+    let named: TagReferenceAt<'_> = root.reference(fields.template).ok_or_else(|| not_usable(cx, TagLoadError::NoReference))?;
     let template = cx.runtime::<H2ShaderTemplate>(named, &()).map_err(|error| not_usable(cx, error))?;
     let mut missing = Missing { cx, lines: Vec::new() };
 
@@ -512,10 +608,10 @@ fn shader_postprocess_halo2(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Resul
         }
         None => Box::default(),
     };
-    let values = shader_values(root, &ListedParameters { template: &template, response });
+    let values = shader_values_in(root, &ListedParameters { template: &template, response }, fields);
 
-    let flags = flag_bits(root, "flags", &SHADER_FLAGS);
-    let camouflage = if root.has_flag("flags", NO_ACTIVE_CAMO) {
+    let flags = if fields.camouflage { flag_bits(root, "flags", &SHADER_FLAGS) } else { 0 };
+    let camouflage = if !fields.camouflage || root.has_flag("flags", NO_ACTIVE_CAMO) {
         None
     } else {
         let bump = resolve_parameter(&values.parameters, &values.template, &Parameters::new(), ACTIVE_CAMO_BUMP_MAP, Some(ParameterKind::Bitmap));
@@ -529,16 +625,17 @@ fn shader_postprocess_halo2(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Resul
     let mut available_layers = 0;
     for (at, max_pixels) in reached_levels(&template.levels, lod_factor(&root.option("shader LOD bias"))) {
         let passes = read_level(&template.levels[at], &mut missing)?;
-        available_layers |= passes.iter().fold(0, |layers, pass| layers | (1u32 << pass.render_layer));
+        let level_layers = passes.iter().fold(0, |layers, pass| layers | (1u32 << pass.render_layer));
+        available_layers |= level_layers;
         let layers = Dx9Layer::ALL.map(|layer| match (layer, &camouflage) {
             (Dx9Layer::ActiveCamo, Some(camouflage)) => camouflage.clone(),
             (Dx9Layer::LightSpecular, _) if !specular => Box::default(),
             _ => layer_passes(layer, &passes, &values),
         });
-        levels.push(Halo2ShaderLevel { max_pixels, layers });
+        levels.push(Halo2ShaderLevel { max_pixels, layers, available_layers: level_layers });
     }
     if levels.is_empty() {
-        levels.push(Halo2ShaderLevel { max_pixels: f32::INFINITY, layers: std::array::from_fn(|_| Box::default()) });
+        levels.push(Halo2ShaderLevel { max_pixels: f32::INFINITY, layers: std::array::from_fn(|_| Box::default()), available_layers: 0 });
     }
 
     note_missing_bitmaps(&levels, &mut missing);
@@ -582,7 +679,7 @@ mod tests {
     use crate::objects::object_functions::FunctionsAt;
     use crate::render::parameter_animation::{AnimationOwner, animated_vector};
     use crate::render_methods::material_rules::ConstantPrecision;
-    use blam_tags::tag_function::H2Function;
+    use blam_tags::tag_function::{FunctionType, H2Function};
     use blam_tags::{StringIdData, TagFieldData, TagFile, TagReferenceData};
 
     fn new(group: &str) -> TagFile {
@@ -641,19 +738,37 @@ mod tests {
 
     /// Adds an animation that holds at `value`.
     fn animate(shader: &mut TagFile, parameter: &str, property: &str, value: f32) {
+        animate_with(shader, parameter, property, &H2Function::new_constant(value));
+    }
+
+    fn animate_with(shader: &mut TagFile, parameter: &str, property: &str, function: &H2Function) {
         let at = shader.root().elements(&format!("{parameter}/animation properties")).len();
         add(shader, &format!("{parameter}/animation properties"));
         let path = format!("{parameter}/animation properties[{at}]");
         set_option(shader, &format!("{path}/type"), property);
-        for (byte, stored) in H2Function::new_constant(value).to_bytes().into_iter().enumerate() {
+        for (byte, stored) in function.to_bytes().into_iter().enumerate() {
             add(shader, &format!("{path}/function/data"));
             set(shader, &format!("{path}/function/data[{byte}]/Value"), TagFieldData::CharInteger(stored as i8));
         }
     }
 
+    /// Adds an animation that rises from 0 to 1 over its second.
+    fn animate_ramp(shader: &mut TagFile, parameter: &str, property: &str) {
+        let mut ramp = H2Function::new(FunctionType::Identity);
+        ramp.set_clamp_range(0.0, 1.0).unwrap();
+        animate_with(shader, parameter, property, &ramp);
+    }
+
     fn values_of(shader: &TagFile, template: &TagFile) -> ShaderValues {
         let template = H2ShaderTemplate::read(template.root());
         shader_values(shader.root(), &ListedParameters { template: &template, response: Box::default() })
+    }
+
+    /// `shader`'s parameters as a particle has them: with no load step.
+    fn particle_values_of(shader: &TagFile, template: &TagFile) -> ShaderValues {
+        let template = H2ShaderTemplate::read(template.root());
+        let fields = ShaderFields { load_step: false, ..ShaderFields::SHADER };
+        shader_values_in(shader.root(), &ListedParameters { template: &template, response: Box::default() }, fields)
     }
 
     /// 0x831990: a parameter goes unless the template has its name and type,
@@ -676,7 +791,7 @@ mod tests {
             match kind {
                 "value" => {
                     set(&mut shader, &format!("{parameter}/const value"), TagFieldData::Real(0.75));
-                    animate(&mut shader, &parameter, "value", 0.5);
+                    animate_ramp(&mut shader, &parameter, "value");
                 }
                 "bitmap" => {
                     animate(&mut shader, &parameter, "bitmap scale uniform", 2.0);
@@ -721,14 +836,17 @@ mod tests {
         assert_eq!(map, Dx9ParameterValue::Bitmap("named_bitmap".to_owned()));
     }
 
+    /// The game joins a pass's constant to the shader's animation by name
+    /// alone (0x8391A5) and runs it as the pass's own kind (0xA7CC41); the
+    /// constant a pass of the other kind has is not the shader's.
     #[test]
-    fn only_a_matching_pass_parameter_gets_the_unquantized_animation() {
+    fn a_pass_parameter_runs_the_animation_of_its_name_as_its_own_kind() {
         let mut template = template_with(&[("brightness", "value")]);
         set_flag(&mut template, "categories[0]/parameters[0]/flags", "animated");
         let mut shader = new("shader");
         let brightness = add_parameter(&mut shader, "brightness", "value");
         set(&mut shader, &format!("{brightness}/const value"), TagFieldData::Real(1.5));
-        animate(&mut shader, &brightness, "value", 0.5);
+        animate_ramp(&mut shader, &brightness, "value");
         let values = values_of(&shader, &template);
         let mut passes = Vec::new();
         for (place, kind) in ["value", "color"].into_iter().enumerate() {
@@ -741,12 +859,61 @@ mod tests {
         let [value, color] = layers.as_ref() else { panic!("both implementations must draw") };
         assert_eq!(value.parameters[0].1, Dx9ParameterValue::Value(1.5));
         let owner = AnimationOwner::Level { number: 0.0, interpolators: FunctionsAt::EMPTY };
-        let animated = animated_vector(&value.animations["brightness"], 1.0, owner).unwrap();
+        let animated = animated_vector(&value.animations["brightness"], 0.5, owner).unwrap();
         let precision = ConstantPrecision::Unorm8;
         assert_eq!(precision.pixel_constant([1.5; 4], false), [1.0; 4]);
         assert_eq!(precision.pixel_constant(animated, true), [0.5; 4]);
         assert_eq!(precision.pixel_constant(animated, false), [127.0 / 255.0; 4]);
-        assert!(!color.animations.contains_key("brightness"));
+        assert_ne!(color.parameters[0].1, Dx9ParameterValue::Value(1.5));
+        // As a color the same ramp is a gray of whole bytes.
+        let gray = animated_vector(&color.animations["brightness"], 0.5, owner).unwrap();
+        assert_eq!(gray, [128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0]);
+    }
+
+    /// 0x838578: a parameter whose functions all hold still is not animated.
+    /// The first of its own kind is its constant, which a pixel stage gets in
+    /// bytes; the tag's `const value` is not read.
+    #[test]
+    fn a_function_that_holds_still_is_the_constant() {
+        let mut template = template_with(&[("brightness", "value")]);
+        set_flag(&mut template, "categories[0]/parameters[0]/flags", "animated");
+        let mut shader = new("shader");
+        let brightness = add_parameter(&mut shader, "brightness", "value");
+        set(&mut shader, &format!("{brightness}/const value"), TagFieldData::Real(0.75));
+        animate(&mut shader, &brightness, "value", 0.5);
+        let values = values_of(&shader, &template);
+        let level = &values.parameters["brightness"];
+        assert_eq!((level.value, level.animations.len()), (0.5, 0));
+    }
+
+    /// A particle's postprocess skips 0x831990, so a value keeps a property
+    /// written for another kind: a varying one runs as the value (0x837C84,
+    /// 0xA7CC41), the first of the list alone (0xA80C06); one that holds still
+    /// is passed over for the value's own (0x83D2DC).
+    #[test]
+    fn a_particles_value_runs_an_animation_of_another_kind() {
+        let mut template = template_with(&[("brightness", "value")]);
+        set_flag(&mut template, "categories[0]/parameters[0]/flags", "animated");
+        let owner = AnimationOwner::Level { number: 0.0, interpolators: FunctionsAt::EMPTY };
+
+        let mut varying = new("shader");
+        let brightness = add_parameter(&mut varying, "brightness", "value");
+        set(&mut varying, &format!("{brightness}/const value"), TagFieldData::Real(0.75));
+        animate_ramp(&mut varying, &brightness, "color");
+        animate(&mut varying, &brightness, "value", 0.125);
+        let level = &particle_values_of(&varying, &template).parameters["brightness"];
+        assert_eq!(level.animations.len(), 1);
+        assert_eq!(animated_vector(&level.animations, 0.5, owner), Some([0.5; 4]));
+        // A shader's load step deletes the color's, and leaves the value's.
+        let level = &values_of(&varying, &template).parameters["brightness"];
+        assert_eq!((level.value, level.animations.len()), (0.125, 0));
+
+        let mut still = new("shader");
+        let brightness = add_parameter(&mut still, "brightness", "value");
+        set(&mut still, &format!("{brightness}/const value"), TagFieldData::Real(0.75));
+        animate(&mut still, &brightness, "color", 0.25);
+        let level = &particle_values_of(&still, &template).parameters["brightness"];
+        assert_eq!((level.value, level.animations.len()), (0.75, 0));
     }
 
     fn pass_with(depths: &[&str]) -> Arc<H2ShaderPass> {
@@ -801,6 +968,21 @@ mod tests {
         assert!(drawn(Dx9Layer::Overlay, &broken).is_empty());
     }
 
+    /// A template pass in layer `decal` (render layer 20, which MCC Sapien's
+    /// opaque flush 0x82E860 draws) lands in [`Dx9Layer::Decal`], and in no
+    /// other layer.
+    #[test]
+    fn a_decal_pass_lands_in_the_decal_layer() {
+        let values = values_of(&new("shader"), &new("shader_template"));
+        let passes = [entry("environment map", 0, Some(pass_with(&["custom"]))), entry("decal", 1, Some(pass_with(&["custom"])))];
+        let drawn = |layer| layer_passes(layer, &passes, &values).iter().map(|pass| pass.place).collect::<Vec<_>>();
+        assert_eq!(render_layer_of(Dx9Layer::Decal.tag_name()), Some(20));
+        assert_eq!(drawn(Dx9Layer::Decal), [1]);
+        assert_eq!(drawn(Dx9Layer::Environment), [0]);
+        let others = Dx9Layer::ALL.into_iter().filter(|layer| !matches!(layer, Dx9Layer::Decal | Dx9Layer::Environment));
+        assert!(others.map(drawn).all(|places| places.is_empty()));
+    }
+
     /// 0xA7D620 and 0x83BAA0: the first level whose diameter the size reaches,
     /// the last one's read as 0. The bias scales the size, so a level's bounds
     /// go the other way.
@@ -819,5 +1001,152 @@ mod tests {
         assert_eq!(reached_levels(&levels(&[64.0]), lod_factor("none")), [(0, f32::INFINITY)]);
         // A level that asks for more than the one before it is never reached.
         assert_eq!(reached_levels(&levels(&[12.0, 24.0, 0.0]), lod_factor("none")), [(0, f32::INFINITY), (2, 12.0)]);
+    }
+
+    /// Every Halo 2 shader not flagged `no active camo` draws the engine's own
+    /// camouflage shader on that layer, with its own bump map: a brute names
+    /// no camouflage shader and still takes it, and the chief's bump is not
+    /// the brute's.
+    #[test]
+    fn every_h2_shader_takes_the_global_active_camo() {
+        use crate::render_methods::surface_shader::{SurfaceShader, surface_shader};
+        use blam_tags::game::GameId;
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let camouflage_bump = |path: &str| {
+            let SurfaceShader::Halo2(form) = surface_shader(&tags, Some(TagReferenceAt { group: u32::from_be_bytes(*b"shad"), name: path })) else {
+                panic!("{path} is a Halo 2 shader")
+            };
+            let no_camo = SHADER_FLAGS.iter().position(|flag| *flag == NO_ACTIVE_CAMO).expect("the flag");
+            assert_eq!(form.flags & (1 << no_camo), 0, "{path} is not flagged `no active camo`");
+            let passes = &form.levels[0].layers[Dx9Layer::ActiveCamo as usize];
+            assert_eq!(passes.len(), 1, "{path}: the camouflage shader's pass");
+            let bump = passes[0].parameters.iter().find(|(name, _)| name == BUMP_MAP).map(|(_, value)| value.clone());
+            match bump {
+                Some(Dx9ParameterValue::Bitmap(bitmap)) if !bitmap.is_empty() => bitmap,
+                other => panic!("{path}: the camouflage pass's bump map is {other:?}"),
+            }
+        };
+        let chief = camouflage_bump(r"objects\characters\masterchief\shaders\masterchief");
+        let brute = camouflage_bump(r"objects\characters\brute\shaders\brute");
+        assert_ne!(chief, brute, "each shader brings its own bump");
+    }
+
+    fn halo2_kit() -> Option<Tags> {
+        Some(crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo2)?.tags())
+    }
+
+    fn kit_shader(tags: &Tags, path: &str) -> Arc<Halo2Shader> {
+        tags.runtime::<Halo2Shader>((b"shad", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"))
+    }
+
+    /// The kit's emblem shaders hold `emblem_active` at the constant 1 under
+    /// an animation that reads the input `emblem_active`; only a player has an
+    /// emblem, so a resolve that took the constant would leave it on.
+    #[test]
+    fn a_player_emblem_is_off_without_a_player() {
+        let Some(tags) = halo2_kit() else { return };
+        for path in [r"objects\characters\masterchief\shaders\mc_emblem", r"objects\characters\elite\shaders\elite_emblem"] {
+            let shader = kit_shader(&tags, path);
+            let pass = shader.levels[0].layers[Dx9Layer::Overlay as usize].first().unwrap_or_else(|| panic!("{path}: no overlay pass"));
+            let value = pass.parameters.iter().find(|(name, _)| name == EMBLEM_INPUT).map(|(_, value)| value);
+            assert_eq!(value, Some(&Dx9ParameterValue::Value(0.0)), "{path}");
+        }
+    }
+
+    /// The ghost's `plasma_vent` holds `framebuffer_fade` at the constant 1
+    /// and animates it by the object's `boost`: an idle ghost, whose `boost`
+    /// is 0, does not glow as if boosting.
+    #[test]
+    fn an_idle_ghost_is_not_boosting() {
+        let Some(tags) = halo2_kit() else { return };
+        let path = r"objects\vehicles\ghost\shaders\plasma_vent";
+        let shader = tags.tag((b"shad", path)).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let root = shader.root();
+        let template = tags.runtime::<H2ShaderTemplate>(root.reference("template").expect("a template"), &()).expect("the template");
+        let values = shader_values(root, &ListedParameters { template: &template, response: Box::default() });
+        let fade = &values.parameters["framebuffer_fade"];
+        assert_eq!(fade.value, 1.0, "the constant a resolve must not take");
+        let idle = AnimationOwner::Object { functions: FunctionsAt::EMPTY, number: 0.0, interpolators: FunctionsAt::EMPTY };
+        assert_eq!(animated_vector(&fade.animations, 3.0, idle).map(|value| value[0]), Some(0.0));
+    }
+
+    /// The kit's brute hair, whose one transparent pass drew untextured: the
+    /// custom blend `one`, `1 - source alpha`; a depth test without writes;
+    /// four vertex constants, the change color map in register 2; color only;
+    /// no alpha test; its two maps the brute's own; the change color and the
+    /// object light read from the engine. The pass `alpha_detail_masked`'s
+    /// custom blend carries its constant.
+    #[test]
+    fn brute_hair_resolves_from_the_kit() {
+        use crate::render::render_blend_dx9::Dx9BlendFactor;
+        use crate::render_methods::render_method_definitions_halo2::ChannelMask;
+        use crate::render_methods::render_state_dx9::{Dx9Compare, Dx9Depth};
+        let Some(tags) = halo2_kit() else { return };
+        let shader = kit_shader(&tags, r"objects\characters\brute\shaders\brute_hair");
+        let passes = &shader.levels[0].layers[Dx9Layer::Transparent as usize];
+        assert_eq!(passes.len(), 1);
+        let pass = &passes[0];
+        let blend = pass.blend.expect("a blend");
+        assert_eq!((blend.source, blend.destination), (Dx9BlendFactor::One, Dx9BlendFactor::OneMinusSrcAlpha));
+        assert_eq!(pass.depth, Dx9Depth { compare: Some(Dx9Compare::LessOrEqual), write: false });
+        assert_eq!(pass.vertex_constants.len(), 4);
+        assert_eq!((pass.vertex_constants[2].parameter.as_str(), pass.vertex_constants[2].register), ("change_color_map", 2));
+        assert_eq!(pass.channels, ChannelMask::ColorOnly);
+        assert_eq!(pass.alpha_test, None);
+        assert_eq!(pass.textures.len(), 2);
+        assert_eq!(pass.textures[0].parameter, "alpha_blend_map");
+        for texture in &pass.textures {
+            assert!(matches!(&texture.value, Dx9ParameterValue::Bitmap(path) if path.contains("brute")), "{texture:?}");
+        }
+        let value_of = |name: &str| pass.parameters.iter().find(|(parameter, _)| parameter == name).map(|(_, value)| value.clone());
+        assert_eq!(value_of("change_color_primary"), Some(Dx9ParameterValue::Extern("OBJECT change color primary".to_owned())));
+        assert_eq!(value_of("global_light_hack"), Some(Dx9ParameterValue::Extern("LIGHTMAP object direct color".to_owned())));
+
+        let custom = r"shaders\shader_passes\transparent\alpha_detail_masked";
+        let masked = tags.runtime::<H2ShaderPass>((b"spas", custom), &()).expect(custom);
+        let blend = masked.without_shader(custom, 0).and_then(|pass| pass.blend).expect("a custom blend");
+        assert_eq!(blend.source, Dx9BlendFactor::ConstantColor);
+        assert_eq!(blend.constant, [0, 255, 255, 255], "custom blends carry their constant");
+    }
+
+    /// The kit's deltatemple shaders put their own `lightmap specular
+    /// brightness` in what every pass reads: `cliff_walls` 0.1, `rock_a` 0,
+    /// `temple_stone` 1.
+    #[test]
+    fn kit_lightmap_passes_read_their_shaders_specular_brightness() {
+        let Some(tags) = halo2_kit() else { return };
+        for (path, brightness) in [
+            (r"scenarios\shaders\solo\deltatemple\cliff_walls", 0.1f32),
+            (r"scenarios\shaders\solo\deltatemple\rock_a", 0.0),
+            (r"scenarios\shaders\solo\deltatemple\temple_stone", 1.0),
+        ] {
+            let read = kit_shader(&tags, path).lighting.specular_brightness;
+            assert!((read - brightness).abs() < 1e-6, "{path}: {read} is not {brightness}");
+        }
+    }
+
+    /// coagulation's cave pool (`coag_water_pool`) animates its bump map by
+    /// `bitmap index`: the map on the first stage of a pass picks among the
+    /// bitmap's 17 images, and the value moves with the time. The control:
+    /// `temple_stone` authors none.
+    #[test]
+    fn kit_level_flipbooks_follow_the_bitmap_index() {
+        use blam_tags::bitmap::BitmapHeader;
+        let Some(tags) = halo2_kit() else { return };
+        let pool = kit_shader(&tags, r"scenarios\shaders\multi\halo\coagulation\coag_water_pool");
+        let passes = || pool.levels[0].layers.iter().flatten();
+        let pass = passes().find(|pass| !pass.image_animations.is_empty()).expect("a flipbook");
+        let stage = &pass.textures[0];
+        let animation = &pass.image_animations[&stage.parameter];
+        let Dx9ParameterValue::Bitmap(bitmap) = &stage.value else { panic!("{stage:?}") };
+        let header = tags.runtime::<BitmapHeader>((b"bitm", bitmap.as_str()), &()).expect("the flipbook's bitmap");
+        assert_eq!(header.images.len(), 17);
+        let level = AnimationOwner::Level { number: 0.0, interpolators: FunctionsAt::EMPTY };
+        let values: Vec<f32> = (0..8).map(|step| animation.scalar(f64::from(step) * 0.06, level)).collect();
+        assert!(values.windows(2).any(|pair| pair[0] != pair[1]), "{values:?}");
+        let stone = kit_shader(&tags, r"scenarios\shaders\solo\deltatemple\temple_stone");
+        let stone_passes: Vec<_> = stone.levels[0].layers.iter().flatten().collect();
+        assert!(!stone_passes.is_empty() && stone_passes.iter().all(|pass| pass.image_animations.is_empty()));
     }
 }

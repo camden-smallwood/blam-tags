@@ -327,6 +327,15 @@ impl RuntimeTag for CheapEmitterDefinition {
 }
 
 impl CheapEmitterDefinition {
+    /// `s_cheap_particle_emitter::requires_lighting_sample` (the 360's Reach
+    /// 0x83082FB8, Halo 4 0x831F4D70): a lighting contrast and a range from
+    /// `lighting min` to `max`. Without either the packed lighting is the
+    /// same whatever the intensity ([`packed_lighting`]).
+    pub fn requires_lighting_sample(&self) -> bool {
+        let [contrast, _, low, high] = self.lighting;
+        contrast != 0.0 && low != high
+    }
+
     /// How many particles a step of `dt` makes: `s_emitter::spawn`
     /// (the 360's 0x82DB2F68), by the spawn rate at its input and a roll for
     /// its range. The input is the game time, or what the emitter names: a
@@ -436,3 +445,7 @@ pub(super) struct CheapSubmission {
     /// What its particles are lit by.
     pub intensity: f32,
 }
+
+#[cfg(test)]
+#[path = "cheap_particle_emitters_tests.rs"]
+mod tests;

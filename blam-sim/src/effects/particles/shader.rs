@@ -81,6 +81,9 @@ pub struct SpriteShader {
     /// no output for the dark target, so bloom and the exposure meter never
     /// see it (`particle_render.hlsl`'s `LDR_ONLY`).
     pub ldr_only: bool,
+    /// Halo 2's `particle_plasma`: its colors and the rows of its two noise
+    /// maps ([`ParticleAlbedo::H2Plasma`]).
+    pub h2_plasma: Option<std::sync::Arc<crate::effects::particles_halo2::H2PlasmaLook>>,
 }
 
 /// The sprite's maps, in [`SpriteShader::maps`]' order.
@@ -170,6 +173,8 @@ impl SpriteShader {
             add: color_of(method, "self_illum_color").filter(|_| glows).unwrap_or([0.0; 3]),
             lit_pixels: lighting == Some(ParticleLightingOption::PerPixelRaviOrder3),
             sort_layer: method.sort_layer,
+            // Unauthored, the option's own default (Reach Sapien 0x140B22A60,
+            // `compile_real_constant`): 2 in the kit's distortion option.
             distortion: distorts
                 .is_some_and(SpecializedRendering::is_distortion)
                 .then(|| real_of(method, "distortion_scale", 1.0)),
@@ -269,6 +274,7 @@ impl SpriteShader {
             fog: false,
             reach_fog: false,
             ldr_only: false,
+            h2_plasma: None,
         }
     }
 
@@ -396,5 +402,106 @@ mod tests {
         assert_eq!(frame_variant(0.0, 4, true, true), 3.0);
         assert_eq!(frame_variant(0.5, 4, true, false), 1.5);
         assert_eq!(frame_variant(1.0, 1, true, true), 0.0);
+    }
+
+    fn at(stops: f32) -> ExposureStops {
+        ExposureStops { stops, ..ExposureStops::default() }
+    }
+
+    /// Halo 3's `get_render_exposure`: `2^stops` over the white point
+    /// (halo3_sapien 0x1407EE04C divides by 1.4938016 at 0x14102E900).
+    fn halo3_lit(stops: f32) -> f32 {
+        stops.exp2() / HALO3_WHITE_POINT
+    }
+
+    /// Reach's additive blends take `v_alt_exposure.y`, the rest
+    /// `v_exposure.x`, and a multiply none; Halo 3's take its own exposure,
+    /// and Halo 2's show as they are.
+    #[test]
+    fn reach_exposes_a_particle_by_its_blend() {
+        let stops = at(0.0);
+        assert_eq!(particle_exposure(AlphaBlendMode::Additive, true, true, stops), stops.alt_exposure()[1]);
+        assert_eq!(particle_exposure(AlphaBlendMode::AddSrcTimesSrcAlpha, true, true, stops), stops.alt_exposure()[1]);
+        assert_eq!(particle_exposure(AlphaBlendMode::AlphaBlend, true, true, stops), stops.exposure()[0]);
+        assert_eq!(particle_exposure(AlphaBlendMode::Multiply, true, true, stops), 1.0);
+        assert_eq!(particle_exposure(AlphaBlendMode::AlphaBlend, true, false, stops), halo3_lit(0.0));
+        assert_eq!(particle_exposure(AlphaBlendMode::Additive, true, false, stops), halo3_lit(0.0) * stops.alt_exposure()[0]);
+        assert_eq!(particle_exposure(AlphaBlendMode::Additive, false, false, stops), 1.0, "Halo 2's show as they are");
+    }
+
+    /// A strip (a beam's or a contrail's, `default_vs`) is exposed by
+    /// `particle_exposure`'s rule at the view's stops: Reach's additive by
+    /// `V_ILLUM_EXPOSURE`, its blend by `v_exposure.x`, a multiply by
+    /// nothing; Halo 3's at its own exposure, which follows the stops too.
+    #[test]
+    fn a_reach_strip_is_exposed_by_its_blend_and_the_stops() {
+        let strip = |blend: AlphaBlendMode, reach: bool, stops: f32| particle_exposure(blend, true, reach, at(stops));
+        assert_eq!(strip(AlphaBlendMode::Additive, true, 0.0), at(0.0).alt_exposure()[1]);
+        assert_eq!(strip(AlphaBlendMode::Additive, true, 1.0), at(1.0).alt_exposure()[1]);
+        assert_ne!(strip(AlphaBlendMode::Additive, true, 1.0), strip(AlphaBlendMode::Additive, true, 0.0));
+        assert_eq!(strip(AlphaBlendMode::AlphaBlend, true, 1.0), at(1.0).exposure()[0]);
+        assert_eq!(strip(AlphaBlendMode::Multiply, true, 1.0), 1.0);
+        assert_eq!(strip(AlphaBlendMode::AlphaBlend, false, 1.0), halo3_lit(1.0), "Halo 3's at its own");
+        assert_ne!(strip(AlphaBlendMode::AlphaBlend, false, 1.0), strip(AlphaBlendMode::AlphaBlend, true, 1.0));
+    }
+
+    /// With `BLAM_TEST_HREK`: a Reach volume reads its `fog` option
+    /// (`lights\light_volume.hlsl` l.287-296 fogs at the profile under
+    /// `IF_CATEGORY_OPTION(fog, on)`): 45_aftship's man cannon (template
+    /// `_0_8_1_1`, fog `on`) fogs. Control: the pelican's thrusters
+    /// (`_0_8_0_1`, fog `off`) do not, so the reading follows the option.
+    #[test]
+    fn kit_reach_volumes_read_their_fog() {
+        use crate::effects::light_volumes::LightVolumeDefinition;
+        use crate::tag_files::test_kits::kit;
+        use blam_tags::game::GameId;
+        let Some(kit) = kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let first = |path: &str| {
+            let definition = tags.runtime::<LightVolumeDefinition>((b"ltvl", path), &()).expect(path);
+            let LightVolumeDefinition::Later(volume) = &*definition else { panic!("{path}: a later volume") };
+            (volume.own_terms, volume.shader.reach_fog, volume.shader.fog)
+        };
+        assert_eq!(first(r"levels\multi\45_aftship\fx\front_blue_cannon"), (true, true, false), "the man cannon's volume fogs");
+        assert_eq!(first(r"objects\vehicles\human\pelican\fx\running\thrusters"), (true, false, false), "control: fog off reads off");
+    }
+
+    /// With `BLAM_TEST_HREK`: Reach's particle options read by name, and its
+    /// seeds handed out from the top.
+    #[test]
+    fn kit_reach_particles_read_their_own_options_and_seeds() {
+        use crate::effects::particles::look::ParticleLook;
+        use crate::tag_files::test_kits::kit;
+        use blam_tags::game::GameId;
+        let Some(kit) = kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let read = |path: &str| tags.runtime::<ParticleLook>((b"prt3", path), &()).expect(path);
+        let plasma = read(r"fx\particles\plasma\plasma_blue_medium");
+        assert!(plasma.later_look && !plasma.cheap);
+        assert_eq!(plasma.shader.albedo, ParticleAlbedo::Palette2dPlasma);
+        assert!(plasma.shader.plasma_second_sprite);
+        assert_eq!(plasma.shader.sphere_warp, Some(0.2));
+        assert_eq!(plasma.shader.depth_fade, Some(0.25));
+        assert_ne!(plasma.used_states & 1 << 25, 0, "its first random took seed 8: {:#x}", plasma.used_states);
+        let paper = read(r"fx\particles\models\debris\blowing_paper\blowing_paper");
+        assert!(paper.shader.smooth_contrast().is_some());
+        let shards = read(r"fx\particles\models\weapons\needler_shards\needler_shards");
+        assert!(shards.cheap && shards.shader.sphere_warp.is_none() && shards.shader.smooth_contrast().is_none());
+    }
+
+    /// With `BLAM_TEST_HREK`: a Reach distortion that authors no
+    /// `distortion_scale` takes `specialized_rendering_distortion`'s default
+    /// of 2, as Reach Sapien does (0x140B22C65; the shader's own value
+    /// replaces it only where it has one, 0x140B22D02), not the reader's
+    /// fallback of 1.
+    #[test]
+    fn kit_reach_unauthored_distortion_scale_takes_its_option_default() {
+        use crate::effects::particles::look::ParticleLook;
+        use crate::tag_files::test_kits::kit;
+        use blam_tags::game::GameId;
+        let Some(kit) = kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let ring = tags.runtime::<ParticleLook>((b"prt3", r"fx\particles\distortion\distortion_ring"), &()).expect("the ring reads");
+        assert_eq!(ring.shader.distortion, Some(2.0));
     }
 }

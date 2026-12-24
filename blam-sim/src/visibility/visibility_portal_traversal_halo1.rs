@@ -38,7 +38,7 @@ use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::visibility::visibility_collection::{BspPortals, PortalGraph, VisibilityRegion, VisibilityRules, VisibleCluster};
 use crate::visibility::visibility_portal_traversal::{clip_polygon_to_plane, clip_polygon_to_z, convex_hull2d_intersect};
 use crate::visibility::visibility_projections_and_volumes::{
-    NULL_RECTANGLE2D, ProjectionBasis, VisibilityProjection, bounds_of, plane_distance, rectangle_enclose_rectangle,
+    NULL_RECTANGLE2D, ProjectionBasis, VisibilityProjection, VisibilityVolume, bounds_of, plane_distance, rectangle_enclose_rectangle,
     visibility_volume_build,
 };
 
@@ -104,6 +104,19 @@ fn walk_region(
         region.clusters.push(VisibleCluster { cluster: ClusterReference { bsp: start.bsp, cluster }, first_volume, volume_count });
     }
     region
+}
+
+/// Give the clusters' volumes the camera's finite far plane and the box about
+/// them. A visible sky model stops only the portals' far test: lights, flares
+/// and effects are still collected through finite volumes (Sapien `0x66FC20`
+/// builds them, `0x66FAC0` tests spheres in them).
+pub fn limit_volumes(region: &mut VisibilityRegion, projection: &VisibilityProjection, far: f32) {
+    let basis = ProjectionBasis::new(&VisibilityProjection { z_far: Some(far), ..*projection });
+    for volume in &mut region.volumes {
+        let Some(limited) = visibility_volume_build(&basis, &volume.frustum_bounds) else { continue };
+        let world_bounds = Some(Aabb::from_points(limited.world_vertices.map(|p| [p.x, p.y, p.z])));
+        *volume = VisibilityVolume { region_cluster: volume.region_cluster, world_bounds, ..limited };
+    }
 }
 
 fn view_basis(view: &View, near: f32, far: Option<f32>) -> ProjectionBasis {

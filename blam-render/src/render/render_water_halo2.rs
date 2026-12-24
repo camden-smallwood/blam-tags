@@ -35,7 +35,7 @@ use crate::render::screen_postprocess_halo2::{BlobQuad, H2AlphaFill, TARGET_FORM
 use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
 use crate::render::views::render_player_view_halo2::SkyPlace;
 use crate::render_methods::dx9_material::{Dx9Material, layer_entry};
-use crate::render_methods::material_build::request_ahead;
+use crate::render_methods::material_build::{guarded_result, request_ahead};
 use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, Pass, PassRef, VertexKind, next_revision};
 use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, WATER_REFRACTION_TARGET};
 
@@ -87,6 +87,14 @@ pub fn water_pixel_constants(water: &Halo2WaterDefinition, forward: [f32; 3]) ->
     let scaled = |k: f32| turn.map(|v| v * k);
     let [r, g, b] = water.horizon_color;
     [scaled(water.reflection_bump_scale), scaled(-water.refraction_bump_scale), scaled(water.fresnel_scale), [r, g, b, 1.0]]
+}
+
+/// The pixel c0–c2 a section draw of a `water` shader writes (MCC Sapien
+/// `0x812340`, count 3 through `0x8035D0`): the first three of
+/// [`water_pixel_constants`], without the grid's horizon row.
+pub fn section_pixel_rows(water: &Halo2WaterDefinition, forward: [f32; 3]) -> [[f32; 4]; 3] {
+    let [reflection, refraction, fresnel, _] = water_pixel_constants(water, forward);
+    [reflection, refraction, fresnel]
 }
 
 /// The grid as a mesh of the translated stages' vertex (only `POSITION0`
@@ -153,13 +161,14 @@ impl Halo2Water {
         let Some(assembly) = loaded.assembly.halo2() else { return Ok(None) };
         let mut grids = Vec::new();
         for bsp in &assembly.bsps {
-            let Some(definition) = &bsp.water else { continue };
+            let Some(definition) = bsp.water.as_ref().filter(|water| water.draws_grid()) else { continue };
             match make_grid(cx, sink, bsp.index, definition) {
                 Ok(grid) => grids.push(grid),
                 Err(why) => cx.note(why),
             }
         }
-        if grids.is_empty() {
+        // A grid that failed still leaves its rows to the pools.
+        if grids.is_empty() && assembly.bsps.iter().all(|bsp| bsp.water.is_none()) {
             return Ok(None);
         }
         let alpha = H2AlphaFill::new(ALPHA_CLEAR, 0.0).map_err(LoadError::Failed)?;
@@ -282,6 +291,14 @@ pub(crate) fn refraction_copies(stages: &mut [StageDesc], allowed: bool) {
 
 /// The water grid writes c0–c2 before the late material draws (0x811800).
 /// A stage before the grid still reads its own constants.
+///
+/// The game keeps pixel constants from draw to draw (0x8035D0 uploads only
+/// the changed ones, and a pass writes only the registers from its first to
+/// its last constant, 0xA7ED92), so the rows a `water` section writes
+/// (0x812340) also stay for the draws after it. In the kit only the pixel
+/// shaders of `shader_passes\water` read c0 to c2 without a constant of their
+/// own, and every shader that uses them is a `water` one: its own section
+/// writes the rows just before its draw (0xAA8208), which replaces these.
 pub(crate) fn carried_bumpenv(draw: &DrawContext<'_>, register: usize) -> Option<[f32; 4]> {
     if !carries_water_bumps(draw.stage) {
         return None;
@@ -313,10 +330,15 @@ impl LayerOutput for Halo2Water {
 impl FrameFeature<Halo2Game> for Halo2Water {
     fn view(&self, cx: &ViewContext<'_>, _: &mut Halo2ViewState, out: &mut Halo2View) {
         let active = cx.visible.and_then(|visible| self.active(visible, &cx.input.view, out));
-        out.carried_bumpenv = active.map(|grid| {
-            let [reflection, refraction, fresnel, _] = water_pixel_constants(&grid.definition, cx.input.view.forward);
-            [reflection, refraction, fresnel]
+        out.carried_bumpenv = active.map(|grid| section_pixel_rows(&grid.definition, cx.input.view.forward));
+        // The section draw writes them for a `water` shader whatever the
+        // fog makes of the grid (MCC Sapien `0xAA8208`: the active BSP has a
+        // water definition).
+        let definition = cx.visible.and_then(|visible| visible.start).and_then(|cluster| {
+            self.assembly.halo2()?.bsps.iter().find(|bsp| bsp.index == cluster.bsp)?.water.as_ref()
         });
+        out.water_vertex_rows = definition.map(|definition| water_vertex_rows(definition, view_planes(&cx.input.view)[1]));
+        out.water_pixel_rows = definition.map(|definition| section_pixel_rows(definition, cx.input.view.forward));
     }
 
     fn targets(&self, _: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
@@ -354,7 +376,8 @@ fn make_grid(cx: &LoadCx<'_>, sink: &mut SceneSink, bsp: BspIndex, definition: &
     // material's `Lightmap` entry selects implementation 3 instead.
     let form = level.layers[Dx9Layer::LightmapPerPixel as usize].first().ok_or_else(|| format!("{}: no water lightmap pass", reference.path))?;
     let materials = cx.materials().map_err(|error| error.to_string())?;
-    let inner = Dx9Material::for_water_grid(materials, &shader, form, decorator_layout().id())
+    let shader_key = cx.tags.key(TagReferenceAt { group, name: &reference.path }).ok();
+    let inner = guarded_result(cx.tags, shader_key.as_ref(), || Dx9Material::for_water_grid(materials, &shader, form, decorator_layout().id()))
         .map_err(|why| format!("{}: {why}", reference.path))?;
     let source = layer_entry(Dx9Layer::Lightmap);
     let pass = inner.pass(source, VertexKind::World).ok_or_else(|| format!("{}: no drawable water pass", reference.path))?;
@@ -372,7 +395,7 @@ fn make_grid(cx: &LoadCx<'_>, sink: &mut SceneSink, bsp: BspIndex, definition: &
         Some((index, materials.textures.signed(cx.tags, Some(&bitmap), sampler_of(texture))))
     });
     let copy = inner.facts(source).copies_frame;
-    let water = WaterMaterial::new(inner, &pass, definition.clone(), source)
+    let water = guarded_result(cx.tags, shader_key.as_ref(), || WaterMaterial::new(inner, &pass, definition.clone(), source))
         .map_err(|why| format!("{}: {why}", reference.path))?;
     request_ahead(materials.sink, &water);
     let material = sink.material(MaterialEntry {
@@ -607,6 +630,16 @@ mod tests {
         assert_eq!(along_y[3], [0.5, 0.25, 0.0, 1.0]);
     }
 
+    /// A `water` section draw writes three rows (`0x812340`, count 3): the
+    /// grid's c0–c2 at the same turn, never its horizon row.
+    #[test]
+    fn a_water_section_takes_the_three_bump_rows() {
+        let water = Halo2WaterDefinition { reflection_bump_scale: 2.0, refraction_bump_scale: 1.0, fresnel_scale: 3.0, horizon_color: [0.5, 0.25, 0.0], rotate_offset: 0.3, ..kit_like() };
+        let forward = [0.6, 0.8, 0.0];
+        let grid = water_pixel_constants(&water, forward);
+        assert_eq!(section_pixel_rows(&water, forward), [grid[0], grid[1], grid[2]]);
+    }
+
     /// `mirrored_view` is `sub_8E2C70`'s edit of the game's `world_to_view`
     /// 4×3: built as `sub_8DA640` builds it (view_to_world axes right
     /// `f × u`, up `right × f`, back `−f`, eye; inverted as `sub_6C7900`
@@ -722,5 +755,178 @@ mod tests {
         assert!(carries_water_bumps(StageId::Hologram));
         assert!(!carries_water_bumps(StageId::Lightmap));
         assert!(!carries_water_bumps(StageId::WaterEdgeBlend));
+    }
+
+    /// With `BLAM_TEST_H2EK`: every kit shader on a water template whose pixel
+    /// shader reads c0 to c2 has the `water` flag, so its own section writes
+    /// them (Sapien 0xAA8208) and none shows what an earlier draw left there.
+    /// `water_edge_blend` is the one water template that reads none of them.
+    #[test]
+    fn kit_shaders_that_read_the_bump_registers_are_water_sections() {
+        use blam_sim::tag_files::test_kits::{kit, kit_root, tags_under};
+        use blam_tags::game::GameId;
+
+        const WATER_TEMPLATES: &str = "\\shader_templates\\water\\";
+        const READS_NO_BUMP: &str = "water_edge_blend";
+        let (Some(kit), Some(root)) = (kit(GameId::Halo2), kit_root(GameId::Halo2)) else { return };
+        let tags = kit.tags();
+        let mut sections = 0;
+        for path in tags_under(&root, &root.join("scenarios"), "shader") {
+            let shader = surface_shader(&tags, Some(TagReferenceAt { group: u32::from_be_bytes(*b"shad"), name: &path }));
+            let SurfaceShader::Halo2(shader) = &shader else { continue };
+            let template = shader.template.name.as_str();
+            if !template.contains(WATER_TEMPLATES) || template.contains(READS_NO_BUMP) {
+                continue;
+            }
+            assert!(shader.water(), "{path} ({template}) reads c0 to c2 and has no `water` flag");
+            sections += 1;
+        }
+        assert!(sections > 0, "the kit has water shaders");
+    }
+
+    /// With `BLAM_TEST_H2EK`: the water that the BSP `bsp` stores, its shader
+    /// and the lightmap pass the grid draws, with the kit's material stores.
+    fn kit_water(
+        bsp: &str,
+        test: impl FnOnce(&blam_sim::tag_files::Tags, &crate::render_methods::material_build::MaterialBuild<'_>, &Halo2WaterDefinition, &SurfaceShader, &blam_sim::render_methods::render_method_definitions_halo2::Dx9Pass),
+    ) {
+        use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
+        use blam_sim::tag_files::test_kits::kit;
+        use blam_tags::game::GameId;
+
+        use crate::cache::texture_table::TextureTable;
+        use crate::main::load_pool::RequestSink;
+        use crate::render::render_world::MaterialStores;
+        use crate::render_methods::material_build::PassStore;
+
+        let Some(kit) = kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let skim = tags.skim((b"sbsp", bsp)).unwrap_or_else(|why| panic!("{bsp}: {why}"));
+        let water = Halo2WaterDefinition::read(&skim.root()).unwrap_or_else(|| panic!("{bsp} draws no water"));
+        let reference = water.shader.clone().unwrap_or_else(|| panic!("{bsp}: the water has no shader"));
+        let group = reference.group.expect("the water shader's group");
+        let shader = surface_shader(&tags, Some(TagReferenceAt { group, name: &reference.path }));
+        let SurfaceShader::Halo2(tag) = &shader else { panic!("{}: no Halo 2 water shader", reference.path) };
+        let form = tag.levels.first().and_then(|level| level.layers[Dx9Layer::LightmapPerPixel as usize].first()).cloned()
+            .unwrap_or_else(|| panic!("{}: no water lightmap pass", reference.path));
+        let stores = MaterialStores {
+            shaders: ShaderLibrary::new(ShaderLibraryConfig::default()),
+            passes: PassStore::default(),
+            textures: TextureTable::new(kit),
+            anisotropy_level: 1.0,
+            sink: RequestSink::none(),
+        };
+        let session = stores.session(&tags);
+        let cx = stores.build(GameId::Halo2, &tags, &session);
+        test(&tags, &cx, &water, &shader, &form);
+    }
+
+    /// Zanzibar's water bump is a flipbook: each of its images is its own
+    /// picture to the texture cache, so stepping the clock binds another one.
+    /// The control: one image read twice keeps one key.
+    #[test]
+    fn kit_flipbook_images_have_their_own_keys() {
+        use std::collections::HashSet;
+        use blam_sim::render_methods::render_method_forms::BitmapUse;
+        use blam_tags::bitmap::BitmapHeader;
+
+        kit_water(r"scenarios\multi\zanzibar\zanzibar", |tags, cx, _, shader, form| {
+            let bump = form.textures.first().expect("the water's bump stage");
+            let animation = form.image_animations.get(&bump.parameter).expect("zanzibar's bump animates its bitmap index");
+            assert!(animation.period > 0.0, "the bump's flipbook has a period");
+            let Dx9ParameterValue::Bitmap(path) = &bump.value else { panic!("the bump stage is a bitmap") };
+            let images = tags.runtime::<BitmapHeader>((b"bitm", path.as_str()), &()).unwrap_or_else(|why| panic!("{path}: {why}")).images.len();
+            assert!(images > 1, "{path}: a flipbook of {images}");
+            let material = Dx9Material::for_water_grid(cx, shader, form, decorator_layout().id()).unwrap_or_else(|why| panic!("{why}"));
+            let mut keys = HashSet::new();
+            material.images(&mut |texture: &MaterialTexture, _: TextureKind| {
+                keys.insert(texture.key.clone());
+            });
+            assert!(keys.len() >= images, "{} pictures bound for a flipbook of {images}", keys.len());
+            let bitmap = BitmapUse::Tag(tags.key((b"bitm", path.as_str())).unwrap_or_else(|why| panic!("{path}: {why}")));
+            let read = || cx.textures.get(tags, &bitmap, 0, TextureKind::D2, SamplerState::wrap()).expect("image 0").key;
+            assert_eq!(read(), read(), "one image read twice keeps one key");
+        });
+    }
+
+    /// 03a's water bump (`earthcity_2`) is a 17-image flipbook on the clock:
+    /// its image (the whole part of the animation's value, Sapien 0xA7F050)
+    /// moves with the time and holds at one time.
+    #[test]
+    fn kit_water_bump_flipbook_runs_on_the_clock() {
+        use blam_sim::objects::object_functions::names::FunctionsAt;
+        use blam_sim::render::parameter_animation::AnimationOwner;
+        use blam_tags::bitmap::BitmapHeader;
+
+        kit_water(r"scenarios\solo\03a_oldmombasa\earthcity_2", |tags, _, _, _, form| {
+            let bump = form.textures.first().expect("the water's bump stage");
+            let animation = form.image_animations.get(&bump.parameter).expect("the bump animates its bitmap index");
+            let Dx9ParameterValue::Bitmap(path) = &bump.value else { panic!("the bump stage is a bitmap") };
+            let images = tags.runtime::<BitmapHeader>((b"bitm", path.as_str()), &()).unwrap_or_else(|why| panic!("{path}: {why}")).images.len();
+            assert_eq!(images, 17);
+            let owner = AnimationOwner::Level { number: 0.0, interpolators: FunctionsAt::EMPTY };
+            let frame_at = |time: f64| animation.scalar(time, owner) as usize % images;
+            let frames: Vec<usize> = (0..8).map(|k| frame_at(f64::from(k) * 0.06)).collect();
+            assert_eq!(frame_at(0.1), frame_at(0.1), "one time, one image");
+            assert_ne!(frame_at(0.1), frame_at(0.35), "a quarter second on binds another image");
+            assert!(frames.windows(2).any(|pair| pair[0] != pair[1]), "the images do not move: {frames:?}");
+        });
+    }
+
+    /// Zanzibar's water pass builds on `water_static`: no culling, the
+    /// reflection extern bound at a stage, and the grid's own stages (its
+    /// register bank in place of the material's) are valid GLSL.
+    #[test]
+    fn kit_water_pass_links() {
+        use blam_shade::hlsl::emit::Stage;
+        use blam_shade::hlsl::naga_check::naga_check;
+        use crate::rasterizer::rasterizer_states::CullKey;
+
+        kit_water(r"scenarios\multi\zanzibar\zanzibar", |_, cx, water, shader, form| {
+            let inner = Dx9Material::for_water_grid(cx, shader, form, decorator_layout().id()).unwrap_or_else(|why| panic!("{why}"));
+            let source = layer_entry(Dx9Layer::Lightmap);
+            assert!(inner.uses_texture_role(source, ExternTexture::WaterReflection), "the reflection extern is bound at a stage");
+            let pass = inner.pass(source, VertexKind::World).expect("a drawable water pass");
+            assert_eq!(pass.state.cull, CullKey::NONE, "water_static's cull state is none");
+            let grid = WaterMaterial::new(Arc::clone(&inner), &pass, water.clone(), source).unwrap_or_else(|why| panic!("{why}"));
+            for stage in std::iter::once(&grid.pass.vertex).chain(grid.pass.fragment.as_ref()) {
+                let StageSource::Glsl { source, fragment } = stage.source() else { continue };
+                naga_check(source, if *fragment { Stage::Pixel } else { Stage::Vertex }).unwrap_or_else(|why| panic!("{}: {why}", stage.label()));
+            }
+        });
+    }
+
+    /// H2-TUNNEL (03b, `earthcity_3b`): the ocean passes over the road tunnel.
+    /// Its mask (`refraction_map`, stage 2) is placed over `center ± extents`,
+    /// and the tunnel's far road (199.9, 315.2) lies past its right edge. The
+    /// mask is bound clamped, so the edge's alpha 0 kills the water there; its
+    /// bitmap's own wrap drew the ripples in the tunnel. The bay at
+    /// (−130, 360) lies on the mask.
+    #[test]
+    fn kit_the_ocean_mask_clamps_at_the_tunnel() {
+        use blam_sim::render_methods::render_method_forms::BitmapUse;
+
+        kit_water(r"scenarios\solo\03a_oldmombasa\earthcity_3b", |tags, cx, water, shader, form| {
+            let mask = form.textures.get(2).expect("the ocean mask's stage 2");
+            let Dx9ParameterValue::Bitmap(path) = &mask.value else { panic!("stage 2 is a bitmap") };
+            let bitmap = BitmapUse::Tag(tags.key((b"bitm", path.as_str())).unwrap_or_else(|why| panic!("{path}: {why}")));
+            let picture = cx.textures.get(tags, &bitmap, 0, TextureKind::D2, SamplerState::wrap()).expect("the mask's image").key;
+            let material = Dx9Material::for_water_grid(cx, shader, form, decorator_layout().id()).unwrap_or_else(|why| panic!("{why}"));
+            let mut bound = Vec::new();
+            material.images(&mut |texture: &MaterialTexture, _: TextureKind| {
+                if texture.key == picture {
+                    bound.push(texture.sampler.address);
+                }
+            });
+            assert!(!bound.is_empty(), "{path} is not bound");
+            assert!(bound.iter().all(|address| address[..2] == [wgpu::AddressMode::ClampToEdge; 2]), "the mask wraps: {bound:?}");
+            let rows = water_vertex_rows(water, 1000.0);
+            let (c21, c22) = (rows[0], rows[1]);
+            let uv = |x: f32, y: f32| [(x * c21[0] - c22[0]) * c22[2] * 0.5 + 0.5, (y * c21[1] - c22[1]) * c22[3] * 0.5 + 0.5];
+            let tunnel = uv(199.9, 315.2);
+            assert!(tunnel[0] > 1.0, "the tunnel's far road lies past the mask's edge: {tunnel:?}");
+            let bay = uv(-130.0, 360.0);
+            assert!(bay.iter().all(|t| (0.0..=1.0).contains(t)), "the bay lies on the mask: {bay:?}");
+        });
     }
 }

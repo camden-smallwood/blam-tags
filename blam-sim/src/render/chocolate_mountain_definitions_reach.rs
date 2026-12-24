@@ -140,4 +140,35 @@ mod tests {
         assert_eq!(distant(2.0, 0.0), 0.0, "no distant contrast is the near one");
         assert_eq!(distant(0.0, 1.0), 0.0, "no near contrast, no clamp at all");
     }
+
+    /// forge_halo names `levels\shared\post_fx\forge_halo`, which stores types
+    /// 0–3 as (0.4, 1.7, 1, 2, 1), scenery (6) as (0, 0, 0, 0.5, 0.1) and the
+    /// other far types as (−1, 0, 0, 0.5, 0.1). The load step (Sapien
+    /// `0x140B32550`, the tag's `version` already 1) keeps the distant
+    /// contrast as its difference from the near one, 1 − 1.7, and 0 without a
+    /// near one. Control: condemned names none.
+    #[test]
+    fn reach_forge_halo_reads_its_per_type_mountain() {
+        use crate::objects::object_placement::ObjectType;
+        use crate::render::chocolate_mountain_definitions::ChocolateMountain;
+        use blam_tags::game::GameId;
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let named = |scenario: &str| {
+            let skim = tags.skim(("scenario", scenario)).unwrap_or_else(|error| panic!("{scenario}: {error}"));
+            skim.root().reference("chocalate mountain").filter(|reference| !reference.name.is_empty()).map(|reference| (reference.group, reference.name.to_owned()))
+        };
+        let (group, path) = named(r"levels\multi\forge_halo\forge_halo").expect("forge_halo names a chocolate mountain");
+        assert!(path.eq_ignore_ascii_case(r"levels\shared\post_fx\forge_halo"), "{path}");
+        let mountain = tags.runtime::<ChocolateMountain>(blam_tags::TagReferenceAt { group, name: &path }, &()).unwrap_or_else(|error| panic!("{error}"));
+        let near = MountainData { min_luminance: 0.4, max_contrast: 1.7, max_contrast_distant: 1.0 - 1.7, bounce_to_ambient: 2.0, bounce_scale: 1.0 };
+        let scenery = MountainData { min_luminance: 0.0, max_contrast: 0.0, max_contrast_distant: 0.0, bounce_to_ambient: 0.5, bounce_scale: 0.1 };
+        let far = MountainData { min_luminance: -1.0, ..scenery };
+        assert_eq!(mountain.per_type.len(), 14);
+        assert_eq!(mountain.for_type(GameId::HaloReach, ObjectType::Biped), Some(near));
+        assert_eq!(mountain.for_type(GameId::HaloReach, ObjectType::Equipment), Some(near));
+        assert_eq!(mountain.for_type(GameId::HaloReach, ObjectType::Scenery), Some(scenery));
+        assert_eq!(mountain.for_type(GameId::HaloReach, ObjectType::EffectScenery), Some(far));
+        assert_eq!(named(r"levels\dlc\condemned\condemned"), None, "control: condemned names none");
+    }
 }

@@ -9,7 +9,7 @@ use blam_tags::math::real_math::{BoundingSphere, Plane, SphereTest, UNSET, cross
 use blam_tags::{TagLoadError, TagStruct};
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::effects::effect_world::{CarriedNow, PartKey, RunningPart, WorldStep};
+use crate::effects::effect_world::{CarriedNow, PartKey, PartLocation, RunningPart, WorldStep};
 use crate::effects::light_volumes::VolumeQuad;
 use crate::effects::particles::shader::SpriteShader;
 use crate::game::world_clock::Discontinuity;
@@ -26,6 +26,8 @@ mod antenna_reach;
 pub(crate) mod spring;
 #[cfg(test)]
 mod antenna_halo1_tests;
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone)]
 pub struct AntennaDefinition {
@@ -224,7 +226,7 @@ impl<D> PosedWidget<D> {
 
     pub(crate) fn part(&self, key: PartKey) -> RunningPart<'_, D> {
         RunningPart {
-            key, definition: &self.carried.definition, cluster: self.cluster, bounds: self.bounds,
+            key, definition: &self.carried.definition, location: PartLocation::known(self.cluster), bounds: self.bounds, through_walls: false,
             now: CarriedNow {
                 object: Some(self.carried.at.object), frame: self.frame, functions: FunctionsAt::EMPTY,
                 change_color: self.change_color, scales: self.scales, time: self.time, age: self.age, made_by_effect: false,

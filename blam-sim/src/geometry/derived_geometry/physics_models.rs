@@ -561,4 +561,22 @@ mod tests {
         let (min, max) = z_range(&lines);
         assert!((min + 0.25).abs() < 1e-4 && (max - 1.25).abs() < 1e-4);
     }
+
+    /// A shipped Halo 2 physics model, read by Halo 2's own definitions,
+    /// builds its shapes.
+    #[test]
+    fn shipped_h2_physics_model_builds_with_the_shared_error_schema() {
+        use blam_tags::game::GameId;
+        use blam_tags_definitions::runtime::TagReference;
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let tag = TagReference { group: Some(u32::from_be_bytes(*b"phmo")), path: r"objects\characters\brute\brute".to_owned() };
+        if !tags.exists(&tag) {
+            eprintln!("skipping: the Halo 2 kit has no {}", tag.path);
+            return;
+        }
+        let raw = tags.raw(&tag).unwrap_or_else(|error| panic!("{error}"));
+        let model = physics_model_geometry(&raw, None).unwrap_or_else(|error| panic!("{error}"));
+        assert!(!model.batches.is_empty() && !model.vertices.is_empty());
+    }
 }

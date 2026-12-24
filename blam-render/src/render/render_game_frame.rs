@@ -102,6 +102,10 @@ impl<G: FrameGame> StageList<G> {
         self.0.push((slot, stage));
     }
 
+    pub(crate) fn find_mut(&mut self, wanted: impl Fn(&StageDesc) -> bool) -> Option<&mut StageDesc> {
+        self.0.iter_mut().map(|(_, stage)| stage).find(|stage| wanted(stage))
+    }
+
     pub(crate) fn has_stage(&self, id: StageId) -> bool {
         self.0.iter().any(|(_, stage)| stage.id == id)
     }
@@ -298,5 +302,70 @@ mod tests {
         assert_eq!(count(vec![there(), back(), there(), back()]), 4);
         assert_eq!(count(vec![there(), screen(TargetId::BloomSmall, TargetRef::Frame(TargetId::BloomSmallScratch), 2.0)]), 2);
         assert_eq!(count(vec![blended(), blended()]), 2);
+    }
+
+    /// The warm frame of kit levels: what the loading pass asks for.
+    mod kit {
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::game::game_rules::GameRules;
+        use blam_tags::game::GameId;
+
+        use crate::harness::world_shot::{WorldShot, graph_caps, new_view};
+        use crate::render::render_frame_ids::StageId;
+
+        const SIZE: [u32; 2] = [640, 360];
+
+        fn ids(stages: &[crate::render::render_stages::StageDesc]) -> Vec<StageId> {
+            stages.iter().map(|stage| stage.id).collect()
+        }
+
+        /// The stage ids of the warm frame, and of the frames from the opening
+        /// place turned to eight headings.
+        fn warm_and_turned(game: GameId, scenario: &str) -> Option<(Vec<StageId>, Vec<Vec<StageId>>)> {
+            let mut shot = WorldShot::level(game, scenario, None)?;
+            let rules = GameRules::of(shot.preview.world.assets.game).camera;
+            let opening = shot.opening_camera();
+            let warm = {
+                let world = &shot.preview.world;
+                let input = shot.input(opening.view(rules, SIZE));
+                let warm = world.warm_frame(&mut new_view(world), &input, &graph_caps(world, SIZE)).expect("a warm frame");
+                ids(&warm.frame.stages.stages)
+            };
+            let turned = (0..8).map(|step| {
+                let camera = FlyingCamera { yaw: opening.yaw + step as f32 * std::f32::consts::FRAC_PI_4, ..opening };
+                let input = shot.input(camera.view(rules, SIZE));
+                ids(&shot.frame(&input).stages.stages)
+            }).collect();
+            Some((warm, turned))
+        }
+
+        /// A camera draws the sky, detail objects, weather and fog screen of
+        /// where it stands. The loading pass asks for every one that any
+        /// heading draws, so turning around compiles nothing.
+        #[test]
+        fn ce_preload_lists_what_the_camera_chooses_from() {
+            let chosen = [StageId::Sky, StageId::DetailObjects, StageId::Weather, StageId::FogScreen];
+            let Some((warm, turned)) = warm_and_turned(GameId::HaloCe, r"levels\a30\a30") else { return };
+            assert!(turned.iter().any(|frame| frame.contains(&StageId::Sky)), "a30: no heading draws the sky");
+            for id in chosen {
+                if turned.iter().any(|frame| frame.contains(&id)) {
+                    assert!(warm.contains(&id), "a30: a camera draws {id:?}, and the warm frame does not ask for it");
+                }
+            }
+        }
+
+        /// Midship places no weather (its scenario names no weather system),
+        /// so its warm frame asks for no weather stage. The control: Lockout's
+        /// weather system makes the warm frame ask for its weather.
+        #[test]
+        fn h2_preload_leaves_out_what_the_level_lacks() {
+            let weather = [StageId::Weather, StageId::WeatherPlates];
+            if let Some((warm, _)) = warm_and_turned(GameId::Halo2, r"scenarios\multi\midship\midship") {
+                assert!(!warm.iter().any(|id| weather.contains(id)), "midship: the warm frame asks for weather it lacks: {warm:?}");
+            }
+            if let Some((warm, _)) = warm_and_turned(GameId::Halo2, r"scenarios\multi\lockout\lockout") {
+                assert!(warm.iter().any(|id| weather.contains(id)), "lockout: the warm frame asks for no weather: {warm:?}");
+            }
+        }
     }
 }

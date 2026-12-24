@@ -290,4 +290,48 @@ mod tests {
         assert!(Arc::ptr_eq(&bones, &sky.bones_at(2.5)));
         assert!(!Arc::ptr_eq(&bones, &sky.bones_at(3.0)));
     }
+
+    /// With the Halo CE kit: its one animated sky (`sky\sky_x10\space_x10`)
+    /// reads as an overlay on its model's nodes, and its bones move between
+    /// two moments a quarter period apart and come back one whole period on.
+    /// The control: a period of 0 is skipped and the sky stands still.
+    /// (Ported from Baboon `next/games/halo_ce/sky_animation.rs`, whose GPU
+    /// draw stays with the host.)
+    #[test]
+    fn the_x10_sky_moves_over_its_period() {
+        use blam_tags::game::GameId;
+        use blam_tags_definitions::runtime::TagReference;
+
+        use crate::animations::model_animations::AnimationGraphChain;
+        use crate::models::render_models::render_model_geometry;
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::HaloCe) else { return };
+        let tags = kit.tags();
+        let sky = tags.tag((b"sky ", "sky\\sky_x10\\space_x10")).unwrap_or_else(|error| panic!("the x10 sky: {error}"));
+        let root = sky.root();
+        let reference = |name: &str| {
+            let tag = root.reference(name).unwrap_or_else(|| panic!("the sky's {name}"));
+            TagReference { group: Some(tag.group), path: tag.name.to_owned() }
+        };
+        let entries: Vec<(i16, f32)> = root.elements("animations").iter().map(|a| (a.int_or("animation index", -1) as i16, a.real("period"))).collect();
+        // The sky keeps the group of the older `model`; the kit ships every
+        // model as a `gbxmodel`, which is what the sky object draws
+        // (`object_placement::sky_model`).
+        let model = TagReference { group: Some(u32::from_be_bytes(*b"mod2")), ..reference("model") };
+        let model = render_model_geometry(&model, None, &tags).unwrap_or_else(|error| panic!("the x10 sky model: {error}"));
+        let graph = tags.runtime::<AnimationGraphChain>(&reference("animation_graph"), &()).unwrap_or_else(|error| panic!("the x10 sky graph: {error}"));
+        let clips = crate::animations::clip_poses::ObjectClips::new(&tags);
+        let animation = match CeSkyAnimation::read(&clips, &graph, &entries, &model.nodes) {
+            SkyAnimationRead::Animated(animation) => animation,
+            SkyAnimationRead::Still(why) => panic!("the x10 sky applies nothing: {why}"),
+        };
+        let period = f64::from(entries.iter().map(|(_, period)| *period).find(|period| *period > 0.0).expect("a period"));
+        let (a, b, again) = (animation.bones_at(0.0), animation.bones_at(period / 4.0), animation.bones_at(period * 1.25));
+        let largest = |x: &[[f32; 4]], y: &[[f32; 4]]| x.iter().zip(y).flat_map(|(p, q)| p.iter().zip(q).map(|(u, v)| (u - v).abs())).fold(0.0f32, f32::max);
+        eprintln!("x10 sky: entries {entries:?}, {} nodes, {} tracks", model.nodes.len(), animation.tracks());
+        assert_eq!(a.len(), model.nodes.len() * 3);
+        assert!(largest(&a, &b) > 1e-3, "a quarter period on, the sky has turned");
+        assert!(largest(&b, &again) < 1e-4, "one period on is the same moment");
+        let stopped: Vec<(i16, f32)> = entries.iter().map(|(index, _)| (*index, 0.0)).collect();
+        assert!(matches!(CeSkyAnimation::read(&clips, &graph, &stopped, &model.nodes), SkyAnimationRead::Still(_)), "the control: a period of 0 applies nothing");
+    }
 }

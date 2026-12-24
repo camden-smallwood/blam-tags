@@ -200,6 +200,54 @@ mod tests {
         assert_eq!(words[19], 0x00FF_FFFF);
     }
 
+    /// With `BLAM_TEST_H4EK`: the rifle's casing packs into `mesh_vertices`
+    /// so that the shader's unpack (`UnpackUShort4N`, `UnpackUShort2N`,
+    /// `UnpackHalf4`, then the compression constants) gives back each strip
+    /// vertex to a step of its extent.
+    #[test]
+    fn the_rifle_casing_unpacks_to_its_strip() {
+        let Some(kit) = blam_sim::tag_files::test_kits::kit(blam_tags::game::GameId::Halo4) else { return };
+        let path = r"fx\reach\particles\models\weapons\bullet_casings\sniper_rifle\sniper_rifle";
+        let casing = kit.tags().raw((b"pmdf", path)).expect("the casing reads");
+        let strip = blam_tags::particle_model_strip(&casing).expect("a strip");
+        let model = H4ParticleModel::of(&strip).expect("a packed model");
+        assert_eq!(model.vertex_count, 78);
+        assert_eq!(model.variants[0], [1.0, 78.0, 0.0, 0.0]);
+        assert_eq!(model.variants[1], [0.0, 77.0, 0.0, 0.0]);
+        assert_eq!(model.vertices.len(), strip.vertices.len());
+        let ushort = |word: u32| [(word & 0xFFFF) as f32 / 65535.0, (word >> 16) as f32 / 65535.0];
+        // Normals are well inside half's normal range: no subnormals here.
+        let half = |word: u32| {
+            let one = |bits: u32| {
+                let (sign, exponent, mantissa) = ((bits >> 15) & 1, (bits >> 10) & 0x1F, bits & 0x3FF);
+                let magnitude = if exponent == 0 && mantissa == 0 { 0.0 } else { (1.0 + mantissa as f32 / 1024.0) * 2f32.powi(exponent as i32 - 15) };
+                if sign == 1 { -magnitude } else { magnitude }
+            };
+            [one(word & 0xFFFF), one(word >> 16)]
+        };
+        let [scale, offset] = model.position;
+        for (words, vertex) in model.vertices.iter().zip(&strip.vertices) {
+            let [x, y] = ushort(words[0]);
+            let [z, _] = ushort(words[1]);
+            let unpacked = [x * scale[0] + offset[0], y * scale[1] + offset[1], z * scale[2] + offset[2]];
+            let wanted = [vertex.position.x, vertex.position.y, vertex.position.z];
+            for axis in 0..3 {
+                assert!((unpacked[axis] - wanted[axis]).abs() <= scale[axis] / 65535.0, "{unpacked:?} {wanted:?}");
+            }
+            let [u, v] = ushort(words[2]);
+            let texcoord = [u * model.texcoord[0] + model.texcoord[2], v * model.texcoord[1] + model.texcoord[3]];
+            assert!((texcoord[0] - vertex.texcoord.x).abs() <= model.texcoord[0] / 65535.0);
+            assert!((texcoord[1] - vertex.texcoord.y).abs() <= model.texcoord[1] / 65535.0);
+            let [i, j] = half(words[3]);
+            let [k, w] = half(words[4]);
+            let normal = [vertex.normal.i, vertex.normal.j, vertex.normal.k];
+            for (got, want) in [i, j, k].iter().zip(normal) {
+                assert!((got - want).abs() < 1e-3, "{:?} {normal:?}", [i, j, k]);
+            }
+            assert_eq!(w, 0.0);
+        }
+    }
+
     #[test]
     fn custom_vert_registers_hold_two_corners_each() {
         let registers = custom_vert_registers(&[UNIT_QUAD; 5]);

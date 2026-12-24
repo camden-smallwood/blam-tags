@@ -162,6 +162,9 @@ pub struct H2Bloom {
     pub intensity: [f32; 2],
     pub tint: [f32; 3],
     pub passes: u8,
+    /// The gamma of the frame's gamma pass: the fog's `gamma power`, by its
+    /// override's amount.
+    pub gamma: f32,
 }
 
 #[derive(Default)]
@@ -289,6 +292,9 @@ pub struct GradingView {
     /// Table, weight.
     pub tables: Vec<(Arc<GradingTable>, f32)>,
     pub filmic: [f32; 5],
+    /// A warm frame's only: every volume the level can grade with, so that the
+    /// passes another cluster's camera grades with are ready.
+    pub warm: Vec<Arc<GradingTable>>,
 }
 
 pub struct LightShaftView {
@@ -487,5 +493,126 @@ mod tests {
         let rows = exposures_of::<ReachGame>(2.0, &view, ExposureForm::Reach);
         assert!(near(rows.exposure, [1.0, 8.0, 8.0, 1.0]));
         assert!(near(rows.alt_exposure, [0.5, 0.5, 8.0, 0.0]));
+    }
+
+    /// Where the runs of `effect` stand in a stepped world, and the screen
+    /// settings a camera there samples; the strongest boost first.
+    fn screens_at_runs(shot: &crate::harness::world_shot::WorldShot, effect: &str, view_at: &dyn Fn([f32; 3]) -> blam_sim::render::render_view::View) -> Vec<([f32; 3], blam_sim::effects::screen_effect::Gen3ScreenSettings)> {
+        use blam_sim::effects::effects::started::EffectHost;
+        let world = &shot.preview.world;
+        let mut places: Vec<_> = world.sim.effects.started.iter()
+            .filter(|run| run.definition.tag.path.eq_ignore_ascii_case(effect))
+            .filter_map(|run| match &run.host {
+                EffectHost::World { frame, .. } => Some([frame[9], frame[10], frame[11]]),
+                EffectHost::Object(at) => {
+                    let t = &world.objects.row(at.object).transform;
+                    Some([t[9], t[10], t[11]])
+                }
+                EffectHost::Flight { .. } => None,
+            })
+            .map(|at| (at, world.sim.effects.screens.sample(&view_at(at)).settings))
+            .collect();
+        places.sort_by(|a, b| b.1.exposure_boost.total_cmp(&a.1.exposure_boost));
+        places
+    }
+
+    /// Descent's gravity lifts (`levels\dlc\descent\fx\gravlift\gravlift`: 3
+    /// stops of boost, 0.35 desaturation, 0.75 off the gamma, a blue filter,
+    /// within 2 units) boost and tint a view inside one, over the scenario's
+    /// global effect (`levels\dlc\descent\sky\descent`: 0.15 stops, 0.28
+    /// desaturation) that holds everywhere else; the stronger of each wins.
+    /// The exposure takes the boost, Halo 3's self illumination does not.
+    #[test]
+    fn descent_gravity_lift_boosts_and_tints_the_view_inside_it() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::game::game_rules::GameRules;
+        use blam_sim::structures::cluster_partitions::engine_point;
+        use blam_tags::game::GameId;
+
+        let game = GameId::Halo3;
+        let Some(mut shot) = WorldShot::level(game, r"levels\dlc\descent\descent", None) else { return };
+        shot.advance_to(0.5);
+        let rules = GameRules::of(Some(game)).camera;
+        let view_at = |at: [f32; 3]| FlyingCamera { position: engine_point(at), ..FlyingCamera::default() }.view(rules, [64, 64]);
+        let runs = screens_at_runs(&shot, r"levels\dlc\descent\fx\gravlift\gravlift", &view_at);
+        let &(at, inside) = runs.first().expect("descent's gravity lifts run");
+        assert!((inside.exposure_boost - 3.0).abs() < 1e-3, "the full boost at the lift's center: {inside:?}");
+        assert!((inside.desaturate - 0.35).abs() < 1e-3 && (inside.gamma_reduce - 0.75).abs() < 1e-3, "{inside:?}");
+        assert!(inside.color_filter[2] > inside.color_filter[0], "the blue filter: {inside:?}");
+        let above = [at[0], at[1], at[2] + 500.0];
+        let level = shot.preview.world.sim.effects.screens.sample(&view_at(above)).settings;
+        assert!((level.exposure_boost - 0.15).abs() < 1e-4 && (level.desaturate - 0.28).abs() < 1e-4, "the global effect everywhere: {level:?}");
+
+        let frame_of = |shot: &mut WorldShot, at: [f32; 3]| {
+            let input = shot.input(view_at(at));
+            shot.frame(&input)
+        };
+        let (lifted, plain) = (frame_of(&mut shot, at), frame_of(&mut shot, above));
+        let stops = |frame: &ViewFrame| frame.game.halo3().expect("a Halo 3 frame").screen.sample.settings.stops();
+        let (lifted_rows, plain_rows) = (view_exposures(&lifted), view_exposures(&plain));
+        let boost = (stops(&lifted) - stops(&plain)).exp2();
+        assert!((lifted_rows.exposure[0] / plain_rows.exposure[0] - boost).abs() < 1e-3 * boost, "the exposure takes the boost");
+        assert!((lifted_rows.alt_exposure[0] - plain_rows.alt_exposure[0]).abs() <= 1e-6 * plain_rows.alt_exposure[0].abs(), "the self illumination takes no boost");
+    }
+
+    /// z05_cliffside's grav lift (`levels\multi\z05_cliffside\fx\energy\
+    /// gravlift`, at a `structure_meta` flag) has `gravlift_glow`, whose
+    /// `blowout` boosts 3 stops within 3 units, in its event `beam`. The kit
+    /// ships that event `disabled for debugging`, which the load drops, so as
+    /// shipped the lift boosts nothing. With the event enabled in an unsaved
+    /// document over the kit, a view at the lift takes the boost; 10 units
+    /// above it nothing shows.
+    #[test]
+    fn cliffside_grav_lift_boosts_the_view_inside_it() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::game::game_rules::GameRules;
+        use blam_sim::structures::cluster_partitions::engine_point;
+        use blam_tags::TagFile;
+        use blam_tags::game::GameId;
+
+        const LEVEL: &str = r"levels\multi\z05_cliffside\z05_cliffside";
+        const LIFT: &str = r"levels\multi\z05_cliffside\fx\energy\gravlift";
+        let game = GameId::Halo4;
+        let rules = GameRules::of(Some(game)).camera;
+        let view_at = |at: [f32; 3]| FlyingCamera { position: engine_point(at), ..FlyingCamera::default() }.view(rules, [64, 64]);
+
+        // The control: the kit as it is.
+        let Some(mut shipped) = WorldShot::level(game, LEVEL, None) else { return };
+        shipped.advance_to(0.5);
+        let runs = screens_at_runs(&shipped, LIFT, &view_at);
+        assert!(!runs.is_empty(), "cliffside's grav lift runs");
+        assert!(runs.iter().all(|(_, settings)| settings.exposure_boost == 0.0), "the disabled event boosts nothing: {runs:?}");
+        drop(shipped);
+
+        let enabled = |tags: &blam_sim::tag_files::Tags| {
+            let mut lift = TagFile::clone(&tags.raw((b"effe", LIFT)).unwrap_or_else(|why| panic!("{LIFT}: {why}")));
+            {
+                let mut root = lift.root_mut();
+                let mut flags = root.field_path_mut("events[0]/flags").expect("the beam event's flags");
+                flags.flag_mut("disabled for debugging").expect("the flag").set(false).expect("a flag");
+            }
+            vec![(tags.key((b"effe", LIFT)).unwrap_or_else(|why| panic!("{LIFT}: {why}")), lift)]
+        };
+        let Some(mut shot) = WorldShot::level_with(game, LEVEL, None, enabled) else { return };
+        shot.advance_to(0.5);
+        let runs = screens_at_runs(&shot, LIFT, &view_at);
+        let &(at, inside) = runs.first().expect("cliffside's grav lift runs");
+        assert!((inside.stops() - 3.0).abs() < 1e-3, "the full boost at the lift: {inside:?}");
+        let above = [at[0], at[1], at[2] + 10.0];
+        let away = shot.preview.world.sim.effects.screens.sample(&view_at(above)).settings;
+        assert!(away.stops().abs() < 1e-6, "10 units above, no boost: {away:?}");
+
+        let frame_of = |shot: &mut WorldShot, at: [f32; 3]| {
+            let input = shot.input(view_at(at));
+            shot.frame(&input)
+        };
+        let (lifted, plain) = (frame_of(&mut shot, at), frame_of(&mut shot, above));
+        let stops = |frame: &ViewFrame| frame.game.halo4().expect("a Halo 4 frame").screen.sample.settings.stops();
+        assert!((stops(&lifted) - 3.0).abs() < 1e-3, "the frame samples the lift");
+        let boost = (stops(&lifted) - stops(&plain)).exp2();
+        let (lifted_rows, plain_rows) = (view_exposures(&lifted), view_exposures(&plain));
+        assert!((lifted_rows.exposure[2] / plain_rows.exposure[2] - boost).abs() < 1e-3 * boost, "the exposure takes the boost");
     }
 }

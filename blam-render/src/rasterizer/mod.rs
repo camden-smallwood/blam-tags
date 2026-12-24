@@ -21,6 +21,8 @@ pub mod rasterizer_stipple_reach;
 pub mod rasterizer_textures;
 pub mod rasterizer_vertex_definitions;
 pub mod rasterizer_wgsl;
+#[cfg(test)]
+mod rasterizer_equal_depth_tests;
 
 pub use rasterizer::Gpu;
 pub use rasterizer_errors::{CreateError, create, with_error_scope};

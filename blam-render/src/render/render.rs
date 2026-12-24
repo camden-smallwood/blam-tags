@@ -667,11 +667,12 @@ impl Hasher for Bytes {
 }
 
 /// Everything of a frame that its graph depends on. Constants, shaders and the
-/// value of a stage's key are not in it: they move no target. Fixed-function
+/// value of a stage's key are not in it: they move no target, and coverage
+/// changes only how draws blend. Fixed-function
 /// state counts only for full-screen stages, which share a pass by it.
 fn shape_of(frame: &FrameDesc) -> Vec<u8> {
     let mut out = Bytes::default();
-    let FrameDesc { targets, stages, shaders: _, hdr, occlusion } = frame;
+    let FrameDesc { targets, stages, shaders: _, hdr, occlusion, coverage: _ } = frame;
     hdr.hash(&mut out);
     occlusion.is_some().hash(&mut out);
     (targets.len(), stages.len()).hash(&mut out);

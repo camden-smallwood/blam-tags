@@ -120,11 +120,6 @@ pub struct FlareBox {
     /// Its sides in pixels take in the projection's scale (Reach 0x140B935C0
     /// multiplies by it; Halo 3 0x1408360F0 hands it out separately).
     pub projected: bool,
-    /// The sides that choose between the whole and the inner square are its
-    /// own, not those of one of radius 1.
-    pub by_own_radius: bool,
-    /// Neither half side is taken as more than half the view.
-    pub capped: bool,
 }
 
 /// How the byte a flare shows follows its share from frame to frame: the part
@@ -185,7 +180,7 @@ pub struct FlareRules {
 
 /// A square that is tested at its own radius, upright.
 const PLAIN_BOX: FlareBox =
-    FlareBox { always_simple: false, keeps_aspect: false, always_turned: false, projected: false, by_own_radius: false, capped: false };
+    FlareBox { always_simple: false, keeps_aspect: false, always_turned: false, projected: false };
 
 impl FlareRules {
     /// The draw MCC tag_test 0x839E40, the load steps 0x5A4040 and 0x5A4070,
@@ -239,7 +234,7 @@ impl FlareRules {
         upgrades_unversioned: false,
         quad: FlareQuad::SizedThenTurned,
         pass: FlarePass::Upright,
-        occlusion_box: FlareBox { by_own_radius: true, capped: true, ..PLAIN_BOX },
+        occlusion_box: PLAIN_BOX,
         easing: None,
     };
 
@@ -258,7 +253,7 @@ impl FlareRules {
         clamps_cone: true,
         quad: FlareQuad::TurnedThenSized,
         pass: FlarePass::Legacy,
-        occlusion_box: FlareBox { always_simple: true, keeps_aspect: true, always_turned: true, projected: true, ..PLAIN_BOX },
+        occlusion_box: FlareBox { always_simple: true, keeps_aspect: true, always_turned: true, projected: true },
         ..Self::HALO3
     };
 
@@ -278,7 +273,7 @@ impl FlareRules {
         upgrades_unversioned: true,
         quad: FlareQuad::TurnedBackThenSized,
         pass: FlarePass::SidewaysGreen,
-        occlusion_box: FlareBox { keeps_aspect: true, projected: true, by_own_radius: true, capped: true, ..PLAIN_BOX },
+        occlusion_box: FlareBox { keeps_aspect: true, projected: true, ..PLAIN_BOX },
         ..Self::HALO3
     };
 
@@ -290,7 +285,6 @@ impl FlareRules {
         cone: FlareCone::Cutoff,
         clamps_cone: true,
         default_tint_power: None,
-        occlusion_box: FlareBox { capped: true, ..PLAIN_BOX },
         ..Self::HALO3
     };
 

@@ -37,17 +37,20 @@ impl EffectFeed for ParticleSetFeed {
         let world = &view.sim.effects.particles;
         let mut emitters = Vec::new();
         let mut corners = Vec::new();
-        let lighting = default_probe_lighting();
+        let lighting = view.terms.studio_lighting.unwrap_or_else(default_probe_lighting);
         for part in world.parts() {
             let look = &part.definition.look;
             let frame = part.now.frame;
             let centered = world.sort_sphere(part.key).map(|sphere| sphere.center);
             let asked = FeedPart {
                 key: part.key,
-                cluster: part.cluster,
+                location: part.definition.walk_location(part.pvs_location()),
+                object: part.now.object,
                 look: DefinitionId::of(part.definition),
                 element: 0,
-                bounds: Some(part.bounds),
+                // From Halo 3 on, the world tests each emitter against the view
+                // by its own radius, as `submit` does, and nothing else culls it.
+                bounds: matches!(self.game, GameId::HaloCe | GameId::Halo2).then_some(part.bounds),
                 layer: match look.shader.sort_layer {
                     GlobalSortLayer::PrePass => SortLayer::PRE,
                     GlobalSortLayer::PostPass => SortLayer::POST,

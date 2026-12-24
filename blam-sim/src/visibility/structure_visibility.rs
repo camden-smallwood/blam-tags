@@ -5,7 +5,7 @@
 //! Of the BSP the walk needs `clusters[]`, `cluster portals[]` with the
 //! collision planes they lie on, `seam identifiers[]`, for Halo CE and Halo 2
 //! the BSP's own PVS (`cluster data`), and for Reach the MOPP trees of its
-//! instance groups.
+//! instance groups and its super node tree.
 
 use std::sync::Arc;
 
@@ -22,6 +22,7 @@ use crate::scenario::scenario_pvs::ZoneSetPvs;
 use crate::structures::structure_instance_group_visibility_reach::InstanceGroupTree;
 use crate::structures::structure_parts::StructurePartContext;
 use crate::structures::structure_seams::{CollisionSeamEdges, SeamBspInput, SeamIdentifierInput, SeamMap};
+use crate::structures::structure_super_nodes_reach::StructureSuperNodes;
 use crate::tag_files::decode_block;
 use crate::visibility::visibility_collection::{
     BspPortals, ClusterPortals, ClusterPvs, Portal, PortalFlags, PortalGraph, VisibilityRules,
@@ -62,6 +63,7 @@ impl StructureVisibility {
         }
         if family == GameFamily::Reach {
             out.group_tree = Some(Arc::new(InstanceGroupTree::read(root)));
+            out.portals.super_nodes = StructureSuperNodes::read(root).map(Arc::new);
         }
         if matches!(cx.game, GameId::Halo3 | GameId::Halo3Odst) {
             out.collision_seam_edges = CollisionSeamEdges::read(root);

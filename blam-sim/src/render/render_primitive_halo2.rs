@@ -468,7 +468,9 @@ pub enum H2LevelUse {
 }
 
 impl H2LevelUse {
-    /// The layers drawn, in `render_scene`'s order.
+    /// The layers drawn, in `render_scene`'s order. The opaque flush
+    /// (MCC Sapien `0x82E860`) draws render layer 20 (`decal`) between the
+    /// environment map and self-illumination.
     pub fn layers(self) -> &'static [Dx9Layer] {
         match self {
             Self::Structure => &[
@@ -476,6 +478,7 @@ impl H2LevelUse {
                 Dx9Layer::LightAlbedo,
                 Dx9Layer::Lightmap,
                 Dx9Layer::Environment,
+                Dx9Layer::Decal,
                 Dx9Layer::SelfIllumination,
                 Dx9Layer::Overlay,
                 Dx9Layer::Bloom,
@@ -491,6 +494,7 @@ impl H2LevelUse {
                 Dx9Layer::ObjectLightmap,
                 Dx9Layer::Prt,
                 Dx9Layer::Environment,
+                Dx9Layer::Decal,
                 Dx9Layer::SelfIllumination,
                 Dx9Layer::Overlay,
                 Dx9Layer::Bloom,
@@ -543,12 +547,13 @@ mod tests {
 
     /// A shader whose template draws `pass` in each of `layers`, in that order.
     fn shader(layers: &[(&str, Dx9Layer)], pass: &str) -> Halo2LevelShader {
-        let mut level = Halo2ShaderLevel { max_pixels: f32::INFINITY, layers: std::array::from_fn(|_| Box::default()) };
+        let mut level = Halo2ShaderLevel { max_pixels: f32::INFINITY, layers: std::array::from_fn(|_| Box::default()), available_layers: 0 };
         let mut available_layers = 0;
         for (place, (name, layer)) in layers.iter().enumerate() {
             available_layers |= 1 << render_layer_of(name).unwrap();
             level.layers[*layer as usize] = [Dx9Pass { path: pass.to_owned(), place: place as u16, ..Dx9Pass::default() }].into();
         }
+        level.available_layers = available_layers;
         let store = StoreId::of(std::path::Path::new("test"), None, None);
         let shader = Halo2Shader {
             template: TagKey { store, group: u32::from_be_bytes(*b"stem"), name: TagName::new("template") },

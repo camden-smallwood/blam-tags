@@ -8,7 +8,7 @@ use blam_tags::render_method::AlphaBlendMode;
 use super::halo3::{CHANGE_COLORS, NO_CAMOUFLAGE, after_the_lights, before_the_lights, bump_decal, specular_decal};
 use super::{
     ALBEDO, CAMO, CAMO_OPAQUE, CubeChoice, DECAL, DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY, DYNAMIC_LIGHT, EntryCase, EntrySpec,
-    ExposureForm, FogRule, GameMeshes, LIT, LodBiasRule, MARKING_STENCIL_REFERENCE, MeshLayout, RGB, RGBA, SINGLE_PASS, SINGLE_PASS_FAR, SamplerSlots,
+    ExposureForm, FogRule, GameMeshes, LIT, LIT_WITHOUT_TRANSFER, LodBiasRule, MARKING_STENCIL_REFERENCE, MeshLayout, RGB, RGBA, SINGLE_PASS, SINGLE_PASS_FAR, SamplerSlots, TRANSPARENT_WITHOUT_TRANSFER,
     ShaderEntry, StateRule, Z_PREPASS, alpha_tested, always, blend_state, camouflage, clusters_and_instances, decal_bias, early_decal, finished_method,
     for_a_light, is_blended, is_opaque, is_painted, is_probe_lit, joined, late_decal, lit, modulates_specular, over, part_decal, point,
     scenario_decal_state, see_through, solid, solid_with_holes, specular_multiplier, surface,
@@ -179,7 +179,7 @@ fn blended_late_decal(case: &EntryCase<'_>) -> bool {
 /// lit by the probe alone.
 ///
 /// Foliage on an object draws in two passes as every other shader.
-pub static REACH_OBJECT: &[EntrySpec] = &[
+const OBJECT: &[EntrySpec] = &[
     object(ALBEDO, point("albedo"), solid, StateRule::Opaque),
     object(LIT, point("static_per_vertex_color"), solid_painted, StateRule::Lit),
     object(LIT, point("static_prt_ambient"), solid_ambient, StateRule::Lit),
@@ -206,6 +206,25 @@ pub static REACH_OBJECT: &[EntrySpec] = &[
     object(CAMO, point("active_camo"), always, StateRule::Camouflage),
     object(CAMO_OPAQUE, point("active_camo"), always, StateRule::CamouflageOpaque),
 ];
+
+/// The PRT switch of an object page off: a part with transfer is lit as one
+/// without it. No level draws these, so only an object page's list has them.
+const WITHOUT_TRANSFER: &[EntrySpec] = &[
+    object(LIT_WITHOUT_TRANSFER, point("static_sh"), solid_ambient, StateRule::Lit),
+    object(LIT_WITHOUT_TRANSFER, point("static_per_vertex"), solid_ambient, StateRule::Lit),
+    object(LIT_WITHOUT_TRANSFER, point("default"), solid_ambient, StateRule::Lit),
+    object(LIT_WITHOUT_TRANSFER, point("albedo"), solid_ambient, StateRule::Lit),
+    object(TRANSPARENT_WITHOUT_TRANSFER, point("single_pass_single_probe"), see_through_ambient, StateRule::Blend),
+    object(TRANSPARENT_WITHOUT_TRANSFER, point("static_sh"), see_through_ambient, StateRule::Blend),
+    object(TRANSPARENT_WITHOUT_TRANSFER, point("static_per_vertex"), see_through_ambient, StateRule::Blend),
+    object(TRANSPARENT_WITHOUT_TRANSFER, point("default"), see_through_ambient, StateRule::Blend),
+    object(TRANSPARENT_WITHOUT_TRANSFER, point("albedo"), see_through_ambient, StateRule::Blend),
+];
+
+/// A level's objects and skies.
+pub static REACH_OBJECT: &[EntrySpec] = OBJECT;
+/// An object page's: [`REACH_OBJECT`] and the parts lit without transfer.
+pub static REACH_OBJECT_PAGE: &[EntrySpec] = &joined::<{ OBJECT.len() + WITHOUT_TRANSFER.len() }>(&[OBJECT, WITHOUT_TRANSFER]);
 
 fn solid_painted(case: &EntryCase<'_>) -> bool {
     solid(case) && is_painted(case)

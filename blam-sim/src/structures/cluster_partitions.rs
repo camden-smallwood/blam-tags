@@ -9,13 +9,18 @@
 //! (`structure_clusters_in_sphere`, MCC `0x8976B0`, portal test `0x896F50`),
 //! Halo 2 (MCC `0x529710`), Halo 3 (Ares, MCC `0x1801BD724`), ODST
 //! (`0x1406380F0`, portal test `0x140637620`), Reach and Halo 4.
+//!
+//! Reach connects an object otherwise: through the BSPs' super node trees,
+//! testing only the portals they list there ([`object_clusters_in_sphere`],
+//! [`structure_clusters_in_super_nodes`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use blam_tags::game::GameId;
+use blam_tags::game::{GameFamily, GameId};
 use blam_tags::math::real_math::BoundingSphere;
-use blam_tags::math::{RealPoint2d, RealPoint3d};
+use blam_tags::math::{RealBounds, RealPoint2d, RealPoint3d};
 
+use crate::objects::object_placement::{LevelObjects, ObjectIndex};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::visibility::visibility_collection::{Portal, PortalGraph};
@@ -65,6 +70,140 @@ pub fn structure_clusters_in_sphere(g: &PortalGraph, start: ClusterReference, c:
         }
     }
     out
+}
+
+/// The most clusters Reach's super node walk lists (`0x200`, Reach Sapien
+/// `0x14079BFED` and `0x14079C5DE`; past it the game logs "collision kd
+/// hierarchy traversal cluster" overflow and lists no more).
+pub const MAXIMUM_SUPER_NODE_WALK_CLUSTERS: usize = 512;
+
+/// Reach: the clusters a sphere at `c` of radius `r` reaches from `start`
+/// through the BSPs' super node trees (Reach Sapien `0x1407984C0`).
+///
+/// The list starts with `start`; each cluster in it is taken in turn. Where
+/// the cube about the sphere meets the cluster's bounds, and the sphere
+/// meets those bounds too (`0x1407987E0`), the meeting box walks the BSP's
+/// super node tree ([`StructureSuperNodes::reached_geometry`](crate::structures::structure_super_nodes_reach::StructureSuperNodes::reached_geometry),
+/// `0x140798AA0`), and each traversal geometry reached (`0x14079BD20`)
+/// adds:
+/// - across each of its portals that bounds the cluster, unless `no-way`, or
+///   `one-way` with the cluster behind it, or `one-way-reversed` with the
+///   cluster in front, the far cluster when the sphere touches the portal
+///   ([`sphere_intersects_cluster_portal`], `0x140795BF0`); a portal is
+///   tested once in the whole walk (`0x14079DCE0`);
+/// - across each of its seams, every cluster matched to this one
+///   ([`SeamMap::clusters_across_seam`], `0x1405D6FE0`), without a test.
+///
+/// A cluster is listed once (`0x14079DC90`), and at most
+/// [`MAXIMUM_SUPER_NODE_WALK_CLUSTERS`]. A BSP without supernodes, and a
+/// cluster without bounds, add nothing.
+///
+/// [`SeamMap::clusters_across_seam`]: crate::structures::structure_seams::SeamMap::clusters_across_seam
+pub fn structure_clusters_in_super_nodes(g: &PortalGraph, start: ClusterReference, c: RealPoint3d, r: f32) -> Vec<ClusterReference> {
+    let cube = [
+        RealBounds { lower: c.x - r, upper: c.x + r },
+        RealBounds { lower: c.y - r, upper: c.y + r },
+        RealBounds { lower: c.z - r, upper: c.z + r },
+    ];
+    let mut list = vec![start];
+    let mut marked = HashSet::new();
+    let mut tested = HashSet::new();
+    let mut at = 0;
+    while let Some(&cluster) = list.get(at) {
+        at += 1;
+        marked.insert(cluster);
+        let Some(b) = g.bsp(cluster.bsp) else { continue };
+        let Some(tree) = b.super_nodes.as_deref() else { continue };
+        let Some(bounds) = b.clusters.get(usize::from(cluster.cluster)).and_then(|k| k.bounds) else { continue };
+        let Some(region) = rectangle3d_intersection(&bounds, &cube) else { continue };
+        if !sphere_meets_rectangle3d(c, r, &bounds) {
+            continue;
+        }
+        for geometry in tree.reached_geometry(&region) {
+            for &p in &geometry.portal_indices {
+                let Some(portal) = usize::try_from(p).ok().and_then(|p| b.portals.get(p)) else { continue };
+                let flags = portal.flags;
+                if flags.no_way
+                    || (flags.one_way && portal.back == cluster.cluster)
+                    || (flags.one_way_reversed && portal.front == cluster.cluster)
+                {
+                    continue;
+                }
+                let other = if portal.front == cluster.cluster {
+                    portal.back
+                } else if portal.back == cluster.cluster {
+                    portal.front
+                } else {
+                    continue;
+                };
+                if !tested.insert((cluster.bsp, p)) || !sphere_intersects_cluster_portal(portal, c, r) {
+                    continue;
+                }
+                let next = ClusterReference { bsp: cluster.bsp, cluster: other };
+                if marked.insert(next) && list.len() < MAXIMUM_SUPER_NODE_WALK_CLUSTERS {
+                    list.push(next);
+                }
+            }
+            for &seam in &geometry.seam_indices {
+                let Ok(seam) = usize::try_from(seam) else { continue };
+                for next in g.seams.clusters_across_seam(cluster, seam) {
+                    if marked.insert(next) && list.len() < MAXIMUM_SUPER_NODE_WALK_CLUSTERS {
+                        list.push(next);
+                    }
+                }
+            }
+        }
+    }
+    list
+}
+
+/// The overlap of two boxes, touching counting (Reach Sapien `0x1403FFD90`).
+fn rectangle3d_intersection(a: &[RealBounds; 3], b: &[RealBounds; 3]) -> Option<[RealBounds; 3]> {
+    let out: [RealBounds; 3] = std::array::from_fn(|k| RealBounds { lower: a[k].lower.max(b[k].lower), upper: a[k].upper.min(b[k].upper) });
+    out.iter().all(|bounds| bounds.lower <= bounds.upper).then_some(out)
+}
+
+/// Whether a sphere meets a box: the squared distance from its center to the
+/// box at most the squared radius (Reach Sapien `0x140402480`).
+fn sphere_meets_rectangle3d(c: RealPoint3d, r: f32, bounds: &[RealBounds; 3]) -> bool {
+    let outside = |v: f32, b: RealBounds| if v > b.upper { v - b.upper } else if v < b.lower { b.lower - v } else { 0.0 };
+    let d = [outside(c.x, bounds[0]), outside(c.y, bounds[1]), outside(c.z, bounds[2])];
+    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= r * r
+}
+
+/// The clusters an object with this `sphere` joins from `start`, as its
+/// game's `object_reconnect_to_map` finds them, at most `max` where the game
+/// keeps that limit.
+///
+/// Reach walks the super node trees ([`structure_clusters_in_super_nodes`])
+/// with the sphere's radius three times over for an object that casts a
+/// lightmap shadow: `object_reconnect_to_map` (`0x141087650`) hands
+/// `0x1409E5E60` the object's sphere (`0x1410712E0`: center `+0x30`, radius
+/// `+0x3C`), which takes the shadow bounds (`0x140BA6490`: the radius times
+/// 3) unless `0x140B78910`, `render_object_has_lightmap_shadow`, said no.
+/// The other games walk portals ([`structure_clusters_in_sphere`]).
+pub fn object_clusters_in_sphere(
+    g: &PortalGraph,
+    start: ClusterReference,
+    sphere: BoundingSphere,
+    casts_lightmap_shadow: bool,
+    max: usize,
+) -> Vec<ClusterReference> {
+    let center = engine_point(sphere.center);
+    if g.family == Some(GameFamily::Reach) {
+        let radius = if casts_lightmap_shadow { sphere.radius * 3.0 } else { sphere.radius };
+        return structure_clusters_in_super_nodes(g, start, center, radius);
+    }
+    structure_clusters_in_sphere(g, start, center, sphere.radius, max)
+}
+
+/// Whether `object` casts a lightmap shadow of its own, as Reach's
+/// `render_object_has_lightmap_shadow` (Sapien `0x140B78910`) says from its
+/// definition: by `lightmap shadow mode` and the object's type, never with
+/// `does not cast shadow`. What the game reads of the object itself (its
+/// flags `+4` bits 15 and 20) is not modelled.
+pub fn casts_lightmap_shadow(objects: &LevelObjects, object: ObjectIndex) -> bool {
+    objects.definition_of(object).is_some_and(|definition| definition.shadow.caster.is_some())
 }
 
 /// Whether a sphere touches a portal (`sphere_intersects_cluster_portal_internal`,
@@ -301,6 +440,84 @@ mod tests {
     use super::*;
     use crate::visibility::visibility_collection::PortalFlags;
     use blam_tags::math::RealPlane3d;
+
+    /// Three clusters of BSP 0 along x (0–10, 10–20, 20–30), portal 0 at x
+    /// = 10 between the first two, portal 1 at x = 20; seam slot 0 matches
+    /// BSP 0's cluster 0 with BSP 1's cluster 0. One supernode splits x at
+    /// 15: the side below lists `below` (portal 0 and seam 0 when `listed`),
+    /// the side above portal 1.
+    fn super_node_level(listed: bool) -> PortalGraph {
+        use crate::structures::structure_seams::{SeamClusterMapping, SeamMap, SeamMapping};
+        use crate::structures::structure_super_nodes_reach::{StructureSuperNodes, SuperNodeMapping, SuperNodeTraversalGeometry};
+        use crate::physics::bsp3d::KdSupernode;
+        use crate::visibility::visibility_collection::{BspPortals, ClusterPortals};
+
+        let span = |lower: f32, upper: f32| RealBounds { lower, upper };
+        let cluster = |x: f32, portals: Vec<u16>| {
+            ClusterPortals { portals, bounds: Some([span(x, x + 10.0), span(-5.0, 5.0), span(-5.0, 5.0)]), ..ClusterPortals::default() }
+        };
+        let mut root = KdSupernode::default();
+        root.planes[0] = 15.0;
+        let below = if listed { SuperNodeTraversalGeometry { portal_indices: vec![0], seam_indices: vec![0] } } else { SuperNodeTraversalGeometry::default() };
+        let tree = StructureSuperNodes {
+            super_nodes: vec![root],
+            mappings: vec![SuperNodeMapping { has_traversal_geometry_mask: (1 << 1) | (1 << 2), first_traversal_geometry_index: 0 }],
+            traversal_geometry: vec![below, SuperNodeTraversalGeometry { portal_indices: vec![1], seam_indices: Vec::new() }],
+        };
+        let far = Portal { back: 1, front: 2, ..square_portal_at_x(20.0) };
+        let mut seams = SeamMap::default();
+        seams.seams.push(SeamMapping {
+            bsps: [Some(0), Some(1)],
+            clusters: vec![SeamClusterMapping { center: RealPoint3d::default(), clusters: [Some(0), Some(0)] }],
+        });
+        PortalGraph {
+            bsps: vec![
+                BspPortals {
+                    index: 0,
+                    portals: vec![square_portal_at_x(10.0), far],
+                    clusters: vec![cluster(0.0, vec![0]), cluster(10.0, vec![0, 1]), cluster(20.0, vec![1])],
+                    super_nodes: Some(std::sync::Arc::new(tree)),
+                    ..BspPortals::default()
+                },
+                BspPortals { index: 1, clusters: vec![cluster(-10.0, Vec::new())], ..BspPortals::default() },
+            ],
+            seams,
+            family: Some(GameFamily::Reach),
+            ..PortalGraph::default()
+        }
+    }
+
+    /// Reach crosses a portal the sphere touches only where the super node
+    /// tree lists it for the box about the sphere, and a listed seam without
+    /// a test; the portal walk of the other games crosses it all the same
+    /// (Reach Sapien 0x1407984C0, 0x140798AA0, 0x14079BD20).
+    #[test]
+    fn reach_crosses_what_the_super_nodes_list_where_the_box_reaches() {
+        let at = |bsp, cluster| ClusterReference { bsp, cluster };
+        let start = at(0, 0);
+        let center = RealPoint3d { x: 9.5, y: 0.0, z: 0.0 };
+        assert_eq!(structure_clusters_in_super_nodes(&super_node_level(true), start, center, 1.0), [at(0, 0), at(0, 1), at(1, 0)]);
+        assert_eq!(structure_clusters_in_super_nodes(&super_node_level(false), start, center, 1.0), [at(0, 0)]);
+        assert_eq!(structure_clusters_in_sphere(&super_node_level(false), start, center, 1.0, MAXIMUM_CLUSTERS_PER_OBJECT), [at(0, 0), at(0, 1)]);
+        // Portal 1 at x = 20 is listed above the split only, where a sphere
+        // that touches it from cluster 1 finds it.
+        let near_far = RealPoint3d { x: 19.5, y: 0.0, z: 0.0 };
+        assert_eq!(structure_clusters_in_super_nodes(&super_node_level(true), at(0, 1), near_far, 1.0), [at(0, 1), at(0, 2)]);
+    }
+
+    /// A Reach object that casts a lightmap shadow connects by three times
+    /// its radius (0x1409E5E60 → 0x140BA6490); the seam is crossed either
+    /// way. Without the Reach family the same graph is walked by portals.
+    #[test]
+    fn a_reach_shadow_caster_connects_by_three_times_its_radius() {
+        let at = |bsp, cluster| ClusterReference { bsp, cluster };
+        let sphere = BoundingSphere { center: [8.5, 0.0, 0.0], radius: 0.6 };
+        let g = super_node_level(true);
+        assert_eq!(object_clusters_in_sphere(&g, at(0, 0), sphere, false, MAXIMUM_CLUSTERS_PER_OBJECT), [at(0, 0), at(1, 0)]);
+        assert_eq!(object_clusters_in_sphere(&g, at(0, 0), sphere, true, MAXIMUM_CLUSTERS_PER_OBJECT), [at(0, 0), at(0, 1), at(1, 0)]);
+        let halo3 = PortalGraph { family: Some(GameFamily::Halo3), ..super_node_level(true) };
+        assert_eq!(object_clusters_in_sphere(&halo3, at(0, 0), sphere, true, MAXIMUM_CLUSTERS_PER_OBJECT), [at(0, 0)]);
+    }
 
     fn square_portal_at_x(x: f32) -> Portal {
         // A 2×2 square in the plane x = `x`, normal +x, wound so it is

@@ -289,4 +289,64 @@ mod tests {
         assert_eq!(eye(&second_frame), [-32.08, 8.86, 9.47, 1.0]);
         assert!(first_frame.stages.stages.iter().any(|stage| stage.id == StageId::PatchyFogLayers));
     }
+
+    /// At the matched Ascension view the fog reads the kit's tags:
+    /// `ca_ascension_fog.atmosphere_globals` (noise `ca_ascension_patchy_fog_01`,
+    /// repeat 0.5, sheets 7 apart, depth fade 0.05) and
+    /// `ca_ascension_fog.atmosphere_fog` (sheet density 0.25, its two tints
+    /// times intensity 4, heights −50 and 140 over a plane at 0, wind
+    /// (3, 0, 0)). The sheets follow the camera's history: a frame without
+    /// time moves nothing, the wind over time scrolls them, and the same pose
+    /// reached from elsewhere holds other sheets.
+    #[test]
+    fn ascension_patchy_fog_follows_its_tags_and_the_camera_history() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::camera::camera_rules::CameraRules;
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::sky_atm::patchy_fog::PatchyFogState;
+        use blam_sim::sky_atm::sky_rules::SkyRules;
+        use blam_tags::{game::GameId, math::RealPoint3d};
+
+        const SIZE: [u32; 2] = [1594, 1022];
+        let Some(mut shot) = WorldShot::level(GameId::Halo2Amp, r"levels\sway\ca_ascension\ca_ascension", None) else { return };
+        let globals = shot.preview.level.as_ref().and_then(|level| level.assembly.halo4())
+            .and_then(|own| own.patchy.globals.clone()).expect("Ascension's atmosphere globals");
+        assert_eq!(globals.fog_bitmap.as_ref().map(|bitmap| bitmap.path.as_str()), Some(r"levels\sway\ca_ascension\bitmaps\ca_ascension_patchy_fog_01"));
+        assert_eq!((globals.texture_repeat_rate, globals.distance_between_sheets, globals.depth_fade_factor), (0.5, 7.0, 0.05));
+
+        let camera = FlyingCamera { position: RealPoint3d { x: -32.08, y: 8.86, z: 8.47 }, yaw: -0.28889, pitch: -0.23575, ..Default::default() };
+        let view = camera.view(&CameraRules::H2A, SIZE);
+        let input = shot.input(view);
+        let frame = shot.frame(&input);
+        let game = frame.game.halo4().expect("a Halo 4 frame");
+        let fog = PatchyFogWeighted::from(&game.fog.extras.patchy);
+        let near = |a: f32, b: f32| (a - b).abs() <= 1e-5 * b.abs().max(1.0);
+        assert!(near(fog.density, 0.25) && near(fog.full_intensity_height, -50.0) && near(fog.half_intensity_height, 140.0), "{fog:?}");
+        assert!(near(fog.reference_datum_plane, 0.0), "{fog:?}");
+        assert!(fog.wind_direction.iter().zip([3.0, 0.0, 0.0]).all(|(&a, b)| near(a, b)), "{fog:?}");
+        let tint = [0.176_108_3, 0.259_376_7, 0.291_607_9].map(|channel| channel * 4.0);
+        let inner = [0.406_201_8, 0.646_309, 0.711_215_7].map(|channel| channel * 4.0);
+        assert!(fog.tint.iter().zip(tint).chain(fog.tint_inner.iter().zip(inner)).all(|(&a, b)| near(a, b)), "{fog:?}");
+        let constants = game.patchy.constants.as_ref().expect("Ascension's sheets");
+        assert_eq!(constants.optical_depth_scale[0], -fog.density);
+        assert_eq!(constants.depth_fade_scales, [[0.05; 4]; 2]);
+
+        let here = PatchyCamera::of(&view);
+        let sheets = |state: &PatchyFogState| patchy_constants(&SkyRules::HALO4, &globals, &fog, state, &here);
+        let mut state = PatchyFogState::default();
+        state.advance(&globals, &fog, &here, 0.0, true);
+        let start = state.clone();
+        state.advance(&globals, &fog, &here, 0.0, true);
+        assert_eq!(state, start, "a frame without time moves no sheet");
+        for _ in 0..16 {
+            state.advance(&globals, &fog, &here, 1.0 / 32.0, true);
+        }
+        assert_ne!(sheets(&state), sheets(&start), "the wind scrolls the sheets");
+
+        let approach = FlyingCamera { position: RealPoint3d { x: -40.08, y: 5.86, z: 8.47 }, yaw: camera.yaw - 0.125, pitch: camera.pitch + 0.0625, ..camera };
+        let mut arrived = PatchyFogState::default();
+        arrived.advance(&globals, &fog, &PatchyCamera::of(&approach.view(&CameraRules::H2A, SIZE)), 0.0, true);
+        arrived.advance(&globals, &fog, &here, 0.0, true);
+        assert_ne!(sheets(&arrived), sheets(&start), "the camera's history changes the sheets");
+    }
 }

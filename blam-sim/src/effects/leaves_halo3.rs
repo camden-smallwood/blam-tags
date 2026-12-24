@@ -14,7 +14,7 @@ use blam_tags::bitmap::BitmapHeader;
 use blam_tags::math::real_math::{BoundingSphere, cross, dot, rotate_about, unit_or_unchanged};
 use blam_tags::render_method::AlphaBlendMode;
 
-use crate::effects::effect_world::{PartKey, RunningPart, WorldStep};
+use crate::effects::effect_world::{PartKey, PartLocation, RunningPart, WorldStep};
 use crate::effects::particles::shader::{ParticleCorner, SpriteShader};
 use crate::effects::surroundings::{Surroundings, WindUse};
 use crate::game::game_clock::{SimClock, StepPolicy};
@@ -652,8 +652,9 @@ impl LeavesWorld {
                     key: *key,
                     definition,
                     now: states.now(&run.carried),
-                    cluster: row.cluster,
+                    location: PartLocation::known(row.cluster),
                     bounds: BoundingSphere { center: run.at.middle, radius: run.at.half * 3f32.sqrt() + definition.largest_leaf() },
+                    through_walls: false,
                 })
             })
         })
@@ -931,5 +932,64 @@ mod tests {
         let axes = multiplied([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], unit_or_unchanged([1.0, 2.0, 3.0]), 0.7);
         assert!((dot(axes[0], axes[0]) - 1.0).abs() < 1e-5);
         assert!(dot(axes[0], axes[1]).abs() < 1e-5);
+    }
+
+    /// A leaf type's `bitmap sprite index` counts in the plate's first
+    /// sequence, each sprite with its page; an index past that sequence draws
+    /// the first image whole, though a later sequence has that many sprites
+    /// (the control). The pages are drawn in the order the types first use
+    /// them.
+    #[test]
+    fn h3_leaf_plate_sprites_are_the_first_sequences() {
+        use blam_tags::game::GameId;
+        use blam_tags::{TagFieldData, TagFile, TagReferenceData};
+
+        use crate::tag_files::test_kits::{definitions_root, documents};
+
+        fn add(tag: &mut TagFile, path: &str) {
+            tag.root_mut().field_path_mut(path).unwrap_or_else(|| panic!("{path}")).as_block_mut().expect("a block").add_element();
+        }
+        fn set(tag: &mut TagFile, path: &str, value: TagFieldData) {
+            tag.root_mut().field_path_mut(path).unwrap_or_else(|| panic!("{path}")).set(value).unwrap_or_else(|error| panic!("{path}: {error:?}"));
+        }
+        let folder = definitions_root().join("halo3_mcc");
+        let mut plate = TagFile::new(folder.join("bitmap.json")).expect("the bitmap definition");
+        add(&mut plate, "bitmaps");
+        add(&mut plate, "bitmaps");
+        // A PC plate: its images are the `bitmaps` above, as they are for a
+        // plate that holds pixels; one without them is read as an Xbox 360
+        // plate, whose images are its `xenon bitmaps` (`image_block`).
+        set(&mut plate, "processed pixel data", TagFieldData::Data(vec![0; 16]));
+        // The first sequence: two sprites, on pages 0 and 1; the second: three.
+        let sprites: [&[(i16, [f32; 4])]; 2] = [
+            &[(0, [0.0, 0.5, 0.0, 0.5]), (1, [0.5, 1.0, 0.5, 1.0])],
+            &[(0, [0.0, 0.25, 0.0, 0.25]), (0, [0.25, 0.5, 0.0, 0.25]), (1, [0.5, 0.75, 0.0, 0.25])],
+        ];
+        for (at, sequence) in sprites.iter().enumerate() {
+            add(&mut plate, "sequences");
+            for (sprite, (page, [left, right, top, bottom])) in sequence.iter().enumerate() {
+                add(&mut plate, &format!("sequences[{at}]/sprites"));
+                let field = |name: &str| format!("sequences[{at}]/sprites[{sprite}]/{name}");
+                set(&mut plate, &field("bitmap index"), TagFieldData::ShortInteger(*page));
+                for (name, value) in [("left", left), ("right", right), ("top", top), ("bottom", bottom)] {
+                    set(&mut plate, &field(name), TagFieldData::Real(*value));
+                }
+            }
+        }
+        let mut leaves = TagFile::new(folder.join("leaf_system.json")).expect("the leaf system definition");
+        set(&mut leaves, "bitmap sprite plate", TagFieldData::TagReference(TagReferenceData {
+            group_tag_and_name: Some((u32::from_be_bytes(*b"bitm"), r"fx\leaves".to_owned())),
+        }));
+        for (at, index) in [1, 2, 0].into_iter().enumerate() {
+            add(&mut leaves, "leaf types");
+            set(&mut leaves, &format!("leaf types[{at}]/bitmap sprite index"), TagFieldData::ShortInteger(index));
+        }
+        let tags = documents(GameId::Halo3, vec![(b"bitm", r"fx\leaves", plate), (b"lswd", r"fx\leaves", leaves)]).tags();
+        let system = tags.runtime::<LeavesDefinition>((b"lswd", r"fx\leaves"), &()).expect("the leaf system");
+        let read: Vec<(usize, [f32; 4])> = system.types.iter().map(|leaf| (leaf.image, leaf.bounds)).collect();
+        assert_eq!(read, [(0, [0.5, 1.0, 0.5, 1.0]), (1, [0.0, 1.0, 0.0, 1.0]), (1, [0.0, 0.5, 0.0, 0.5])]);
+        assert_eq!(system.looks.len(), 2, "pages 1 then 0");
+        let pages: Vec<Vec<u32>> = system.looks.iter().flatten().map(|look| look.maps.iter().flatten().map(|map| map.image).collect()).collect();
+        assert!(pages.len() == 2 && pages[0].iter().all(|&page| page == 1) && pages[1].iter().all(|&page| page == 0), "{pages:?}");
     }
 }

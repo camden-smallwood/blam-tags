@@ -531,4 +531,29 @@ mod tests {
         stunned.write(&mut inputs, REACH);
         assert_eq!(inputs.get(FunctionName::ACTIVE_SHIELD_VITALITY), Some(0.0));
     }
+
+    /// With `BLAM_TEST_H2EK`: Halo 2's chief reads his shield from `new damage
+    /// info[0]`, its own `stun time` (5 s) and `recharge time` (2 s), the
+    /// second of each name beside the body's; the collapse empties and
+    /// depletes it, the stun holds it, then it recharges and makes the
+    /// recharging effect.
+    #[test]
+    fn halo2_shield_collapse_runs_the_shield() {
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let path = r"objects\characters\masterchief\masterchief";
+        let chief = tags.runtime::<crate::objects::object_definitions::ObjectDefinition>((b"bipd", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let rules = chief.shield.clone().expect("the chief's model has a shield");
+        assert_eq!((rules.stun, rules.recharge, rules.only_when_empty), (5.0, 2.0, false), "the shield's, not the body's");
+        assert!(rules.effect(ShieldEvent::Depleted).is_some() && rules.effect(ShieldEvent::Recharging).is_some());
+        let game = &ShieldRules::HALO2;
+        let shown = |seconds: f64| {
+            let state = after(ShieldEvent::Depleted, seconds, &rules, game);
+            (state.vitality, depleted(&state, game), state.recharge_began.is_some())
+        };
+        assert_eq!(shown(0.0), (0.0, Some(1.0), false), "the hit");
+        assert_eq!(shown(4.5), (0.0, Some(1.0), false), "stunned");
+        let (vitality, empty, began) = shown(5.5);
+        assert!(vitality > 0.0 && empty == Some(0.0) && began, "recharging with its effect");
+    }
 }

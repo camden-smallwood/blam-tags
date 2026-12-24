@@ -5,6 +5,7 @@ use blam_tags::math::real_math::{Aabb, BoundingSphere, clamped_unit, cross, dot,
 
 use crate::effects::particles::shader::{ParticleCorner, ParticleDraw, particle_exposure};
 use crate::effects::particles::vertices::lightmap_tint;
+use crate::render::render_exposure::probe_of_lighting;
 use crate::effects::strips::contrail::RunningContrail;
 use crate::effects::strips::field::StripMoment;
 use crate::effects::strips::load::{
@@ -412,7 +413,13 @@ pub(super) fn contrail_vertices(
         return;
     }
     let base = contrail_state(running, moment, seeds);
-    let initial = if contrail.tint_from_lightmap { lightmap_tint(draw.lighting) } else { [1.0; 3] };
+    // Reach's (`own_terms`) lighting is its effect lightprobe's
+    // (`effect_lightprobe_get_lightmap_tint_rgbe`, Sapien 0x14092B0B0).
+    let initial = match (contrail.tint_from_lightmap, look.own_terms) {
+        (false, _) => [1.0; 3],
+        (true, false) => lightmap_tint(draw.lighting),
+        (true, true) => probe_of_lighting(draw.lighting).lightmap_tint(),
+    };
     let exposure = exposure_of(look, draw);
     let profiles: Vec<Profile> = live
         .iter()
@@ -429,7 +436,8 @@ pub(super) fn contrail_vertices(
             let [x, y, _] = contrail.offset.vector(&state);
             let intensity = contrail.intensity.scalar(&state);
             let mut color = exposed(exposure, contrail.color.color(&state), alpha, intensity);
-            (0..3).for_each(|channel| color[channel] *= initial[channel]);
+            let tint = profile.tint.unwrap_or(initial);
+            (0..3).for_each(|channel| color[channel] *= tint[channel]);
             Profile {
                 place: profile.place,
                 direction,
@@ -457,4 +465,163 @@ pub(super) fn contrail_vertices(
         |_| draw.view.forward,
         out,
     );
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+
+    /// `pulse`'s split: two profiles at least, at most a beam's 128, the
+    /// product rounded up.
+    #[test]
+    fn a_beam_always_has_two_profiles_and_never_more_than_its_rows() {
+        assert_eq!(beam_profiles(0.1, 0.1), 2);
+        assert_eq!(beam_profiles(3.0, 2.2), 7);
+        assert_eq!(beam_profiles(100.0, 100.0), MOST_PROFILES);
+    }
+
+    /// `strip_and_offset_to_cross_sectional_offset`.
+    #[test]
+    fn a_ribbon_runs_across_its_first_axis_and_a_cross_adds_the_second() {
+        assert_eq!(StripShape::Ribbon.strips(), 1);
+        assert_eq!(StripShape::Cross.strips(), 2);
+        assert_eq!(StripShape::Cross.across(0, 1), [0.5, 0.0]);
+        assert_eq!(StripShape::Cross.across(1, 0), [0.0, -0.5]);
+        assert_eq!(StripShape::Ngon(6).strips(), 6);
+    }
+
+    /// `cross_section_world_basis`, and the basis the preview keeps for a
+    /// strip straight up.
+    #[test]
+    fn straight_up_has_a_basis_of_its_own() {
+        assert_eq!(world_basis([0.0, 0.0, 1.0]), [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
+        assert_eq!(world_basis([1.0, 0.0, 0.0])[0], [0.0, -1.0, 0.0]);
+    }
+
+    /// `effects__beam.hlsl` l.296–305: 1 where the side faces the camera,
+    /// fading over the range past the begin angle, a step with no range.
+    #[test]
+    fn a_reach_beam_fades_its_sides_seen_edge_on() {
+        let profile = Profile { place: [0.0; 3], direction: [1.0, 0.0, 0.0], ..Default::default() };
+        // Far down -y, so every corner is seen along +y.
+        let eye = [0.0, -1.0e4, 0.0];
+        let (range, cutoff) = (20f32.to_radians(), 45f32.to_radians());
+        // Toward the eye from the axis, its side faces it; above, it is edge on.
+        assert_eq!(angle_fade([0.0, -0.5, 0.0], &profile, eye, range, cutoff), 1.0);
+        assert_eq!(angle_fade([0.0, 0.0, 0.5], &profile, eye, range, cutoff), 0.0);
+        // 55 degrees round from facing: half way through 45 to 65.
+        let turned = 55f32.to_radians();
+        let between = [0.0, -turned.cos(), turned.sin()].map(|axis| axis * 0.5);
+        let half = angle_fade(between, &profile, eye, range, cutoff);
+        assert!((half - 0.5).abs() < 1e-3, "{half}");
+        assert_eq!(angle_fade(between, &profile, eye, 0.0, cutoff), 0.0, "past the begin, a step");
+        assert_eq!(angle_fade([0.0, -0.5, 0.0], &profile, eye, 0.0, cutoff), 1.0, "before it");
+    }
+}
+
+#[cfg(test)]
+mod contrail_tint_tests {
+    use blam_tags::math::matrix_math::translation;
+
+    use super::*;
+    use crate::effects::effect_world::CarriedNow;
+    use crate::effects::strips::contrail::ContrailRun;
+    use crate::effects::strips::tests::{contrail, reach_look};
+    use crate::objects::object_functions::names::{FunctionValue, FunctionsAt};
+    use crate::render::camera_fx_settings::ExposureStops;
+    use crate::render::render_exposure::{DEFAULT_DUAL_VMF, ProbeParticleLight, pack_probe_lighting, probe_particle_light};
+
+    /// The first corner's red of a two-profile contrail, `tinted` from the
+    /// lightmap or not, with `look`, lit by `lighting`.
+    fn red(look: &StripLook, lighting: &[[f32; 4]; 10], tinted: bool) -> f32 {
+        red_laid(look, lighting, tinted, None)
+    }
+
+    /// [`red`] with its profiles laid down keeping `laid`. The contrail is
+    /// white: [`contrail`]'s constant colour has a graph of no stops and reads
+    /// black, which no tint changes.
+    fn red_laid(look: &StripLook, lighting: &[[f32; 4]; 10], tinted: bool, laid: Option<[f32; 3]>) -> f32 {
+        let white = StripProperty::fixed_color(0xFFFF_FFFF).expect("a white");
+        let contrail = ContrailDefinition { tint_from_lightmap: tinted, color: white, ..contrail(20.0, 10.0) };
+        let mut running = RunningContrail::default();
+        for at in [[0.0; 3], [1.0, 0.0, 0.0]] {
+            running.pulse(ContrailRun { contrail: &contrail, look, most_profiles: MOST_PROFILES, tint: laid }, &StripState::default(), at, 0.1);
+        }
+        let now = CarriedNow {
+            object: None,
+            frame: translation([1.0, 0.0, 0.0]),
+            functions: FunctionsAt::EMPTY,
+            change_color: None,
+            scales: [FunctionValue::ON; 2],
+            time: 0.0,
+            age: 0.0,
+            made_by_effect: true,
+        };
+        let view = View { position: [0.5, 5.0, 0.0], ..View::default() };
+        let draw = ParticleDraw { view: &view, lighting, exposure: ExposureStops::default(), fade: 1.0 };
+        let mut out = Vec::new();
+        contrail_vertices(&contrail, look, &running, &StripMoment { now, progress: Some(0.5), end: None }, [0.0; OWN_SEEDS], &draw, &mut out);
+        let red = out.first().expect("a drawn contrail").color[0];
+        assert!(red > 0.0, "a white contrail shows: {red}");
+        red
+    }
+
+    /// Reach tints a contrail by its effect lightprobe
+    /// (`effect_lightprobe_get_lightmap_tint_rgbe`, Sapien 0x14092B0B0, read at
+    /// 0x14092FFB6): by a dim probe's tint against the default's. Control: an
+    /// untinted contrail is the same in either light.
+    #[test]
+    fn a_reach_contrail_is_tinted_by_its_effect_lightprobe() {
+        let mut dim_terms = DEFAULT_DUAL_VMF;
+        for row in [1, 3] {
+            for value in &mut dim_terms[row][..3] {
+                *value *= 0.25;
+            }
+        }
+        let dim = ProbeParticleLight::of_sample(&dim_terms, [0.0, 0.0, 1.0], [0.0; 3]);
+        let default = probe_particle_light();
+        let reach = reach_look(None);
+        let (dim_lighting, default_lighting) = (pack_probe_lighting(&dim), pack_probe_lighting(&default));
+        let ratio = red(&reach, &dim_lighting, true) / red(&reach, &default_lighting, true);
+        let expected = dim.lightmap_tint()[0] / default.lightmap_tint()[0];
+        assert!(expected < 0.9 && (ratio - expected).abs() < 1e-4, "{ratio} against {expected}");
+        assert_eq!(red(&reach, &dim_lighting, false), red(&reach, &default_lighting, false));
+    }
+
+    /// Halo 3 Sapien 0x1406E2126, ODST 0x140771976: a profile keeps the tint
+    /// it was laid down with. Control: one laid with none is tinted as drawn.
+    #[test]
+    fn a_halo_3_contrail_profile_keeps_the_tint_it_was_laid_down_with() {
+        let halo3 = crate::effects::strips::tests::look(None);
+        let lit = |value: f32| {
+            let mut lighting = [[0.0; 4]; 10];
+            lighting[0] = [value, value, value, 0.0];
+            lighting
+        };
+        let (dim, bright) = (lit(0.5), lit(2.0));
+        let laid = Some([0.5; 3]);
+        assert_eq!(red_laid(&halo3, &dim, true, laid), red_laid(&halo3, &bright, true, laid));
+        assert_ne!(red_laid(&halo3, &dim, true, None), red_laid(&halo3, &bright, true, None), "control");
+    }
+
+    /// Reach Sapien 0x14092FFA3: a profile keeps the tint of the moment it
+    /// was laid down, whatever the light it is drawn in. Control: one laid
+    /// with none is tinted as it is drawn.
+    #[test]
+    fn a_reach_contrail_profile_keeps_the_tint_it_was_laid_down_with() {
+        let mut dim_terms = DEFAULT_DUAL_VMF;
+        for row in [1, 3] {
+            for value in &mut dim_terms[row][..3] {
+                *value *= 0.25;
+            }
+        }
+        let dim = ProbeParticleLight::of_sample(&dim_terms, [0.0, 0.0, 1.0], [0.0; 3]);
+        let reach = reach_look(None);
+        let (dim_lighting, default_lighting) = (pack_probe_lighting(&dim), pack_probe_lighting(&probe_particle_light()));
+        let laid = Some([0.5; 3]);
+        assert_eq!(red_laid(&reach, &dim_lighting, true, laid), red_laid(&reach, &default_lighting, true, laid));
+        assert_ne!(red_laid(&reach, &dim_lighting, true, None), red_laid(&reach, &default_lighting, true, None), "control");
+        let half = red_laid(&reach, &default_lighting, true, laid) / red_laid(&reach, &default_lighting, true, Some([1.0; 3]));
+        assert!((half - 0.5).abs() < 1e-4, "{half}");
+    }
 }

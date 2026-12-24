@@ -239,3 +239,35 @@ impl CeSpriteSheet {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With the Halo CE kit: `hud_msg_icons` keeps every sequence's sprites
+    /// with the page each is cut from, the tag's own numbers; sequence 7's
+    /// lies on the second page.
+    #[test]
+    #[allow(clippy::excessive_precision)]
+    fn ce_sprite_sheet_layout_reads_every_sequence_and_page() {
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::HaloCe) else { return };
+        let tags = kit.tags();
+        let sheet = read_sprite_sheet(&tags, r"ui\hud\bitmaps\combined\hud_msg_icons").expect("the sheet reads");
+        assert_eq!(sheet.sizes, [[512.0, 512.0], [512.0, 512.0], [512.0, 512.0], [512.0, 256.0]]);
+        assert_eq!(sheet.image_widths, [512.0; 4]);
+        assert_eq!(sheet.sequences.len(), 25);
+        assert_eq!(
+            sheet.sequences[0],
+            [CeSpriteFrame {
+                rect: [0.375, 0.556_640_982_627_868_7, 0.773_437_976_837_158_2, 0.955_078_005_790_710_4],
+                registration: [0.089_843_802_154_064_18, 0.111_327_998_340_129_85],
+                image: 0,
+            }]
+        );
+        assert_eq!(
+            sheet.sequences[7],
+            [CeSpriteFrame { rect: [0.0, 0.738_281_25, 0.0, 0.324_218_75], registration: [0.369_140_625, 0.212_890_625], image: 1 }]
+        );
+        assert_eq!((sheet.count(7), sheet.count(25), sheet.count(-1)), (1, 0, 0));
+    }
+}

@@ -1802,6 +1802,70 @@ mod tests {
         assert_eq!(kit.parses(), 1);
     }
 
+    /// A file replaced while a read of it fails is not judged by that read:
+    /// the store reads the replacement again, and the failure the job keeps
+    /// is the replacement's, so the job's read list is up to date. The
+    /// control: a later change of the file makes it stale.
+    #[test]
+    fn a_file_replaced_during_a_failed_load_still_invalidates_the_read() {
+        struct Replacing {
+            kit: Arc<Kit>,
+            written: AtomicBool,
+            reads: AtomicU64,
+        }
+
+        impl TagFilesBackend for Replacing {
+            fn store_id(&self) -> StoreId {
+                self.kit.store_id()
+            }
+
+            fn game(&self) -> Option<GameId> {
+                self.kit.game()
+            }
+
+            fn root_directory_path(&self) -> &Path {
+                self.kit.root_directory_path()
+            }
+
+            fn load_from_backend(&self, tag: &TagFileName) -> Result<Arc<TagFile>, TagFilesError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                if !self.written.swap(true, Ordering::SeqCst) {
+                    self.kit.write(&tag.name, b"replacement bytes");
+                }
+                Err(TagFilesError::Unreadable("a short read".into()))
+            }
+
+            fn tag_version(&self, tag: &TagFileName) -> TagVersion {
+                self.kit.tag_version(tag)
+            }
+
+            fn tag_file_read_only(&self, tag: &TagFileName) -> bool {
+                self.kit.tag_file_read_only(tag)
+            }
+
+            fn tag_file_path(&self, tag: &TagFileName) -> Option<PathBuf> {
+                self.kit.tag_file_path(tag)
+            }
+
+            fn tag_file_name_from_path(&self, path: &Path) -> Option<TagFileName> {
+                self.kit.tag_file_name_from_path(path)
+            }
+        }
+
+        let kit = Kit::new("tag-view-replaced-while-failing");
+        kit.write("a", b"partial");
+        let backend = Arc::new(Replacing { kit: Arc::clone(&kit), written: AtomicBool::new(false), reads: AtomicU64::new(0) });
+        let store = TagStore::new(Arc::clone(&backend) as Arc<dyn TagFilesBackend>, instances(64 << 20), OpenTags::default());
+        let view = store.view();
+        assert!(matches!(view.load(&named("a")), Err(TagLoadError::Unreadable { .. })));
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 2, "the replaced file is read again");
+        let reads = view.finish();
+        assert!(reads.stale(&store).is_empty(), "the failure kept is the replacement's");
+
+        kit.write("a", b"written once more, longer");
+        assert_eq!(reads.stale(&store), [TagKey::of(store.id(), &named("a"))], "control: a later change counts");
+    }
+
     #[test]
     fn a_read_list_says_whether_a_change_concerns_it() {
         let kit = Kit::new("tag-read-list");

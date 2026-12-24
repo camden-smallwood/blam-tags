@@ -7,7 +7,7 @@ use blam_shade::shader_library::engine_shaders::{self, EngineShaderId};
 use crate::render::render_distortions::DistortionRules;
 use crate::render::render_flares::{ExpectedSamples, FlareTest, FlareVisibilityRule};
 use crate::render::render_stages::TargetSize;
-use crate::render::render_sun_glow::{SunGlowRules, SunGlowSide};
+use crate::render::render_sun_glow::SunGlowRules;
 use crate::render::screen_bloom::BloomRules;
 
 /// `None` in any field: the game has no such pass.
@@ -63,27 +63,15 @@ const SIGNED_DISTORTION: DistortionRules =
 
 impl PictureRules {
     pub const HALO1: Self = Self {
-        sun_glow: Some(SunGlowRules {
-            side: SunGlowSide::Fixed(64),
-            blur_weight: 0.5,
-            fade_degrees: [0.0; 2],
-            sky_fog: false,
-            weight: 192.0 / 255.0 * 2.0,
-            before_bloom: false,
-        }),
+        sun_glow: Some(SunGlowRules::HALO1),
+        flares: FlareVisibilityRule { expected: ExpectedSamples::Halo1, ..AREA_FLARES },
         ..Self::PLAIN
     };
 
     /// Its bloom is `Halo2Bloom`, a chain of another kind.
     pub const HALO2: Self = Self {
-        sun_glow: Some(SunGlowRules {
-            side: SunGlowSide::OfHeight(0.1333),
-            blur_weight: 127.0 / 255.0,
-            fade_degrees: [40.0, 35.0],
-            sky_fog: true,
-            weight: 1.505_882_5,
-            before_bloom: false,
-        }),
+        sun_glow: Some(SunGlowRules::HALO2),
+        flares: FlareVisibilityRule { expected: ExpectedSamples::Halo2, ..AREA_FLARES },
         particle_fog: ParticleFogKind::Halo2,
         ..Self::PLAIN
     };
@@ -101,7 +89,7 @@ impl PictureRules {
 
     pub const ODST: Self = Self {
         bloom: Some(BloomRules::ODST),
-        flares: FlareVisibilityRule { least: 0.05, ..AREA_FLARES },
+        flares: FlareVisibilityRule { expected: ExpectedSamples::Odst, least: 0.05, ..AREA_FLARES },
         motion_blur: Some(MotionBlurSource::Odst),
         ..Self::HALO3
     };
@@ -111,7 +99,7 @@ impl PictureRules {
         sun_glow: None,
         // Cleared to 0.5.
         distortion: Some(DistortionRules { format: wgpu::TextureFormat::Rg16Unorm, signed: false, ..SIGNED_DISTORTION }),
-        flares: FlareVisibilityRule { least: 0.05, ..AREA_FLARES },
+        flares: FlareVisibilityRule { expected: ExpectedSamples::Reach, least: 0.05, ..AREA_FLARES },
         fxaa: Some(FxaaSource::Engine(engine_shaders::REACH_FXAA)),
         motion_blur: None,
         ripple_radius: RIPPLE_RADIUS,
@@ -150,6 +138,26 @@ mod tests {
 
     use super::*;
     use crate::render::render_rules::RenderRules;
+
+    /// Halo 2's sun glow fades by 35 and 45 degrees (MCC Sapien `0xAB12D0`,
+    /// `0xAB1814`), in the picture's rules as in the glow's own.
+    #[test]
+    fn halo_2s_sun_glow_fades_by_35_and_45_degrees() {
+        let glow = PictureRules::HALO2.sun_glow.expect("Halo 2 draws a sun glow");
+        assert_eq!(glow.fade_degrees, [35.0, 45.0]);
+        assert_eq!(glow.fade_degrees, crate::render::render_sun_glow::SunGlowRules::HALO2.fade_degrees);
+    }
+
+    /// The glow has one set of numbers: the side is Sapien's `0x3E088889`
+    /// (`0xA6C823`), 144 pixels at 1080 where `0.1333` gave 143.
+    #[test]
+    fn the_sun_glow_rules_are_one() {
+        assert_eq!(PictureRules::HALO2.sun_glow, Some(SunGlowRules::HALO2));
+        assert_eq!(PictureRules::HALO1.sun_glow, Some(SunGlowRules::HALO1));
+        let crate::render::render_sun_glow::SunGlowSide::OfHeight(share) = SunGlowRules::HALO2.side else { panic!("Halo 2's side follows the height") };
+        assert_eq!(share.to_bits(), 0x3E08_8889);
+        assert_eq!((1080.0 * share) as u32, 144);
+    }
 
     /// The bloom of a game's picture is the one its chain is made from.
     #[test]

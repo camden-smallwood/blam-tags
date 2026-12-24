@@ -85,13 +85,15 @@ struct SpriteAt<'a> {
     key: PartKey,
     center: [f32; 3],
     cluster: Option<ClusterReference>,
+    object: Option<ObjectIndex>,
 }
 
 impl SpriteAt<'_> {
     fn quad(&self, corners: [[f32; 5]; 4], color: [f32; 4]) -> CeSprite {
         CeSprite {
             corners, color, normal: [0.0; 3], center: self.center, image: self.image,
-            look: Arc::clone(self.look), key: self.key, cluster: self.cluster, first_person: false,
+            look: Arc::clone(self.look), key: self.key, cluster: self.cluster, object: self.object, first_person: false,
+            shader: None,
         }
     }
 }
@@ -207,6 +209,11 @@ impl CeWidgets {
         })
     }
 
+    /// Whether the widget of `key` is a glow.
+    pub(crate) fn is_glow(&self, key: PartKey) -> bool {
+        self.parts.get(&key).is_some_and(|run| matches!(&*run.posed.carried.definition, WidgetDefinition::Glow(_)))
+    }
+
     pub(crate) fn quads(&self, view: &View, out: &mut Vec<CeSprite>) {
         let screen = Screen::of(view);
         for (&key, run) in self.parts.iter().filter(|(_, run)| run.posed.shown) {
@@ -217,7 +224,7 @@ impl CeWidgets {
                 WidgetDefinition::Lightning(lightning) => (&lightning.look, lightning.image),
             };
             let center = run.posed.origin();
-            let sprite = SpriteAt { view: &screen.frame, look, image, key, center, cluster: run.posed.cluster };
+            let sprite = SpriteAt { view: &screen.frame, look, image, key, center, cluster: run.posed.cluster, object: Some(run.posed.carried.at.object) };
             let start = out.len();
             match definition {
                 WidgetDefinition::Glow(glow) => run.glow.quads(glow, &self.glow, &screen, &sprite, out),
@@ -230,16 +237,28 @@ impl CeWidgets {
                 }
                 WidgetDefinition::Lightning(_) => {}
             }
-            let quads = &mut out[start..];
-            if !quads.is_empty() {
-                let sum = quads.iter().flat_map(|quad| quad.corners)
-                    .fold([0.0; 3], |sum, [x, y, z, _, _]| [sum[0] + x, sum[1] + y, sum[2] + z]);
-                let middle = sum.map(|axis| axis / (4 * quads.len()) as f32);
-                for quad in quads {
-                    quad.center = middle;
-                }
+            // A light volume keeps its marker's point (Halo CE Sapien 0x738685,
+            // stored at 0x7387A8), a lightning strip the middle of its points'
+            // bounds.
+            if matches!(definition, WidgetDefinition::Glow(_)) {
+                sort_from_sprite_origins(&mut out[start..]);
             }
         }
+    }
+}
+
+/// Halo CE Sapien sorts a glow's sprites together from the mean of their
+/// origins, which each quad holds as its `center`: `build_sprite` adds each
+/// origin and counts it (0x672CBF to 0x672D01), and the flush divides by the
+/// count before the submit (0x6723E3, 0x672525).
+fn sort_from_sprite_origins(quads: &mut [CeSprite]) {
+    if quads.is_empty() {
+        return;
+    }
+    let sum = quads.iter().fold([0.0; 3], |sum: [f32; 3], quad| std::array::from_fn(|axis| sum[axis] + quad.center[axis]));
+    let middle = sum.map(|axis| axis / quads.len() as f32);
+    for quad in quads {
+        quad.center = middle;
     }
 }
 

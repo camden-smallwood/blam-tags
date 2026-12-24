@@ -81,7 +81,7 @@ impl H4Particles {
             let mut constants = NativeConstants::empty();
             constants.value("vsRenderState.flags_main_appearance_animation", [main, appearance, animation, 0.0]);
             constants.value("vsRenderState.firstPerson_fadeDepthMultiplier", [0.0, 1.0, 0.0, 0.0]);
-            constants.value("vsRenderState.curvature_cameraOffset", scalar(look.curvature));
+            constants.value("vsRenderState.curvature_cameraOffset", [look.curvature, definition.camera_offset, 0.0, 0.0]);
             constants.value("vsRenderState.billboardType", scalar(native.billboard as f32));
             constants.value("vsRenderState.vertexCount", scalar(vertices as f32));
             constants.value("vsRenderState.fade.farRange_farCutoff", [definition.far_fade[0], definition.far_fade[1], 0.0, 0.0]);
@@ -108,7 +108,7 @@ impl H4Particles {
             constants.row("particle_index_range", RANGE);
             constants.row("vsRenderState.gameTime", GAME_TIME);
             constants.row("vsRenderState.fade.nearRange_nearCutoff_edgeRange_edgeCutoff", NEAR_FADE);
-            constants.draw.push(("vs_emitter_to_world_matrix".to_owned(), TRANSFORM..TRANSFORM + 4));
+            constants.draw.push(("vs_emitter_to_world_matrix".to_owned(), TRANSFORM..TRANSFORM + 3));
             constants.row("psBlackOrWhitePointEnabled", BLACK_OR_WHITE);
             for (index, name) in ["BrightDirection", "BrightColor", "DarkColor", "Ambient"].into_iter().enumerate() {
                 constants.row(format!("vsLighting{name}"), LIGHTING + index);
@@ -132,7 +132,6 @@ impl H4Particles {
     }
     fn gather(&self, cx: &FrameContext<'_>, distorting: bool) -> ([EffectBatch; 2], StorageData) {
         let view = &cx.input.view;
-        let frustum = view.frustum();
         let world = &cx.sim.effects.particles;
         let mut packed = Vec::new();
         let mut batches = [EffectBatch::default(), EffectBatch::default()];
@@ -141,7 +140,7 @@ impl H4Particles {
             let Some(draw) = self.looks.get(&DefinitionId::of(part.definition)) else { continue };
             if (draw.route == EffectRoute::Distortion) != distorting
                 || owner_fade(cx, part.now.object) == 0.0
-                || !part_seen(cx, &frustum, &part)
+                || !part_seen(cx, &part)
             {
                 continue;
             }
@@ -219,8 +218,10 @@ fn emitter_rows(draw: &ParticleDraw, emitter: &LiveEmitter, base: u32, time: f64
     // S 0x1409B60E0 and 0x140C769F0: particles take the signed seconds row.
     rows[GAME_TIME] = scalar(game_time_input(TimeWrap::Seconds7200, time));
     rows[NEAR_FADE] = [emitter.near[0].max(1e-4), emitter.near[1], draw.edge[0], draw.edge[1]];
-    for (row, [x, y, z]) in rows[TRANSFORM..TRANSFORM + 4].iter_mut().zip(emitter.to_world) {
-        *row = [x, y, z, 0.0];
+    // `float3x4 vs_emitter_to_world_matrix` (particle_parameters.fxh): a row an
+    // axis of the world, the emitter's place its last column.
+    for (axis, row) in rows[TRANSFORM..TRANSFORM + 3].iter_mut().enumerate() {
+        *row = emitter.to_world.map(|column| column[axis]);
     }
     rows[BLACK_OR_WHITE] = scalar(f32::from(u8::from(emitter.black_or_white)));
     rows[LIGHTING..].copy_from_slice(&lighting);
@@ -252,5 +253,22 @@ mod tests {
         draw.model = true;
         draw.vertices = 13;
         assert_eq!(emitter_rows(&draw, &emitter, 19, 0.0, [[0.0; 4]; 4])[RANGE], [247.0, 13.0, 0.0, 0.0]);
+    }
+
+    /// `mul(vs_emitter_to_world_matrix, float4(position, 1))` with a
+    /// `float3x4`: a register for each world axis, the place in its fourth
+    /// column. A local system stood at the level's origin with it as columns.
+    #[test]
+    fn an_emitters_matrix_is_a_register_for_each_world_axis() {
+        let draw = ParticleDraw { instance: 0, model: false, vertices: 4, edge: [0.0; 2], route: EffectRoute::Sorted };
+        let emitter = LiveEmitter {
+            to_world: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [10.0, 20.0, 30.0]],
+            particles: Vec::new(), near: [0.0; 2], black_or_white: false,
+            center: [0.0; 3], bucketed: false, scroll: [0.0; 2], lighting: None,
+        };
+        let rows = emitter_rows(&draw, &emitter, 0, 0.0, [[0.0; 4]; 4]);
+        let place = [2.0, 3.0, 4.0, 1.0];
+        let world: [f32; 3] = std::array::from_fn(|axis| rows[TRANSFORM + axis].iter().zip(place).map(|(a, b)| a * b).sum());
+        assert_eq!(world, [7.0, 22.0, 34.0]);
     }
 }

@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_sim::effects::effect_world::DecalRequest;
+use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_runtime_decals_halo1::{CeDecalCache, Halo1DecalInputs, Halo1DecalMesh, MOST_DECALS, halo1_decal_new_from_effect, live_decal_alpha};
@@ -171,14 +172,17 @@ pub struct CeLiveDecals {
     cache: Arc<CeDecalCache>,
 }
 
+type ClusterOrder = Vec<(usize, std::ops::Range<usize>, Option<ObjectIndex>)>;
 #[derive(Debug, Default)]
 struct LiveState {
     batches: Vec<Vec<u8>>,
-    meshes: Vec<(f64, Halo1DecalMesh)>,
+    /// When each was made, and the object of the effect that made it.
+    meshes: Vec<(f64, Option<ObjectIndex>, Halo1DecalMesh)>,
     last_time: Option<f64>,
     /// The cluster lists, newest first. Their byte spans address the batches
-    /// without regrouping an A/B/A sequence into A/A/B.
-    order: HashMap<ClusterReference, Vec<(usize, std::ops::Range<usize>)>>,
+    /// without regrouping an A/B/A sequence into A/A/B. Each with the object
+    /// that made it.
+    order: HashMap<ClusterReference, ClusterOrder>,
 }
 
 impl CeLiveDecals {
@@ -213,10 +217,10 @@ impl CeLiveDecals {
             let mut seed = request.seed;
             let meshes = halo1_decal_new_from_effect(&level.level, bsp, inputs, &request.decal, request.origin, request.direction, request.scale, &mut seed, &mut cache);
             if let Ok(meshes) = meshes {
-                state.meshes.extend(meshes.into_iter().map(|mesh| (request.time, mesh)));
+                state.meshes.extend(meshes.into_iter().map(|mesh| (request.time, request.owner, mesh)));
             }
         }
-        state.meshes.retain(|(born, mesh)| {
+        state.meshes.retain(|(born, _, mesh)| {
             let alive = mesh.cache_id.is_none_or(|id| self.cache.alive(id));
             let age = (time - born) as f32;
             if alive && live_decal_alpha((mesh.lifetime, mesh.decay, mesh.intensity), age).is_some() {
@@ -230,8 +234,8 @@ impl CeLiveDecals {
         let mut records: Vec<Vec<u8>> = vec![Vec::new(); self.keys.len()];
         let mut order: HashMap<_, Vec<_>> = HashMap::new();
         let mut standing = 0;
-        state.meshes.sort_by(|(a, _), (b, _)| a.total_cmp(b));
-        for (born, mesh) in state.meshes.iter().rev() {
+        state.meshes.sort_by(|(a, _, _), (b, _, _)| a.total_cmp(b));
+        for (born, owner, mesh) in state.meshes.iter().rev() {
             if mesh.cache_id.is_none() && standing >= MOST_DECALS {
                 continue;
             }
@@ -262,20 +266,24 @@ impl CeLiveDecals {
             standing += 1;
             let cluster = ClusterReference { bsp: mesh.bsp, cluster: mesh.cluster };
             if start != out.len() {
-                order.entry(cluster).or_default().push((at, start..out.len()));
+                order.entry(cluster).or_default().push((at, start..out.len(), *owner));
             }
         }
         state.batches = records;
         state.order = order;
     }
 
-    pub(super) fn in_cluster(&self, cluster: ClusterReference, mut append: impl FnMut(usize, &[u8])) {
+    /// The decals of `cluster`, without those made by an object that `shows`
+    /// leaves out.
+    pub(super) fn in_cluster(&self, cluster: ClusterReference, shows: impl Fn(ObjectIndex) -> bool, mut append: impl FnMut(usize, &[u8])) {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(order) = state.order.get(&cluster) {
             self.cache.touch(Some((cluster.bsp, cluster.cluster)));
             self.cache.touch(None);
-            for (key, range) in order {
-                append(*key, &state.batches[*key][range.clone()]);
+            for (key, range, owner) in order {
+                if owner.is_none_or(&shows) {
+                    append(*key, &state.batches[*key][range.clone()]);
+                }
             }
         }
     }
@@ -297,12 +305,28 @@ mod tests {
         let cell = |cluster| ClusterReference { bsp: 0, cluster };
         let state = LiveState {
             batches: vec![vec![3, 1], vec![2, 0]],
-            order: HashMap::from([(cell(0), vec![(0, 0..1), (1, 0..1), (0, 1..2)]), (cell(1), vec![(1, 1..2)])]),
+            order: HashMap::from([(cell(0), vec![(0, 0..1, None), (1, 0..1, None), (0, 1..2, None)]), (cell(1), vec![(1, 1..2, None)])]),
             ..LiveState::default()
         };
         let live = CeLiveDecals { state: Mutex::new(state), ..CeLiveDecals::default() };
         let mut shown = Vec::new();
-        live.in_cluster(cell(0), |key, bytes| shown.push((key, bytes[0])));
+        live.in_cluster(cell(0), |_| true, |key, bytes| shown.push((key, bytes[0])));
         assert_eq!(shown, [(0, 3), (1, 2), (0, 1)]);
+    }
+
+    /// A decal made by an object of a type the view hides is left out with it;
+    /// one of no object, or of a shown one, stays.
+    #[test]
+    fn a_hidden_objects_decals_go_with_it() {
+        let cell = ClusterReference { bsp: 0, cluster: 0 };
+        let state = LiveState {
+            batches: vec![vec![3, 1, 2]],
+            order: HashMap::from([(cell, vec![(0, 0..1, Some(ObjectIndex(4))), (0, 1..2, None), (0, 2..3, Some(ObjectIndex(5)))])]),
+            ..LiveState::default()
+        };
+        let live = CeLiveDecals { state: Mutex::new(state), ..CeLiveDecals::default() };
+        let mut shown = Vec::new();
+        live.in_cluster(cell, |object| object != ObjectIndex(4), |_, bytes| shown.push(bytes[0]));
+        assert_eq!(shown, [1, 2]);
     }
 }

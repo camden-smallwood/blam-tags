@@ -842,4 +842,28 @@ mod tests {
         assert_eq!([data.width, data.height], [2, 1]);
         assert_eq!(&*data.bytes, &[19, 89, 233, 255, 51, 28, 111, 255]);
     }
+
+    /// Each batch class answers the entries it is drawn in: a line outline
+    /// only its line list, unwritten; a triangle batch every face and wire
+    /// entry but no line list, its wireframe as lines that leave the depth
+    /// alone.
+    #[test]
+    fn each_batch_class_answers_its_entries() {
+        let triangles = PlainMaterial::new([0.5; 4]).object();
+        for entry in [DEPTH, MATERIAL, SOLID, WIRE, DARK_WIRE] {
+            assert!(triangles.pass(entry, VertexKind::Skinned).is_some(), "{entry:?}");
+        }
+        assert!(triangles.pass(LINES, VertexKind::Skinned).is_none(), "a triangle batch draws no line list");
+        let wire = triangles.pass(WIRE, VertexKind::Skinned).unwrap().state.clone();
+        assert_eq!((wire.polygon, wire.depth_write), (PolygonKey::LINE, false));
+        assert!(triangles.pass(DEPTH, VertexKind::Skinned).unwrap().state.depth_write);
+
+        let lines = PlainMaterial::new([0.5; 4]).object().lines();
+        for entry in [DEPTH, MATERIAL, SOLID, WIRE, DARK_WIRE] {
+            assert!(lines.pass(entry, VertexKind::Skinned).is_none(), "a line batch has no {entry:?}");
+        }
+        let edges = lines.pass(LINES, VertexKind::Skinned).expect("a line batch draws its line list").state.clone();
+        assert_eq!(edges.polygon.topology(), wgpu::PrimitiveTopology::LineList);
+        assert!(!edges.depth_write);
+    }
 }

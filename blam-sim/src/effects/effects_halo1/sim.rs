@@ -1,7 +1,7 @@
 //! Halo CE's effects as their events let particles go, tick by tick, and the
 //! level's one pool of those.
 
-use crate::effects::classic_effects::{ActiveClusters, CeSprite, Screen, StreamKey, Streams, sort_together};
+use crate::effects::classic_effects::{ActiveClusters, CeSprite, Screen, StreamKey, Streams};
 use crate::effects::effect_rules::EffectRules;
 use crate::effects::effect_world::{DecalRequest, PartKey, WorldStep};
 use crate::effects::effects::definition::{EffectDefinition, EffectEvent, EffectPart, EffectPartKind, PartFacing, PartRun, PartScales};
@@ -26,6 +26,7 @@ use blam_tags::math::color_math::rgb_colors_interpolate_halo1;
 use blam_tags::math::matrix_math::{affine_inverse, frame, transform_point, transform_vector};
 use blam_tags::math::real_math::{distance, plus, rotate_about_scaled_last};
 use blam_tags_definitions::runtime::TagReference;
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -85,6 +86,28 @@ impl ParticlePool {
     pub fn count(&self) -> usize {
         self.0.len()
     }
+
+    /// Every particle's sprite, `share` of the way into the next tick, in the
+    /// order the game builds them: by `particle` tag and then by cluster,
+    /// whatever effect let them go (0x673CB2).
+    pub fn sprites(&self, screen: &Screen, share: f32, out: &mut Vec<CeSprite>) {
+        let mut built: Vec<&CeParticle> = self.0.iter().collect();
+        built.sort_by(|a, b| build_order(a, b));
+        out.extend(built.into_iter().filter_map(|particle| particle_sprite(particle, screen, share)));
+    }
+}
+
+/// The game compares the tags by their index, the order they were loaded in;
+/// here it is their path's.
+fn build_order(a: &CeParticle, b: &CeParticle) -> Ordering {
+    let place = |particle: &CeParticle| particle.cluster.map(|cluster| (cluster.bsp, cluster.cluster));
+    let by_tag = if Arc::ptr_eq(&a.definition, &b.definition) {
+        Ordering::Equal
+    } else {
+        // Two of one path: the tag was edited while the old one's lived.
+        a.definition.tag.path.cmp(&b.definition.tag.path).then_with(|| Arc::as_ptr(&a.definition).cmp(&Arc::as_ptr(&b.definition)))
+    };
+    by_tag.then_with(|| place(a).cmp(&place(b)))
 }
 
 /// An effect that a particle made as it hit something or died.
@@ -407,6 +430,7 @@ impl EffectRun {
                     seed: tick.random.0,
                     bsp: tick.cx.around.cluster(point).map(|cluster| cluster.bsp),
                     time: tick.now,
+                    owner: self.stream.object,
                 });
             }
         }
@@ -719,15 +743,8 @@ impl EffectParticles {
         self.pool.count() > 0 || self.runs.iter().any(|run| run.goes_on(self.last.unwrap_or(run.began)))
     }
 
-    /// Every particle's sprite, those of one kind of one run together.
     pub fn sprites(&self, screen: &Screen, out: &mut Vec<CeSprite>) {
-        let first = out.len();
-        out.extend(self.pool.0.iter().filter_map(|particle| particle_sprite(particle, screen, self.share)));
-        let draw_of = |sprite: &CeSprite| (sprite.key, sprite.image, sprite.cluster.map(|cluster| (cluster.bsp, cluster.cluster)));
-        out[first..].sort_by_key(draw_of);
-        for draw in out[first..].chunk_by_mut(|a, b| draw_of(a) == draw_of(b)) {
-            sort_together(draw);
-        }
+        self.pool.sprites(screen, self.share, out);
     }
 }
 

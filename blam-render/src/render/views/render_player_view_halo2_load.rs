@@ -18,6 +18,7 @@ use crate::effects::effect_feed::EffectLayer;
 use crate::effects::effect_scenery::effect_features;
 use crate::main::preview_load::{GameLoad, LayerOutput, LayerOutputs, LayerSpec, LoadCx, LoadError, ScenePart};
 use crate::objects::antennas::antenna_layer;
+use crate::render::render_debug::OverlayFeature;
 use crate::render::render_flares::FlareFeature;
 use crate::render::render_game_frame::GameFrame;
 use crate::render::render_layer_filter::Layer;
@@ -29,6 +30,7 @@ use crate::render::render_patchy_fog_halo2::Halo2Fog;
 use crate::render::render_scene::Scene;
 use crate::render::render_scene_patch::{LevelEditor, WorldEditor};
 use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_shields::{Halo2ShieldRules, ShieldLayer};
 use crate::render::render_structure::StructureDresser;
 use crate::render::render_structure_halo2::H2StructureRules;
 use crate::render::render_sun_glow::SunGlow;
@@ -97,7 +99,8 @@ impl GameLoad for Halo2Load {
 
         // Shadows and the end of the picture draw what the layers made, so
         // their rows come after all of them.
-        let (shadows, bloom, sun_glow, end, depth_digits) = SceneSink::over(scene, |sink| {
+        let (shields, shadows, bloom, sun_glow, end, depth_digits) = SceneSink::over(scene, |sink| {
+            let shields = objects.as_ref().map(|objects| ShieldLayer::build(cx, sink, &Halo2ShieldRules, objects)).transpose()?;
             let shadows = Halo2Shadows::load(cx, sink)?;
             let bloom = Halo2Bloom::load(cx, sink)?;
             let sun_glow = SunGlow::load(cx, sink)?;
@@ -108,7 +111,7 @@ impl GameLoad for Halo2Load {
                 WorldKind::Object => Layer::Objects,
             };
             let depth_digits = BlobQuad::new(sink, layer, vec![pass]);
-            Ok((shadows, bloom, sun_glow, end, depth_digits))
+            Ok((shields, shadows, bloom, sun_glow, end, depth_digits))
         })?;
 
         let mut features = Halo2Features::default();
@@ -129,10 +132,11 @@ impl GameLoad for Halo2Load {
         // It draws while everything can be hidden: without it there is no
         // picture.
         features.push(None, Some(end));
+        features.push(None, Some(OverlayFeature));
 
         let editor = objects.as_ref().map(|objects| Box::new(LevelEditor::new(GameId::Halo2, objects, None)) as Box<dyn WorldEditor>);
         let assembly = cx.level.map(|level| Arc::clone(&level.assembly));
-        let parts = FrameParts { assembly, probes: probes(cx), objects, skies, features, editor, depth_digits };
+        let parts = FrameParts { assembly, probes: probes(cx), objects, skies, shields, features, editor, depth_digits };
         Ok(Box::new(Halo2Frame::new(parts, scene, cx.states, cx.tags)))
     }
 }

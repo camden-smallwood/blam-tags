@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
 use blam_sim::effects::classic_effects::{CeSprite, CeSpriteLook};
+use blam_sim::effects::effect_world::PartLocation;
 use blam_sim::effects::sort_bias::SortBias;
 use blam_sim::objects::object_distances::DistanceScales;
 use blam_sim::objects::widgets_halo1::WidgetDefinition;
@@ -41,7 +42,11 @@ use crate::render_methods::render_method_submit::{MaterialSort, SortLayer};
 /// The materials of everything of this kind that the objects of a world carry,
 /// and what feeds them. `None`: they carry nothing of it.
 pub fn antenna_layer(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Option<EffectLayer> {
-    let (antennas, widgets) = (&cx.carried.antennas, &cx.carried.widgets);
+    // Those on a marker of a permutation not drawn now too: they show once it
+    // is picked.
+    let hangable = cx.carried.hung.hangable();
+    let antennas: Vec<_> = cx.carried.antennas.iter().map(|antenna| &antenna.definition).chain(&hangable.antennas).collect();
+    let widgets: Vec<_> = cx.carried.widgets.iter().map(|widget| &widget.definition).chain(&hangable.widgets).collect();
     if antennas.is_empty() && widgets.is_empty() {
         return None;
     }
@@ -50,8 +55,7 @@ pub fn antenna_layer(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Option<EffectLaye
     let mut feeds: Vec<Box<dyn EffectFeed>> = Vec::new();
 
     let mut pictures = Pictures::new(cx);
-    for antenna in antennas {
-        let definition = &antenna.definition;
+    for definition in antennas {
         let Some(bitmap) = &definition.bitmap else { continue };
         let (look, sampler) = antenna_look(game);
         pictures.add(cx, DefinitionId::of(definition), bitmap, look, sampler, &mut looks);
@@ -62,7 +66,7 @@ pub fn antenna_layer(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Option<EffectLaye
 
     let mut pictures = Pictures::new(cx);
     for widget in widgets {
-        let (look, quads) = match &*widget.definition {
+        let (look, quads) = match &**widget {
             // `glow_render` draws through `global_shader_effect_additive`.
             WidgetDefinition::Glow(glow) => (&glow.look, sprite_look(&glow.look)),
             WidgetDefinition::Lightning(lightning) => (&lightning.look, sprite_look(&lightning.look)),
@@ -191,7 +195,8 @@ impl EffectFeed for AntennaFeed {
             let frame = &part.now.frame;
             let asked = FeedPart {
                 key: part.key,
-                cluster: part.cluster,
+                location: part.location,
+                object: part.now.object,
                 look: DefinitionId::of(part.definition),
                 element: 0,
                 bounds: Some(part.bounds),
@@ -244,7 +249,8 @@ impl EffectFeed for WidgetFeed {
             let Some(first) = sprites.first() else { continue };
             let part = |of: &CeSprite, element: u16, bounds: BoundingSphere| FeedPart {
                 key: of.key,
-                cluster: of.cluster,
+                location: PartLocation::known(of.cluster),
+                object: of.object,
                 look: DefinitionId::of(&of.look),
                 element,
                 bounds: Some(bounds),
@@ -339,6 +345,28 @@ mod tests {
         assert_eq!(facing_share(FadeMode::WhenPerpendicular, [0.0; 3], across), 1.0, "it faces the camera");
     }
 
+    /// Halo CE and Halo 2 draw a dx9 antenna, color only; the later games
+    /// blend it as `gen3_set_blend(AlphaBlend)`, Halo 3 and ODST bilinear,
+    /// Reach, Halo 4 and Halo 2 Anniversary trilinear and clamped.
+    #[test]
+    fn an_antenna_blends_and_samples_by_its_game() {
+        for game in [GameId::HaloCe, GameId::Halo2] {
+            assert_eq!(antenna_look(game).0, QuadLook::Antenna, "{game}");
+        }
+        for (game, filter) in [
+            (GameId::Halo3, Filter::Bilinear),
+            (GameId::Halo3Odst, Filter::Bilinear),
+            (GameId::HaloReach, Filter::Trilinear),
+            (GameId::Halo4, Filter::Trilinear),
+            (GameId::Halo2Amp, Filter::Trilinear),
+        ] {
+            let (look, sampler) = antenna_look(game);
+            assert_eq!(look, QuadLook::Widget(AlphaBlendMode::AlphaBlend), "{game}");
+            assert_eq!(sampler.filter, filter, "{game}");
+            assert_eq!(sampler.address[0], wgpu::AddressMode::ClampToEdge, "{game}");
+        }
+    }
+
     /// A stored -1 is past the end; each game makes something else of that.
     #[test]
     fn an_image_number_past_the_end_goes_by_the_rule_of_the_game() {
@@ -352,5 +380,48 @@ mod tests {
         assert_eq!([1, 4, -1].map(|number| element(PastEnd::Wrap, number)), [Some(1), Some(1), Some(0)]);
         assert_eq!([1, 4, -1].map(|number| element(PastEnd::Last, number)), [Some(1), Some(2), Some(2)]);
         assert_eq!([1, 4, -1].map(|number| element(PastEnd::None, number)), [Some(1), None, None]);
+    }
+
+    /// Halo 2's antennas (0xA5FE70) on the objects of a level stand where
+    /// those objects were placed: each antenna's root is inside its object's
+    /// bounds, and some object stands away from the level's origin, so an
+    /// antenna drawn where the object's own view puts it would be far off.
+    /// The first of these campaign levels that places an object with an
+    /// antenna (a warthog) is the one checked. Each places its warthogs (and
+    /// 05a its scorpion) `not automatically`, for its script to make, so they
+    /// are made with Sapien's option that makes those too.
+    #[test]
+    fn halo2_level_antennas_draw_at_their_placement() {
+        use blam_sim::objects::object_placement::CreationOptions;
+
+        use crate::harness::world_shot::WorldShot;
+
+        for scenario in [
+            r"scenarios\solo\03a_oldmombasa\03a_oldmombasa",
+            r"scenarios\solo\05a_deltaapproach\05a_deltaapproach",
+            r"scenarios\solo\01b_spacestation\01b_spacestation",
+        ] {
+            let creation = CreationOptions { not_automatically: true, ..CreationOptions::default() };
+            let Some(mut shot) = WorldShot::level_created(GameId::Halo2, scenario, None, creation) else { return };
+            shot.advance_to(0.5);
+            let world = &shot.preview.world;
+            let parts: Vec<_> = world.sim.effects.antennas.parts().map(|part| (part.bounds.center, part.now.object)).collect();
+            if parts.is_empty() {
+                eprintln!("{scenario}: no antenna");
+                continue;
+            }
+            let mut away = false;
+            for (root, object) in &parts {
+                let object = object.expect("an antenna rides an object");
+                let row = world.objects.row(object);
+                let off = length(minus(*root, row.sphere.center));
+                assert!(off <= row.sphere.radius + 1e-3, "{scenario}: an antenna {off} from its object's center, past its radius {}", row.sphere.radius);
+                away |= length([row.transform[9], row.transform[10], row.transform[11]]) > row.sphere.radius + 1.0;
+            }
+            eprintln!("{scenario}: {} antennas at their objects", parts.len());
+            assert!(away, "{scenario}: every antenna's object stands at the origin");
+            return;
+        }
+        panic!("none of the levels places an object with an antenna");
     }
 }

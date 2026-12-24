@@ -119,4 +119,78 @@ mod tests {
         assert_eq!(lod_amount(Some(&DistanceVolumeLod { always_one: true, ..lod }), 10.0), 0.0);
         assert_eq!(lod_amount(None, 1e6), 1.0);
     }
+
+    /// The postprocess (tool 0x140DD0FA0, reach-tool `light_volume_definitions.cpp`
+    /// l.175-194): an in distance under epsilon becomes epsilon, each inverse is
+    /// over a feather of at least epsilon, and a given out distance stays.
+    #[test]
+    fn reachs_postprocess_fills_in_lod_distances_and_inverses() {
+        let lod = DistanceVolumeLod::postprocessed([0.0, 0.0], [0.0, 10.0], false);
+        assert_eq!(lod.near, EPSILON);
+        assert_eq!(lod.inverse_in, EPSILON.recip());
+        assert_eq!(lod.inverse_out, 0.1);
+        assert_eq!(lod.feather_in, 0.0, "the feather itself is kept as given");
+        assert_eq!(DistanceVolumeLod::postprocessed([5.0, 2.0], [15.0, 10.0], false).far, 15.0);
+        assert_eq!(DistanceVolumeLod::postprocessed([5.0, 2.0], [15.0, 10.0], false).near, 5.0);
+    }
+
+    /// `max profile count`: density's most times length's most, 0 for a
+    /// negative or NaN product, held to 128.
+    #[test]
+    fn the_max_profile_count_is_the_most_the_two_can_make() {
+        use super::super::light_volume_properties::Gen3VolumeInput;
+        use super::super::light_volume_properties::tests::{fixed, reading};
+        assert_eq!(max_profile_count(&fixed(2.0), &fixed(3.5)), 7);
+        assert_eq!(max_profile_count(&reading(Gen3VolumeInput::Age, 1.0, 4.0), &fixed(3.0)), 12, "a curve's high end");
+        assert_eq!(max_profile_count(&fixed(100.0), &fixed(100.0)), MOST_PROFILES as usize);
+        assert_eq!(max_profile_count(&fixed(-1.0), &fixed(3.0)), 0);
+        assert_eq!(max_profile_count(&fixed(f32::NAN), &fixed(3.0)), 0);
+    }
+
+    /// `postprocess_build_precompiled_verts_if_needed` (tool 0x140DD2080): a
+    /// volume bakes when its properties read only the profile's place, or when
+    /// forced, never when disabled, and not when it can make no profile.
+    #[test]
+    fn a_reach_volume_reading_only_its_place_precompiles_up_to_its_max() {
+        use blam_tags::TagFile;
+
+        use super::super::light_volume_properties::Gen3VolumeInput;
+        use super::super::light_volume_properties::tests::{fixed, reading};
+
+        let element_with = |flags: &[&str]| {
+            let mut tag =
+                TagFile::new(blam_tags::test_kits::definitions_root().join("haloreach_mcc/light_volume_system.json")).unwrap();
+            tag.root_mut().field_path_mut("light_volumes").unwrap().as_block_mut().unwrap().add_element();
+            for flag in flags {
+                let mut root = tag.root_mut();
+                let mut field = root.field_path_mut("light_volumes[0]/flags").unwrap();
+                field.flag_mut(flag).unwrap_or_else(|| panic!("no {flag}")).set(true).unwrap();
+            }
+            tag
+        };
+        let place = reading(Gen3VolumeInput::Percentile, 0.0, 1.0);
+        let properties = |density: f32, alpha: Gen3VolumeProperty| VolumeProperties {
+            length: fixed(4.0),
+            offset: fixed(0.0),
+            density: fixed(density),
+            profile_length: fixed(1.0),
+            thickness: place.clone(),
+            color: place.clone(),
+            alpha,
+            intensity: place.clone(),
+        };
+        let rows = |flags: &[&str], properties: &VolumeProperties| {
+            let tag = element_with(flags);
+            let element = tag.root().elements("light_volumes")[0];
+            precompiled_rows(element, properties)
+        };
+        let only_place = properties(1.0, place.clone());
+        assert_eq!(rows(&[], &only_place), Some(4));
+        assert_eq!(rows(&[], &properties(0.0, place.clone())), None, "no rows to bake");
+        assert_eq!(rows(&["disable precompiled profiles"], &only_place), None);
+        let live = properties(1.0, reading(Gen3VolumeInput::Age, 0.0, 1.0));
+        assert_eq!(rows(&[], &live), None, "the alpha reads the age");
+        assert_eq!(rows(&["force precompile profiles"], &live), Some(4));
+        assert_eq!(rows(&["force precompile profiles", "disable precompiled profiles"], &live), None);
+    }
 }

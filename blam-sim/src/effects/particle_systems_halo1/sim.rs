@@ -367,6 +367,11 @@ impl ParticleSystems {
 }
 
 impl RunningSystem {
+    /// The object it goes with: the one it hangs on, or its effect's.
+    pub(crate) fn object(&self) -> Option<ObjectIndex> {
+        self.stream.object
+    }
+
     /// `particle_system_new_attached`, but for what its first step does.
     fn new(definition: Arc<CeParticleSystemDefinition>, run: u32, slot: u32, stream: StreamKey) -> Self {
         Self {
@@ -775,4 +780,50 @@ fn update_particles(kind: &ParticleType, run: &mut RunningType, through: Through
         particle.cluster = around.cluster(particle.position);
         particle.valid
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effects::surroundings::GridSurroundings;
+    use crate::tag_files::test_kits::kit;
+    use blam_tags::game::GameId;
+
+    /// Every system shares `particle system particles`, 512 of them
+    /// (`particle_systems_initialize`, MCC Sapien 0x4BBE17: a data array of
+    /// 0x200 elements of 0x80 bytes). With all but ten taken by other
+    /// systems, `effects\particle systems\explosion large`, whose one type
+    /// starts with 30 (its `initial particle count`), makes some, up to the
+    /// ten left; with none left it makes none; alone it makes more than ten.
+    /// (Not the steam jet: unattached, it makes about one particle a few
+    /// steps in and its `ON` state is cut by 0.3 on every step short of its
+    /// minimum count, 0x5C6508-0x5C6533, so it is over before ten.)
+    #[test]
+    fn particle_systems_make_only_what_the_shared_array_has_room_for() {
+        assert_eq!(MOST_SYSTEM_PARTICLES, 512);
+        let Some(kit) = kit(GameId::HaloCe) else { return };
+        let path = r"effects\particle systems\explosion large";
+        let definition = kit.tags().runtime::<CeParticleSystemDefinition>((b"pctl", path), &()).expect(path);
+        let around = GridSurroundings { floor: 0.0 };
+        let active_clusters = ActiveClusters::default();
+        let made = |others: usize| {
+            let stream = StreamKey { object: None, deterministic: false };
+            let mut system = RunningSystem { places: vec![([0.0, 0.0, 10.0], [0.0, 0.0, 1.0])], ..RunningSystem::new(Arc::clone(&definition), 1, 0, stream) };
+            let mut random = CeRandom::seeded(7);
+            let mut most = 0;
+            for step in 1..=90 {
+                let mut room = MOST_SYSTEM_PARTICLES.saturating_sub(others + system.particles());
+                let through = Through { around: &around, active_clusters: &active_clusters, now: f64::from(step) / 30.0, dt: 1.0 / 30.0 };
+                system.step(through, &mut random, &mut room);
+                assert!(others + system.particles() <= MOST_SYSTEM_PARTICLES, "step {step}: past the shared array");
+                most = most.max(system.particles());
+            }
+            most
+        };
+        let left = 10;
+        assert!(made(0) > left, "on its own it makes more than {left}");
+        // Some, up to the room left: none at all would pass a bare `<=`.
+        assert!((1..=left).contains(&made(MOST_SYSTEM_PARTICLES - left)));
+        assert_eq!(made(MOST_SYSTEM_PARTICLES), 0, "a full array leaves no room");
+    }
 }

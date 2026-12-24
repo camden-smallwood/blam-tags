@@ -622,4 +622,19 @@ mod tests {
         assert_eq!(get(a), (a.id, 2), "back on the first device it is made again");
         assert!(bound.is_made());
     }
+
+    /// The device asks for the adapter's own limits, and they cover what the
+    /// shader interface uses: 30 vertex attribute locations and 24 varyings
+    /// (`blam_shade::hlsl::wgpu_layout`'s `ATTRIBUTES` and `VARYINGS`), more
+    /// than WebGPU's 16 sampled textures a stage, and 16 samplers
+    /// (`blam_shade::interface::MAX_SAMPLERS`).
+    #[test]
+    fn the_device_has_the_limits_the_shader_interface_needs() {
+        let Some(gpu) = crate::harness::device::gpu_for("the_device_has_the_limits_the_shader_interface_needs") else { return };
+        let limits = &gpu.limits;
+        assert!(limits.max_vertex_attributes >= 30, "{}", limits.max_vertex_attributes);
+        assert!(limits.max_inter_stage_shader_variables >= 24, "{}", limits.max_inter_stage_shader_variables);
+        assert!(limits.max_sampled_textures_per_shader_stage > 16, "{}", limits.max_sampled_textures_per_shader_stage);
+        assert!(limits.max_samplers_per_shader_stage >= blam_shade::interface::MAX_SAMPLERS, "{}", limits.max_samplers_per_shader_stage);
+    }
 }

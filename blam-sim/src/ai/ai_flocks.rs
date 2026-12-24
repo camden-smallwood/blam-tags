@@ -27,11 +27,15 @@
 //!   uniform in `±radius`; facing: the source's yaw, or uniform in `[0, 2π)`
 //!   when the stored yaw is exactly 0, about world up (no pitch, no roll).
 //!
-//! Halo 4 does the same (Sapien `0x1402F2FD0`, `0x1402F0F70`). Halo 2's game
-//! tick (Sapien `0x5E9AB0`, through `0x49A7A0`, `0x4D2FB0`, `0x4D2490`) makes
-//! creatures while a flock runs and has fewer than its `boid count`
-//! (`0x4D19D0`); its flocks name their creature themselves and have no
-//! definition tag.
+//! Halo 4 does the same (Sapien `0x1402F2FD0`, `0x1402F0F70`), and on a plain
+//! Sapien load too: its BSP step (`0x1402AD4A0`, the `ai` entry of
+//! `g_game_systems` at `0x141BBA480`, slot 7) places flocks only once
+//! `ai_globals+1` is set, and the same entry's new-map step (`0x1402AD320`,
+//! slot 3) sets it, unconditionally, at `0x1402AD3FF`. The script rebuild
+//! `0x1402AE400` is a second way in. Halo 2's game tick (Sapien `0x5E9AB0`,
+//! through `0x49A7A0`, `0x4D2FB0`, `0x4D2490`) makes creatures while a flock
+//! runs and has fewer than its `boid count` (`0x4D19D0`); its flocks name their
+//! creature themselves and have no definition tag.
 //!
 //! Not the game's (said so): the engine's own random sequence (a seeded
 //! generator stands in, so the same seed gives the same flock); every source

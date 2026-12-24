@@ -316,7 +316,11 @@ fn near(a: [f32; 3], b: [f32; 3], within: f32) -> bool {
 /// changes nothing.
 #[test]
 fn one_worker_assembles_what_several_do() {
-    for (game, path) in [(GameId::Halo3, "levels\\multi\\guardian\\guardian"), (GameId::Halo4, "levels\\multi\\ca_warhouse\\ca_warhouse")] {
+    for (game, path) in [
+        (GameId::Halo3, "levels\\multi\\guardian\\guardian"),
+        (GameId::HaloReach, "levels\\multi\\forge_halo\\forge_halo"),
+        (GameId::Halo4, "levels\\multi\\ca_warhouse\\ca_warhouse"),
+    ] {
         let Some(kit) = kit(game) else { continue };
         let tags = kit.tags();
         let several = loaded_level(&tags, path, None);
@@ -779,4 +783,834 @@ fn a_childs_fog_volumes_keep_the_setting_they_name() {
         eprintln!("{path}: {} volumes, {} rows of settings", named.len(), level.scenario.cluster_palettes.atmosphere.len());
     }
     assert!(moved > 0, "control: some child stands behind another palette");
+}
+
+/// Riverworld's plants near its first player spawn carry light: the colour
+/// each one carries (its last four bytes, the RGBE the shader reads back) is
+/// not black for nearly every plant, near the spawn and over the whole level.
+/// The control: a zero colour reads black, so the check can fail. (Ported from
+/// Baboon `next/games/halo3/decorators.rs`.)
+#[test]
+fn riverworld_decorators_carry_light_at_the_spawn() {
+    use blam_tags::math::floating_point_tools::decode_rgbe;
+    const SPAWN: [f32; 3] = [78.09, -56.76, 2.18];
+    let Some(kit) = kit(GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\multi\\riverworld\\riverworld", None);
+    let (mut all, mut all_lit, mut near, mut near_lit) = (0usize, 0usize, 0usize, 0usize);
+    for set in loaded.assembly.decorators.bsps.iter().flat_map(|bsp| &bsp.sets) {
+        for block in &set.blocks {
+            let close = distance(block.sphere.center, SPAWN) < 60.0 + block.sphere.radius;
+            let start = block.first as usize * PLANT_BYTES;
+            let bytes = &set.instances[start..start + usize::from(block.count) * PLANT_BYTES];
+            for plant in bytes.as_chunks::<PLANT_BYTES>().0 {
+                let light = decode_rgbe([plant[12], plant[13], plant[14], plant[15]]);
+                let lit = light.iter().copied().fold(0.0f32, f32::max) > 1e-3;
+                all += 1;
+                all_lit += usize::from(lit);
+                if close {
+                    near += 1;
+                    near_lit += usize::from(lit);
+                }
+            }
+        }
+    }
+    eprintln!("riverworld plants: {all_lit} of {all} lit; within 60 wu of the spawn {near_lit} of {near}");
+    assert_eq!(decode_rgbe([0; 4]), [0.0; 3], "the control: a zero colour reads black");
+    assert!(near > 0, "riverworld has plants near its first spawn");
+    assert!(near_lit * 10 >= near * 9, "plants near the spawn read black: {near_lit} of {near} lit");
+    assert!(all_lit * 10 >= all * 9, "plants read black: {all_lit} of {all} lit");
+}
+
+// ---------------------------------------------------------------------------
+// The light of objects and plants on kit levels
+
+/// Every object of `loaded` lit as the level lights it.
+fn lit_states(tags: &Tags, loaded: &LoadedLevel) -> blam_sim::objects::object_states::ObjectStates {
+    use blam_sim::animations::clip_poses::ObjectClips;
+    use blam_sim::objects::object_states::ObjectStates;
+    let mut states = ObjectStates::new(std::sync::Arc::clone(&loaded.objects), &ObjectClips::new(tags));
+    loaded.lighter.light_all(&mut states);
+    states
+}
+
+/// The placement an object was made from.
+fn placement_of<'a>(loaded: &'a LoadedLevel, object: &blam_sim::objects::object_placement::LevelObject) -> Option<&'a blam_sim::scenario::scenario::Placement> {
+    use blam_sim::objects::object_placement::ObjectOrigin;
+    let ObjectOrigin::Placed { placement, .. } = object.origin else { return None };
+    loaded.scenario.placements.get(placement as usize).map(|placement| &**placement)
+}
+
+/// Spearman's rank correlation of two lists of one length.
+fn rank_correlation(a: &[f32], b: &[f32]) -> f32 {
+    let ranks = |values: &[f32]| {
+        let mut order: Vec<usize> = (0..values.len()).collect();
+        order.sort_by(|&x, &y| values[x].total_cmp(&values[y]));
+        let mut ranks = vec![0.0f32; values.len()];
+        for (rank, &at) in order.iter().enumerate() {
+            ranks[at] = rank as f32;
+        }
+        ranks
+    };
+    let (ra, rb) = (ranks(a), ranks(b));
+    let n = ra.len() as f32;
+    let squares: f32 = ra.iter().zip(&rb).map(|(x, y)| (x - y) * (x - y)).sum();
+    1.0 - 6.0 * squares / (n * (n * n - 1.0))
+}
+
+fn median(mut values: Vec<f32>) -> f32 {
+    values.sort_by(f32::total_cmp);
+    values.get(values.len() / 2).copied().unwrap_or(f32::NAN)
+}
+
+/// What the shader reads from a lit plant's bytes 12 to 15 in Halo 3, ODST
+/// and Reach: `rgb / 255 · 2^(a / 4 − 31.75)`.
+fn plant_light(plant: &[u8]) -> [f32; 3] {
+    [0, 1, 2].map(|channel| f32::from(plant[12 + channel]) / 255.0 * 2f32.powf(f32::from(plant[15]) / 4.0 - 31.75))
+}
+
+/// Halo 3 and ODST: a root scenery whose placement has a stored probe and no
+/// air probe name is lit by that probe, unless an earlier rule (the sky, the
+/// air probes first) took it; the rule order puts the stored probe before
+/// every ray (`HALO3_LIGHTING`, Ares `render_objects_static_lighting.cpp:455`).
+/// An object the probe rule lit carries the stored probe exactly. Scenery
+/// without a stored probe never takes that rule (the control). On guardian
+/// the probed scenery's first ray, straight down from a radius above its
+/// middle, finds a texel whose light orders the objects as their stored probes
+/// do; paired with another object's probe it does not (the control). The ray
+/// samples the ground while the probe was baked at the object, so only the
+/// order is compared.
+#[test]
+fn halo3_probed_scenery_take_their_stored_probe_and_the_rays_land_near_them() {
+    use blam_sim::geometry::geometry_sampling::{SampleOutcome, Sh9Light, level_sampling_load, sample, sampled_bsps};
+    use blam_sim::objects::object_placement::ObjectType;
+    use blam_sim::objects::object_states::ObjectLight;
+    use blam_sim::render::render_objects_static_lighting::LightingSource;
+    use blam_tags::math::RealVector3d;
+
+    for (game, path) in [(GameId::Halo3, "levels\\multi\\guardian\\guardian"), (GameId::Halo3, "levels\\solo\\040_voi\\040_voi"), (GameId::Halo3Odst, "levels\\atlas\\h100\\h100")] {
+        let Some(kit) = kit(game) else { continue };
+        let tags = kit.tags();
+        let loaded = loaded_level(&tags, path, None);
+        let states = lit_states(&tags, &loaded);
+        // The stored probe in the lightmap of the BSP the object stands in, as
+        // the game's `object_new` looks it up (else its origin BSP).
+        let stored_of = |object: &blam_sim::objects::object_placement::LevelObject, placement: &blam_sim::scenario::scenario::Placement| {
+            let [x, y, z] = object.sphere.center;
+            let bsp = loaded.collision.leaf_at(loaded.active, point(x, y, z)).map(|(bsp, _)| bsp).or(placement.origin_bsp).or_else(|| loaded.active.iter().next());
+            let matches = |probe: &&blam_sim::scenario::scenario_lightmap::ObjectProbe| {
+                probe.unique_id as u32 == placement.unique_id
+                    && probe.object_type.as_deref().is_none_or(|kind| kind == "scenery")
+                    && match (probe.origin_bsp, placement.origin_bsp) {
+                        (Some(a), Some(b)) => a == u16::from(b),
+                        _ => true,
+                    }
+            };
+            let lightmap = loaded.bsps.iter().find(|held| Some(held.index) == bsp)?.lightmap.as_ref()?;
+            lightmap.scenery_probes.iter().find(matches)?.probe.as_ref()
+        };
+        let (mut probed, mut took, mut scenery, mut sampled) = (0, 0, 0, Vec::new());
+        for (index, object) in loaded.objects.iter() {
+            let ObjectLight::Halo3(light) = &states.row(index).light else { continue };
+            let Some(placement) = placement_of(&loaded, object) else { continue };
+            if object.parent.is_some() || placement.kind != ObjectType::Scenery {
+                continue;
+            }
+            scenery += 1;
+            let stored = stored_of(object, placement);
+            if light.source == LightingSource::SceneryProbe {
+                let stored = stored.and_then(Sh9Light::from_stored_probe).unwrap_or_else(|| panic!("{path}: {index:?} took a probe it does not have"));
+                assert_eq!(light.sample, stored, "{path}: {index:?} carries another light than its stored probe");
+            }
+            let Some(stored) = stored.and_then(Sh9Light::from_stored_probe) else { continue };
+            if placement.light_airprobe.is_some() {
+                continue;
+            }
+            probed += 1;
+            assert!(
+                matches!(light.source, LightingSource::SceneryProbe | LightingSource::Sky | LightingSource::AirProbes),
+                "{path}: {index:?} has a stored probe and is lit by {:?}",
+                light.source
+            );
+            if light.source == LightingSource::SceneryProbe {
+                took += 1;
+                sampled.push((object.sphere, stored.luminance0()));
+            }
+        }
+        eprintln!("{path}: {scenery} scenery, {probed} with a stored probe, {took} lit by it");
+        if path.ends_with("guardian") {
+            assert!(scenery > 0 && probed > 0, "guardian has probed scenery");
+        }
+        if probed > 0 {
+            assert!(took > 0, "{path}: no probed scenery took its probe");
+        }
+
+        if !path.ends_with("guardian") {
+            continue;
+        }
+        let sampling = level_sampling_load(sampled_bsps(&loaded.level), &tags);
+        let mut pairs: Vec<(f32, f32)> = Vec::new();
+        for (sphere, stored) in sampled {
+            let [x, y, z] = sphere.center;
+            let start = point(x, y, z + sphere.radius);
+            let along = RealVector3d { i: 0.0, j: 0.0, k: -10.0 * sphere.radius.max(0.4) };
+            let (outcome, found) = sample(&loaded.level, &sampling, start, along, true, false);
+            if outcome == SampleOutcome::Success {
+                pairs.push((found.light.luminance0(), stored));
+            }
+        }
+        let count = pairs.len();
+        let rays: Vec<f32> = pairs.iter().map(|pair| pair.0).collect();
+        let own: Vec<f32> = pairs.iter().map(|pair| pair.1).collect();
+        let other: Vec<f32> = (0..count).map(|at| pairs[(at + count / 2) % count.max(1)].1).collect();
+        let (matched, shuffled) = (rank_correlation(&rays, &own), rank_correlation(&rays, &other));
+        eprintln!("{path}: {count} probed scenery sample a texel; rank correlation with their probes {matched:.3}, with others' {shuffled:.3}");
+        assert!(count >= 10, "{path}: {count} probed scenery sample a texel");
+        assert!(matched >= 0.5 && matched > shuffled + 0.3, "{path}: the rays order the objects as their stored probes do");
+    }
+}
+
+/// guardian: the triangle a collision surface maps to holds the hit, for nine
+/// in ten rays down onto the structure from the objects. The control: the
+/// mapping's triangle numbers read as last indices (`3t + 2`) find far fewer.
+#[test]
+fn the_surface_mapping_finds_the_triangle_under_the_hit() {
+    use blam_sim::geometry::geometry_sampling::{LevelSampling, TestOutcome, geometry_test_vector, level_sampling_load, sampled_bsps};
+    use blam_tags::math::RealVector3d;
+
+    let Some(kit) = kit(GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\multi\\guardian\\guardian", None);
+    let rays: Vec<_> = loaded
+        .objects
+        .iter()
+        .map(|(_, object)| {
+            let ([x, y, z], radius) = (object.sphere.center, object.sphere.radius);
+            (point(x, y, z + radius.max(0.05)), RealVector3d { i: 0.0, j: 0.0, k: -10.0 * radius.max(0.4) })
+        })
+        .collect();
+    let inside = |sampling: &LevelSampling| {
+        let (mut hits, mut found) = (0, 0);
+        for (start, along) in &rays {
+            match geometry_test_vector(&loaded.level, sampling, *start, *along, true) {
+                TestOutcome::Success(result) if result.instance.is_none() => {
+                    hits += 1;
+                    found += usize::from(result.epsilon > -1e-3);
+                }
+                TestOutcome::HitBspButFailed(_) => hits += 1,
+                TestOutcome::Success(_) | TestOutcome::HitInstanceButFailed(_) | TestOutcome::HitNothing => {}
+            }
+        }
+        (hits, found)
+    };
+    let (hits, good) = inside(&level_sampling_load(sampled_bsps(&loaded.level), &tags));
+    let mut misread = sampled_bsps(&loaded.level);
+    for bsp in &mut misread {
+        let structure = std::sync::Arc::make_mut(&mut bsp.structure);
+        for (_, triangle) in structure.surfaces.triangles.iter_mut() {
+            *triangle = triangle.saturating_mul(3).saturating_add(2);
+        }
+    }
+    let (_, bad) = inside(&level_sampling_load(misread, &tags));
+    eprintln!("guardian: {hits} rays hit the structure; the mapped triangle holds {good}; read as last indices {bad}");
+    assert!(hits > 0);
+    assert!(good * 10 >= hits * 9, "the mapped triangle holds the hit for {good} of {hits}");
+    assert!(bad * 2 < good, "control: read as last indices the mapping finds {bad}");
+}
+
+/// guardian's decals lie on the level: most baked decals get a piece, and the
+/// middle of each triangle of a piece on a cluster's surface has a surface
+/// just under it along the triangle's normal. Lifted half a unit off, almost
+/// none has (the control). A decal is baked into a BSP's runtime decals only
+/// where its test point, 0.1 along its up, lies in a cluster of an active
+/// BSP (`structure_bsp_build_runtime_decals`, T `0x140ADB9C0`); only those
+/// make pieces, so the share is of them, not of every scenario decal.
+#[test]
+fn runtime_decals_take_the_offset_point_and_land_on_surfaces() {
+    use blam_sim::physics::collision_bsp::CollisionTestFlags;
+    use blam_sim::structures::structure_runtime_decals::structure_bsp_build_runtime_decals;
+    use blam_tags::math::RealVector3d;
+    use blam_tags::math::real_math::cross;
+
+    let Some(kit) = kit(GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\multi\\guardian\\guardian", None);
+    let decals = &loaded.assembly.decals;
+    let placed: BTreeSet<u32> = decals.meshes.iter().map(|mesh| mesh.scenario_decal).collect();
+    let placements = loaded.scenario.decals.len();
+    let baked: BTreeSet<u32> = loaded.active.iter().flat_map(|bsp| structure_bsp_build_runtime_decals(&loaded, bsp)).map(|decal| decal.scenario_decal).collect();
+    eprintln!("guardian: {placements} scenario decals, {} baked, {} with a piece, {} pieces", baked.len(), placed.len(), decals.meshes.len());
+    assert!(placed.is_subset(&baked), "a piece of a decal that was not baked");
+    assert!(!baked.is_empty() && placed.len() * 10 >= baked.len() * 8, "{} of {} baked decals have a piece", placed.len(), baked.len());
+
+    let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
+    let on_surface = |lift: f32| {
+        let (mut total, mut hit) = (0, 0);
+        for mesh in decals.meshes.iter().filter(|mesh| mesh.instance.is_none()) {
+            for corners in mesh.indices.windows(3) {
+                if corners[0] == corners[1] || corners[1] == corners[2] || corners[0] == corners[2] {
+                    continue;
+                }
+                let vertices = [0, 1, 2].map(|k| &mesh.vertices[usize::from(corners[k])]);
+                let p = vertices.map(|vertex| vertex.position.to_array());
+                let edge = |to: usize| [0, 1, 2].map(|axis| p[to][axis] - p[0][axis]);
+                let normal = cross(edge(1), edge(2));
+                let length = dot(normal, normal).sqrt();
+                if length < 1e-6 {
+                    continue;
+                }
+                // The strip turns its winding every triangle: face the vertex normals.
+                let normals = [0, 1, 2].map(|axis| vertices.iter().map(|vertex| vertex.normal[axis]).sum::<f32>());
+                let sign = if dot(normal, normals) < 0.0 { -1.0 } else { 1.0 };
+                let normal = normal.map(|part| part * sign / length);
+                let middle = [0, 1, 2].map(|axis| (p[0][axis] + p[1][axis] + p[2][axis]) / 3.0);
+                let start = [0, 1, 2].map(|axis| middle[axis] + normal[axis] * (0.05 + lift));
+                let along = RealVector3d { i: -normal[0] * 0.1, j: -normal[1] * 0.1, k: -normal[2] * 0.1 };
+                total += 1;
+                hit += usize::from(loaded.collision.test_vector(loaded.active, point(start[0], start[1], start[2]), along, flags).is_some());
+            }
+        }
+        (total, hit)
+    };
+    let (total, hit) = on_surface(0.0);
+    let (_, lifted) = on_surface(0.5);
+    eprintln!("guardian decal triangles: {total}; on a surface {hit}; lifted half a unit {lifted}");
+    assert!(total > 0);
+    assert!(hit * 100 >= total * 95, "{hit} of {total} decal triangles lie on a surface");
+    assert!(lifted * 10 < total, "control: {lifted} of {total} lifted triangles lie on a surface");
+}
+
+/// Halo CE: objects sample the lightmap, and every sampled shadow falls at
+/// least 45° steep (`build_distant_lights`). The light sampled at a lit
+/// structure material's centroid (`lights_distant_lighting_at_point`, MCC
+/// `0x7FA2E0`) is the light the tag stores for that material, for most
+/// materials; paired with the next material's sample it is not (the control).
+#[test]
+fn lighting_gate() {
+    use blam_sim::geometry::geometry_sampling::sampled_bsps;
+    use blam_sim::geometry::geometry_sampling_halo1::halo1_sampling_load;
+    use blam_sim::objects::object_states::ObjectLight;
+    use blam_sim::render::render_objects_static_lighting_halo1::{Halo1LightingSource, RenderLighting, lights_distant_lighting_at_point};
+
+    let Some(kit) = kit(GameId::HaloCe) else { return };
+    for (path, bsp) in [("levels\\test\\bloodgulch\\bloodgulch", None), ("levels\\a30\\a30", Some("a30_a"))] {
+        let tags = kit.tags();
+        let loaded = load(&tags, path, bsp);
+        let own = loaded.assembly.halo1().expect("Halo CE's part");
+        let assembled = &own.bsps[0];
+        let collision = loaded.collision.bsp(assembled.index).expect("the BSP's collision");
+        let sampling = halo1_sampling_load(sampled_bsps(&loaded.level), &tags);
+        let lighting = sampling.bsp(assembled.index).expect("the BSP's light");
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 0.01);
+        let alike = |a: &RenderLighting, b: &RenderLighting| {
+            close(a.ambient, b.ambient) && close(a.distant[0].color, b.distant[0].color) && close(a.distant[1].color, b.distant[1].color)
+        };
+        let candidates: Vec<(usize, RenderLighting)> = assembled
+            .materials
+            .iter()
+            .enumerate()
+            .filter(|(_, material)| material.lightmap_bitmap.is_some() && material.lighting.ambient.iter().any(|&c| c != 0.0) && material.centroid.iter().any(|&c| c != 0.0))
+            .map(|(index, material)| (index, lights_distant_lighting_at_point(lighting, collision, 0, material.centroid).1))
+            .collect();
+        let matched = candidates.iter().filter(|(index, sample)| alike(&assembled.materials[*index].lighting, sample)).count();
+        let shuffled = candidates
+            .iter()
+            .enumerate()
+            .filter(|(at, (index, _))| alike(&assembled.materials[*index].lighting, &candidates[(at + 1) % candidates.len()].1))
+            .count();
+        eprintln!("{path}: {} lit materials, {matched} match their centroid's sample, {shuffled} the next one's", candidates.len());
+        if candidates.len() >= 10 {
+            assert!(matched * 10 >= candidates.len() * 6, "{path}: {matched} of {} centroid samples match", candidates.len());
+            assert!(shuffled * 2 < matched, "{path}: control: shuffled pairs matched {shuffled}");
+        }
+
+        let states = lit_states(&tags, &loaded);
+        let lights: Vec<_> = loaded
+            .objects
+            .iter()
+            .filter_map(|(index, _)| match &states.row(index).light {
+                ObjectLight::Halo1(light) => Some(std::sync::Arc::clone(light)),
+                _ => None,
+            })
+            .collect();
+        let sampled: Vec<_> = lights.iter().filter(|light| matches!(light.source, Halo1LightingSource::Sampled(_))).collect();
+        eprintln!("{path}: {} of {} objects sampled the lightmap", sampled.len(), lights.len());
+        assert!(!sampled.is_empty(), "{path}: no object sampled the lightmap");
+        assert!(sampled.iter().all(|light| light.lighting.shadow_vector[2] <= -0.7), "{path}: a sampled shadow falls flatter than 45°");
+    }
+}
+
+/// ca_warhouse's per-pixel instances: the first lobe of a texel faces the
+/// world normal of the vertex whose lightmap UV reads it, for most vertices;
+/// read with v flipped it faces it less often (the control, a wrong tangent
+/// frame or v). Every air probe blended at its own place is itself. With a
+/// lightmap no object is drawn with the frame's defaults, and the sampled
+/// ones are never more confident than 0.99.
+#[test]
+fn warhouse_assembles() {
+    use blam_sim::geometry::geometry_sampling::sampled_bsps;
+    use blam_sim::geometry::geometry_sampling_halo4::{halo4_air_probes, halo4_blend_air_probes, halo4_sampling_load};
+    use blam_sim::objects::object_states::ObjectLight;
+    use blam_sim::render::render_objects_static_lighting_halo4::Halo4LightingSource;
+    use blam_sim::scenario::scenario_lightmap_halo4::{Halo4Entry, halo4_per_pixel_sample, uvs_of};
+
+    let Some(kit) = kit(GameId::Halo4) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\multi\\ca_warhouse\\ca_warhouse", None);
+    let sampling = halo4_sampling_load(sampled_bsps(&loaded.level), &tags);
+
+    let (mut tested, mut facing, mut flipped) = (0usize, 0usize, 0usize);
+    'bsps: for bsp in &loaded.bsps {
+        let (Some(lightmap), Some(sampled)) = (bsp.lightmap.as_deref(), sampling.bsp(bsp.index)) else { continue };
+        for (index, instance) in bsp.structure.instances.iter().enumerate() {
+            let Some(binding) = sampled.lighting.instances.get(index) else { continue };
+            if !matches!(binding.entry, Halo4Entry::StaticPerPixel | Halo4Entry::StaticPerPixelHybridRefinement | Halo4Entry::StaticPerPixelFloatingShadow) {
+                continue;
+            }
+            let mesh = instance.definition.and_then(|definition| bsp.structure.definitions.get(usize::from(definition))?.mesh);
+            let Some(view) = mesh.and_then(|mesh| bsp.geometry.mesh(usize::from(mesh))?.pieces.first().map(|piece| piece.view())) else { continue };
+            let Some(uvs) = uvs_of(lightmap, index) else { continue };
+            let m = &instance.transform;
+            for vertex in (0..view.vertex_count()).step_by(7) {
+                let at = vertex as usize * 8;
+                let Some(bytes) = uvs.bytes().get(at..at + 8) else { continue };
+                let real = |k: usize| f32::from_le_bytes([bytes[k], bytes[k + 1], bytes[k + 2], bytes[k + 3]]);
+                let (u, v) = (real(0), real(4));
+                let n = view.normal(vertex);
+                let world = [0, 1, 2].map(|axis| {
+                    let (f, l, up) = (m.forward.to_array()[axis], m.left.to_array()[axis], m.up.to_array()[axis]);
+                    n[0] * f + n[1] * l + n[2] * up
+                });
+                let lobe = |uv: [f32; 2]| {
+                    let vmf = halo4_per_pixel_sample(&sampled.texels, uv);
+                    dot([vmf[0][0], vmf[0][1], vmf[0][2]], world) > 0.0
+                };
+                tested += 1;
+                facing += usize::from(lobe([u, v]));
+                flipped += usize::from(lobe([u, 1.0 - v]));
+                if tested >= 20_000 {
+                    break 'bsps;
+                }
+            }
+        }
+    }
+    eprintln!("ca_warhouse: {facing} of {tested} texels face their vertices' normals; v flipped {flipped}");
+    assert!(tested > 100);
+    assert!(facing as f32 > 0.6 * tested as f32, "{facing} of {tested}");
+    assert!(facing > flipped, "control: flipped in v, {flipped} face");
+
+    probes_give_themselves_back("ca_warhouse", &halo4_air_probes(&loaded), &sampling, halo4_blend_air_probes);
+
+    let states = lit_states(&tags, &loaded);
+    let lights: Vec<_> = loaded
+        .objects
+        .iter()
+        .filter_map(|(index, _)| match &states.row(index).light {
+            ObjectLight::Halo4(light) => Some(std::sync::Arc::clone(light)),
+            _ => None,
+        })
+        .collect();
+    assert!(!lights.is_empty() && sampling.any_lightmap());
+    assert!(lights.iter().all(|light| light.source != Halo4LightingSource::DefaultLighting), "an object with the frame's defaults");
+    assert!(lights.iter().filter(|light| light.source == Halo4LightingSource::SurfaceWithProbeSh).all(|light| light.confidence <= 0.99));
+}
+
+/// How air probes are blended at a point: the sample and the nearest probe's distance.
+type ProbeBlend = fn(
+    &[blam_sim::geometry::geometry_sampling_halo4::Halo4AirProbe],
+    blam_tags::math::RealPoint3d,
+    f32,
+    &blam_sim::geometry::geometry_sampling_halo4::Halo4Sampling,
+) -> (Option<blam_sim::geometry::geometry_sampling_halo4::Halo4Sample>, f32);
+
+/// Each air probe blended at its own place is that probe (the weight of a
+/// probe at distance 0 is `1 / 0.01³`), its BSP's and pure.
+fn probes_give_themselves_back(
+    name: &str,
+    probes: &[blam_sim::geometry::geometry_sampling_halo4::Halo4AirProbe],
+    sampling: &blam_sim::geometry::geometry_sampling_halo4::Halo4Sampling,
+    blend: ProbeBlend,
+) {
+    let mut itself = 0;
+    for probe in probes {
+        let (sample, closest) = blend(probes, probe.position, f32::MAX, sampling);
+        let sample = sample.unwrap_or_else(|| panic!("{name}: no sample at a probe"));
+        assert!(closest < 1e-3 && sample.pure_air_probe, "{name}: {closest}");
+        let same = (0..3).all(|channel| (0..9).all(|term| (sample.sh[channel][term] - probe.sh[channel][term]).abs() <= 1e-3 * probe.sh[channel][term].abs().max(1.0)));
+        itself += usize::from(same && sample.bsp == Some(probe.bsp));
+    }
+    eprintln!("{name}: {itself} of {} air probes give themselves back", probes.len());
+    assert!(!probes.is_empty() && itself * 10 >= probes.len() * 9, "{name}: {itself} of {} probes", probes.len());
+}
+
+/// ca_gore_valley: its air probes give themselves back where they stand, and
+/// none of its objects is drawn with the frame's defaults.
+#[test]
+fn gore_valley_probes_and_decorators() {
+    use blam_sim::geometry::geometry_sampling::sampled_bsps;
+    use blam_sim::geometry::geometry_sampling_halo4::{halo4_air_probes, halo4_blend_air_probes, halo4_sampling_load};
+    use blam_sim::objects::object_states::ObjectLight;
+    use blam_sim::render::render_objects_static_lighting_halo4::Halo4LightingSource;
+
+    let Some(kit) = kit(GameId::Halo4) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\multi\\ca_gore_valley\\ca_gore_valley", None);
+    let sampling = halo4_sampling_load(sampled_bsps(&loaded.level), &tags);
+    probes_give_themselves_back("ca_gore_valley", &halo4_air_probes(&loaded), &sampling, halo4_blend_air_probes);
+    let states = lit_states(&tags, &loaded);
+    for (index, _) in loaded.objects.iter() {
+        if let ObjectLight::Halo4(light) = &states.row(index).light {
+            assert_ne!(light.source, Halo4LightingSource::DefaultLighting, "{index:?}");
+        }
+    }
+    assert!(plants(&loaded) > 0);
+}
+
+/// ca_rattler's forward spot (lighting info instance 783): its `Intensity`,
+/// `Distance Attenuation End` and `Outer Cone End` are functions, and the
+/// read takes them (10, 3.5 to 30 and 40 to 160 in the kit). Without them
+/// the light would have intensity 1 and no reach (the read's fallbacks).
+#[test]
+fn rattler_spot_reads_its_functions() {
+    use blam_sim::structures::structure_lighting_info_halo4::{Halo4LightMode, Halo4LightType, Halo4LightingInfo};
+
+    let Some(kit) = kit(GameId::Halo4) else { return };
+    let tags = kit.tags();
+    let info = tags.runtime::<Halo4LightingInfo>((b"stli", "levels\\dlc\\ca_rattler\\ca_rattler"), &()).unwrap_or_else(|error| panic!("{error}"));
+    let instance = &info.instances[783];
+    let definition = &info.definitions[instance.definition.expect("instance 783 names a definition") as usize];
+    eprintln!("ca_rattler 783: intensity {}, end {}, outer {}", definition.intensity, definition.attenuation_end, definition.outer_cone);
+    assert_eq!((instance.mode, definition.light_type), (Halo4LightMode::Dynamic, Halo4LightType::Spot));
+    let functions = &definition.functions;
+    assert!(functions.intensity.is_some() && functions.attenuation_end.is_some() && functions.outer_cone.is_some());
+    assert!((definition.intensity - 10.0).abs() < 1e-4, "intensity {}", definition.intensity);
+    assert!((3.5..=30.0).contains(&definition.attenuation_end), "end {}", definition.attenuation_end);
+    assert!((40.0..=160.0).contains(&definition.outer_cone), "outer {}", definition.outer_cone);
+}
+
+/// h100: ODST lights its plants on the lightmap's activation
+/// (`structure_bsp_light_decorators_from_scenario`, `0x14092CAA0`). Unlit,
+/// bytes 12 to 15 would hold the sRGB tint and the ground tint, which the
+/// shader reads as RGBE: the floor litter (`hub_garbage_bits`) glowed about
+/// 6.7 times its tint. Lit, every plant of a BSP with a lightmap is lit and
+/// the night hub's litter is dim.
+#[test]
+fn h100_decorators_are_lit_before_they_draw() {
+    let Some(kit) = kit(GameId::Halo3Odst) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\atlas\\h100\\h100", None);
+    let decorators = &loaded.assembly.decorators;
+    let mut litter = Vec::new();
+    let mut lit = 0;
+    for bsp in &decorators.bsps {
+        let has_lightmap = loaded.bsp(bsp.bsp).is_some_and(|held| held.lightmap.is_some());
+        for set in &bsp.sets {
+            let count = (set.instances.len() / PLANT_BYTES) as u32;
+            lit += set.lit;
+            if !has_lightmap {
+                continue;
+            }
+            assert_eq!(set.lit, count, "BSP {} set {}: every plant is lit", bsp.bsp, set.set);
+            let tag = decorators.sets[usize::from(set.set)].tag.as_ref();
+            if tag.is_some_and(|tag| tag.path.to_ascii_lowercase().ends_with("hub_garbage_bits")) {
+                litter.extend(set.instances.as_chunks::<PLANT_BYTES>().0.iter().map(|plant| plant_light(plant).into_iter().fold(0.0, f32::max)));
+            }
+        }
+    }
+    let brightest = median(litter.clone());
+    eprintln!("h100: {lit} plants lit; litter's brightest channel at the median {brightest} ({} plants)", litter.len());
+    assert!(lit > 0, "the hub's plants are lit");
+    assert!(!litter.is_empty(), "the hub's litter is lit");
+    assert!(brightest < 1.0, "lit, the night hub's litter is dim ({brightest})");
+}
+
+/// forge_halo_shared: the packed light of each per-vertex instance's vertex
+/// leans toward the vertex's world normal (the first lobe of
+/// `per_vertex_sample_terms`); paired with another vertex's normal it leans
+/// less (the control). The per-pixel clusters' texels face their vertices'
+/// normals; read with v flipped they do not (the control).
+#[test]
+fn forge_halo_assembles() {
+    use blam_sim::geometry::geometry_sampling::sampled_bsps;
+    use blam_sim::geometry::geometry_sampling_reach::{per_vertex_sample_terms, reach_sampling_load};
+    use blam_sim::scenario::scenario_lightmap_reach::{ReachInstanceLighting, decode_dual_vmf_texel};
+    use blam_tags::math::real_math::unit_or_unchanged;
+
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\multi\\forge_halo\\forge_halo", None);
+    let shared = loaded
+        .bsps
+        .iter()
+        .find(|bsp| loaded.scenario.bsps[usize::from(bsp.index)].structure.as_ref().is_some_and(|structure| structure.path.ends_with("forge_halo_shared")))
+        .expect("forge_halo_shared is active");
+    let sampling = reach_sampling_load(sampled_bsps(&loaded.level), &tags);
+    let sampled = sampling.bsp(shared.index).expect("forge_halo_shared's sampling");
+    let mean = |values: &[f32]| values.iter().sum::<f32>() / values.len().max(1) as f32;
+    let view_of = |mesh: Option<u16>| mesh.and_then(|mesh| shared.geometry.mesh(usize::from(mesh))?.pieces.first().map(|piece| piece.view()));
+
+    let (mut directions, mut normals) = (Vec::new(), Vec::new());
+    let vertex_light = sampled.lighting.per_vertex.as_ref().expect("forge_halo_shared has per-vertex light");
+    for (index, (lighting, _)) in sampled.lighting.instances.iter().enumerate() {
+        let ReachInstanceLighting::PerVertex { block, hdr_scale } = *lighting else { continue };
+        let instance = &shared.structure.instances[index];
+        let Some(view) = view_of(instance.definition.and_then(|definition| shared.structure.definitions.get(usize::from(definition))?.mesh)) else { continue };
+        let m = &instance.transform;
+        for vertex in 0..view.vertex_count() {
+            let Some(bytes) = vertex_light.probe(usize::from(block), vertex as usize) else { continue };
+            let n = view.normal(vertex);
+            let world = unit_or_unchanged([0, 1, 2].map(|axis| n[0] * m.forward.to_array()[axis] + n[1] * m.left.to_array()[axis] + n[2] * m.up.to_array()[axis]));
+            let terms = per_vertex_sample_terms(bytes, hdr_scale);
+            directions.push([terms[0][0], terms[0][1], terms[0][2]]);
+            normals.push(world);
+        }
+    }
+    let count = directions.len();
+    let own: Vec<f32> = directions.iter().zip(&normals).map(|(direction, normal)| dot(*direction, *normal)).collect();
+    let other: Vec<f32> = (0..count).map(|at| dot(directions[at], normals[(at + count / 2) % count.max(1)])).collect();
+    let (right, shuffled) = (mean(&own), mean(&other));
+    eprintln!("forge_halo_shared per vertex: {count} vertices, mean dot(direction, normal) {right:.3}, with another's normal {shuffled:.3}");
+    assert!(count > 1000);
+    assert!(right > 0.6 && right > shuffled, "per vertex: {right} against {shuffled}");
+
+    let (Some(direction), Some(intensity)) = (sampled.direction.as_ref(), sampled.intensity.as_ref()) else { panic!("forge_halo_shared's per-pixel bitmaps did not decode") };
+    let terms = |uv: [f32; 2]| {
+        let texels = [intensity.texel_at(0, uv, false)?, intensity.texel_at(1, uv, false)?, intensity.texel_at(2, uv, false)?];
+        Some(decode_dual_vmf_texel(direction.texel_at(0, uv, false)?, texels, sampled.scale))
+    };
+    let (mut right, mut flipped) = (Vec::new(), Vec::new());
+    for (index, cluster) in shared.structure.clusters.iter().enumerate() {
+        if sampled.lighting.clusters.get(index).copied().flatten().is_some() {
+            continue;
+        }
+        let Some(view) = view_of(cluster.mesh) else { continue };
+        for vertex in 0..view.vertex_count() {
+            let normal = unit_or_unchanged(view.normal(vertex));
+            let [u, v] = view.lightmap_texcoord(vertex);
+            if let (Some(a), Some(b)) = (terms([u, v]), terms([u, 1.0 - v])) {
+                right.push(dot([a[0][0], a[0][1], a[0][2]], normal));
+                flipped.push(dot([b[0][0], b[0][1], b[0][2]], normal));
+            }
+        }
+    }
+    let (r, f) = (mean(&right), mean(&flipped));
+    eprintln!("forge_halo_shared per pixel: {} vertices, mean dot(direction, normal) {r:.3}, v flipped {f:.3}", right.len());
+    assert!(right.len() > 1000);
+    assert!(r > 0.8 && r > f + 0.3, "per pixel: {r} against {f}");
+}
+
+/// forge_halo's plants take the light of the ground under them: the rays meet
+/// the structure and read its lightmap. Lit by the sky, as when the rays found
+/// no triangle, the green light at the median was about 1.1; the ground's is
+/// under 0.6.
+#[test]
+fn forge_halo_decorators_light_from_the_ground() {
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\multi\\forge_halo\\forge_halo", None);
+    let lit = lit_plants(&loaded);
+    let green: Vec<f32> = loaded
+        .assembly
+        .decorators
+        .bsps
+        .iter()
+        .flat_map(|bsp| &bsp.sets)
+        .flat_map(|set| set.instances.as_chunks::<PLANT_BYTES>().0.iter().map(|plant| plant_light(plant)[1]))
+        .collect();
+    let green = median(green);
+    eprintln!("forge_halo: {lit} plants lit, median green light {green}");
+    assert!(lit > 100_000, "{lit} plants lit");
+    assert!(green < 0.6, "the ground's light, not the sky's ({green})");
+}
+
+/// A ray from a forge_halo plant down to the ground reads the ground's albedo
+/// (`light_placement`, X `0x82797D00`, takes it as the plant's ground color):
+/// nine in ten hits have one. The control: with the materials' albedo
+/// dropped from the sampling none has.
+#[test]
+fn forge_halo_decorator_rays_read_the_ground_albedo() {
+    use blam_sim::geometry::geometry_sampling::{level_sampling_load, sampled_bsps};
+    use blam_sim::geometry::geometry_sampling_reach::{ReachSampleOutcome, reach_sample, reach_sampling_load};
+    use blam_tags::math::RealVector3d;
+
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\multi\\forge_halo\\forge_halo", None);
+    let with = level_sampling_load(sampled_bsps(&loaded.level), &tags);
+    let mut without = with.clone();
+    for bsp in &mut without.bsps {
+        bsp.albedo.clear();
+    }
+    let sampling = reach_sampling_load(sampled_bsps(&loaded.level), &tags);
+    let (mut hits, mut colored, mut control) = (0usize, 0usize, 0usize);
+    for bsp in &loaded.assembly.decorators.bsps {
+        for set in &bsp.sets {
+            for block in &set.blocks {
+                let first = block.first as usize * PLANT_BYTES;
+                let plants = &set.instances[first..first + usize::from(block.count) * PLANT_BYTES];
+                for plant in plants.as_chunks::<PLANT_BYTES>().0.iter().step_by(97).take(60) {
+                    let [x, y, z] = plant_position(GameId::HaloReach, plant, block);
+                    let (start, down) = (point(x, y, z + 0.5), RealVector3d { i: 0.0, j: 0.0, k: -3.0 });
+                    if let (ReachSampleOutcome::Success, Some(sample)) = reach_sample(&loaded.level, &with, &sampling, start, down) {
+                        hits += 1;
+                        colored += usize::from(sample.albedo.iter().any(|&channel| channel > 0.0));
+                    }
+                    if let (ReachSampleOutcome::Success, Some(sample)) = reach_sample(&loaded.level, &without, &sampling, start, down) {
+                        control += usize::from(sample.albedo.iter().any(|&channel| channel > 0.0));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("forge_halo: {hits} ground hits, {colored} with an albedo; without the albedo {control}");
+    assert!(hits > 100 && colored * 10 > hits * 9, "{colored} of {hits}");
+    assert_eq!(control, 0, "control: no albedo loaded, none read");
+}
+
+/// The instance broad phase answers every ray from forge_halo's plants as the
+/// scan of every instance does, bit for bit; the control: the rays do meet
+/// instances. That one worker and several assemble the same plants is in
+/// `one_worker_assembles_what_several_do`, which has forge_halo too.
+#[test]
+fn forge_halo_decorator_speed_work_changes_no_result() {
+    use blam_sim::physics::collision_bsp::CollisionTestFlags;
+    use blam_sim::physics::collision_instanced_geometry::InstanceHit;
+    use blam_tags::math::RealVector3d;
+
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\multi\\forge_halo\\forge_halo", None);
+    let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
+    let directions: [[f32; 3]; 10] =
+        [[0.0, 0.0, -3.0], [0.0, 0.0, 3.0], [3.0, 0.0, 0.0], [-3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, -3.0, 0.0], [2.0, 2.0, -1.0], [-40.0, 7.0, -2.0], [9.0, -60.0, 1.0], [0.3, 0.2, -90.0]];
+    let starts: Vec<[f32; 3]> = loaded
+        .assembly
+        .decorators
+        .bsps
+        .iter()
+        .flat_map(|bsp| &bsp.sets)
+        .flat_map(|set| {
+            set.blocks.iter().flat_map(move |block| {
+                let first = block.first as usize * PLANT_BYTES;
+                let plants = &set.instances[first..first + usize::from(block.count) * PLANT_BYTES];
+                plants.as_chunks::<PLANT_BYTES>().0.iter().map(move |plant| plant_position(GameId::HaloReach, plant, block))
+            })
+        })
+        .step_by(31)
+        .take(4000)
+        .collect();
+    let key = |hit: Option<InstanceHit>| {
+        hit.map(|hit| (hit.instance, hit.local.surface, hit.local.t.to_bits(), [hit.point.x, hit.point.y, hit.point.z, hit.normal.i, hit.normal.j, hit.normal.k].map(f32::to_bits)))
+    };
+    let (mut rays, mut instance_hits) = (0usize, 0usize);
+    for bsp in loaded.bsps.iter().filter_map(|bsp| loaded.collision.bsp(bsp.index)) {
+        for &[x, y, z] in &starts {
+            for direction in directions {
+                let start = point(x, y, z + 0.5);
+                let along = RealVector3d { i: direction[0], j: direction[1], k: direction[2] };
+                for max_t in [1.0f32, 0.37] {
+                    let scan = bsp.instances.test_vector_scan(start, along, max_t, flags);
+                    assert_eq!(key(bsp.instances.test_vector(start, along, max_t, flags)), key(scan), "a ray from {start:?} along {direction:?} to {max_t}");
+                    rays += 1;
+                    instance_hits += usize::from(scan.is_some());
+                }
+            }
+        }
+    }
+    eprintln!("forge_halo: {rays} rays agree, {instance_hits} meet an instance");
+    assert!(instance_hits > 500, "control: the rays reach instances ({instance_hits})");
+}
+
+/// 70_boneyard (409 stored scenery probes): a root scenery with a stored probe
+/// in a BSP it touches and no air probe name is lit by that probe, terms and
+/// analytical light equal, unless an earlier rule (the sky, the air probes
+/// first) took it; the stored probe comes before any ray. The control:
+/// scenery without a stored probe never takes the probe rule.
+#[test]
+fn boneyard_probed_scenery_take_their_stored_probe() {
+    use blam_sim::objects::object_placement::ObjectType;
+    use blam_sim::objects::object_states::ObjectLight;
+    use blam_sim::render::render_objects_static_lighting_reach::ReachLightingSource;
+    use blam_sim::scenario::scenario_lightmap_reach::reach_probe;
+
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\multi\\70_boneyard\\70_boneyard", None);
+    let states = lit_states(&tags, &loaded);
+    let (mut probed, mut took, mut unprobed) = (0, 0, 0);
+    for (index, object) in loaded.objects.iter() {
+        let ObjectLight::Reach(light) = &states.row(index).light else { continue };
+        let Some(placement) = placement_of(&loaded, object) else { continue };
+        if object.parent.is_some() || placement.kind != ObjectType::Scenery || placement.light_airprobe.is_some() {
+            continue;
+        }
+        let stored = loaded
+            .bsps
+            .iter()
+            .filter(|bsp| object.bsps.contains(bsp.index))
+            .filter_map(|bsp| bsp.lightmap.as_ref())
+            .find_map(|lightmap| lightmap.scenery_probes.iter().find(|probe| probe.unique_id as u32 == placement.unique_id)?.probe.as_ref().and_then(reach_probe));
+        match stored {
+            Some((terms, analytical)) => {
+                probed += 1;
+                assert!(
+                    matches!(light.source, ReachLightingSource::SceneryProbe | ReachLightingSource::Sky | ReachLightingSource::AirProbes),
+                    "{index:?} has a stored probe and is lit by {:?}",
+                    light.source
+                );
+                if light.source == ReachLightingSource::SceneryProbe {
+                    assert!(light.terms == terms && light.analytical_light_index == analytical, "{index:?}: not its stored probe");
+                    took += 1;
+                }
+            }
+            None => {
+                unprobed += 1;
+                assert_ne!(light.source, ReachLightingSource::SceneryProbe, "control: {index:?} has no stored probe");
+            }
+        }
+    }
+    eprintln!("70_boneyard: {probed} probed scenery, {took} lit by their probe, {unprobed} without one");
+    assert!(probed > 0 && took * 10 >= probed * 9, "{took} of {probed}");
+}
+
+/// m10's sunk cliff rocks (set `tree_m10_cliffs`, placements 4827, 4829 and
+/// 4830 near (181.34, 31.33, −8.78)): the plants there are owned by the BSP
+/// the editor's last build stored for all three, `m10_000` (the first BSP in
+/// connect order to find a leaf, `structure_bsp_build_decorators_from_scenario`
+/// X `0x82FECD90`), and none of them is dark beside its neighbours (4829 was
+/// a twentieth of them once, lit from back faces of an instance's collision
+/// shell below the cliff).
+#[test]
+fn m10_sunk_rocks_are_owned_as_the_game_owns_them() {
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
+    let loaded = loaded_level(&tags, "levels\\solo\\m10\\m10", None);
+    let decorators = &loaded.assembly.decorators;
+    let cliffs = decorators
+        .sets
+        .iter()
+        .position(|set| set.tag.as_ref().is_some_and(|tag| tag.path.eq_ignore_ascii_case("levels\\shared\\decorators\\tree_m10_cliffs\\tree_m10_cliffs")))
+        .expect("m10 places tree_m10_cliffs");
+    let rocks = [181.34, 31.33, -8.78];
+    let luminance = |color: [f32; 3]| 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
+    let mut near: Vec<(u8, f32)> = Vec::new();
+    for bsp in &decorators.bsps {
+        for set in bsp.sets.iter().filter(|set| usize::from(set.set) == cliffs) {
+            for block in &set.blocks {
+                let first = block.first as usize * PLANT_BYTES;
+                let plants = &set.instances[first..first + usize::from(block.count) * PLANT_BYTES];
+                for plant in plants.as_chunks::<PLANT_BYTES>().0 {
+                    if distance(plant_position(GameId::HaloReach, plant, block), rocks) <= 8.0 {
+                        near.push((bsp.bsp, luminance(plant_light(plant))));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("m10: {} cliff plants within 8 units of the rocks: {near:?}", near.len());
+    assert!(near.len() >= 3, "the rocks are planted");
+    let owner = loaded.scenario.bsps.iter().position(|bsp| bsp.structure.as_ref().is_some_and(|structure| structure.path.to_ascii_lowercase().ends_with("m10_000"))).expect("m10_000");
+    assert!(near.iter().all(|(bsp, _)| usize::from(*bsp) == owner), "the plants are m10_000's, as the editor stored");
+    let typical = median(near.iter().map(|(_, light)| *light).collect());
+    assert!(near.iter().all(|(_, light)| *light * 10.0 > typical), "a rock is dark beside its neighbours: {typical} at the median");
 }

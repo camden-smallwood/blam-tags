@@ -508,6 +508,26 @@ pub struct StepEvent {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StepEvents {
     pub events: Vec<StepEvent>,
+    /// Halo 2: the markers of the owners whose animation cues fire in the
+    /// step, as each tick a cue fires on began ([`TickMarkers`]). Only for a
+    /// tick that began inside the step; the sound world holds the pose the
+    /// step began with itself.
+    pub tick_markers: Vec<TickMarkers>,
+}
+
+/// One owner's markers as `tick` began: the pose a Halo 2 animation cue of
+/// that tick reads, when one step covers several ticks. MCC Halo 2 Sapien
+/// plays a clip's frame events while the object updates (`game_update`
+/// 0x5E9AB0 calls 0x9D9890 at 0x5E9D02, the node matrices are written after
+/// it, at 0x5E9D21), so the key event callback 0x9C67B0 reads the marker
+/// (0x9C5970) of the tick before.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TickMarkers {
+    pub owner: ObjectIndex,
+    pub tick: Tick,
+    /// By the marker's place in the owner's planned list, as
+    /// `OwnerPose::markers`.
+    pub markers: Vec<(u16, [f32; 12])>,
 }
 
 impl StepEvents {
@@ -526,6 +546,7 @@ impl StepEvents {
 
     pub fn clear(&mut self) {
         self.events.clear();
+        self.tick_markers.clear();
     }
 }
 

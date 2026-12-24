@@ -47,15 +47,6 @@ impl ParticleMovements {
         }
     }
 
-    /// Halo 3's and ODST's order of seeds, after the emitter's own properties.
-    pub(crate) fn in_block_order(&mut self) -> Vec<&mut ParticleProperty> {
-        let mut properties = Vec::new();
-        properties.extend(self.physics.iter_mut().flat_map(ParticlePhysics::properties));
-        properties.extend(self.flock.iter_mut().flat_map(ParticleFlock::properties));
-        properties.extend(self.collider.iter_mut().flat_map(ParticleCollider::properties));
-        properties
-    }
-
     /// Halo 2's order: physics, collider, swarm, wind.
     pub(crate) fn in_halo2_order(&mut self) -> Vec<&mut ParticleProperty> {
         let mut properties = Vec::new();
@@ -66,12 +57,15 @@ impl ParticleMovements {
         properties
     }
 
-    /// `c_particle_controller::fully_index_parameters_and_postprocess` (tool
-    /// 0x140DD92D0), Reach on: every controller takes seeds with a mask of its
-    /// own, before the emitter. The states they take together.
-    pub(crate) fn allocate_apart(&mut self) -> u32 {
+    /// Every controller takes seeds with a mask of its own: Reach on
+    /// (`c_particle_controller::fully_index_parameters_and_postprocess`, tool
+    /// 0x140DD92D0) by [`SeedRule::HighestFreeEach`], before the emitter; Halo 3
+    /// and ODST (the movement's postprocess, Halo 3 MCC Sapien 0x1405C2DF0, ODST
+    /// 0x140649110, a mask from nothing for each controller) by
+    /// [`SeedRule::InTurnEach`]. The states they take together.
+    pub(crate) fn allocate_apart(&mut self, rule: SeedRule) -> u32 {
         let of = |properties: Option<Vec<&mut ParticleProperty>>| {
-            properties.map_or(0, |mut properties| allocate_seeds(&mut properties, SeedRule::HighestFreeEach, 0))
+            properties.map_or(0, |mut properties| allocate_seeds(&mut properties, rule, 0))
         };
         of(self.physics.as_mut().map(ParticlePhysics::properties))
             | of(self.flock.as_mut().map(ParticleFlock::properties))
@@ -877,5 +871,475 @@ mod tests {
         assert!(close(sample_wrapped([2, 1], texel, [0.25, 0.5]), [1.0, 0.0, 0.0]));
         assert!(close(sample_wrapped([2, 1], texel, [1.25, 0.5]), [1.0, 0.0, 0.0]));
         assert!(close(sample_wrapped([2, 1], texel, [0.0, 0.5]), [0.5, 0.5, 0.0]));
+    }
+}
+
+/// The movements against what the game does: casts, rests, swarms, wind,
+/// gravity and the turbulence's push, each on a world made for the test.
+#[cfg(test)]
+mod game_tests {
+    use super::*;
+    use crate::effects::surroundings::{GridSurroundings, SurfaceHit, SurroundingLight, WindUse};
+    use crate::objects::light_locations::{LightListing, LightSearch};
+    use crate::objects::object_placement::ObjectType;
+    use crate::physics::point_physics::Medium;
+    use crate::render::render_view::View;
+    use crate::structures::structure_bsp_constants::ClusterReference;
+    use crate::tag_files::test_kits::{documents, kit};
+    use blam_tags::TagFile;
+    use blam_tags::game::GameId;
+
+    type Answer = Box<dyn Fn([f32; 3], [f32; 3], &SurfaceTest) -> Option<SurfaceHit> + Send + Sync>;
+
+    /// A world whose casts `answer` gives, with `wind` everywhere; the rest is
+    /// the preview's.
+    struct Scripted {
+        answer: Answer,
+        wind: [f32; 3],
+    }
+
+    impl std::fmt::Debug for Scripted {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Scripted(wind {:?})", self.wind)
+        }
+    }
+
+    impl Surroundings for Scripted {
+        fn first_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit> {
+            (self.answer)(from, step, test)
+        }
+        fn medium(&self, at: [f32; 3]) -> Medium {
+            GridSurroundings::default().medium(at)
+        }
+        fn current(&self, at: [f32; 3]) -> [f32; 3] {
+            GridSurroundings::default().current(at)
+        }
+        fn wind(&self, _: [f32; 3], _: f64, _: WindUse) -> [f32; 3] {
+            self.wind
+        }
+        fn cluster(&self, at: [f32; 3]) -> Option<ClusterReference> {
+            GridSurroundings::default().cluster(at)
+        }
+        fn light(&self, at: [f32; 3]) -> SurroundingLight {
+            GridSurroundings::default().light(at)
+        }
+        fn sheltered(&self, at: [f32; 3]) -> bool {
+            GridSurroundings::default().sheltered(at)
+        }
+        fn light_listing(&self, search: &LightSearch) -> Option<LightListing> {
+            GridSurroundings::default().light_listing(search)
+        }
+    }
+
+    fn scripted(answer: impl Fn([f32; 3], [f32; 3], &SurfaceTest) -> Option<SurfaceHit> + Send + Sync + 'static) -> Scripted {
+        Scripted { answer: Box::new(answer), wind: [0.0; 3] }
+    }
+
+    fn hit(point: [f32; 3], normal: [f32; 3], media: bool) -> SurfaceHit {
+        SurfaceHit {
+            point,
+            normal,
+            distance: 0.0,
+            bsp: None,
+            instance: None,
+            object: None,
+            surface: -1,
+            triangle: None,
+            weights: [0.0; 3],
+            material: None,
+            media,
+        }
+    }
+
+    /// A floor at z = 0 met from above only: what is under it already is not
+    /// caught.
+    fn floor_at_zero(from: [f32; 3], step: [f32; 3]) -> Option<SurfaceHit> {
+        let end = from[2] + step[2];
+        if from[2] < 0.0 || end > 0.0 || step[2] == 0.0 {
+            return None;
+        }
+        let t = from[2] / -step[2];
+        Some(hit([from[0] + step[0] * t, from[1] + step[1] * t, 0.0], [0.0, 0.0, 1.0], false))
+    }
+
+    /// Particles in the world.
+    fn world(around: &dyn Surroundings) -> ParticleSpace<'_> {
+        ParticleSpace { around, location: None, time: 0.0, gravity: 4.0 }
+    }
+
+    fn fixed(value: f32) -> ParticleProperty {
+        ParticleProperty::fixed(value).expect("a constant")
+    }
+
+    fn moving(position: [f32; 3], velocity: [f32; 3]) -> Particle {
+        Particle { position, velocity, inverse_lifespan: 0.1, ..Particle::default() }
+    }
+
+    fn collide(collider: &ParticleCollider, particle: Particle, around: &dyn Surroundings, dies: DiesOn) -> (Particle, usize) {
+        let mut particles = [particle];
+        let mut hits = Vec::new();
+        let heap = ParticleHeap::default();
+        collider.update(&mut particles, ParticleState::default(), dies, 0.1, &world(around), (&heap, 0), &mut hits);
+        let [particle] = particles;
+        (particle, hits.len())
+    }
+
+    /// A swarm that keeps no company and only looks ahead `avoidance`.
+    fn avoiding(avoidance: f32, layer: Option<u8>) -> ParticleFlock {
+        ParticleFlock {
+            separation_distance: fixed(0.0),
+            separation_weight: fixed(0.0),
+            cohesion_distance: fixed(0.0),
+            cohesion_weight: fixed(0.0),
+            alignment_weight: fixed(0.0),
+            minimum_velocity: fixed(0.0),
+            maximum_velocity: fixed(10.0),
+            maximum_acceleration: fixed(10.0),
+            avoidance: Some(fixed(avoidance)),
+            avoidance_stored_coordinates: false,
+            avoidance_layer: layer,
+        }
+    }
+
+    fn swarm_speed(flock: &ParticleFlock, around: &dyn Surroundings) -> f32 {
+        let mut particles = [moving([0.0; 3], [2.0, 0.0, 0.0])];
+        flock.update(&mut particles, ParticleState::default(), [0.0; 3], 0.5, &world(around));
+        particles[0].velocity[0]
+    }
+
+    /// On a level's surface a particle lands (the game's at-rest bit) only where
+    /// the normal's world `z` passes 0.8 (halo3.dll 0x180270AF8, the
+    /// `dword_180846E00` compare); it collides, and plays its collision once,
+    /// either way.
+    #[test]
+    fn a_particle_lands_only_on_a_surface_it_can_stand_on() {
+        let collider = ParticleCollider::fixed(0.5, 0.25);
+        let run = |normal: [f32; 3]| {
+            let surface = scripted(move |_, _, _| Some(hit([0.0; 3], normal, false)));
+            let (particle, hits) = collide(&collider, moving([0.0, 0.0, 0.1], [1.0, 0.0, -2.0]), &surface, DiesOn::default());
+            (particle.landed, particle.colliding, hits)
+        };
+        assert_eq!(run([-1.0, 0.0, 0.0]), (false, true, 1), "a wall holds nothing up");
+        assert_eq!(run([0.0, 0.6, 0.8]), (false, true, 1), "0.8 itself is too steep (the game's `>`)");
+        assert_eq!(run([0.0, 0.0, 1.0]), (true, true, 1));
+    }
+
+    /// A collider that `collide with media` meets the water and bounces off it;
+    /// `dies in media` kills on a water hit only, `dies on structure collision`
+    /// on a structure hit only. Controls: a collider without the media flag
+    /// passes the water by; a media-only one passes through structure.
+    #[test]
+    fn a_media_collider_meets_the_water_and_dies_in_it() {
+        let pond = |structure: bool, water: bool| {
+            scripted(move |_, _, test| {
+                if test.structure && structure {
+                    Some(hit([0.0; 3], [0.0, 0.0, 1.0], false))
+                } else if test.media && water {
+                    Some(hit([0.0; 3], [0.0, 0.0, 1.0], true))
+                } else {
+                    None
+                }
+            })
+        };
+        let (water, floor) = (pond(false, true), pond(true, false));
+        let run = |collider: &ParticleCollider, around: &Scripted, structure: bool, media: bool| {
+            let (particle, _) = collide(collider, moving([0.0, 0.0, 0.1], [1.0, 0.0, -2.0]), around, DiesOn { structure, media });
+            (particle.colliding, particle.age >= 1.0)
+        };
+        let both = ParticleCollider { media: true, ..ParticleCollider::fixed(0.5, 0.25) };
+        assert_eq!(run(&both, &water, false, true), (true, true), "dies in media on the water");
+        assert_eq!(run(&both, &water, true, false), (true, false), "dies on structure: not on water");
+        assert_eq!(run(&both, &floor, false, true), (true, false), "control: dies in media lives on structure");
+        assert_eq!(run(&both, &floor, true, false), (true, true), "dies on structure on the floor");
+        let structure_only = ParticleCollider::fixed(0.5, 0.25);
+        assert_eq!(run(&structure_only, &water, false, true), (false, false), "control: no media flag, the water is passed by");
+        let media_only = ParticleCollider { structure: false, media: true, ..ParticleCollider::fixed(0.5, 0.25) };
+        assert_eq!(run(&media_only, &floor, true, true), (false, false), "a media-only collider passes through structure");
+    }
+
+    /// Halo 3's collider tests a particle on every update from its first: the
+    /// emitter starts its `m_collision_countdown` at `local_random_range(0, 1)`,
+    /// which is 0 for every seed (Ares `particle_emitter.cpp:627`), and the
+    /// countdown resets to 1 after a test. A new particle meets a floor on its
+    /// first step.
+    #[test]
+    fn a_collider_tests_every_particle_from_its_first_frame() {
+        let floor = GridSurroundings { floor: 0.0 };
+        let (particle, hits) = collide(&ParticleCollider::fixed(0.5, 0.25), moving([0.0, 0.0, 0.1], [0.0, 0.0, -2.0]), &floor, DiesOn::default());
+        assert_eq!(hits, 1, "met on the first step");
+        assert!(particle.colliding);
+    }
+
+    /// Reach's budgeted cast (`collide_particle`, the 360's 0x82EDE3B8) asks for
+    /// the placed objects its flags name (`collide with scenery` → the scenery
+    /// bit): a particle the heap picked over a scenery object is met on the
+    /// second frame, the first only scoring it. Control: a collider without the
+    /// scenery bit falls through it.
+    #[test]
+    fn a_budgeted_collider_meets_the_objects_its_flags_name() {
+        let scenery = scripted(|from, step, test| test.objects.contains(ObjectType::Scenery).then(|| floor_at_zero(from, step)).flatten());
+        let eye = View { position: [0.0, 0.0, 0.05], forward: [1.0, 0.0, 0.0], ..View::default() };
+        let mut params = REACH_COLLIDER_DEFAULTS;
+        params[5] = 0.0;
+        params[6] = 10.0;
+        let run = |objects: ObjectKinds| {
+            let collider = ParticleCollider {
+                structure: false,
+                objects,
+                cast: ColliderCast::Budgeted(ReachColliderTerms { params, rest: Vec::new() }),
+                ..ParticleCollider::fixed(0.0, 0.0)
+            };
+            let heap = ParticleHeap::default();
+            let mut particles = [Particle { id: 1, ..moving([2.0, 0.0, 0.05], [0.0, 0.0, -3.0]) }];
+            let mut hits = Vec::new();
+            let mut met = Vec::new();
+            for _ in 0..2 {
+                heap.begin_step(&[eye]);
+                collider.update(&mut particles, ParticleState::default(), DiesOn::default(), 1.0 / 30.0, &world(&scenery), (&heap, 1), &mut hits);
+                met.push(hits.len());
+            }
+            met
+        };
+        assert_eq!(run(ObjectKinds::SCENERY), [0, 1], "scored, then met on the scenery");
+        assert_eq!(run(ObjectKinds::NONE), [0, 0], "the control: no scenery bit, no hit");
+    }
+
+    /// Halo 3's collider (Ares `particle_movement_definitions.cpp:294`) sets one
+    /// objects bit per flag: `collide with scenery` meets scenery alone, not
+    /// machines or crates, and vehicles and bipeds their own. Control: no object
+    /// flag, no objects.
+    #[test]
+    fn a_halo3_collider_meets_the_object_types_its_flags_name() {
+        let kit = documents(GameId::Halo3, Vec::new());
+        let tags = kit.tags();
+        let kinds = |flags: &[&str]| {
+            let mut tag = TagFile::new(blam_tags::test_kits::definition("halo3_mcc/particle_physics.json")).expect("a particle physics");
+            assert_eq!(tag.root_mut().set_flags("flags", flags, true), flags.len(), "{flags:?}");
+            ParticleCollider::read(&tags, tag.root(), &ParticleRules::HALO3).expect("a collider").objects
+        };
+        let scenery = kinds(&["collide with scenery"]);
+        assert!(scenery.contains(ObjectType::Scenery));
+        assert!(!scenery.contains(ObjectType::Machine) && !scenery.contains(ObjectType::Crate), "scenery is the scenery bit alone");
+        let all = kinds(&["collide with scenery", "collide with vehicles", "collide with bipeds", "collide with structure"]);
+        assert!(all.contains(ObjectType::Vehicle) && all.contains(ObjectType::Biped) && all.contains(ObjectType::Scenery));
+        assert!(kinds(&["collide with structure", "collide with media"]).is_empty(), "control: no object flag, no objects");
+    }
+
+    /// Halo 2's collider (`sub_53DF20`, halo2_tag_test) casts from a step behind
+    /// the particle over twelve steps, a hit counting within the first sixth, so
+    /// a particle that slipped a little under a floor is still caught and set
+    /// back on it (0.005 above). Control: Halo 3's cast, from the particle along
+    /// its step, misses it.
+    #[test]
+    fn a_halo2_collider_casts_from_a_step_behind() {
+        let floor = scripted(|from, step, _| floor_at_zero(from, step));
+        let run = |collider: &ParticleCollider| {
+            let (particle, hits) = collide(collider, moving([0.0, 0.0, -0.05], [0.0, 0.0, -1.0]), &floor, DiesOn::default());
+            (hits, particle.position[2])
+        };
+        let (hits, z) = run(&ParticleCollider { cast: ColliderCast::FromBehind, ..ParticleCollider::fixed(0.5, 0.25) });
+        assert_eq!(hits, 1, "Halo 2 meets the floor it slipped under");
+        assert!((z - PUSH_OUT).abs() < 1e-6, "set back on it, pushed out: {z}");
+        assert_eq!(run(&ParticleCollider::fixed(0.5, 0.25)), (0, -0.05), "control: Halo 3's cast misses it");
+    }
+
+    /// Halo 2's collider rests a particle whose twelve-step cast met nothing for
+    /// five updates (`sub_53DF20`, `0xA000`), and keeps one whose cast meets a
+    /// surface beyond the step ahead tested every update. A resting particle
+    /// passes a floor by; control: the same particle with its count at 0 meets
+    /// it.
+    #[test]
+    fn a_halo2_collider_rests_particles_whose_cast_meets_nothing() {
+        let floor = scripted(|from, step, _| floor_at_zero(from, step));
+        let collider = ParticleCollider { cast: ColliderCast::FromBehind, ..ParticleCollider::fixed(0.5, 0.25) };
+        let step = |z: f32, countdown: u8| {
+            let particle = Particle { collision_countdown: countdown, ..moving([0.0, 0.0, z], [0.0, 0.0, -1.0]) };
+            let (particle, hits) = collide(&collider, particle, &floor, DiesOn::default());
+            (hits, particle.collision_countdown)
+        };
+        assert_eq!(step(10.0, 0), (0, HALO2_COLLISION_REST), "nothing within twelve steps: rest five updates");
+        assert_eq!(step(0.5, 0), (0, 0), "a floor five steps ahead: tested again next update");
+        assert_eq!(step(-0.05, 3), (0, 2), "a resting particle passes the floor by, counting down");
+        assert_eq!(step(-0.05, 0), (1, 0), "control: counted down, it meets the floor");
+    }
+
+    /// Halo 2's swarm looks `parameter 5` ahead along its velocity (`sub_53E900`,
+    /// halo2_tag_test) and a surface there pushes it back along the surface's
+    /// normal: a particle running at a wall slows. Control: with nothing ahead
+    /// it keeps its speed.
+    #[test]
+    fn a_halo2_swarm_turns_from_the_world_ahead() {
+        let wall = scripted(|_, step, test| (test.structure && step[0] > 0.0).then(|| hit([0.5, 0.0, 0.0], [-1.0, 0.0, 0.0], false)));
+        let open = scripted(|_, _, _| None);
+        let halo2 = avoiding(1.0, None);
+        assert!(swarm_speed(&halo2, &wall) < 2.0, "the wall ahead slows it");
+        assert!((swarm_speed(&halo2, &open) - 2.0).abs() < 1e-6, "control: nothing ahead");
+    }
+
+    /// Halo 4's swarm (MCC Sapien 0x1406DDF80) casts its avoidance on Havok
+    /// layer 27 (`mov [rbp+...], 1Bh` at 0x1406DE518), and a wall there pushes it
+    /// back along its normal. Controls: the same swarm casting the structure
+    /// (Halo 2's, no layer) misses a wall only layer 27 answers, and a wall on
+    /// another layer leaves it.
+    #[test]
+    fn a_halo4_swarm_avoids_what_layer_27_meets() {
+        let on_layer = |layer: u8| scripted(move |_, _, test| (test.layer == Some(layer)).then(|| hit([0.5, 0.0, 0.0], [-1.0, 0.0, 0.0], false)));
+        let halo4 = avoiding(1.0, ParticleRules::HALO4.swarm_avoidance_layer);
+        assert!(swarm_speed(&halo4, &on_layer(27)) < 2.0, "the layer-27 wall ahead slows it");
+        assert!((swarm_speed(&avoiding(1.0, None), &on_layer(27)) - 2.0).abs() < 1e-6, "control: the structure cast misses it");
+        assert!((swarm_speed(&halo4, &on_layer(5)) - 2.0).abs() < 1e-6, "control: a wall on another layer");
+    }
+
+    /// With `BLAM_TEST_H4EK`: ca_dropoff's flies (`doff_flies_01`, movement flag
+    /// `swarm`) read their avoidance (parameter 5) on layer 27; control: the
+    /// movement's `disable swarm collision` set (flag 0x800, tested at MCC
+    /// Sapien 0x1406DE466) leaves the swarm with no avoidance and no layer.
+    #[test]
+    fn kit_halo4_swarm_avoids_on_layer_27_unless_disabled() {
+        let Some(kit) = kit(GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let rules = tags.rules().particles;
+        let path = r"levels\dlc\ca_dropoff\fx\doff_flies_01";
+        let effect = tags.tag((b"effe", path)).expect(path);
+        fn movement_of(root: TagStruct<'_>) -> TagStruct<'_> {
+            let system = root.elements("events")[0].elements("particle systems")[0];
+            system.elements("emitters")[0].descend("particle movement").expect("the flies' movement")
+        }
+        let movement = movement_of(effect.root());
+        assert!(any_flag(movement, "flags", &["swarm"]) && !any_flag(movement, "flags", &["disable swarm collision"]));
+        let flock = ParticleFlock::read(&tags, movement, rules).expect("the swarm reads");
+        assert_eq!((flock.avoidance.is_some(), flock.avoidance_layer), (true, Some(27)));
+
+        let mut disabled = (*tags.raw((b"effe", r"levels\dlc\ca_dropoff\fx\doff_flies_01")).expect("the flies' file")).clone();
+        disabled
+            .root_mut()
+            .field_path_mut("events[0]/particle systems[0]/emitters[0]/particle movement/flags")
+            .expect("the movement's flags")
+            .flag_mut("disable swarm collision")
+            .expect("the flag")
+            .set(true)
+            .expect("set");
+        let control = ParticleFlock::read(&tags, movement_of(disabled.root()), rules).expect("the swarm reads");
+        assert_eq!((control.avoidance.is_some(), control.avoidance_layer), (false, None), "control: disable swarm collision");
+    }
+
+    /// Halo 2's `wind` movement (`sub_53FF00`) adds the world's wind times
+    /// `(noise(game time + rate · dt) − 0.5) · dt · strength` to a particle's
+    /// velocity, and that factor times the spin over 360 to its spin.
+    /// Controls: no wind moves nothing; a resting particle is left.
+    #[test]
+    fn a_halo2_wind_blows_by_the_periodic_noise() {
+        let state = ParticleState { game_time: 2.0, ..ParticleState::default() };
+        let wind = ParticleWind { strength: fixed(3.0), rate: fixed(0.5), spin: fixed(90.0), in_turns: false };
+        let run = |blowing: [f32; 3], resting: bool| {
+            let around = Scripted { wind: blowing, ..scripted(|_, _, _| None) };
+            let mut particles = [Particle { resting, ..moving([0.0; 3], [0.0; 3]) }];
+            wind.update(&mut particles, state, 0.1, &world(&around));
+            (particles[0].velocity, particles[0].rotation_rate)
+        };
+        let k = (periodic_noise(2.0 + 0.5 * 0.1) - 0.5) * 0.1;
+        let (velocity, spin) = run([2.0, 0.0, 0.0], false);
+        assert!(k != 0.0 && (velocity[0] - 2.0 * k * 3.0).abs() < 1e-6 && velocity[1] == 0.0, "{velocity:?}");
+        assert!((spin - k * 90.0 / 360.0).abs() < 1e-6);
+        assert_eq!(run([0.0; 3], false).0, [0.0; 3], "control: no wind");
+        assert_eq!(run([2.0, 0.0, 0.0], true).0, [0.0; 3], "control: at rest");
+    }
+
+    /// Reach's wind (`update_particles_wind`, the 360's 0x82EE0898) is Halo 2's
+    /// factor; its spin joins whole (+17, turns), and with no wind (a Reach
+    /// level's: the 360 build's vector is never written) the velocity is left.
+    /// Control: Halo 2's spin is over 360.
+    #[test]
+    fn a_reach_wind_spins_whole_and_blows_no_velocity() {
+        let state = ParticleState { game_time: 2.0, ..ParticleState::default() };
+        let still = scripted(|_, _, _| None);
+        let spun = |in_turns: bool| {
+            let wind = ParticleWind { strength: fixed(3.0), rate: fixed(0.5), spin: fixed(90.0), in_turns };
+            let mut particles = [moving([0.0; 3], [0.0; 3])];
+            wind.update(&mut particles, state, 0.1, &world(&still));
+            (particles[0].velocity, particles[0].rotation_rate)
+        };
+        let k = (periodic_noise(2.0 + 0.5 * 0.1) - 0.5) * 0.1;
+        let (velocity, spin) = spun(true);
+        assert_eq!(velocity, [0.0; 3]);
+        assert!((spin - k * 90.0).abs() < 1e-6);
+        assert!((spun(false).1 - k * 90.0 / 360.0).abs() < 1e-6, "the control: Halo 2's over 360");
+    }
+
+    /// `particle_update.hlsl`'s push: the texel at `(birth, seed 5) · scale +
+    /// offset`, wrapped and blended, less a half and times the strength over the
+    /// frame. A 2 by 1 picture: red on the left, green on the right, half blue;
+    /// u = birth · 1 + 0.25 is the left texel.
+    #[test]
+    fn turbulence_pushes_by_a_wrapped_blended_texel_less_a_half() {
+        let texels = crate::bitmaps::bitmap_images::TexelReader::of_rgba8(2, 1, vec![255, 0, 128, 255, 0, 255, 128, 255]);
+        let turbulence = ParticleTurbulence { strength: fixed(1.0), xform: [0.0, 0.0, 0.0, 0.0].map(fixed), texels: Arc::new(texels) };
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-3);
+        let push = turbulence.push([1.0, 0.3, 0.25, 0.0], [0.0, 0.7], 2.0);
+        assert!(close(push, [1.0, -1.0, 0.004]), "{push:?}");
+        let blended = turbulence.push([1.0, 0.3, 0.25, 0.0], [0.25, 0.7], 2.0);
+        assert!(close(blended, [0.0, 0.0, 0.004]), "halfway between the texels: {blended:?}");
+    }
+
+    /// The game's sums for one particle in the world, a step at a time: gravity
+    /// off the world's z, then air friction, then the move (the processor's
+    /// order, `update_particles_physics` before `frame_advance` moves it).
+    fn game_heights(velocity: [f32; 3], gravity: f32, friction: f32, g: f32, dt: f32, steps: usize) -> Vec<[f32; 3]> {
+        let (mut place, mut velocity) = ([0.0_f32; 3], velocity);
+        (0..steps)
+            .map(|_| {
+                velocity[2] -= g * gravity * dt;
+                let keep = 1.0 - (friction * dt).clamp(0.0, 1.0);
+                velocity = velocity.map(|axis| axis * keep);
+                place = std::array::from_fn(|axis| place[axis] + velocity[axis] * dt);
+                place
+            })
+            .collect()
+    }
+
+    /// Ours, the physics movement in a world system's space and the move after.
+    fn our_heights(physics: &ParticlePhysics, velocity: [f32; 3], dt: f32, steps: usize) -> Vec<[f32; 3]> {
+        let around = GridSurroundings { floor: -1.0e6 };
+        let space = world(&around);
+        let mut particles = [moving([0.0; 3], velocity)];
+        (0..steps)
+            .map(|_| {
+                physics.update(&mut particles, ParticleState::default(), dt, &space);
+                particles[0].position = plus_scaled(particles[0].position, particles[0].velocity, dt);
+                particles[0].position
+            })
+            .collect()
+    }
+
+    /// s3d_turf's sparks (`sparks_large`, `sparks_medium`: `world` systems) of a
+    /// placement turned upside down leave along its forward, (0.94, 0.33,
+    /// -0.11), and fall down the world's z, as the game's sums do, though the
+    /// placement's own z points down and sideways. A world system's particles
+    /// are in the world, so gravity is the world's.
+    #[test]
+    fn an_upturned_placements_world_sparks_fall_down_the_world() {
+        let (gravity, friction, dt) = (1.2_f32, 1.5_f32, 1.0 / 60.0);
+        let velocity = [0.936_466_3, 0.334_234_95, -0.106_385_64].map(|axis| axis * 3.5);
+        let physics = ParticlePhysics { gravity: fixed(gravity), air_friction: fixed(friction), rotational_friction: fixed(0.0) };
+        let around = GridSurroundings::default();
+        assert_eq!(world(&around).down(), [0.0, 0.0, -1.0], "a world system's down is the world's");
+        let game = game_heights(velocity, gravity, friction, 4.0, dt, 60);
+        let ours = our_heights(&physics, velocity, dt, 60);
+        for (step, (game, ours)) in game.iter().zip(&ours).enumerate() {
+            assert!((0..3).all(|axis| (game[axis] - ours[axis]).abs() < 1e-4), "step {step}: game {game:?}, ours {ours:?}");
+        }
+        assert!(ours.windows(2).all(|pair| pair[1][2] < pair[0][2]), "the spark only falls");
+    }
+
+    /// s3d_turf's waterpipe drips (`dripping_waterpipe_point_bright`, `world`
+    /// systems; placement 640 leans 6 degrees) fall straight down the world to
+    /// the splash placed below: a drip let go at rest never leaves its x and y.
+    #[test]
+    fn a_leaning_placements_drips_land_straight_below() {
+        let physics = ParticlePhysics { gravity: fixed(1.0), air_friction: fixed(0.0), rotational_friction: fixed(0.0) };
+        let fallen = our_heights(&physics, [0.0; 3], 1.0 / 60.0, 120);
+        let last = fallen[fallen.len() - 1];
+        assert_eq!((last[0], last[1]), (0.0, 0.0), "straight below: {last:?}");
+        assert!(last[2] < 0.0, "it fell: {last:?}");
     }
 }

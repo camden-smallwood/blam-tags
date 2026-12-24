@@ -64,3 +64,24 @@ fn ascension_structure_uses_its_authored_shadow_minimum() {
     let ObjectLight::Halo4(light) = &states.row(placed.0).light else { panic!("a placed object has Halo 4 family light") };
     assert_eq!(light.minimum_direct, 0.3, "object lighting has its own shadow minimum");
 }
+
+/// The lightmap constants Ascension's structure draws with
+/// (`SetPerBspLightmapConstants`, H2AMP Sapien 0x140C4EB60): each compression
+/// scale times 512/511 and its negative over 511, then the sharpening factor
+/// 0.65 (read from 0x1427822E4 at 0x140C4ECCE), 1, the lightmap's width and
+/// half a texel of it.
+#[test]
+fn ascension_lightmap_compression_constants_are_the_games() {
+    let Some(kit) = kit(GameId::Halo2Amp) else { return };
+    let tags = kit.tags();
+    let scenario = r"levels\sway\ca_ascension\ca_ascension";
+    let inputs = LevelInputs { scenario, selection: None, creation: CreationOptions::default(), previous: None, threads: 4 };
+    let loaded = LoadedLevel::load(&tags, &inputs).unwrap_or_else(|error| panic!("{scenario}: {error}"));
+    let bsp = loaded.level.bsp(0).expect("BSP 0 is active");
+    let lightmap = bsp.lightmap.as_deref().expect("BSP 0 has its lightmap");
+    let (d, i) = (lightmap.compression_scalars[0], lightmap.compression_scalars[1]);
+    let assembly = loaded.assembly.halo4().expect("a Halo 4 assembly");
+    let lit = &assembly.bsp(0).expect("BSP lighting").lighting;
+    assert_eq!(lit.compress_1, [d * 512.0 / 511.0, i * 512.0 / 511.0, -d / 511.0, -i / 511.0]);
+    assert_eq!(lit.compress_2, [0.65, 1.0, 1792.0, 0.5 / 1792.0]);
+}

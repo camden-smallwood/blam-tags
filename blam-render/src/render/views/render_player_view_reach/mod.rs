@@ -7,6 +7,8 @@ mod compose;
 mod frame;
 #[cfg(test)]
 mod kit_tests;
+#[cfg(test)]
+mod imposter_tests;
 
 pub use compose::ReachFrame;
 pub(super) use compose::ReachLayers;

@@ -81,8 +81,8 @@ pub struct StructureBspModel {
     /// picks a BSP's `scenario cluster data` element by this index
     /// (`structure_bsp_build_cluster_data_from_scenario` `0x140938200`).
     pub bsp_index: Option<BspIndex>,
-    /// Halo 2 `water definitions`: only element 0 is drawn, and only when
-    /// its `fov` is non-zero (`render_water` M `0x6B77A0`, 1-h2 §8). Empty
+    /// Halo 2 `water definitions`: the game reads element 0 alone
+    /// (`render_water` M `0x6B77A0`); its `fov` gates only the grid. Empty
     /// for the other games, whose water is cluster parts ([`Self::water`]).
     pub water_definitions: Vec<WaterDefinition>,
     /// `world bounds x`, `y`, `z` as `[min, max]`.
@@ -225,7 +225,8 @@ pub struct WaterDefinition {
     pub shader: Option<TagReference>,
     /// The section's mesh, when the tag holds one.
     pub mesh: Option<u16>,
-    /// `fov`: zero turns the water off.
+    /// `fov`: at zero the game builds no grid (MCC Sapien `0x811869`); the
+    /// water sections still take the definition's rows (`0xAA8213`).
     pub fov: f32,
     /// The plane the sky-only reflection mirrors about (`z = height`).
     pub height: f32,
@@ -239,14 +240,6 @@ pub struct WaterDefinition {
     pub fresnel_scale: f32,
     pub fog_near: f32,
     pub fog_far: f32,
-}
-
-impl WaterDefinition {
-    /// Whether the game draws the definition at `index`: element 0, with a
-    /// non-zero `fov`.
-    pub fn drawn(&self, index: usize) -> bool {
-        index == 0 && self.fov != 0.0
-    }
 }
 
 /// [`StructureBspModel::leaves`]' value for a leaf with no cluster.

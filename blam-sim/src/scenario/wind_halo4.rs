@@ -143,4 +143,34 @@ mod tests {
         // A clock that ran back starts over.
         assert_eq!(clock.step(None, 3.0, WindRule::Halo3), [[0.0; 4]; 2]);
     }
+
+    /// A constant function of `value`.
+    fn constant(value: f32) -> blam_tags::TagFunction {
+        let mut bytes = vec![0x01, 0x20, 0x00, 0x00];
+        bytes.extend_from_slice(&value.to_le_bytes());
+        bytes.extend_from_slice(&value.to_le_bytes());
+        bytes.extend_from_slice(&[0; 20]);
+        blam_tags::TagFunction::parse(&bytes).unwrap()
+    }
+
+    /// Halo 3 scrolls the gusts along the wind (Sapien 0x1405C7600: `scroll +
+    /// (sin, cos)·frequency·dt·2²⁰` at 0x1405C7784 .. 0x1405C77B6), Reach
+    /// against it (Sapien 0x14064D900: `2²⁰ − (sin, cos)·frequency·dt·2²⁰ +
+    /// scroll` at 0x14064DA90 .. 0x14064DAD8). A wind blowing at 0 degrees
+    /// with a frequency of a quarter turns its `cos` row a quarter a second.
+    #[test]
+    fn halo_3_scrolls_the_gusts_along_the_wind_and_reach_against_it() {
+        let mut wind = Wind::still(1.0);
+        wind.direction = Some(constant(0.0));
+        wind.frequency = Some(constant(0.25));
+        for (rule, after_one, after_two) in [(WindRule::Halo3, 0.25, 0.5), (WindRule::Reach, 0.75, 0.5)] {
+            let mut clock = WindClock::default();
+            let [data, _] = clock.step(Some(&wind), 1.0, rule);
+            assert_eq!(data[..2], [0.0, after_one], "{rule:?}");
+            let [data, _] = clock.step(Some(&wind), 2.0, rule);
+            assert_eq!(data[..2], [0.0, after_two], "{rule:?}");
+        }
+        let [reach, _] = WindClock::default().step(Some(&wind), 0.5, WindRule::Reach);
+        assert_eq!(reach[1], 0.875, "Reach: an eighth of a turn back");
+    }
 }

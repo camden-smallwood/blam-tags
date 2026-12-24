@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn halo2_media_follow_the_designator() {
         let plane = |planar_fog, d| FogPlane { planar_fog, plane: RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d } };
-        let fog = StructureFog { clusters: vec![(-128, 0), (-127, 1), (0, -1), (1, -1), (-1, -1)], planes: vec![plane(0, 2.0), plane(1, 5.0)] };
+        let fog = StructureFog { clusters: vec![(-128, 0), (-127, 1), (0, -1), (1, -1), (-1, -1)], planes: vec![plane(0, 2.0), plane(1, 5.0)], sky_owners: Vec::new() };
         let media = LevelMedia { bsps: vec![(0, BspMedia::Halo2(halo2_clusters(&fog, &[true, false])))] };
         let wet = |cluster, z| media.in_water(Some(at(cluster)), [0.0, 0.0, z]);
         assert!(wet(0, 1.0) && !wet(0, 3.0), "cut by the plane at 2");

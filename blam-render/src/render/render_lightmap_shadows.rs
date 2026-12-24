@@ -11,7 +11,8 @@ use blam_sim::objects::object_placement::{ObjectIndex, ObjectOrigin, ObjectType}
 use blam_sim::objects::object_states::{ObjectLight, ObjectStates};
 use blam_sim::objects::placed_state::Life;
 use blam_sim::render::rasterizer_performance_throttles::{DistanceRange, LevelThrottles};
-use blam_sim::render::render_lightmap_shadows::{ShadowBox, ShadowCandidate, choose_shadows, shadow_direction};
+use blam_sim::render::render_lightmap_shadows::{CasterCamo, ShadowBox, ShadowCandidate, choose_shadows, shadow_direction};
+use blam_sim::render::render_objects_static_lighting::probe_heading;
 use blam_sim::sky_atm::atmosphere::AtmosphereConstants;
 use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::transform_point;
@@ -34,13 +35,14 @@ use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_shadow_pass::{
     BOX_ROWS, CasterRules, CasterSet, CasterShape, SHADOW_APPLY, ShadowBoxes, ShadowDraw, ShadowFilter, ShadowGenerate,
-    ShadowMode, ShadowPass, box_pass, box_rows, closer_wgsl, is_posed, shadow_stages, solid_caster_pass,
+    ShadowMode, ShadowPass, box_pass, box_rows, closer_wgsl, is_posed, shadow_light, shadow_stages, solid_caster_pass, studio_toward,
 };
 use crate::render::render_stages::{ClearValues, Read, StageDesc, StageKind, TargetDesc, TargetRef, TargetSet};
 use crate::render::render_view_features::Halo3ShadowsView;
 use crate::render::render_world::{WorldKind, WorldRef};
 use crate::render::shadow_rules::ShadowRules;
 use crate::render::views::game_views::{Halo3Game, Halo3View, Halo3ViewState};
+use crate::render::views::render_view_frame::ViewInput;
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialTexture};
 use crate::render_methods::shader_pass::ShaderPass;
 
@@ -215,7 +217,22 @@ fn capsule_rows(states: &ObjectStates, object: ObjectIndex, capsule: &Capsule) -
 
 /// Solid opaque surfaces use the common generator; cutouts and moving
 /// materials keep their own shader and vertex layout.
-struct Halo3Casters;
+pub(crate) struct Halo3Casters;
+
+/// The rules an edit makes stand-ins by, for the objects it makes
+/// ([`EditStandIns`](crate::render::render_shadow_pass::EditStandIns)).
+/// Halo 3 and ODST: an object material has a caster entry of its own only
+/// for its holes (`gen3_entries/halo3.rs`), so a solid part casts only
+/// through a stand-in, which every level of theirs makes at its load
+/// ([`Halo3Shadows::load`]). The other games' object materials carry a caster
+/// entry for every part that casts, and the rows an edit adds cast by it
+/// ([`CasterSet::edited`]).
+pub(crate) fn edit_caster_rules(game: GameId) -> Option<&'static dyn CasterRules> {
+    match game {
+        GameId::Halo3 | GameId::Halo3Odst => Some(&Halo3Casters),
+        _ => None,
+    }
+}
 
 impl CasterRules for Halo3Casters {
     fn shape(&self, material: &MaterialEntry, part: &MeshPart, _tags: DrawableTags) -> Option<CasterShape> {
@@ -307,7 +324,7 @@ fn map_stages(cx: &FrameContext<'_>, boxes: ShadowBoxes, map: TargetId, draws: &
         format: SHADOW_MAP_FORMAT,
         generate: ShadowGenerate {
             entry: SHADOW_GENERATE,
-            state: ShadowRules::HALO3.apply.caster.state(),
+            state: Some(ShadowRules::HALO3.apply.caster.state()),
             clear: ClearValues { depth: Some(DEPTH_CLEAR), ..ClearValues::default() },
         },
         blur: &|_| Vec::new(),
@@ -368,6 +385,8 @@ impl FrameFeature<Halo3Game> for Halo3Shadows {
                 contrast,
                 dead: state.placed.life == Life::PlacedDead && row.kind == ObjectType::Biped,
                 blob: false,
+                camo: CasterCamo::default(),
+                seen: [0.0; 2],
             });
             kinds.push((kind, &definition.tag));
         }
@@ -510,16 +529,20 @@ impl Halo3SelfShadow {
         Ok(Some(Self { casters, boxes }))
     }
 
-    fn draws(&self, world: WorldRef<'_>) -> Vec<ShadowDraw> {
+    /// The object's own light on a page is the studio's, as its passes take
+    /// it, so the shadow falls and darkens by the light the object is lit by.
+    fn draws(&self, input: &ViewInput, world: WorldRef<'_>) -> Vec<ShadowDraw> {
         let states = world.objects;
         let mut draws = Vec::new();
         let Some(rules) = ShadowRules::HALO3.object else { return draws };
+        let game = world.assets.game.unwrap_or(GameId::Halo3);
         for (object, _) in states.objects().iter().filter(|(_, row)| row.parent.is_none()) {
             let state = states.row(object);
-            let ObjectLight::Halo3(light) = &state.light else { continue };
             if !state.shown {
                 continue;
             }
+            let Some(lit) = shadow_light(game, probe_heading(), studio_toward(input), world.assets.kind, &state.light) else { continue };
+            let ObjectLight::Halo3(light) = &lit else { continue };
             // Sapien passes true for self reception when isolating the caster
             // (Halo 3 0x140827935, ODST 0x1408B49C5). The model's PRT settings
             // govern baked transfer, so the studio switch controls this map.
@@ -528,7 +551,7 @@ impl Halo3SelfShadow {
             if casters.is_empty() {
                 continue;
             }
-            let bounds = self.casters.family_box(states, object, shadow_direction(&state.light, &rules));
+            let bounds = self.casters.family_box(states, object, shadow_direction(&lit, &rules));
             draws.push(ShadowDraw {
                 object: Some(object), slot: 0, view: ShadowRules::HALO3.apply.caster.camera(bounds.camera(MAP_SIDE)),
                 side: MAP_SIDE, bounds, alpha: blam_sim::render::render_objects_static_lighting::gen3_shadow_alpha(light.sample.contrast),
@@ -549,7 +572,7 @@ impl LayerOutput for Halo3SelfShadow {
 impl FrameFeature<Halo3Game> for Halo3SelfShadow {
     fn view(&self, cx: &ViewContext<'_>, _state: &mut Halo3ViewState, out: &mut Halo3View) {
         if cx.input.studio.as_ref().is_some_and(|studio| studio.switches.self_shadow) {
-            out.shadows.draws = self.draws(cx.world);
+            out.shadows.draws = self.draws(cx.input, cx.world);
         }
     }
 
@@ -564,7 +587,7 @@ impl FrameFeature<Halo3Game> for Halo3SelfShadow {
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
-        map_stages(cx, self.boxes, TargetId::SelfShadowMap, &self.draws(cx.world), out);
+        map_stages(cx, self.boxes, TargetId::SelfShadowMap, &self.draws(cx.input, cx.world), out);
     }
 
     fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {

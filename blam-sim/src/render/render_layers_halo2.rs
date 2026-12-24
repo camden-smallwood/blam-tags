@@ -12,6 +12,7 @@ impl Dx9Layer {
             Self::Lightmap | Self::ObjectLightmap | Self::LightmapPerPixel | Self::LightmapPerVertex => LIGHTMAP_LAYER,
             Self::Prt => "sh prt",
             Self::Environment => "environment map",
+            Self::Decal => "decal",
             Self::SelfIllumination => "self-illumination",
             Self::Overlay => "overlay",
             Self::LightDiffuse
@@ -27,7 +28,7 @@ impl Dx9Layer {
             Self::Bloom => "bloom",
             Self::ShadowCaster => "shadow generate",
             Self::ShadowApply => "shadow apply",
-            Self::GelMask | Self::ShadowMask | Self::ShieldDamaged | Self::Overshield | Self::HologramBloom => "",
+            Self::GelMask | Self::ShadowMask => "",
             Self::Transparent => TRANSPARENT_LAYER,
         }
     }

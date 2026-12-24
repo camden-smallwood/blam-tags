@@ -57,3 +57,21 @@ pub(super) fn point_velocity(contrail: &ClassicTrailDefinition, forward: [f32; 3
     let speed = scaled_range(contrail.velocity, scales.velocity, density, random.unit());
     direction.map(|axis| axis * speed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `framebuffer blend function` by its option name. What the four without
+    /// a blend here draw as is not the game's, so it is not held.
+    #[test]
+    fn a_blend_comes_from_its_option_name() {
+        assert_eq!(blend_named("add"), AlphaBlendMode::Additive);
+        assert_eq!(blend_named("alpha blend"), AlphaBlendMode::AlphaBlend);
+        assert_eq!(blend_named("alpha-multiply add"), AlphaBlendMode::PreMultipliedAlpha);
+        assert_eq!(blend_named("multiply"), AlphaBlendMode::Multiply);
+        assert_eq!(blend_named("double multiply"), AlphaBlendMode::DoubleMultiply);
+        assert_eq!(blend_named("component max"), AlphaBlendMode::Maximum);
+        assert_eq!(blend_named("none"), AlphaBlendMode::Opaque);
+    }
+}

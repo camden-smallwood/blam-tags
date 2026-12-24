@@ -220,3 +220,95 @@ impl VolumeProperties {
         done
     }
 }
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::sync::Arc;
+
+    use blam_tags::TagFunction;
+    use blam_tags::tag_function::{FunctionEncoding, FunctionType, H2Function};
+
+    use super::*;
+
+    fn h2_function(kind: FunctionType, low: f32, high: f32) -> Arc<TagFunction> {
+        let mut function = H2Function::new(kind);
+        function.set_clamp_range(low, high).unwrap();
+        Arc::new(TagFunction::parse_encoded(FunctionEncoding::H2, &function.to_bytes()).unwrap())
+    }
+
+    /// A constant, which reads nothing.
+    pub(in crate::effects::light_volumes) fn fixed(value: f32) -> Gen3VolumeProperty {
+        Gen3VolumeProperty { function: h2_function(FunctionType::Constant, value, value), ..reading(Gen3VolumeInput::Invalid, value, value) }
+    }
+
+    /// Its input, from `low` to `high`.
+    pub(in crate::effects::light_volumes) fn reading(input: Gen3VolumeInput, low: f32, high: f32) -> Gen3VolumeProperty {
+        Gen3VolumeProperty {
+            input,
+            range: Gen3VolumeInput::Invalid,
+            adds: None,
+            modifier: Gen3VolumeInput::Invalid,
+            function: h2_function(FunctionType::Identity, low, high),
+            ends: [[0.0; 3]; 2],
+            scale: 1.0,
+        }
+    }
+
+    /// `light_volume_state_input_enum`'s names, as every game's
+    /// `light_volume_system` definition spells them.
+    #[test]
+    fn inputs_read_by_their_names() {
+        let state = Gen3VolumeState { age: 0.3, effect_a: 0.7, effect_b: 0.2, seeds: [0.4, 0.6], lod: 0.9, percentile: 0.1, game_time: 0.5 };
+        assert_eq!(Gen3VolumeInput::named("effect a scale").of(&state), 0.7);
+        assert_eq!(Gen3VolumeInput::named("effect b scale").of(&state), 0.2);
+        assert_eq!(Gen3VolumeInput::named("light volume age").of(&state), 0.3);
+        assert_eq!(Gen3VolumeInput::named("light volume correlation 1").of(&state), 0.4);
+        assert_eq!(Gen3VolumeInput::named("light volume correlation 2").of(&state), 0.6);
+        assert_eq!(Gen3VolumeInput::named("light volume lod").of(&state), 0.9);
+        assert_eq!(Gen3VolumeInput::named("profile position").of(&state), 0.1);
+        assert_eq!(Gen3VolumeInput::named("game time").of(&state), 0.5);
+        assert_eq!(Gen3VolumeInput::named("light volume random"), Gen3VolumeInput::Random);
+    }
+
+    /// `light volume lifespan` is in none of the games' enums (Halo 3, Reach
+    /// and Halo 4 `light_volume_system` definitions): it reads as `_invalid`,
+    /// which `c_light_volume_states` leaves at 0.
+    #[test]
+    fn a_name_no_longer_in_the_game_reads_as_invalid() {
+        let state = Gen3VolumeState { age: 0.3, ..Default::default() };
+        assert_eq!(Gen3VolumeInput::named("light volume lifespan"), Gen3VolumeInput::Invalid);
+        assert_eq!(Gen3VolumeInput::Invalid.of(&state), 0.0);
+        assert_eq!(Gen3VolumeInput::Random.of(&state), 0.0, "a random unswapped for a seed reads nothing");
+    }
+
+    /// `postprocess`: the four properties worked out once per volume cannot
+    /// read the profile's place or a random.
+    #[test]
+    fn what_runs_once_per_volume_cannot_read_a_profile_or_a_random() {
+        assert_eq!(Gen3VolumeInput::Percentile.per_volume(), Gen3VolumeInput::Invalid);
+        assert_eq!(Gen3VolumeInput::Random.per_volume(), Gen3VolumeInput::Invalid);
+        assert_eq!(Gen3VolumeInput::Age.per_volume(), Gen3VolumeInput::Age);
+        assert_eq!(Gen3VolumeInput::Seed(1).per_volume(), Gen3VolumeInput::Seed(1));
+        let narrowed = reading(Gen3VolumeInput::Percentile, 0.0, 1.0).per_volume();
+        assert_eq!(narrowed.input, Gen3VolumeInput::Invalid);
+    }
+
+    /// `get_uses_any_of_these_states` (tool 0x140DD1C30) for every state but
+    /// the place: a constant reads nothing, a range only when ranged, a
+    /// modifier only when there is one.
+    #[test]
+    fn what_a_property_reads_besides_its_place() {
+        assert!(!fixed(1.0).reads_more_than_its_place());
+        let constant_on_age = Gen3VolumeProperty { input: Gen3VolumeInput::Age, ..fixed(1.0) };
+        assert!(!constant_on_age.reads_more_than_its_place(), "a constant never reads its input");
+        assert!(!reading(Gen3VolumeInput::Percentile, 0.0, 1.0).reads_more_than_its_place());
+        assert!(reading(Gen3VolumeInput::Age, 0.0, 1.0).reads_more_than_its_place());
+        let unranged = Gen3VolumeProperty { range: Gen3VolumeInput::Age, ..reading(Gen3VolumeInput::Percentile, 0.0, 1.0) };
+        assert!(!unranged.function.is_ranged());
+        assert!(!unranged.reads_more_than_its_place(), "an unranged function never reads its range");
+        let modified = Gen3VolumeProperty { adds: Some(true), modifier: Gen3VolumeInput::EffectA, ..unranged };
+        assert!(modified.reads_more_than_its_place());
+        let unmodified = Gen3VolumeProperty { adds: None, ..modified };
+        assert!(!unmodified.reads_more_than_its_place());
+    }
+}

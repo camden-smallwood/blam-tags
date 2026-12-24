@@ -88,8 +88,9 @@ pub(crate) const VARYINGS: [(&str, &str); 11] = [
     ("v_fog", "FOG0"),
 ];
 
-/// Our stages' rows that the shader gives, and its animations.
-const SHADER_ROWS: [&str; 3] = ["u_texture_rows", "u_tint_facing", "u_tint_glancing"];
+/// Our stages' rows that the shader gives, and its animations: the maps'
+/// rows, and Halo 2's `Vn10` to `Vn15`.
+const SHADER_ROWS: [&str; 2] = ["u_texture_rows", "u_tints"];
 
 /// The registers of a stage, in either.
 const BANK: &str = "c";

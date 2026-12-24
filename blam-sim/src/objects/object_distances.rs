@@ -502,7 +502,7 @@ impl ReachModelLod {
             ),
             LodRule::Halo4 => {
                 let alphas = object_lod_halo4::alphas(self, own, scales.throttle);
-                (alphas, object_lod_halo4::shadow_alpha(self.shadow_fade, distance * scales.shadow).min(alphas[0].max(alphas[1])))
+                (alphas, object_lod_halo4::shadow_under_fade(object_lod_halo4::shadow_alpha(self.shadow_fade, distance * scales.shadow), alphas))
             }
         };
         let detail = |distance: f32| seen(fade_ramp(own, distance, 0.5, 1.0, scales.detail) * near);
@@ -534,10 +534,10 @@ impl ReachModelLod {
     }
 
     /// Reach's shadow: gone at its distance times `scale`, over the last 15
-    /// percent, a unit and a half at least.
+    /// percent, two units at least (Sapien `0x140AE7203`).
     fn shadow_alpha(&self, distance: f32, scale: f32) -> f32 {
         let end = scale * self.shadow_fade;
-        ((end - distance) / (0.15 * end).max(1.5)).clamp(0.0, 1.0)
+        ((end - distance) / (0.15 * end).max(2.0)).clamp(0.0, 1.0)
     }
 }
 
@@ -639,7 +639,7 @@ pub(super) mod tests {
         // A body goes at two thirds of the distance; its shadow by its own scale.
         let dead = DistanceScales { dead: 1.5, shadow: 0.3, ..PLAIN };
         assert_eq!((lod(34.0, dead).near, lod(33.0, dead).near), (0.0, 1.0));
-        assert_eq!((lod(9.0, dead).shadow, lod(7.5, dead).shadow, lod(25.0, PLAIN).shadow), (0.0, 1.0, 1.0));
+        assert_eq!((lod(9.0, dead).shadow, lod(8.0, dead).shadow, lod(7.0, dead).shadow, lod(25.0, PLAIN).shadow), (0.0, 0.5, 1.0, 1.0));
         assert!((lod(27.75, PLAIN).shadow - 0.5).abs() < 1e-4);
     }
 

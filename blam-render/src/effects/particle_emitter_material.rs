@@ -26,7 +26,7 @@ use crate::render_methods::gen3_entries::{StateRule, halo3::odst_particle_entry}
 use crate::render_methods::material_build::{MaterialBuild, baked_sampler};
 use crate::render_methods::material_pass_rules::Gen3Rules;
 use crate::render_methods::render_method_submit::{EntryFacts, ObjectRows, Pass, PassRows, Sharing, ViewVariant, next_revision};
-use super::particle_emitter::{ParticleRows, SOLID_PARTICLE_ENTRY, effect_stages, particle_look_rows, particle_rows};
+use super::particle_emitter::{ParticleRows, SOLID_PARTICLE_ENTRY, effect_stages, h2_plasma_rows, particle_look_rows, particle_rows};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ParticleReads {
@@ -169,10 +169,11 @@ impl MaterialPasses for ParticleMaterial {
 
     fn bind(&self, _entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
         let Some(effect) = draw.effect else { return };
-        let rows = particle_rows(
+        let mut rows = particle_rows(
             self.rows, &self.shader, self.reads, &effect.terms, &effect.view, effect.distortion_depth_test,
             draw.effect_draw.map(|draw| &draw.particle),
         );
+        h2_plasma_rows(&mut rows, &self.shader, f64::from(draw.frame.time));
         let bytes: &[u8] = bytemuck::cast_slice(&rows);
         out.block(BlockLifetime::Material, bytes.len() as u32, &mut |out| out.copy_from_slice(bytes));
         for (index, texture) in (0u32..).zip(&self.textures) {

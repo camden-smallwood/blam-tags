@@ -119,6 +119,7 @@ pub(crate) fn request_decals_halo2(cx: &WorldStep<'_>, out: &mut Vec<DecalReques
                 seed: random.0,
                 bsp: cx.around.cluster(origin).map(|cluster| cluster.bsp),
                 time: onset.at,
+                owner: at.run.owner,
             });
         }
     }

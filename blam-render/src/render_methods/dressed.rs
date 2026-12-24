@@ -349,6 +349,19 @@ impl MaterialPasses for Dressed {
         }
     }
 
+    fn view_inputs(&self, entry: EntryName, visit: &mut dyn FnMut(blam_sim::render_methods::render_method_forms::ExternTexture)) {
+        if let Some(inner) = self.inner_entry(entry) {
+            self.inner.view_inputs(inner, visit);
+        }
+    }
+
+    /// The inner material's, unless the dress changed the culling.
+    fn culls_by_frame(&self, entry: EntryName) -> bool {
+        let Some(inner) = self.inner_entry(entry) else { return false };
+        self.made.iter().filter(|known| known.entry == entry).all(|known| known.pass.state.cull == known.original.state.cull)
+            && self.inner.culls_by_frame(inner)
+    }
+
     fn facts(&self, entry: EntryName) -> EntryFacts {
         let Some(inner) = self.inner_entry(entry) else {
             return EntryFacts { sharing: Sharing::Stage, animates: false, variant: ViewVariant::default(), copies_frame: None, instanced: false };
@@ -463,6 +476,23 @@ impl MaterialPasses for Dressed {
         }
     }
 
+    /// The inner entry's, with this entry's own textures: an inner entry the
+    /// dress drops (a queue that keeps only the transparent layer) adds none.
+    fn entry_images(&self, entry: EntryName, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+        let Some(inner) = self.inner_entry(entry) else { return };
+        self.inner.entry_images(inner, visit);
+        for patch in self.made.iter().filter(|made| made.entry == entry).flat_map(|made| &made.patches.textures) {
+            if let Some(kind) = patch.kind {
+                visit(&patch.texture, kind);
+            }
+        }
+        for (_, slot, texture) in self.overrides.iter().flat_map(|overrides| &overrides.textures) {
+            if is_role(*slot) && texture.frame_target().is_some() {
+                visit(texture, TextureKind::D2);
+            }
+        }
+    }
+
     fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
         for made in &self.made {
             visit(made.entry, made.vertex, &made.pass);
@@ -527,5 +557,70 @@ mod tests {
         };
         assert_eq!(bound(3), [picture(0).key, picture(1).key]);
         assert_eq!(bound(4), [picture(2).key, picture(1).key]);
+    }
+
+    /// A queue that keeps one entry of a material (Halo 2's transparent queue
+    /// keeps `h2 transparent` of an object's shader and drops its active camo
+    /// pass) names only that entry's images: the frame copy the dropped entry
+    /// samples is not read by the kept one, which never copies the frame. The
+    /// plan takes a lone entry's images for what it reads (`About::of`).
+    #[test]
+    fn a_dropped_entry_lends_the_kept_one_no_images() {
+        use crate::render::render_frame_ids::TargetId;
+
+        const KEPT: EntryName = EntryName("kept");
+        const DROPPED: EntryName = EntryName("dropped");
+        struct TwoEntries {
+            inner: Arc<ShaderPass>,
+            own: EntryName,
+        }
+        impl MaterialPasses for TwoEntries {
+            fn revision(&self) -> u64 {
+                self.inner.revision()
+            }
+            fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
+                if entry == KEPT || entry == DROPPED { self.inner.pass(self.own, vertex) } else { None }
+            }
+            fn facts(&self, _entry: EntryName) -> EntryFacts {
+                self.inner.facts(self.own)
+            }
+            fn bind(&self, _entry: EntryName, _draw: &DrawContext<'_>, _out: &mut BindingWriter<'_>) {}
+            fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+                self.entry_images(KEPT, visit);
+                self.entry_images(DROPPED, visit);
+            }
+            fn entry_images(&self, entry: EntryName, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+                let target = if entry == DROPPED { TargetRef::Frame(TargetId::Behind) } else { TargetRef::Depth };
+                visit(&MaterialTexture::frame(target, SamplerState::wrap()), TextureKind::D2);
+            }
+            fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
+                let mut drawn = Vec::new();
+                self.inner.passes(&mut |_, vertex, pass| drawn.push((vertex, pass.clone())));
+                for (vertex, pass) in drawn {
+                    visit(KEPT, vertex, &pass);
+                    visit(DROPPED, vertex, &pass);
+                }
+            }
+        }
+
+        let inner = crate::render_methods::shader_pass::tests::own_pass().build().expect("nothing is missing");
+        let mut own = None;
+        inner.passes(&mut |entry, _, _| own = own.or(Some(entry)));
+        let mut dressed = Dressed::new(Arc::new(TwoEntries { inner, own: own.expect("the pass has an entry") }));
+        dressed.entries = Box::new([(KEPT, KEPT)]);
+        dressed.rest = EntryRest::Nothing;
+        let dressed = dressed.build();
+        let targets = |entry: Option<EntryName>| {
+            let mut seen = Vec::new();
+            let mut visit = |texture: &MaterialTexture, _: TextureKind| seen.push(texture.frame_target());
+            match entry {
+                Some(entry) => dressed.entry_images(entry, &mut visit),
+                None => dressed.images(&mut visit),
+            }
+            seen
+        };
+        assert_eq!(targets(Some(KEPT)), [Some(TargetRef::Depth)]);
+        assert!(targets(Some(DROPPED)).is_empty(), "the dress draws nothing of the dropped entry");
+        assert!(targets(None).contains(&Some(TargetRef::Frame(TargetId::Behind))), "control: what is preloaded is every inner image");
     }
 }

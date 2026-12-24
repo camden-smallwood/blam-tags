@@ -52,3 +52,37 @@ pub fn game_load(game: Option<GameId>, look: Look) -> &'static dyn GameLoad {
         (Look::Game, GameId::Halo2Amp) => &render_player_view_halo4_load::H2A_LOAD,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::render_world::WorldKind;
+
+    /// Each game's world goes to its own frame. Campaign Evolved, Halo 5 and a
+    /// tag of no game take the plain one, as every game does under the plain
+    /// look.
+    #[test]
+    fn a_preview_routes_to_its_games_frame() {
+        let same = |a: &'static dyn GameLoad, b: &'static dyn GameLoad| {
+            [WorldKind::Level, WorldKind::Object].into_iter().all(|kind| std::ptr::eq(a.layers(kind), b.layers(kind)))
+        };
+        let plain: &'static dyn GameLoad = &render_plain_frame::PLAIN_LOAD;
+        let games: [(GameId, &'static dyn GameLoad); 7] = [
+            (GameId::HaloCe, &render_player_view_halo1_load::HALO1_LOAD),
+            (GameId::Halo2, &render_player_view_halo2_load::HALO2_LOAD),
+            (GameId::Halo3, &render_player_view_load::HALO3_LOAD),
+            (GameId::Halo3Odst, &render_player_view_odst::ODST_LOAD),
+            (GameId::HaloReach, &render_player_view_reach_load::REACH_LOAD),
+            (GameId::Halo4, &render_player_view_halo4_load::HALO4_LOAD),
+            (GameId::Halo2Amp, &render_player_view_halo4_load::H2A_LOAD),
+        ];
+        for (game, own) in games {
+            assert!(same(game_load(Some(game), Look::Game), own), "{game:?}");
+            assert!(!same(game_load(Some(game), Look::Game), plain), "{game:?} has a frame of its own");
+            assert!(same(game_load(Some(game), Look::Plain), plain), "{game:?} under the plain look");
+        }
+        for game in [Some(GameId::CampaignEvolved), Some(GameId::Halo5), None] {
+            assert!(same(game_load(game, Look::Game), plain), "{game:?}");
+        }
+    }
+}

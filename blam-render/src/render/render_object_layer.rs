@@ -33,7 +33,7 @@ use blam_tags::game::GameId;
 use blam_tags::math::real_math::BoundingSphere;
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
-use crate::objects::cloth::{CLOTH, ClothLayer};
+use crate::objects::cloth::{CLOTH, ClothLayer, SheetSwitches};
 use crate::render::render_game_frame::{FrameContext, FrameFeature, FrameGame, StageList, StepContext, ViewContext};
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
@@ -628,6 +628,11 @@ impl<R: ModelRules> LayerOutput for ObjectLayer<R> {
             cloth.rebase(at);
         }
     }
+
+    /// Gathered into the world's assets before `finish` takes `cloth` out.
+    fn sheets(&self) -> Option<SheetSwitches> {
+        self.cloth.as_ref().map(ClothLayer::switches)
+    }
 }
 
 macro_rules! object_feature {
@@ -700,6 +705,10 @@ impl ObjectView {
             let at = object.at();
             let own = layer.slots(object).holds(slot);
             let shield = row.tags.intersects(DrawableTags::SHIELD);
+            if row.tags.intersects(CLOTH) && world.assets.sheets.hides(slot, states) {
+                // A sheet the editor hides.
+                continue;
+            }
             if !own && !shield && !row.tags.intersects(CLOTH) {
                 // Its shadow, shield or imposter: each has a rule of its own.
                 shown.instances.push((slot, fade));
@@ -843,6 +852,16 @@ fn object_lod_scale(game: GameId, view: &View) -> f32 {
         GameId::HaloReach => collection_lod_scale(view),
         _ => view.fov_scale,
     }
+}
+
+/// The distance from Reach on that the level of detail of `object` reads in
+/// `view`, before a dead unit lengthens it: to its own sphere, times the view's
+/// scale. Halo 4 keeps it in the object's render info (Sapien 0x140ADF81D,
+/// `[+0x108]`). `None`: an object without a definition.
+pub(crate) fn object_lod_distance_in(states: &ObjectStates, object: ObjectIndex, view: &View) -> Option<f32> {
+    let (_, sphere) = measured(states, object)?;
+    let distance = blam_sim::visibility::visibility_collection::object_lod_distance(view, sphere.center, sphere.radius);
+    Some(distance * object_lod_scale(states.objects().game, view))
 }
 
 /// The distances of `object` and the sphere they are measured to: its own at the
@@ -1052,5 +1071,48 @@ mod tests {
         let (permutations, instances) = same_names(&near, &far, &[Some(1), None, Some(1)], 0b10);
         assert_eq!(*permutations, [Some(0), Some(0), None, Some(0)]);
         assert_eq!(instances, 0b101);
+    }
+
+    /// With `BLAM_TEST_H3EK`: Halo 3's Covenant cruiser names an LOD render
+    /// model (`cov_cruiser_lod`). It loads as the object's far model, draws in
+    /// the near one's place when the page asks for the far model, and its
+    /// meshes bind none of the cruiser's nodes past the last.
+    #[test]
+    fn a_shipped_model_carries_its_lod_model() {
+        use blam_sim::objects::object_definitions::FarModelKind;
+        use crate::harness::world_shot::WorldShot;
+
+        let path = r"objects\vehicles\cov_cruiser\cov_cruiser";
+        let Some(mut shot) = WorldShot::object(GameId::Halo3, (b"scen", path)) else { return };
+        let world = &shot.preview.world;
+        let objects = world.objects.objects();
+        let (object, _) = objects.iter().find(|(object, _)| objects.definition_of(*object).is_some_and(|definition| definition.tag.path.eq_ignore_ascii_case(path))).expect("the cruiser");
+        let definition = objects.definition_of(object).expect("its definition");
+        let far = definition.far_model.as_ref().expect("an LOD model");
+        assert!(matches!(far.kind, FarModelKind::LodRenderModel));
+        assert!(far.model.render_model.path.ends_with("cov_cruiser_lod"), "{:?}", far.model.render_model);
+        let nodes = definition.model.as_ref().expect("the cruiser's model").nodes.len();
+
+        let camera = shot.opening_camera().view(blam_sim::game::game_rules::GameRules::of(Some(GameId::Halo3)).camera, [640, 360]);
+        let mut input = shot.input(camera);
+        let mut drawn = |shot: &mut WorldShot, shown: ShownModel| {
+            let mut studio = crate::render::render_studio::StudioInput::clone(input.studio.as_deref().expect("an object page"));
+            studio.shown = shown;
+            input.studio = Some(Arc::new(studio));
+            let frame = shot.frame(&input);
+            let instances = &shot.preview.world.instances;
+            let mut slots: Vec<u32> = frame.visible.set.instances.iter().map(|&(slot, _)| slot).filter(|&slot| instances.get(slot).object == Some(object)).collect();
+            slots.sort_unstable();
+            slots
+        };
+        let near = drawn(&mut shot, ShownModel::Model);
+        let lod = drawn(&mut shot, ShownModel::FarModel);
+        assert!(!near.is_empty() && !lod.is_empty(), "near {near:?}, far {lod:?}");
+        assert!(lod.iter().all(|slot| !near.contains(slot)), "the far model draws in the near one's place: {near:?} {lod:?}");
+        let world = &shot.preview.world;
+        for slot in lod {
+            let mesh = &world.assets.meshes[world.instances.get(slot).mesh.0 as usize].desc;
+            assert!(mesh.nodes.iter().all(|&node| usize::from(node) < nodes.max(1)), "an LOD mesh binds past the cruiser's nodes: {:?}", mesh.nodes);
+        }
     }
 }

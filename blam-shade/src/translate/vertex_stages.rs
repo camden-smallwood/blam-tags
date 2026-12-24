@@ -7,8 +7,11 @@
 //! their values under names instead of register numbers. All of them are rows
 //! of four, a lone number in `x`:
 //!
-//! - `u_texture_rows[10]`, `u_tint_facing`, `u_tint_glancing`: what the
-//!   shader and its animations give;
+//! - `u_texture_rows[10]`, `u_tints[6]`: what the shader and its animations
+//!   give. The tints are Halo 2's `Vn10` to `Vn15` (c202 to c207; a pass's
+//!   `Vn n` is c(192 + n), MCC Sapien `0xA7ECAB`): the first two the color
+//!   facing the eye and at a glancing angle, which Halo CE's model has too;
+//!   `u_water_rows[5]`: c21 to c25 of a `water` shader's draw (`0x8120C0`);
 //! - `u_object[3]`, `u_bones[192]` (`[3]` for a mesh of one node),
 //!   `u_object_center`: the placement, three rows for each node, and the
 //!   middle of the object in the world (`w` 1; without it the placement's own
@@ -204,6 +207,37 @@ pub(super) enum Program {
     LightFrustumTarget,
     /// `LightFrustum` with a detail map at `tc4`.
     LightFrustumDetail,
+    /// `LightFrustum` without the eye: the frustum light's diffuse pass of a
+    /// shader without specular, and the first person's.
+    LightFrustumNoEye,
+    /// `LightFrustumNoEye` with a detail map at `tc3`.
+    LightFrustumNoEyeDetail,
+    /// `LightFrustumNoEye` reading its albedo from the texaccum target: the
+    /// falloff in `tc0.z` and the fog, none in a color.
+    LightFrustumNoEyeTarget,
+    /// `lightmap_dynamic_tex_change_color`: base at `tc0` and `tc1`, the two
+    /// lightmap colors by the light's vectors in the first color, the
+    /// specular tints by the eye in the second.
+    LightmapChangeColor,
+    /// `LightmapChangeColor` with the reflection vector in `tc2`.
+    LightmapChangeColorEnv,
+    /// `lightmap_dynamic_tex_change_color_default`: base and bump, the two
+    /// light vectors in tangent space.
+    LightmapChangeColorDefault,
+    /// `stencil_env_super_fast`: the reflection vector in `tc0`, the tints by
+    /// the eye.
+    EnvironmentSuperFast,
+    /// `transparent_simple_world`: the map as it lies, and the vertex's
+    /// color.
+    SimpleWorld,
+    /// `water_pool`: the bump map laid by position, the frame behind at the
+    /// pixel twice, the sun's spot.
+    WaterPool,
+    /// `water_pool_static`: the frame behind not held to the screen, and a
+    /// refraction map at `tc2`.
+    WaterPoolStatic,
+    /// `water_static`: the ocean's static passes, faded by the water's fog.
+    WaterStatic,
     /// Halo CE's `model.vsh`.
     CeModel,
     /// Shared output of CE's model and environment fog-screen vertices.
@@ -267,7 +301,7 @@ impl Stage {
 }
 
 /// Halo 2's vertex shaders our stages were written from.
-pub(super) const HALO2_PROGRAMS: [(&str, Program); 32] = [
+pub(super) const HALO2_PROGRAMS: [(&str, Program); 47] = [
     ("transparent_generic_default", Program::Default),
     ("transparent_generic_reflection", Program::Reflection),
     ("transparent_generic_offset", Program::Offset),
@@ -300,6 +334,24 @@ pub(super) const HALO2_PROGRAMS: [(&str, Program); 32] = [
     ("lightaccum_frustum_tex", Program::LightFrustum),
     ("lightaccum_frustum", Program::LightFrustumTarget),
     ("lightaccum_frustum_tex_detail", Program::LightFrustumDetail),
+    // The kit's files below each match the program they are listed with
+    // line for line.
+    ("lightaccum_frustum_no_specular_tex", Program::LightFrustumNoEye),
+    ("lightaccum_frustum_tex_first_person", Program::LightFrustumNoEye),
+    ("lightaccum_frustum_no_specular_tex_detail", Program::LightFrustumNoEyeDetail),
+    ("lightaccum_frustum_tex_first_person_detail", Program::LightFrustumNoEyeDetail),
+    ("lightaccum_frustum_tex_first_person_change_color", Program::LightFrustumNoEyeDetail),
+    ("lightaccum_frustum_no_specular", Program::LightFrustumNoEyeTarget),
+    // `water_edge_blend` is `texture_camera`: one map through `Cn0`.
+    ("water_edge_blend", Program::TextureCamera),
+    ("lightmap_dynamic_tex_change_color", Program::LightmapChangeColor),
+    ("lightmap_dynamic_tex_change_color_env", Program::LightmapChangeColorEnv),
+    ("lightmap_dynamic_tex_change_color_default", Program::LightmapChangeColorDefault),
+    ("stencil_env_super_fast", Program::EnvironmentSuperFast),
+    ("transparent_simple_world", Program::SimpleWorld),
+    ("water_pool", Program::WaterPool),
+    ("water_pool_static", Program::WaterPoolStatic),
+    ("water_static", Program::WaterStatic),
 ];
 
 /// Halo CE's, without the `_m` of a file for skinned vertices.
@@ -719,16 +771,64 @@ impl Program {
             Self::LightFrustum => (LIGHT_FRUSTUM, ""),
             Self::LightFrustumTarget => (LIGHT_FRUSTUM, SCREEN),
             Self::LightFrustumDetail => (LIGHT_FRUSTUM, DETAIL),
+            Self::LightFrustumNoEye => (LIGHT_FRUSTUM_NO_EYE, ""),
+            Self::LightFrustumNoEyeDetail => (LIGHT_FRUSTUM_NO_EYE, "v_tc3.xy = base * u_texture_rows[1].xy + u_texture_rows[1].zw;"),
+            Self::LightFrustumNoEyeTarget => (
+                LIGHT_FRUSTUM_NO_EYE,
+                "v_tc0 = vec4((gl_Position.xy + gl_Position.w) * 0.5, falloff, gl_Position.w);
+    v_color0 = vec4(1.0);
+    v_fog = falloff;",
+            ),
+            Self::LightmapChangeColor => (LIGHTMAP_CHANGE_COLOR, ""),
+            Self::LightmapChangeColorEnv => (LIGHTMAP_CHANGE_COLOR, "v_tc2.xyz = normal * dot(normal, to_eye) * u_reflection_scale.x - to_eye;"),
+            Self::LightmapChangeColorDefault => (
+                "vec2 base = uv.xy * u_texture_rows[0].xy + u_texture_rows[0].zw;
+    v_tc0.xy = base;
+    v_tc1.xy = base;
+    v_tc2.xy = base * u_texture_rows[2].xy + u_texture_rows[2].zw;
+    v_tc3.xyz = tangent_space(-u_light_direct.xyz, tangent, binormal, normal);
+    v_color0 = vec4(1.0);
+    v_color1 = vec4(tangent_space(-u_light_indirect.xyz, tangent, binormal, normal) * 0.5 + 0.5, 1.0);",
+                "",
+            ),
+            // The tints by the eye in the first color are the stage's own.
+            Self::EnvironmentSuperFast => ("v_tc0.xyz = normal * dot(normal, to_eye) * u_reflection_scale.x - to_eye;", ""),
+            Self::SimpleWorld => (
+                "v_tc0.xy = uv.xy;
+    v_color0 = vec4(a_lightmap_color, 1.0);",
+                "",
+            ),
+            Self::WaterPool => (
+                WATER_POOL,
+                "v_tc1.xy = max(min(screen.xy / screen.w, water_row(0).x), 0.0);
+    v_tc2.xy = v_tc1.xy;",
+            ),
+            Self::WaterPoolStatic => (
+                WATER_POOL,
+                "v_tc1 = vec4(screen.xyz / screen.w, 1.0);
+    v_tc2.xy = uv.xy * u_texture_rows[0].xy + u_texture_rows[0].zw;",
+            ),
+            Self::WaterStatic => (
+                "vec4 screen = water_screen(gl_Position);
+    v_fog = gl_Position.w * water_row(3).x + water_row(3).y;
+    v_tc0.xyz = vec3(position.xy * u_texture_rows[2].xy + u_texture_rows[2].zw, v_fog);
+    v_tc1 = vec4(screen.xyz / screen.w, 1.0);
+    v_tc2.xy = (position.xy * water_row(0).xy - water_row(1).xy) * water_row(1).zw * 0.5 + 0.5;
+    v_tc3.xy = normalize(to_eye).xy * 0.5 + 0.5;
+    v_color0 = water_row(2);
+    v_color1.rgb = water_row(4).rgb;",
+                "",
+            ),
             Self::LightSpecular => (
                 "vec2 base = uv.xy * u_texture_rows[0].xy + u_texture_rows[0].zw;
     v_tc1.xyz = tangent_space(u_light_position.xyz - position, tangent, binormal, normal);
     v_tc2.xy = base * u_texture_rows[2].xy + u_texture_rows[2].zw;
     v_tc3.xyz = tangent_space(to_eye, tangent, binormal, normal);
-    v_color0 = u_tint_facing;
-    v_color1 = u_tint_glancing;",
+    v_color0 = u_tints[0];
+    v_color1 = u_tints[1];",
                 "",
             ),
-            Self::CeModel => (CE_MODEL, ""),
+            Self::CeModel => (CE_MODEL, CE_MODEL_FOG),
             Self::CeFogScreen => (
                 "v_tc0.x = row(1, position);
     v_tc1.xy = uv.xy * u_texture_rows[0].xy;",
@@ -870,6 +970,8 @@ impl Stage {
         }
         if self.baked.is_some() {
             inputs.push_str("in vec2 a_lightmap_texcoord;\nin vec3 a_incident_radiosity;\nin vec3 a_lightmap_color;\n");
+        } else if self.program == Program::SimpleWorld {
+            inputs.push_str("in vec3 a_lightmap_color;\n");
         }
 
         let main = fill(include_str!("shaders/stage.vert"), &[("pose", pose), ("drawn", self.program.drawn_position()), ("outputs", outputs.as_str())]);
@@ -903,8 +1005,10 @@ fn pieces(text: &str) -> String {
 
 /// What the stages share, each piece with the names it is wanted by. All rows
 /// of matrices: a point's coordinate is a row's product with `(p, 1)`.
-static PIECES: [(&[&str], &str); 19] = [
+static PIECES: [(&[&str], &str); 21] = [
     (&["u_texture_rows"], "uniform vec4 u_texture_rows[10];"),
+    (&["water_row"], WATER_ROW),
+    (&["water_screen"], WATER_SCREEN),
     (&["u_reflection_scale"], "uniform vec4 u_reflection_scale;"),
     (&["u_light_direct"], "uniform vec4 u_light_direct;"),
     (&["u_light_indirect"], "uniform vec4 u_light_indirect;"),
@@ -1082,8 +1186,8 @@ const BUMPED: &str = "v_tc0.xy = uv.xy * u_texture_rows[0].xy + u_texture_rows[0
     v_tc1 = vec4(tangent.x, binormal.x, normal.x, to_eye.x);
     v_tc2 = vec4(tangent.y, binormal.y, normal.y, to_eye.y);
     v_tc3 = vec4(tangent.z, binormal.z, normal.z, to_eye.z);
-    v_color0 = u_tint_facing;
-    v_color1 = u_tint_glancing;";
+    v_color0 = u_tints[0];
+    v_color1 = u_tints[1];";
 
 const PRT: &str = "vec2 base = uv.xy * u_texture_rows[0].xy + u_texture_rows[0].zw;
     v_tc1.xy = base * u_texture_rows[2].xy + u_texture_rows[2].zw;
@@ -1119,6 +1223,74 @@ const LIGHT_GEL: &str = "vec2 base = uv.xy * u_texture_rows[0].xy + u_texture_ro
     v_color0 = vec4(vec3(clamp(dot(to_light, u_gel_rows[2].xyz) + u_gel_rows[2].w, 0.0, 1.0)), 1.0);
     v_color1 = vec4(vec3(clamp(dot(to_light, u_gel_rows[3].xyz) + u_gel_rows[3].w, 0.0, 1.0)), 1.0);";
 
+/// `LightFrustum`'s rest, for the variants that write their own.
+const LIGHT_FRUSTUM_NO_EYE: &str = "vec2 base = uv.xy * u_texture_rows[0].xy + u_texture_rows[0].zw;
+    vec3 to_light = u_light_position.xyz - position;
+    v_tc0.xy = base;
+    v_tc1.xyz = tangent_space(to_light, tangent, binormal, normal);
+    v_tc2.xy = base * u_texture_rows[2].xy + u_texture_rows[2].zw;
+    float falloff = dot(to_light, u_gel_rows[2].xyz) + u_gel_rows[2].w;
+    v_color0 = vec4(vec3(falloff), 1.0);";
+
+/// `lightmap_dynamic_tex_change_color`: `Vn11` and `Vn12`, the lightmap's
+/// direct and indirect colors, by how the surface faces `Cn8` and `Cn9`;
+/// `Vn13` and `Vn14`, the specular and glancing tints, by how it faces the
+/// eye, times `Vn15`, the lightmap's specular color. The first alpha is the
+/// direct light times c7's `w` (767.8125, MCC Sapien `0xA6E660`), the second
+/// how the eye lies along the light's reflection. Nothing is held to [0, 1]:
+/// MCC draws the kit's shaders through Direct3D 11.
+const LIGHTMAP_CHANGE_COLOR: &str = "vec2 base = uv.xy * u_texture_rows[0].xy + u_texture_rows[0].zw;
+    v_tc0.xy = base;
+    v_tc1.xy = base;
+    float direct = dot(-u_light_direct.xyz, normal);
+    float indirect = max(dot(-u_light_indirect.xyz, normal), 0.0);
+    v_color0 = vec4(u_tints[1].rgb * max(direct, 0.0) + u_tints[2].rgb * indirect, direct * 767.8125);
+    vec3 eye_unit = normalize(to_eye);
+    float eye_facing = dot(eye_unit, normal);
+    float lit = max(eye_facing, 0.0);
+    vec3 specular = u_tints[3].rgb * lit + u_tints[4].rgb * (1.0 - lit);
+    v_color1 = vec4(u_tints[5].rgb * specular, direct * eye_facing * u_reflection_scale.x - dot(-u_light_direct.xyz, eye_unit));";
+
+/// The water pools' common part. The bump map is laid by the world's x and
+/// y through `Cn2`. The sun's spot: the halfway vector of the eye and c22,
+/// raised to c22's `w` as the kit's `lit` does it (a power past 127.9961
+/// either way is -127.9961), times c25. c23 is the first color. A shader
+/// flagged `water` drawn where the BSP has a water definition gets c21 to c25
+/// from `0x8120C0` after its pass's own (MCC Sapien `0xAA7C20`, at `0xAA8234`),
+/// so c22 then holds the definition's center and the reciprocals of its
+/// extents (`water_row`), and the kit's shader takes them for the sun as the
+/// game does.
+const WATER_POOL: &str = "vec4 screen = water_screen(gl_Position);
+    v_tc0.xy = position.xy * u_texture_rows[2].xy + u_texture_rows[2].zw;
+    vec3 eye_unit = normalize(to_eye);
+    vec4 sun = water_row(1);
+    vec3 halfway = eye_unit + sun.xyz;
+    float rise = halfway.z * inversesqrt(dot(halfway, halfway));
+    float power = abs(sun.w) > 127.9961 ? -127.9961 : sun.w;
+    float spot = sun.w > 0.0 && rise > 0.0 ? pow(rise, power) : 0.0;
+    v_color0 = water_row(2);
+    v_color1 = water_row(4) * spot;
+    v_tc3.xy = eye_unit.xy * 0.5 + 0.5;";
+
+/// c21 to c25 of a draw of a `water` shader: what `0x8120C0` writes from the
+/// active BSP's first water definition after the pass's own constants (MCC
+/// Sapien `0x812340`, called by the section draw at `0xAA8234`). A draw
+/// without them leaves them 0 (c21's `w` is ½ in any), and the pass's own
+/// `Cn3` to `Cn7` stand there.
+const WATER_ROW: &str = "uniform vec4 u_water_rows[5];
+vec4 water_row(int at) {
+    return u_water_rows[0].w != 0.0 ? u_water_rows[at] : u_texture_rows[3 + at];
+}";
+
+/// The water shaders' place on the screen by c21, before its divide. The
+/// game's screen runs down and a target's rows run up, so the clip's y is
+/// turned first.
+const WATER_SCREEN: &str = "vec4 water_screen(vec4 drawn) {
+    vec4 clip = vec4(drawn.x, -drawn.y, drawn.zw);
+    vec4 c21 = water_row(0);
+    return (clip.w * c21.xzxx + clip) * c21.xyxx;
+}";
+
 const LIGHT_FRUSTUM: &str = "vec2 base = uv.xy * u_texture_rows[0].xy + u_texture_rows[0].zw;
     vec3 to_light = u_light_position.xyz - position;
     v_tc0.xy = base;
@@ -1144,7 +1316,8 @@ const PER_VERTEX_LIGHT: &str = "vec3 world_eye = tangent_space(view_back(), tang
     v_tc3 = vec4(tangent_space(a_incident_radiosity, tangent, binormal, normal_in), 1.0);
     v_color1 = vec4(a_lightmap_color, length(a_incident_radiosity));";
 
-/// `model.vsh`. Rows 4 to 7 are the ambient light, the first distant light's
+/// `model.vsh`, and `model_fogged.vsh`, which is the same with the planar fog in
+/// the first color's alpha ([`CE_MODEL_FOG`]). Rows 4 to 7 are the ambient light, the first distant light's
 /// color and the second's direction and color. The reflection fades once for
 /// the whole object, by the depth of its middle (sapien `0x61EEF0`: `+180` to
 /// `+188` of the draw's data), so a large vehicle does not lose it part by
@@ -1161,7 +1334,7 @@ const CE_MODEL: &str = "v_tc0.xy = vec2(row(0, uv), row(1, uv));
         + max(first, 0.0) * u_texture_rows[5].rgb
         + max(second, 0.0) * u_texture_rows[7].rgb, 0.0, 1.0), 0.0);
     float view = dot(normalize(to_eye), surface);
-    v_color1 = clamp(u_tint_facing * view + u_tint_glancing, 0.0, 1.0);
+    v_color1 = clamp(u_tints[0] * view + u_tints[1], 0.0, 1.0);
     if (u_texture_rows[8].x != 0.0) {
         float along = dot(view_back(), baboon_draw_eye.xyz - object_center());
         v_color1.a *= clamp((along - u_texture_rows[8].x)
@@ -1170,13 +1343,13 @@ const CE_MODEL: &str = "v_tc0.xy = vec2(row(0, uv), row(1, uv));
 
 /// The light sum of `transparent_generic_lit_m.vsh`: the ambient light, both
 /// point lights, and two distant ones, of which only the first shines through
-/// the surface, by the shader's translucency. `u_ce_light` has the ambient
-/// color, then each distant light's direction and color.
-const CE_LIGHT_ON_TRANSPARENT: &str = "float through = dot(normal, -u_ce_light[1].xyz);
+/// the surface, by the shader's translucency. `u_ce_light` is c21 to c25:
+/// each distant light's direction and color, then the ambient color.
+const CE_LIGHT_ON_TRANSPARENT: &str = "float through = dot(normal, -u_ce_light[0].xyz);
     through = clamp(max(through, -through * u_texture_rows[8].x), 0.0, 1.0);
-    float second = clamp(dot(normal, -u_ce_light[3].xyz), 0.0, 1.0);
-    v_color0.rgb = u_ce_light[0].rgb + ce_point_light(position, normal, true)
-        + through * u_ce_light[2].rgb + second * u_ce_light[4].rgb;";
+    float second = clamp(dot(normal, -u_ce_light[2].xyz), 0.0, 1.0);
+    v_color0.rgb = u_ce_light[4].rgb + ce_point_light(position, normal, true)
+        + through * u_ce_light[1].rgb + second * u_ce_light[3].rgb;";
 
 /// The transparent stages' vertex fog (the fog block of the kit's
 /// `transparent_generic*.vsh`): `F = (1 - Af)(1 - Pf)` from the window's c6 to
@@ -1204,6 +1377,10 @@ macro_rules! ce_fog_block {
         )
     };
 }
+
+/// The planar fog alone, `D0.w = Pf` (`model_fogged.vsh`): the pixel stage has
+/// the atmospheric fog from the object's own constants.
+const CE_MODEL_FOG: &str = ce_fog_block!("v_color0.a = fog_planar;");
 
 /// Glass's two maps by scale and the light on it.
 const CE_GLASS_LIGHT: &str = "v_tc0.xy = uv.xy * u_texture_rows[2].xy;

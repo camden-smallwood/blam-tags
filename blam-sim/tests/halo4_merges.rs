@@ -368,3 +368,168 @@ fn halo4_quaternion_angles_agree() {
     assert!(worst < 1e-3, "the two paths disagree by {worst}");
     assert!(direct_differs > 0);
 }
+
+// ---------------------------------------------------------------------------
+// The effects `structure_meta` starts at its flags, run in the effect world.
+// (Ported from Baboon `next/games/halo4/attached_lights.rs` and
+// `level_cheap.rs`.)
+
+const GRAV_LIFT: &str = "levels\\multi\\ca_warhouse\\fx\\ca_gravlift_warhouse_01a";
+const BURNER: &str = "levels\\multi\\ca_warhouse\\fx\\ca_burner_01a";
+const SPARK_BURST: &str = "levels\\multi\\z05_cliffside\\fx\\sparks\\spark_burst";
+const LAUNCH_PAD: &str = "levels\\firefight\\ff92_valhalla\\fx\\energy\\valhalla_launchpad_energy_rt";
+
+/// The effect world of a Halo 4 level without objects whose `structure_meta`
+/// hangs `effects` on flags (path, position, facing), a second into its run.
+fn flag_effects(tags: &blam_sim::tag_files::Tags, effects: &[(&str, [f32; 3], [f32; 3])]) -> blam_sim::effects::effect_world::EffectWorld {
+    use std::sync::Arc;
+
+    use blam_sim::animations::clip_poses::ObjectClips;
+    use blam_sim::effects::effect_world::EffectWorld;
+    use blam_sim::effects::effects::started::PlacedEffect;
+    use blam_sim::effects::particles::collision_heap::ParticleHeap;
+    use blam_sim::effects::surroundings::GridSurroundings;
+    use blam_sim::game::world_clock::WorldClock;
+    use blam_sim::objects::carried::carried;
+    use blam_sim::objects::object_placement::LevelObjects;
+    use blam_sim::objects::object_states::{ObjectMoment, ObjectStates};
+    use blam_sim::scenario::structure_meta_halo4::flag_transform;
+    use blam_tags_definitions::runtime::TagReference;
+
+    let objects = Arc::new(LevelObjects { game: GameId::Halo4, ..LevelObjects::default() });
+    let placed: Vec<PlacedEffect> = (0u32..)
+        .zip(effects)
+        .map(|(placement, (path, position, facing))| PlacedEffect {
+            effect: TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: (*path).to_owned() },
+            frame: flag_transform(*position, *facing),
+            cluster: None,
+            placement,
+        })
+        .collect();
+    let mut states = ObjectStates::new(Arc::clone(&objects), &ObjectClips::new(tags));
+    let mut world = EffectWorld::new(&objects, carried(&objects, tags), &placed, Arc::new(GridSurroundings::default()), tags);
+    let (mut clock, mut heap) = (WorldClock::for_game(GameId::Halo4), ParticleHeap::default());
+    for _ in 0..30 {
+        let step = clock.advance_ticks(1);
+        let moment = ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &[] };
+        states.step(&moment);
+        world.step(&states, &mut heap, &moment);
+    }
+    world
+}
+
+/// A light an effect made, as it shines.
+#[derive(Debug)]
+struct Shine {
+    cheap: bool,
+    /// Where it was listed.
+    point: [f32; 3],
+    position: [f32; 3],
+    forward: [f32; 3],
+    color: [f32; 3],
+    end: f32,
+}
+
+/// The lit lights that effects made on no object.
+fn made_lights(world: &blam_sim::effects::effect_world::EffectWorld) -> Vec<Shine> {
+    use blam_sim::objects::light_definitions::LitLight;
+    world
+        .lights
+        .iter()
+        .filter(|light| light.made_by_effect && light.object.is_none())
+        .filter_map(|light| {
+            let (position, forward, color, end) = match light.lit.as_ref()? {
+                LitLight::Halo4(lit) => (lit.position, lit.forward, lit.color, lit.end),
+                LitLight::Reach(lit) => (lit.position, lit.forward, lit.color, lit.range[0]),
+                _ => return None,
+            };
+            Some(Shine { cheap: light.cheap, point: light.search.point, position, forward, color, end })
+        })
+        .collect()
+}
+
+fn far(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// ca_warhouse's grav lift effect adds its cheap light at its flag, lit, and
+/// the light follows the flag. The controls: the valhalla launch pad effect
+/// (particles only) and no effect add none.
+#[test]
+fn warhouse_grav_lift_effect_adds_its_cheap_light() {
+    let Some((kit, _)) = kit() else { return };
+    let tags = kit.tags();
+    let at = [10.0, 20.0, 3.0];
+    let lights: Vec<_> = made_lights(&flag_effects(&tags, &[(GRAV_LIFT, at, [0.0; 3])])).into_iter().filter(|light| light.cheap).collect();
+    eprintln!("grav lift cheap lights: {lights:?}");
+    assert!(!lights.is_empty(), "the grav lift's cheap light is not added");
+    for light in &lights {
+        assert!(light.color.iter().any(|c| *c > 0.0) && light.end > 0.0, "{light:?}");
+        assert!(far(light.point, at) < 10.0, "far from its flag: {light:?}");
+    }
+    let moved: Vec<_> = made_lights(&flag_effects(&tags, &[(GRAV_LIFT, [110.0, 20.0, 3.0], [0.0; 3])])).into_iter().filter(|light| light.cheap).collect();
+    assert_eq!(moved.len(), lights.len());
+    assert!((moved[0].position[0] - lights[0].position[0] - 100.0).abs() < 1e-3, "the light follows its flag");
+    assert!(made_lights(&flag_effects(&tags, &[(LAUNCH_PAD, [0.0; 3], [0.0; 3])])).is_empty(), "the control: a particles-only effect adds none");
+    assert!(made_lights(&flag_effects(&tags, &[])).is_empty(), "the control: nothing started, nothing lit");
+}
+
+/// ca_warhouse's burner effect adds its `light` at its flag, lit; moving the
+/// flag moves it, and a quarter turn of the flag about up turns its forward
+/// with it. The controls: the grav lift (a cheap light only) adds no `light`,
+/// and no effect adds none.
+#[test]
+fn warhouse_burner_effect_adds_its_marker_light() {
+    use blam_sim::scenario::structure_meta_halo4::flag_transform;
+    use blam_tags::math::matrix_math::transform_vector;
+    let Some((kit, _)) = kit() else { return };
+    let tags = kit.tags();
+    let at = [10.0, 20.0, 3.0];
+    let marker_lights = |position: [f32; 3], facing: [f32; 3], path: &str| -> Vec<_> {
+        made_lights(&flag_effects(&tags, &[(path, position, facing)])).into_iter().filter(|light| !light.cheap).collect()
+    };
+    let lights = marker_lights(at, [0.0; 3], BURNER);
+    eprintln!("burner lights: {lights:?}");
+    assert!(!lights.is_empty(), "the burner's light is not added");
+    for light in &lights {
+        assert!(light.color.iter().any(|c| *c > 0.0) && light.end > 0.0, "{light:?}");
+        assert!(far(light.point, at) < 10.0, "far from its flag: {light:?}");
+    }
+    let moved = marker_lights([110.0, 20.0, 3.0], [0.0; 3], BURNER);
+    assert_eq!(moved.len(), lights.len());
+    assert!((moved[0].position[0] - lights[0].position[0] - 100.0).abs() < 1e-3, "the light follows its flag");
+    let quarter = [std::f32::consts::FRAC_PI_2, 0.0, 0.0];
+    let turned = marker_lights(at, quarter, BURNER);
+    let (turned, rest) = (&turned[0], &lights[0]);
+    // The part's own forward: the unturned flag's columns undone.
+    let unturned = flag_transform(at, [0.0; 3]);
+    let local: [f32; 3] = std::array::from_fn(|c| (0..3).map(|i| unturned[3 * c + i] * rest.forward[i]).sum());
+    let expected = transform_vector(&flag_transform(at, quarter), local);
+    assert!((0..3).any(|k| (expected[k] - rest.forward[k]).abs() > 1e-2), "the control: the quarter turn moves this forward");
+    assert!((0..3).all(|k| (turned.forward[k] - expected[k]).abs() < 1e-3), "the light turns with its flag: {:?} vs {expected:?}", turned.forward);
+    assert!(marker_lights([0.0; 3], [0.0; 3], GRAV_LIFT).is_empty(), "the control: a cheap light is not a `light`");
+    assert!(made_lights(&flag_effects(&tags, &[])).is_empty(), "the control: nothing started, nothing lit");
+}
+
+/// z05_cliffside's spark burst, an effect at a `structure_meta` flag, starts
+/// with its cheap particle emitters, and the world takes up the type library
+/// they run by. The controls: the warhouse grav lift (a cheap light, no
+/// emitter) and no effect start none and take no library.
+#[test]
+fn cliffside_spark_burst_flag_emits_cheap_particles() {
+    use blam_sim::effects::effects::definition::{EffectDefinition, EffectPartKind};
+    let Some((kit, _)) = kit() else { return };
+    let tags = kit.tags();
+    let emitters = |path: &str| -> usize {
+        let effect = tags.runtime::<EffectDefinition>((b"effe", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        effect.events.iter().flat_map(|event| &event.parts).filter(|part| matches!(part.kind, EffectPartKind::CheapEmitter(_))).count()
+    };
+    let sparks = flag_effects(&tags, &[(SPARK_BURST, [1.0, 2.0, 3.0], [0.0; 3])]);
+    eprintln!("spark burst: {} cheap emitters, notes {:?}", emitters(SPARK_BURST), tags.report().notes());
+    assert!(emitters(SPARK_BURST) >= 1, "its cheap emitter part is read");
+    assert!(sparks.cheap.library().is_some(), "the world runs its emitters");
+    let lift = flag_effects(&tags, &[(GRAV_LIFT, [1.0, 2.0, 3.0], [0.0; 3])]);
+    assert_eq!(emitters(GRAV_LIFT), 0, "the control: no emitter in the grav lift");
+    assert!(lift.cheap.library().is_none(), "the control: no emitter, no cheap particles");
+    assert!(flag_effects(&tags, &[]).cheap.library().is_none(), "the control: nothing started");
+}

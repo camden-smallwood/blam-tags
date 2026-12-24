@@ -122,10 +122,33 @@ pub enum Dx9Target {
     Constant { register: u32, component: usize },
     /// One of the rows of the maps' transforms.
     Row { row: usize, component: usize },
-    /// The tint toward the eye, or at a glancing angle.
-    Tint { facing: bool, component: usize },
+    /// One of the [`Dx9Tints`] registers, from 0 for `Vn10`.
+    Tint { register: usize, component: usize },
     /// A component of the direct or indirect vertex light vector.
     LightVector { direct: bool, component: usize },
+}
+
+/// How many [`Dx9Tints`] registers there are.
+pub const DX9_TINT_REGISTERS: usize = 6;
+
+/// Halo 2's vertex registers `Vn10` to `Vn15` (c202 to c207: a pass's `Vn n`
+/// is c(192 + n), MCC Sapien `0xA7ECAB`), what a pass's `Vn` constants and
+/// their animations give them, from 0 for `Vn10`. The first two are the tint
+/// facing the eye and at a glancing angle, which Halo CE's model has too; the
+/// lightmap pass of a change-color shader reads all six (the lightmap's
+/// direct, indirect and specular colors, and the specular tints).
+#[derive(Debug, Clone)]
+pub struct Dx9Tints {
+    pub values: [[f32; 4]; DX9_TINT_REGISTERS],
+    /// The animations of each register's components.
+    pub animated: [Vec<Dx9AnimatedTint>; DX9_TINT_REGISTERS],
+}
+
+impl Default for Dx9Tints {
+    /// White, as a register no constant fills reads to our stages.
+    fn default() -> Self {
+        Self { values: [[1.0; 4]; DX9_TINT_REGISTERS], animated: Default::default() }
+    }
 }
 
 /// A pass with everything the shader's tag gives it.
@@ -163,11 +186,11 @@ pub struct Dx9DrawPass {
     /// Pixel constants by the name the kit's source declares them with, where
     /// the number is known once the shader is translated.
     pub named: Vec<(&'static str, [f32; 4])>,
-    /// The rows of the maps' transforms. A vertex stage that is the kit's own
-    /// text has row `n` as its register `c(10 + n)`.
+    /// The rows of the maps' transforms. A Halo CE vertex stage that is the
+    /// kit's own text has row `n` as its register `c(10 + n)`; a Halo 2 one,
+    /// as the pass's `Cn n`, `c(18 + n)` (MCC Sapien `0xA7ED5A`).
     pub texture_rows: [[f32; 4]; DX9_TEXTURE_ROWS],
-    pub tint_facing: [f32; 4],
-    pub tint_glancing: [f32; 4],
+    pub tints: Dx9Tints,
     /// Halo CE's `scale first map with distance` (0x7B1800, 0x7B22D0): the
     /// scales in rows 0 and 1 times the depth of the object along the view.
     pub first_map_by_distance: bool,
@@ -184,6 +207,11 @@ pub struct Dx9DrawPass {
     /// the kit's shaders declare and no `#const` fills, with their number from
     /// 0. Turned with the camera (`rasterizer_water_draw`).
     pub carried_bumps: Vec<(u32, u8)>,
+    /// Halo 2: the pass is one of a `water` shader's, so each section draw
+    /// writes pixel c0 to c2 from the active BSP's first water definition
+    /// over the pass's own values (MCC Sapien `0xAA8208` → `0x812340`, after
+    /// the pass's constants at `0xAA8190`).
+    pub water_section: bool,
     /// How often the pass needs a copy of the frame.
     pub copies_frame: Option<CopyWhen>,
     /// The vectors a lightmap pass lights by where the draw has no light
@@ -197,8 +225,6 @@ pub struct Dx9DrawPass {
     /// One component of a row that a stage reads as a value, and the value
     /// animations that replace it (0x6DE0F0): row, component.
     pub animated_row_values: Vec<(usize, usize, Vec<Dx9Animation>)>,
-    pub animated_tint_facing: Vec<Dx9AnimatedTint>,
-    pub animated_tint_glancing: Vec<Dx9AnimatedTint>,
     /// Halo CE reworks its rows and constants by its own functions.
     pub own_animation: Option<Arc<CeModelAnimation>>,
     /// A Halo CE structure's base map moving along U and V: the `w` of rows 1
@@ -243,21 +269,19 @@ impl Dx9DrawPass {
             constants: Vec::new(),
             named: Vec::new(),
             texture_rows: [[0.0; 4]; DX9_TEXTURE_ROWS],
-            tint_facing: [1.0; 4],
-            tint_glancing: [1.0; 4],
+            tints: Dx9Tints::default(),
             first_map_by_distance: false,
             change_colors: Vec::new(),
             camo_amounts: Vec::new(),
             externs: Vec::new(),
             carried_bumps: Vec::new(),
+            water_section: false,
             copies_frame: None,
             light_direct: [0.0; 3],
             light_indirect: [0.0; 3],
             animated_constants: Vec::new(),
             animated_rows: Vec::new(),
             animated_row_values: Vec::new(),
-            animated_tint_facing: Vec::new(),
-            animated_tint_glancing: Vec::new(),
             own_animation: None,
             base_scroll: None,
             glows: None,

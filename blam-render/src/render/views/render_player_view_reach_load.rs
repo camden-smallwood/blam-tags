@@ -5,7 +5,7 @@
 //! the one of the earlier layer draws first.
 
 use blam_sim::decorators::decorator_bake::{PlacedDecorators, PlacedSet, baked_light, decorator_patch_bake};
-use blam_sim::decorators::decorator_placement_reach::scatter;
+use blam_sim::decorators::decorator_placement_reach::shown_placements;
 use blam_sim::decorators::decorator_rules::DecoratorRules;
 use blam_sim::decorators::decorator_set_patch::DECORATOR_SET_GROUP;
 use blam_sim::decorators::decorator_tag_definitions::DecoratorSetDefinition;
@@ -138,7 +138,7 @@ fn objects(cx: &LoadCx<'_>, sky: bool) -> Result<ScenePart, LoadError> {
     if opened_decorator_set(cx).is_some() {
         return layer::<ObjectLayer<ReachModelRules>>(|_| Ok(None));
     }
-    let (sink, output) = ObjectLayer::build(cx, ReachModelRules, sky)?;
+    let (sink, output) = ObjectLayer::build(cx, ReachModelRules { world: cx.kind }, sky)?;
     Ok(sink.into_part(Some(Box::new(output))))
 }
 
@@ -162,7 +162,7 @@ fn opened_decorator_set(cx: &LoadCx<'_>) -> Option<TagReference> {
 /// and a level draw it alike.
 fn decorator_patch(cx: &LoadCx<'_>, tag: TagReference) -> PlacedDecorators {
     let definition = cx.tags.noted(cx.tags.runtime::<DecoratorSetDefinition>(&tag, &()));
-    let placements = definition.as_deref().map(|set| scatter(set, *cx.decorators)).unwrap_or_default();
+    let placements = definition.as_deref().map(|set| shown_placements(set, *cx.decorators)).unwrap_or_default();
     let light = baked_light().map(|channel| channel * cx.decorators.light);
     decorator_patch_bake(PlacedSet { tag: Some(tag), definition }, &placements, &DecoratorRules::REACH, light)
 }

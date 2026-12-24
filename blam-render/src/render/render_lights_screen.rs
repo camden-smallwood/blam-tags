@@ -674,4 +674,23 @@ mod tests {
         let cheap = light(DistanceRange { start: 8.0, end: 10.0 }, 2.0);
         assert_eq!([1.0, 3.0, 4.0, 9.0, 10.0].map(|d| cheap.alpha(d, 0.785, Some(3.0))), [0.0, 0.5, 1.0, 0.5, 0.0]);
     }
+
+    /// A light adds `ONE, ONE`; one whose color is below zero takes away by
+    /// the reverse subtract (H4 Sapien 0x140C5F58F sets blend mode 0x12 for
+    /// it, 0x140C5F5C2 mode 1 for the others). Only red, green and blue are
+    /// written (0x140C5F5D3 writes mask 7): alpha stays as it is, and depth is
+    /// never written.
+    #[test]
+    fn the_light_state_adds_or_takes_away_colour_alone() {
+        let ones = |operation| wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation };
+        let add = screen_light_state(false);
+        let subtract = screen_light_state(true);
+        assert_eq!(add.blend[0].state().map(|state| state.color), Some(ones(wgpu::BlendOperation::Add)));
+        assert_eq!(subtract.blend[0].state().map(|state| state.color), Some(ones(wgpu::BlendOperation::ReverseSubtract)));
+        for state in [&add, &subtract] {
+            assert!(!state.depth_write);
+            assert_eq!(state.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
+            assert_ne!(state.write_mask[0] & wgpu::ColorWrites::ALPHA.bits() as u8, wgpu::ColorWrites::ALPHA.bits() as u8);
+        }
+    }
 }

@@ -398,4 +398,76 @@ mod tests {
         }
         assert!(state.angle.abs() < 1e-4);
     }
+
+    /// 06a's `sentinelhq_1b`: its clusters take `interior_atmos_fog_med` or
+    /// `_short`, whose patchy fog is `research_indoor_fog`. From the first
+    /// structure centre whose fog draws patchy fog, the frame draws the
+    /// layers right before the composite, on the side of the transparents
+    /// the tag names, and the fog changes the picture. The control: the
+    /// composite with no quad gives the picture without patchy fog back.
+    mod kit {
+        use std::sync::Arc;
+
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::game::game_rules::GameRules;
+        use blam_sim::scenario::scenario_zone_sets::BspSelection;
+        use blam_sim::structures::cluster_partitions::engine_point;
+        use blam_tags::game::GameId;
+
+        use crate::harness::gates::compare;
+        use crate::harness::world_shot::WorldShot;
+        use crate::render::render_frame_ids::StageId;
+        use crate::render::render_instance::DrawableTags;
+        use crate::render::render_stages::StageView;
+        use crate::render::render_visibility::VisibleSet;
+        use crate::render::render_world::WorldRef;
+
+        const SIZE: [u32; 2] = [640, 360];
+        const LSB: f32 = 1.0 / 255.0;
+        const PATCHY: [StageId; 2] = [StageId::PatchyFogLayers, StageId::PatchyFog];
+
+        #[test]
+        fn sentinelwalls_06a_draws_its_patchy_fog() {
+            let game = GameId::Halo2;
+            let scenario = r"scenarios\solo\06a_sentinelwalls\06a_sentinelwalls";
+            let Some(mut shot) = WorldShot::level(game, scenario, Some(BspSelection::SingleBsp(1))) else { return };
+            let centres: Vec<[f32; 3]> = {
+                let world = &shot.preview.world;
+                let world = WorldRef { assets: &world.assets, instances: &world.instances, objects: &world.objects };
+                (0..world.instances.len() as u32)
+                    .filter(|&slot| world.instance(slot).tags.intersects(DrawableTags::STRUCTURE))
+                    .map(|slot| world.sphere(slot).center)
+                    .collect()
+            };
+            let rules = GameRules::of(Some(game)).camera;
+            let chosen = centres.into_iter().take(400).find_map(|centre| {
+                let camera = FlyingCamera { position: engine_point(centre), ..FlyingCamera::default() };
+                let input = shot.input(camera.view(rules, SIZE));
+                let frame = shot.frame(&input);
+                frame.stages.stages.iter().any(|stage| stage.id == StageId::PatchyFog).then_some(input)
+            });
+            let input = chosen.unwrap_or_else(|| panic!("{scenario}: no structure centre sees patchy fog"));
+            let with = shot.draw(&input);
+            assert!(with.stats.pipelines_failed == 0 && with.stats.errors.is_empty(), "{scenario}: {:?}", with.stats.errors);
+            let ids: Vec<StageId> = with.frame.stages.stages.iter().map(|stage| stage.id).collect();
+            let at = |id: StageId| ids.iter().position(|known| *known == id);
+            let (layers, composite) = (at(StageId::PatchyFogLayers).expect("the layers"), at(StageId::PatchyFog).expect("the composite"));
+            assert_eq!(composite, layers + 1, "{scenario}: {ids:?}");
+            let behind = with.frame.game.halo2().expect("a Halo 2 view").patchy.below_plane;
+            if let Some(transparents) = at(StageId::Transparents) {
+                assert_eq!(composite < transparents, behind, "{scenario}: the patchy fog is on the wrong side of the transparents: {ids:?}");
+            }
+
+            let without = shot.draw_changed(&input, |frame| frame.stages.stages.retain(|stage| !PATCHY.contains(&stage.id)));
+            assert!(compare(&with.ldr, &without.ldr, LSB).differing > 0, "{scenario}: the patchy fog changed nothing");
+            let empty = shot.draw_changed(&input, |frame| {
+                for stage in frame.stages.stages.iter_mut().filter(|stage| stage.id == StageId::PatchyFog) {
+                    if let Some(own) = stage.view.as_mut() {
+                        *own = Arc::new(StageView { view: own.view, visible: Some(VisibleSet::default()), viewport: own.viewport });
+                    }
+                }
+            });
+            assert_eq!(compare(&empty.ldr, &without.ldr, LSB).differing, 0, "{scenario}: a composite with nothing to draw changed the picture");
+        }
+    }
 }

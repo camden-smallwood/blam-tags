@@ -15,7 +15,7 @@ use blam_tags::bitmap::SamplerKind;
 use super::translate_halo2::ConstantBinding;
 use super::vertex_stages::{fault, read};
 use super::{
-    Dx9Pixel, RegisterConstant, SamplerBinding, component_count, convert_assignments, copy_char, float_literal, global_declaration,
+    Dx9Pixel, RegisterConstant, SamplerBinding, closing, component_count, convert_assignments, copy_char, float_literal, global_declaration,
     pixel_stage, preprocessed, refusing, renamed, rewrite_registers, shaded_depth, statement_head, translate_statement, word_end,
 };
 use crate::hlsl::parse::{TextureKind, Type};
@@ -167,14 +167,26 @@ fn splat_scalars(code: &str, widths: &HashMap<String, usize>) -> String {
 
 /// Calls whose result keeps their arguments' width, component by component:
 /// a cut to three wide passes through them to their arguments.
-const COMPONENT_WISE: [&str; 7] = ["saturate", "abs", "frac", "lerp", "min", "max", "clamp"];
+const COMPONENT_WISE: [&str; 8] = ["saturate", "abs", "frac", "lerp", "min", "max", "clamp", "pow"];
 
-/// The `float4` words of `value` a cut to three wide can reach, each as
-/// `(end, depth)`: outside every other call (whose parameter decides), `depth`
-/// the brackets and [`COMPONENT_WISE`] calls around it; and whether the value
-/// reads something three wide where the cut reaches (a three-letter swizzle or
-/// a `float3` local).
-fn reachable_float4s(value: &str, widths: &HashMap<String, usize>) -> (Vec<(usize, usize)>, bool) {
+/// A `float4` a cut to three wide can reach.
+struct Float4 {
+    /// Where it ends in the value.
+    end: usize,
+    /// The brackets and [`COMPONENT_WISE`] calls around it.
+    depth: usize,
+    /// A local or a parameter, rather than a register or a member of the
+    /// input. Only those of known width decide a cut: beside an unknown call,
+    /// `texture(...) * c[0]`, a register stays four wide.
+    named: bool,
+}
+
+/// The `float4`s of `value` a cut to three wide can reach: outside every
+/// other call (whose parameter decides), each a local, a register read whole
+/// (`c[0]`) or a member of the input (`i.D0`, which is `vec4` here); and
+/// whether the value reads something three wide where the cut reaches (a
+/// three-letter swizzle or a `float3` local).
+fn reachable_float4s(value: &str, widths: &HashMap<String, usize>) -> (Vec<Float4>, bool) {
     let bytes = value.as_bytes();
     let mut words = Vec::new();
     let mut three = false;
@@ -189,13 +201,31 @@ fn reachable_float4s(value: &str, widths: &HashMap<String, usize>) -> (Vec<(usiz
             let end = word_end(bytes, at);
             let word = &value[at..end];
             let member = at > 0 && bytes[at - 1] == b'.';
-            if open.iter().all(|&through| through) {
+            let reached = open.iter().all(|&through| through);
+            // A register read whole: a narrower constant is read with its
+            // components.
+            if !member
+                && word == "c"
+                && bytes.get(end) == Some(&b'[')
+                && let Some(close) = closing(bytes, end)
+            {
+                if reached && bytes.get(close + 1) != Some(&b'.') {
+                    words.push(Float4 { end: close + 1, depth: open.len(), named: false });
+                }
+                call = None;
+                at = close + 1;
+                continue;
+            }
+            let swizzle = word.len() <= 4 && word.bytes().all(|b| b"rgbaxyzw".contains(&b));
+            if reached && member && swizzle {
+                three |= word.len() == 3;
+            } else if reached && !matches!(bytes.get(end), Some(b'.' | b'(' | b'[')) {
                 if member {
-                    three |= word.len() == 3 && word.bytes().all(|b| b"rgbaxyzw".contains(&b));
-                } else if !matches!(bytes.get(end), Some(b'.' | b'(' | b'[')) {
+                    words.push(Float4 { end, depth: open.len(), named: false });
+                } else {
                     three |= widths.get(word) == Some(&3);
                     if widths.get(word) == Some(&4) {
-                        words.push((end, open.len()));
+                        words.push(Float4 { end, depth: open.len(), named: true });
                     }
                 }
             }
@@ -204,7 +234,12 @@ fn reachable_float4s(value: &str, widths: &HashMap<String, usize>) -> (Vec<(usiz
             continue;
         }
         if byte.is_ascii_digit() {
+            // The whole literal, fraction and suffix too: the `f` of `1.f`
+            // (`transparent_glass_tint.psh`) is no member.
             at = word_end(bytes, at);
+            if bytes.get(at) == Some(&b'.') {
+                at = word_end(bytes, at + 1);
+            }
             call = None;
             continue;
         }
@@ -223,26 +258,41 @@ fn reachable_float4s(value: &str, widths: &HashMap<String, usize>) -> (Vec<(usiz
     (words, three)
 }
 
-/// In `x.rgb = ...`, HLSL cuts a `float4` down to fit the `float3`s beside it.
-/// At the top level every `float4` is cut. Inside brackets and
-/// [`COMPONENT_WISE`] calls one is cut when the value also reads something
-/// three wide there (`saturate((t1.rgb) * (t2))`, `env_diffuse_lights.psh`);
-/// otherwise the bracket stays four wide and the assignment's `to3` cuts the
-/// result (`saturate(t0 * c0)` keeps working: `c0` is a uniform no width
-/// names). Inside any other call the parameter decides, so those are left
-/// alone.
+/// Whether an assignment's target is three wide: `x.rgb`, a `float3` it
+/// declares (`half3 additive`), or a known `float3`.
+fn three_wide_target(target: &str, widths: &HashMap<String, usize>) -> bool {
+    let target = target.trim();
+    if let Some((_, swizzle)) = target.rsplit_once('.') {
+        return swizzle.len() == 3 && swizzle.bytes().all(|byte| b"rgbaxyzw".contains(&byte));
+    }
+    match target.split_once(' ') {
+        Some((ty, name)) => component_count(ty) == Some(3) && !name.trim().contains(' '),
+        None => widths.get(target) == Some(&3),
+    }
+}
+
+/// In `x.rgb = ...`, or any other three wide target, HLSL cuts a `float4`
+/// down to fit the `float3`s beside it. One is cut, at the top level or
+/// inside brackets and [`COMPONENT_WISE`] calls, when the value reads
+/// something three wide there (`saturate((t1.rgb) * (t2))`,
+/// `env_diffuse_lights.psh`), or when a `float4` stands at the top level: one
+/// cut there makes everything it meets three wide, `lerp(c0, 1, r0.a) * t0`
+/// (`sun_glow_draw.psh`). Otherwise the brackets stay four wide and the
+/// assignment's `to3` cuts the result (`saturate(t0 * c0)`). Inside any other
+/// call the parameter decides, so those are left alone.
 fn truncate_to_rgb(code: &str, widths: &HashMap<String, usize>) -> String {
     let Some((target, value)) = code.split_once('=') else {
         return code.to_owned();
     };
-    if !target.trim_end().ends_with(".rgb") || value.starts_with('=') {
+    if !three_wide_target(target, widths) || value.starts_with('=') {
         return code.to_owned();
     }
     let (words, three) = reachable_float4s(value, widths);
+    let cut = three || words.iter().any(|word| word.named && word.depth == 0);
     let mut out = String::with_capacity(value.len() + 4 * words.len());
     let mut last = 0;
-    for (end, depth) in words {
-        if depth == 0 || three {
+    for Float4 { end, .. } in words {
+        if cut {
             out.push_str(&value[last..end]);
             out.push_str(".rgb");
             last = end;
@@ -311,11 +361,14 @@ fn semantic_value(semantic: &str) -> Option<&'static str> {
     VARYINGS.iter().find(|(name, known)| *known == semantic && *name != "v_fog").map(|(name, _)| *name)
 }
 
-/// One statement of a function body, without any `if` before it.
+/// One statement of a function body, without any `if` before it. `returns`
+/// is the width the function returns, which HLSL converts a `return`'s value
+/// to (`return 0;` of a `half4` function, `sun_glow_draw.psh`).
 fn translate_body_line(
     code: &str,
     constants: &[RegisterConstant],
     widths: &mut HashMap<String, usize>,
+    returns: Option<usize>,
 ) -> String {
     let mut code = rewrite_registers(code, constants);
     // A texture can be read through another's sampler state.
@@ -330,7 +383,12 @@ fn translate_body_line(
         }
     }
     let code = truncate_to_rgb(&splat_scalars(&code, widths), widths);
-    convert_assignments(&translate_statement(&code), widths)
+    let code = translate_statement(&code);
+    let returned = code.strip_prefix("return ").and_then(|value| value.trim_end().strip_suffix(';'));
+    match (returned, returns) {
+        (Some(value), Some(width)) => format!("return to{width}({value});"),
+        _ => convert_assignments(&code, widths),
+    }
 }
 
 /// Where the clause body starting at `parts[at]` ends (exclusive): a brace
@@ -376,13 +434,14 @@ fn translate_parts(
     mut parts: Vec<String>,
     constants: &[RegisterConstant],
     widths: &mut HashMap<String, usize>,
+    returns: Option<usize>,
     out: &mut String,
 ) {
     let mut at = 0;
     while at < parts.len() {
         let statement = parts[at].clone();
         let Some((head, rest)) = statement_head(&statement) else {
-            out.push_str(&translate_body_line(&statement, constants, widths));
+            out.push_str(&translate_body_line(&statement, constants, widths, returns));
             out.push('\n');
             at += 1;
             continue;
@@ -391,7 +450,7 @@ fn translate_parts(
         if let Some(value) = literal_if(head) {
             let mut next = if rest.is_empty() { clause_end(&parts, at + 1) } else { at + 1 };
             if value {
-                emit_clause(&parts[at + 1..next], rest, constants, widths, out);
+                emit_clause(&parts[at + 1..next], rest, constants, widths, returns, out);
             }
             let mut rerun = None;
             while let Some(following) = parts.get(next) {
@@ -409,7 +468,7 @@ fn translate_parts(
                     continue;
                 }
                 if else_head == "else" {
-                    emit_clause(&parts[next + 1..end], else_rest, constants, widths, out);
+                    emit_clause(&parts[next + 1..end], else_rest, constants, widths, returns, out);
                     next = end;
                 } else {
                     // `else if (...)` after a false clause is a plain `if`.
@@ -427,7 +486,7 @@ fn translate_parts(
         out.push_str(&translate_statement(&condition));
         out.push(' ');
         if !rest.is_empty() {
-            out.push_str(&translate_body_line(rest, constants, widths));
+            out.push_str(&translate_body_line(rest, constants, widths, returns));
         }
         out.push('\n');
         at += 1;
@@ -441,12 +500,13 @@ fn emit_clause(
     inline: &str,
     constants: &[RegisterConstant],
     widths: &mut HashMap<String, usize>,
+    returns: Option<usize>,
     out: &mut String,
 ) {
     if inline.is_empty() {
-        translate_parts(parts.to_vec(), constants, widths, out);
+        translate_parts(parts.to_vec(), constants, widths, returns, out);
     } else {
-        out.push_str(&translate_body_line(inline, constants, widths));
+        out.push_str(&translate_body_line(inline, constants, widths, returns));
         out.push('\n');
     }
 }
@@ -517,6 +577,33 @@ impl Constants {
         self.known.iter().filter(seen).cloned().collect()
     }
 }
+
+/// The width a function returns, where it is a `float` or `half` vector or
+/// scalar, and those of its parameters that are, by name.
+fn signature_widths(head: &str) -> (Option<usize>, HashMap<String, usize>) {
+    let numeric = |ty: &str| (ty.starts_with("float") || ty.starts_with("half")).then(|| component_count(ty)).flatten();
+    let (Some(open), Some(close)) = (head.find('('), head.rfind(')')) else {
+        return (None, HashMap::new());
+    };
+    let returns = head[..open].split_whitespace().next().and_then(numeric);
+    let mut widths = HashMap::new();
+    for parameter in split_list(&head[open + 1..close.max(open + 1)]) {
+        let words: Vec<&str> = parameter
+            .split_whitespace()
+            .skip_while(|word| matches!(*word, "in" | "out" | "inout" | "uniform" | "const"))
+            .collect();
+        if let [ty, name] = words.as_slice()
+            && let Some(width) = numeric(ty)
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            widths.insert((*name).to_owned(), width);
+        }
+    }
+    (returns, widths)
+}
+
+/// The member an input struct the file leaves empty is given.
+const EMPTY_INPUT: &str = "unread";
 
 /// The struct a file's entries take: its name, and each member with what it
 /// reads.
@@ -602,6 +689,11 @@ fn translated(lines: &[String], entry: &Entry<'_>, reference: Option<f32>) -> Re
                 let member = declaration.split_whitespace().last().unwrap_or("").to_owned();
                 members.push((member, semantic_value(semantic.trim()).ok_or_else(|| format!("Unknown semantic: {field}"))?));
             }
+            // GLSL has no empty struct, and `screen_flash.psh`'s entries take
+            // one: a member nothing reads stands in.
+            if members.is_empty() {
+                members.push((EMPTY_INPUT.to_owned(), "vec4(0.0)"));
+            }
             let _ = writeln!(code, "struct {name} {{");
             for (member, _) in &members {
                 let _ = writeln!(code, "    vec4 {member};");
@@ -652,7 +744,8 @@ fn translated(lines: &[String], entry: &Entry<'_>, reference: Option<f32>) -> Re
             *statement = name_texture_samples(statement, &mut textures);
         }
         let seen = constants.seen_by(&head, &body);
-        translate_parts(body, &seen, &mut HashMap::new(), &mut code);
+        let (returns, mut widths) = signature_widths(&head);
+        translate_parts(body, &seen, &mut widths, returns, &mut code);
         code.push_str("}\n");
         if function == wanted {
             found = Some(translate_statement(&glsl_head));
@@ -777,7 +870,7 @@ mod tests {
     fn body(source: &str) -> String {
         let lines = preprocessed(source, &[], &mut |_: &str, _: &str| None).unwrap();
         let mut glsl = String::new();
-        translate_parts(lines, &[], &mut HashMap::new(), &mut glsl);
+        translate_parts(lines, &[], &mut HashMap::new(), None, &mut glsl);
         glsl
     }
 
@@ -848,7 +941,7 @@ mod tests {
         };
         let own = source("AlphaTest_GreaterREF( c_color, c_alpha_ref )");
         let tested = translate(&own, "main", Some(0.5)).unwrap();
-        assert!(tested.text.contains("return AlphaTest_GreaterREF(c[1], 0.5);"), "{}", tested.text);
+        assert!(tested.text.contains("return to4(AlphaTest_GreaterREF(c[1], 0.5));"), "{}", tested.text);
         assert!(tested.text.contains("clip(col.a - ref);") && !tested.text.contains("clip(out_color"), "{}", tested.text);
         linked(&tested).unwrap();
         for none in [None, Some(0.0)] {
@@ -923,6 +1016,53 @@ mod tests {
         assert_eq!(truncate_to_rgb("r0.rgb = saturate(t2 * c[0]);", &widths), "r0.rgb = saturate(t2 * c[0]);");
         // An opaque call is not entered, whatever is beside it.
         assert_eq!(truncate_to_rgb("r0.rgb = saturate(dot(t2, t1) * t1.rgb);", &widths), "r0.rgb = saturate(dot(t2, t1) * t1.rgb);");
+        // A cut at the top level reaches into brackets and lerp too
+        // (`sun_glow_draw.psh`), and into pow (`screen_effect.psh`).
+        assert_eq!(truncate_to_rgb("r0.rgb = lerp(t2, 1, r0.a) * t1;", &widths), "r0.rgb = lerp(t2.rgb, 1, r0.a) * t1.rgb;");
+        assert_eq!(
+            truncate_to_rgb("r0.rgb = (1 - t2) * pow(t1, 4) + t2 * t1;", &widths),
+            "r0.rgb = (1 - t2.rgb) * pow(t1.rgb, 4) + t2.rgb * t1.rgb;"
+        );
+        // A register read whole is four wide, and a three wide target is any
+        // `float3`: one it declares or one it knows (`screen_effect.psh`,
+        // `env_reflection_mirror_bumped.psh`).
+        assert_eq!(truncate_to_rgb("half3 a = m + m * c[0] * m;", &widths), "half3 a = m + m * c[0].rgb * m;");
+        assert_eq!(truncate_to_rgb("m = lerp(m, t2, m);", &widths), "m = lerp(m, t2.rgb, m);");
+        assert_eq!(truncate_to_rgb("m = t2 * c[1].a;", &widths), "m = t2.rgb * c[1].a;");
+        assert_eq!(truncate_to_rgb("half4 a = m * t2;", &widths), "half4 a = m * t2;", "a four wide target is not cut");
+        // A register or an input beside a call of unknown width does not
+        // decide a cut; once one is made, they are cut too.
+        assert_eq!(truncate_to_rgb("r0.rgb = texture(s0, v) * c[0];", &widths), "r0.rgb = texture(s0, v) * c[0];");
+        assert_eq!(truncate_to_rgb("r0.rgb = i.D0 * c[0];", &widths), "r0.rgb = i.D0 * c[0];");
+        assert_eq!(truncate_to_rgb("r0.rgb = t1 * i.D0 * c[0];", &widths), "r0.rgb = t1.rgb * i.D0.rgb * c[0].rgb;");
+        // A literal's suffix is no member (`transparent_glass_tint.psh`).
+        assert_eq!(
+            truncate_to_rgb("final_out.rgb = d0.a * m.rgb + (1.f - d0.a);", &widths),
+            "final_out.rgb = d0.a * m.rgb + (1.f - d0.a);"
+        );
+        assert_eq!(truncate_to_rgb("r0.rgb = 0.5f * t1 + 2.0e1 * t2;", &widths), "r0.rgb = 0.5f * t1.rgb + 2.0e1 * t2.rgb;");
+    }
+
+    /// HLSL converts what a function returns to its type, and its parameters
+    /// have their widths (`sun_glow_draw.psh`, `screen_effect.psh`); an input
+    /// struct with no members still links (`screen_flash.psh`).
+    #[test]
+    fn returns_parameters_and_an_empty_input_take_hlsl_widths() {
+        let source = "struct PS_INPUT {\n};\n\
+            cbuffer _cb0 {\n   half4 c_tint;\n}\n\
+            half4 Tint(half3 R0, uniform bool bTint)\n{\n\
+            half4 r;\nr.a = 1;\nhalf3 tinted = R0 * c_tint;\nif (bTint) { r.rgb = tinted; }\nreturn r;\n}\n\
+            half4 main_T0_P0(PS_INPUT i) : SV_TARGET\n{\n   return 0;\n};\n\
+            half4 main_T0_P1(PS_INPUT i) : SV_TARGET\n{\n   half r0 = c_tint.a;\n   return Tint(c_tint.rgb, true) * r0;\n};\n";
+        let zero = translate(source, "main_T0_P0", None).unwrap();
+        assert!(zero.text.contains("return to4(0.0);") && zero.text.contains("vec4 unread;"), "{}", zero.text);
+        assert!(zero.text.contains("vec3 tinted= to3(R0 * c[0].rgb);"), "{}", zero.text);
+        linked(&zero).unwrap();
+        let tinted = translate(source, "main_T0_P1", None).unwrap();
+        assert!(tinted.text.contains("PS_INPUT i = PS_INPUT(vec4(0.0));"), "{}", tinted.text);
+        linked(&tinted).unwrap();
+        assert_eq!(signature_widths("half4 f(half a, out float4 b, uniform bool c, float3x3 m)"), (Some(4), HashMap::from([("a".to_owned(), 1), ("b".to_owned(), 4)])));
+        assert_eq!(signature_widths("void f()").0, None);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use blam_sim::effects::effect_world::RunningPart;
 use blam_sim::effects::light_volumes::{LightVolumeDefinition, VolumeFrame};
 use blam_sim::effects::particles::shader::SpriteShader;
 use blam_sim::effects::tracer_properties_halo4::{RANDOM_U_OFFSET, RANDOM_V_OFFSET};
@@ -13,7 +14,7 @@ use blam_tags::game::GameId;
 use blam_tags::math::real_math::{Aabb, Plane, SphereTest, length, minus, sphere_test, unit_or_unchanged};
 use blam_tags::render_method::AlphaBlendMode;
 
-use crate::effects::effect_feed::{DefinitionId, EffectStage};
+use crate::effects::effect_feed::{DefinitionId, EffectStage, carried_shown, kept_by_stored_pvs};
 use crate::gpu_particle::light_volume_gpu_halo4::pack_profile_state;
 use crate::gpu_particle::particle_emitter_gpu_halo4::{
     EffectBatch, EffectRoute, NativeConstants, NativeEffect, billboard_indices, model_indices,
@@ -25,6 +26,7 @@ use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::views::game_views::Halo4Game;
+use crate::render::views::render_view_frame::GameView;
 use crate::render_methods::material_build::SurfaceInputs;
 use crate::render_methods::render_method_submit::StorageData;
 
@@ -42,6 +44,17 @@ pub struct H4Trails {
 struct TrailDraw {
     instance: u32,
     route: EffectRoute,
+}
+
+/// Whether the view's stored PVS keeps a tracer. Every tracer belongs to an
+/// effect (one without is dead, Halo 4 Sapien 0x14064CE43) and stops with it: a
+/// connected one is no longer drawn (0x1409BEB7A) and a trailing one leaves no
+/// more profiles (0x1409BEBD0). The PVS row stops a looping effect too
+/// ([`in_stored_pvs`](crate::effects::effect_feed::in_stored_pvs) says how), so
+/// a tracer goes by the row as the light volumes do. A view without a row
+/// leaves it to the frustum.
+fn tracer_in_pvs<D>(game: &GameView, part: &RunningPart<'_, D>) -> bool {
+    kept_by_stored_pvs(game, part.pvs_location()).unwrap_or(true)
 }
 
 impl H4Trails {
@@ -101,7 +114,7 @@ impl H4Trails {
             let LightVolumeDefinition::Later(definition) = &**part.definition else { continue };
             let Some(instance) = self.instance(&definition.shader, TrailSource::Volume) else { continue };
             let fade = owner_fade(cx, part.now.object);
-            if definition.shader.distortion.is_some() != distorting || fade == 0.0 || !part_seen(cx, &frustum, &part) {
+            if definition.shader.distortion.is_some() != distorting || fade == 0.0 || sphere_test(&frustum, &part.bounds) == SphereTest::Outside || !part_seen(cx, &part) {
                 continue;
             }
             let Some(mut frame) = effects.volumes.frame(part.key, view) else { continue };
@@ -120,7 +133,7 @@ impl H4Trails {
         for part in effects.tracers.parts() {
             let source = tracer_source(part.definition.point_to_point);
             let fade = owner_fade(cx, part.now.object);
-            if fade == 0.0 {
+            if fade == 0.0 || !carried_shown(cx.input, cx.world.objects, part.now.object) || !tracer_in_pvs(cx.game, &part) {
                 continue;
             }
             // The running part's marker is not a bound on a connected beam or
@@ -355,6 +368,46 @@ mod tests {
     use super::*;
     use blam_sim::effects::tracers_halo4::ProfileState;
 
+    /// A tracer goes with its hidden effect, looping or not, as the light
+    /// volumes do (Halo 4 Sapien 0x14065309F, 0x1409BEB7A; Halo 2 Anniversary
+    /// 0x140650F7F). One of an effect seen through walls stays, and a view with
+    /// no stored row hides none.
+    #[test]
+    fn a_tracer_goes_by_the_stored_pvs_row_of_its_effect() {
+        use blam_sim::effects::effect_world::{CarriedNow, PartKey, PartLocation};
+        use blam_sim::objects::object_functions::{FunctionValue, FunctionsAt};
+        use blam_sim::structures::structure_bsp_constants::ClusterReference;
+        use blam_tags::math::real_math::BoundingSphere;
+        use crate::render::views::game_views::Halo4View;
+        let cluster = |cluster| ClusterReference { bsp: 0, cluster };
+        let definition = Arc::new(());
+        let part = |location, through_walls| RunningPart {
+            key: PartKey { run: 0, slot: 0 },
+            definition: &definition,
+            now: CarriedNow {
+                object: None,
+                frame: [0.0; 12],
+                functions: FunctionsAt::fixed(&[]),
+                change_color: None,
+                scales: [FunctionValue::ON; 2],
+                time: 0.0,
+                age: 0.0,
+                made_by_effect: true,
+            },
+            location,
+            bounds: BoundingSphere::default(),
+            through_walls,
+        };
+        let row: Arc<[ClusterReference]> = Arc::from(vec![cluster(1)]);
+        let view = GameView::Halo4(Box::new(Halo4View { effect_pvs: Some(row), ..Halo4View::default() }));
+        assert!(tracer_in_pvs(&view, &part(PartLocation::Cluster(cluster(1)), false)));
+        assert!(!tracer_in_pvs(&view, &part(PartLocation::Cluster(cluster(2)), false)), "hidden by the row");
+        assert!(!tracer_in_pvs(&view, &part(PartLocation::Outside, false)), "outside every BSP");
+        assert!(tracer_in_pvs(&view, &part(PartLocation::Cluster(cluster(2)), true)), "seen through walls");
+        let bare = GameView::Halo4(Box::default());
+        assert!(tracer_in_pvs(&bare, &part(PartLocation::Cluster(cluster(2)), false)), "no stored row");
+    }
+
     #[test]
     fn mixed_width_profiles_keep_their_own_shader_row_address() {
         let mut arena = ProfileArena::default();
@@ -391,5 +444,92 @@ mod tests {
         let indices: Vec<_> = tracer_indices(2, 2, padding).collect();
         assert_eq!(indices, [0, 1, 2, 1, 2, 3, 6, 7, 8, 7, 8, 9]);
         assert!(!tracer_profiles(&frame, PROFILES, 1.0, TrailSource::PointToPoint, AlphaBlendMode::AlphaBlend).1);
+    }
+
+    fn fixed_tracer_property(value: f32) -> blam_sim::effects::tracer_properties_halo4::TracerProperty {
+        use blam_sim::effects::tracer_properties_halo4::{INVALID, TracerInput, TracerProperty};
+        use blam_tags::TagFunction;
+        use blam_tags::tag_function::{FunctionEncoding, FunctionType, H2Function};
+        let mut function = H2Function::new(FunctionType::Constant);
+        function.set_clamp_range(value, value).unwrap();
+        TracerProperty {
+            input: TracerInput(INVALID),
+            range: TracerInput(INVALID),
+            adds: None,
+            modifier: TracerInput(INVALID),
+            function: Arc::new(TagFunction::parse_encoded(FunctionEncoding::H2, &function.to_bytes()).unwrap()),
+            ends: [[0.0; 3]; 2],
+            scale: 1.0,
+        }
+    }
+
+    /// Each value of the tracer's overall state lands on the row its member
+    /// name is given (`vs_tracerOverallState`), and `numProfiles` holds the
+    /// profiles laid out, not a fixed mesh size (the control: two counts
+    /// differ on that row and nowhere else).
+    #[test]
+    fn the_overall_state_names_the_meshs_profiles() {
+        use blam_sim::effects::sort_bias::SortBias;
+        use blam_sim::effects::tracer_properties_halo4::TracerState;
+        use blam_sim::effects::tracers_halo4::TracerShape;
+        let tracer = TracerElement {
+            shape: TracerShape::NGon,
+            ngon_sides: 6,
+            appearance: 64,
+            fade: [1.0, 2.0, 3.0, 4.0],
+            origin_fade: None,
+            lifespan: fixed_tracer_property(1.0),
+            acceleration: fixed_tracer_property(0.0),
+            length: fixed_tracer_property(4.0),
+            offset: fixed_tracer_property(0.5),
+            density: fixed_tracer_property(2.0),
+            size: fixed_tracer_property(1.0),
+            profile_offset: fixed_tracer_property(0.0),
+            rotation: fixed_tracer_property(0.0),
+            color: fixed_tracer_property(1.0),
+            alpha: fixed_tracer_property(1.0),
+            alpha2: fixed_tracer_property(1.0),
+            black_point: fixed_tracer_property(0.0),
+            palette: fixed_tracer_property(0.0),
+            intensity: fixed_tracer_property(1.0),
+            uv_tiling: [2.0, 3.0],
+            uv_scroll: [0.25, 0.5],
+            sort: SortBias::default(),
+            most_profiles: PROFILES as i32,
+            lod: None,
+            shader: Arc::new(SpriteShader::plain(AlphaBlendMode::AlphaBlend)),
+        };
+        let state = TracerState { length: 4.0, speed: 7.0, system_age: 1.5, effect_a: 0.25, ..TracerState::default() };
+        let frame = TracerElementFrame { element: 0, state, since: 0.75, live: true, rows: Vec::new() };
+        let constants = tracer_constants();
+        let row_of = |name: &str| {
+            let (_, rows) = constants.draw.iter().find(|(known, _)| known == name).unwrap_or_else(|| panic!("{name}"));
+            rows.start
+        };
+        let (origin, direction) = ([1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+        let wide = tracer_rows(0, PROFILES, &tracer, &frame, origin, direction);
+        let exact = tracer_rows(0, 5, &tracer, &frame, origin, direction);
+        let overall = |name: &str| format!("vs_tracerOverallState.{name}");
+        assert_eq!(wide.len(), row_of(&overall("inputs[17].value")) + 1, "every row is named");
+        assert!(!constants.draw.iter().any(|(name, _)| name == &overall("inputs[18].value")));
+        assert_eq!(wide[row_of(&overall("numProfiles"))][0], PROFILES as f32);
+        assert_eq!(exact[row_of(&overall("numProfiles"))][0], 5.0);
+        assert_eq!(wide.iter().zip(&exact).filter(|(a, b)| a != b).count(), 1);
+        assert_eq!(wide[row_of(&overall("profileShape"))][0], TracerShape::NGon.shader_index());
+        assert_eq!(wide[row_of(&overall("ngonSides"))][0], 6.0);
+        assert_eq!(wide[row_of(&overall("appearanceFlags"))][0], 64.0);
+        assert_eq!(wide[row_of(&overall("percentileStep"))][0], percentile_step(4.0, 2.0));
+        assert_eq!(wide[row_of(&overall("cappedLength"))][0], 4.0);
+        assert_eq!(wide[row_of(&overall("offset"))][0], 0.5);
+        assert_eq!(wide[row_of(&overall("localSpaceOffset_gameTime"))], [0.0, 0.0, 0.0, 0.75]);
+        assert_eq!(wide[row_of(&overall("uvTilingRate"))], [2.0, 3.0, 0.0, 0.0]);
+        assert_eq!(wide[row_of(&overall("uvScrollRate"))], [0.25, 0.5, 0.0, 0.0]);
+        assert_eq!(wide[row_of(&overall("origin"))], [1.0, 2.0, 3.0, 0.0]);
+        assert_eq!(wide[row_of(&overall("direction"))], [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(wide[row_of(&overall("fade._originRange_originCutoff_edgeRange_edgeCutoff"))], [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(wide[row_of(&overall("inputs[12].value"))][0], 7.0, "speed");
+        assert_eq!(wide[row_of(&overall("inputs[13].value"))][0], 4.0, "length");
+        assert_eq!(wide[row_of(&overall("inputs[14].value"))][0], 1.5, "system age");
+        assert_eq!(wide[row_of(&overall("inputs[16].value"))][0], 0.25, "effect a");
     }
 }

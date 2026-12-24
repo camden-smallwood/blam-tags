@@ -138,10 +138,23 @@ impl H2TemplateParameter {
     /// What is refused leaves [`Self::inherited_scale`], or the parameter's
     /// constant.
     pub fn takes_animation(&self, property: &str) -> bool {
+        self.takes_animation_after(property, true)
+    }
+
+    /// [`Self::takes_animation`] where the load step ran (`load_step`) or not:
+    /// a `.particle`'s postprocess (Sapien 0x6C6000) hands its parameters to
+    /// the compiler (0x818960, at 0x6C607B) without 0x831990, so a volume's
+    /// properties stay on its `2D` maps there. The compiler still takes an
+    /// animation only on a parameter flagged `animated` (0x838546, 0x83D1F7).
+    /// On a value or a color it takes any property there, whatever it was
+    /// written for (0x837C84), and the draw runs it as the parameter's own kind
+    /// (0xA7CC41).
+    pub fn takes_animation_after(&self, property: &str, load_step: bool) -> bool {
         if !has_bit(self.flags, &PARAMETER_FLAGS, ANIMATED) {
             return false;
         }
         match self.kind {
+            Some(ParameterKind::Value | ParameterKind::Color) if !load_step => true,
             Some(ParameterKind::Value) => property == "value",
             Some(ParameterKind::Color) => property == "color",
             Some(ParameterKind::Bitmap) => {
@@ -156,7 +169,7 @@ impl H2TemplateParameter {
                     _ => return false,
                 };
                 has_bit(self.animation_flags, &ANIMATION_FLAGS, option)
-                    && (!for_depth || matches!(self.bitmap_type.as_ref(), "3D" | "cube map"))
+                    && (!load_step || !for_depth || matches!(self.bitmap_type.as_ref(), "3D" | "cube map"))
             }
             Some(ParameterKind::Switch) | None => false,
         }

@@ -7,13 +7,15 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
-use blam_sim::effects::{effect_world::PartKey, sort_bias::SortBias};
+use blam_sim::effects::{effect_world::{PartKey, PartLocation}, sort_bias::SortBias};
+use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::objects::object_states::ObjectStates;
 use blam_sim::render::camera_fx_settings::ExposureStops;
 use blam_sim::render::render_view::View;
 use blam_sim::sky_atm::{atmosphere::AtmosphereConstants, atmosphere_fog_halo4::FogTables};
 use blam_sim::structures::cluster_partitions::engine_point;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
+use blam_sim::visibility::visibility_collection::PortalGraph;
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::{BoundingSphere, SphereTest, sphere_test};
 
@@ -24,6 +26,7 @@ use crate::render::render_frame_slots::{Halo1Slot, Halo2Slot, Halo3Slot, Halo4Sl
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
+use crate::render::render_lights_reach::carrier_shown;
 use crate::render::render_quad_batches::{QuadProgram, QuadSource, QuadsNow, quad_indices, quad_mesh};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_mesh::SortPlane;
@@ -32,6 +35,7 @@ use crate::render::render_stages::{CopyBefore, CopyWhen, DrawOrder, DrawStage, R
 use crate::render::render_transparents::{TRANSPARENT_ENTRY, transparents_stage};
 use crate::render::render_view_features::FeatureGame;
 use crate::render::render_world::SimWorld;
+use crate::render::views::render_view_frame::{GameView, ViewInput};
 use crate::render::views::game_views::{Halo1Game, Halo2Game, Halo3Game, Halo4Game, ReachGame};
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialPasses, MaterialSort, MaterialTexture, SortLayer, StorageData};
 
@@ -72,7 +76,11 @@ pub trait EffectFeed: Send + Sync {
 
 pub struct FeedPart {
     pub key: PartKey,
-    pub cluster: Option<ClusterReference>,
+    /// Where it stands, for the view's PVS
+    /// ([`RunningPart::pvs_location`](blam_sim::effects::effect_world::RunningPart::pvs_location)).
+    pub location: PartLocation,
+    /// The object it hangs on: it goes with a hidden type of it.
+    pub object: Option<ObjectIndex>,
     pub look: DefinitionId,
     pub element: u16,
     pub bounds: Option<BoundingSphere>,
@@ -80,6 +88,88 @@ pub struct FeedPart {
     pub center: [f32; 3],
     pub offset: f32,
     pub bias: SortBias,
+}
+
+/// Whether a view draws what `object` carries. An effect part of an object of
+/// a hidden type goes with it, as do its lights ([`ViewInput::hidden`]); one
+/// on no object always shows.
+pub(crate) fn carried_shown(input: &ViewInput, objects: &ObjectStates, object: Option<ObjectIndex>) -> bool {
+    object.is_none_or(|object| carrier_shown(input, objects.objects(), object))
+}
+
+/// Whether the stored PVS of the view keeps a part that stands at
+/// `location`; `None` where it has none (Halo CE, Halo 2, a view without a
+/// stored row), and the walk decides. Sapien's `effect_update` hides an effect
+/// whose location's cluster is not in the PVS, not by the portals (Halo 3
+/// 0x1404FB1C0, ODST 0x140562DF0, Reach 0x1405C49D0, Halo 4
+/// 0x140653A90, Halo 2 Anniversary 0x140651970), and one whose location is
+/// outside every BSP ([`PartLocation::Outside`]); each emitter is then tested
+/// against the view's frustum alone (`emitter_in_view` has the addresses). A part with nothing to test
+/// ([`RunningPart::pvs_location`](blam_sim::effects::effect_world::RunningPart::pvs_location)
+/// unknown, one seen through walls among them) is kept.
+///
+/// Light volumes, beams, contrails and tracers go with their effect, a looping
+/// one too. Their submits draw whatever is marked to draw, and that mark comes
+/// from the effect's event status, which reads that the effect was stopped or
+/// deleted and never that it is hidden (Halo 3 0x1404F6B20, Halo 4
+/// 0x14064CD50). An effect that does not loop is deleted when it is hidden. A
+/// looping one on an object is stopped by the object: its root object is active
+/// only while its cluster is in `cluster_activation`, which is filled from the
+/// same PVS row (Halo 3 0x140427C40, Halo 4 0x1405321F0, Halo 2 Anniversary
+/// 0x140530790), and `effect_update_object` stops the effect of an inactive one
+/// (Halo 3 0x1404FC917, ODST 0x140564587, Reach 0x1405C5B94, Halo 4
+/// 0x14065309F, Halo 2 Anniversary 0x140650F7F).
+///
+/// Not modeled: profiles a contrail or trailing tracer already left fade out
+/// in the game after the row loses them, and here go at once; the clusters
+/// that AI and scripts add to `cluster_activation`; and Halo 4's and Halo 2
+/// Anniversary's `play even on hidden objects`, whose effects are not stopped
+/// (0x140653151, 0x140651031), so what they made while visible stays.
+pub(crate) fn in_stored_pvs(cx: &FrameContext<'_>, location: PartLocation) -> Option<bool> {
+    kept_by_stored_pvs(cx.game, location)
+}
+
+/// [`in_stored_pvs`] of the view `game`.
+pub(crate) fn kept_by_stored_pvs(game: &GameView, location: PartLocation) -> Option<bool> {
+    Some(pvs_keeps(effect_pvs(game)?, location))
+}
+
+/// The view's stored PVS row for effects ([`effect_pvs_row`]).
+fn effect_pvs(game: &GameView) -> Option<&[ClusterReference]> {
+    match game {
+        GameView::Halo3(view) => view.effect_pvs.as_deref(),
+        GameView::Reach(view) => view.effect_pvs.as_deref(),
+        GameView::Halo4(view) => view.effect_pvs.as_deref(),
+        GameView::Halo1(_) | GameView::Halo2(_) => None,
+    }
+}
+
+fn pvs_keeps(row: &[ClusterReference], location: PartLocation) -> bool {
+    match location {
+        PartLocation::Unknown => true,
+        PartLocation::Outside => false,
+        PartLocation::Cluster(cluster) => row.contains(&cluster),
+    }
+}
+
+/// The stored PVS row that chooses a view's effects: Sapien's
+/// `game_globals->cluster_pvs`, which an editor that draws fills from the
+/// doors-open row of its camera's cluster alone (Halo 3 0x140422150, ODST
+/// 0x140432670, Reach 0x1404B9BA0, Halo 4 0x14052A9A0, Halo 2 Anniversary
+/// 0x140528FC0, each through the zone set's `cluster pvs`, not `cluster pvs
+/// doors closed`). The doors-open and doors-closed rows of the players'
+/// clusters are mixed by portal activation only when the game runs without
+/// drawing (`SAPIEN_NO_RENDER`; Reach 0x1404AD860 through 0x1404986E0).
+/// Empty when the camera was never in a cluster, as Sapien's is; `None` with
+/// every cluster shown or no stored PVS, and the walk then decides.
+pub(crate) fn effect_pvs_row(portals: &PortalGraph, start: Option<ClusterReference>, all_clusters: bool) -> Option<Arc<[ClusterReference]>> {
+    if all_clusters {
+        return None;
+    }
+    match start {
+        Some(camera) => portals.pvs_row(camera).map(Arc::from),
+        None => Some(Arc::from(Vec::new())),
+    }
 }
 
 impl FeedPart {
@@ -101,6 +191,10 @@ pub struct EffectViewTerms {
     pub exposure: ExposureStops,
     pub fog: ParticleFog,
     pub scale: f32,
+    /// On an object page whose light is set (Light Follows Camera, or off):
+    /// the lighting constants a lit particle with no sample of its own takes
+    /// (`studio_particle_lighting`). `None` keeps the default probe.
+    pub studio_lighting: Option<[[f32; 4]; 10]>,
 }
 
 #[derive(Default, Clone)]
@@ -387,11 +481,17 @@ impl EffectLayer {
             if !self.looks.get(&part.look).is_some_and(|looks| looks.iter().any(|look| slot(look.slot))) {
                 return false;
             }
+            if !carried_shown(cx.input, cx.world.objects, part.object) {
+                return false;
+            }
             // A contrail's origin can be outside while the strip is still in view.
             if part.bounds.is_some_and(|bounds| sphere_test(&frustum, &bounds) == SphereTest::Outside) {
                 return false;
             }
-            if let (Some(walk), Some(bounds), Some(_)) = (&cx.visible.walk, part.bounds, part.cluster) {
+            if let Some(kept) = in_stored_pvs(cx, part.location) {
+                return kept;
+            }
+            if let (Some(walk), Some(bounds), Some(_)) = (&cx.visible.walk, part.bounds, part.location.cluster()) {
                 // A sphere can cross a portal even if its own cluster is absent.
                 return cx.visible.clusters.iter().any(|cluster| walk.region.test_sphere(*cluster, engine_point(bounds.center), bounds.radius));
             }
@@ -796,7 +896,8 @@ mod tests {
         let view = View { position: [1.0, 0.0, 0.0], forward: [1.0, 0.0, 0.0], ..View::default() };
         let part = FeedPart {
             key: PartKey { run: 0, slot: 0 },
-            cluster: None,
+            location: PartLocation::Unknown,
+            object: None,
             look: DefinitionId::of(&Arc::new(())),
             element: 0,
             bounds: None,
@@ -832,5 +933,88 @@ mod tests {
         assert_eq!(small, [1, 3, 2, 0], "equal-depth candidates are appended in reverse submission order");
         let full = reach_transparent_order(&view, &[key; 257], &[[0.0; 3]; 257], &[None; 257], &[true; 257]);
         assert_eq!(full, (0..256).collect::<Vec<_>>());
+    }
+
+    fn cluster(cluster: u16) -> ClusterReference {
+        ClusterReference { bsp: 0, cluster }
+    }
+
+    /// Three clusters: 0 sees 1 with the doors open but not with them closed.
+    fn doored_graph() -> PortalGraph {
+        use blam_sim::visibility::visibility_collection::{BspPortals, ClusterPortals, ClusterPvs};
+        let pvs = ClusterPvs { cluster_count: 3, rows: vec![0b011, 0b110, 0b100], doors_closed: Some(vec![0b001, 0b010, 0b100]) };
+        let bsp = BspPortals { index: 0, clusters: vec![ClusterPortals::default(); 3], pvs: Some(pvs), ..BspPortals::default() };
+        PortalGraph { bsps: vec![bsp], ..PortalGraph::default() }
+    }
+
+    /// The PVS that chooses effects is the doors-open row of the camera's
+    /// cluster: an editor that draws fills it that way, from the zone set's
+    /// `cluster pvs` and not `cluster pvs doors closed` (the last argument 0
+    /// to the row lookup: Reach Sapien 0x1404B9C80, Halo 3 0x14042221F, ODST
+    /// 0x14043273F, Halo 4 0x14052AA88).
+    /// Outside the map it is empty; with every cluster shown, or no stored
+    /// PVS, there is none.
+    #[test]
+    fn effects_are_chosen_by_the_camera_clusters_doors_open_row() {
+        let graph = doored_graph();
+        assert_eq!(effect_pvs_row(&graph, Some(cluster(0)), false).as_deref(), Some(&[cluster(0), cluster(1)][..]), "doors open");
+        assert_eq!(effect_pvs_row(&graph, Some(cluster(2)), false).as_deref(), Some(&[cluster(2)][..]));
+        assert_eq!(effect_pvs_row(&graph, None, false).as_deref(), Some(&[][..]), "never in a cluster");
+        assert!(effect_pvs_row(&graph, Some(cluster(0)), true).is_none(), "every cluster shown");
+        let mut bare = doored_graph();
+        bare.bsps[0].pvs = None;
+        assert!(effect_pvs_row(&bare, Some(cluster(0)), false).is_none(), "no stored PVS");
+    }
+
+    /// Halo 3, ODST (the Halo 3 view), Reach, Halo 4 and Halo 2 Anniversary
+    /// (the Halo 4 view) keep an effect part by the stored row; Halo CE and
+    /// Halo 2 have none, and a view without a level neither. A part with no
+    /// cluster to test, one seen through walls, is kept; one outside every
+    /// BSP is not (Reach Sapien 0x1405C4B35).
+    #[test]
+    fn halo3_reach_and_halo4_views_keep_effects_by_the_stored_row() {
+        use crate::render::views::game_views::{Halo3View, Halo4View, ReachView};
+        let row: Option<Arc<[ClusterReference]>> = Some(Arc::from(vec![cluster(1)]));
+        let views = [
+            GameView::Halo3(Box::new(Halo3View { effect_pvs: row.clone(), ..Halo3View::default() })),
+            GameView::Reach(Box::new(ReachView { effect_pvs: row.clone(), ..ReachView::default() })),
+            GameView::Halo4(Box::new(Halo4View { effect_pvs: row, ..Halo4View::default() })),
+        ];
+        for view in &views {
+            let row = effect_pvs(view).expect("a stored row");
+            assert!(pvs_keeps(row, PartLocation::Cluster(cluster(1))));
+            assert!(!pvs_keeps(row, PartLocation::Cluster(cluster(2))));
+            assert!(pvs_keeps(row, PartLocation::Unknown), "seen through walls");
+            assert!(!pvs_keeps(row, PartLocation::Outside), "outside every BSP");
+        }
+        assert!(effect_pvs(&GameView::Halo1(Box::default())).is_none());
+        assert!(effect_pvs(&GameView::Halo2(Box::default())).is_none());
+        assert!(effect_pvs(&GameView::Halo3(Box::default())).is_none(), "no level");
+        assert!(effect_pvs(&GameView::Halo4(Box::default())).is_none(), "no level");
+    }
+
+    /// With the Halo 3, ODST, Halo 4 and Halo 2 Anniversary kits (each passes
+    /// over without its own or a GPU): a level's view carries the camera
+    /// cluster's stored row, which keeps what stands in that cluster; outside
+    /// every cluster the row is empty.
+    #[test]
+    fn kit_levels_store_the_camera_clusters_effect_row() {
+        use crate::harness::world_shot::WorldShot;
+        use blam_sim::camera::camera_rules::CameraRules;
+        for (game, scenario, rules) in [
+            (GameId::Halo3, r"levels\multi\riverworld\riverworld", CameraRules::HALO3),
+            (GameId::Halo3Odst, r"levels\atlas\sc110\sc110", CameraRules::ODST),
+            (GameId::Halo4, r"levels\multi\z11_valhalla\z11_valhalla", CameraRules::HALO4),
+            (GameId::Halo2Amp, r"levels\sway\ca_zanzibar\ca_zanzibar", CameraRules::H2A),
+        ] {
+            let Some(mut shot) = WorldShot::level(game, scenario, None) else { continue };
+            let input = shot.input(shot.opening_camera().view(&rules, [800, 500]));
+            let frame = shot.frame(&input);
+            let row = effect_pvs(&frame.game).unwrap_or_else(|| panic!("{scenario}: no stored row"));
+            match frame.visible.start {
+                Some(start) => assert!(pvs_keeps(row, PartLocation::Cluster(start)), "{scenario}: the camera's cluster {start:?} is not in its row"),
+                None => assert!(row.is_empty(), "{scenario}: outside every cluster"),
+            }
+        }
     }
 }

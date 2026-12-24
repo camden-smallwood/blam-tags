@@ -36,9 +36,12 @@ fn upload(gpu: &Gpu, label: &str, format: wgpu::TextureFormat, bytes_per_pixel: 
     })
 }
 
+/// The game's device divides each channel of a word by its own largest value.
+/// The control is the same words widened to bytes, which a device without the
+/// format would get: close, but not the same light.
 #[test]
-fn packed_probe565_matches_expanded_texture_for_every_word() {
-    let Some(gpu) = gpu_for("packed_probe565_matches_expanded_texture_for_every_word") else { return };
+fn packed_probe565_reads_every_word_as_the_games_device() {
+    let Some(gpu) = gpu_for("packed_probe565_reads_every_word_as_the_games_device") else { return };
     let packed: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
     let expanded = decode_to_rgba8(BitmapFormat::R5g6b5, SIDE, SIDE, &packed, P8Palette::Halo2).expect("decode all RGB565 words");
     let packed_view = upload(gpu, "packed probe words", wgpu::TextureFormat::Rg8Unorm, 2, &packed);
@@ -63,7 +66,7 @@ void main() {{
 }}
 "
     );
-    let label = Some("exhaustive RGB565 probe parity");
+    let label = Some("exhaustive RGB565 probe decode");
     let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label,
         source: wgpu::ShaderSource::Glsl { shader: shader.into(), stage: wgpu::naga::ShaderStage::Compute, defines: &[] },
@@ -110,32 +113,25 @@ void main() {{
     let submission = gpu.queue.submit([encoder.finish()]);
     gpu.device
         .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(std::time::Duration::from_secs(30)) })
-        .expect("probe parity submission completed");
+        .expect("probe decode submission completed");
 
     let mapped = readback.slice(..).get_mapped_range().expect("read probe results");
     assert_eq!(mapped.len() / RESULT_STRIDE, expanded.len() / 4);
     let mut max_rgb_ulps = 0;
-    for (word, (result, rgba)) in mapped.as_chunks::<RESULT_STRIDE>().0.iter().zip(expanded.as_chunks::<4>().0).enumerate() {
+    let mut widened_differs = 0;
+    for (word, result) in (0..=u16::MAX).zip(mapped.as_chunks::<RESULT_STRIDE>().0) {
         let bits: [u32; 8] = bytemuck::pod_read_unaligned(result);
-        for (channel, byte) in rgba.iter().copied().enumerate() {
-            let packed_bits = bits[channel];
-            let expanded_bits = bits[channel + 4];
-            for (path, value) in [("packed", packed_bits), ("expanded", expanded_bits)] {
-                let value = f32::from_bits(value);
-                assert_eq!((value * 255.0).round(), f32::from(byte), "{path} word {word:#06x}, channel {channel}: {value}");
-            }
-            // UNORM fetch and shader division can round differently. Require
-            // exact decoded bytes, at most one float ULP for RGB, and exact 1.0 alpha.
-            if channel == 3 {
-                assert_eq!(packed_bits, 1.0_f32.to_bits(), "packed alpha for word {word:#06x}");
-                assert_eq!(expanded_bits, 1.0_f32.to_bits(), "expanded alpha for word {word:#06x}");
-            } else {
-                let ulps = packed_bits.abs_diff(expanded_bits);
-                assert!(ulps <= 1, "word {word:#06x}, channel {channel}: packed {packed_bits:#010x}, expanded {expanded_bits:#010x}, {ulps} ULPs");
-                max_rgb_ulps = max_rgb_ulps.max(ulps);
-            }
+        let want = [f32::from(word >> 11) / 31.0, f32::from((word >> 5) & 63) / 63.0, f32::from(word & 31) / 31.0];
+        for (channel, want) in want.into_iter().enumerate() {
+            // WGSL allows a division 2.5 ULP of error.
+            let ulps = bits[channel].abs_diff(want.to_bits());
+            assert!(ulps <= 3, "word {word:#06x}, channel {channel}: {} against {want}, {ulps} ULPs", f32::from_bits(bits[channel]));
+            max_rgb_ulps = max_rgb_ulps.max(ulps);
+            widened_differs += usize::from((f32::from_bits(bits[channel + 4]) - want).abs() > 1e-4);
         }
+        assert_eq!(bits[3], 1.0_f32.to_bits(), "alpha of word {word:#06x}");
     }
+    assert!(widened_differs > 0, "the control: words widened to bytes are other numbers");
     drop(mapped);
     readback.unmap();
     eprintln!("{}: RGB565 probe maximum RGB difference: {max_rgb_ulps} ULPs", gpu.adapter_key());

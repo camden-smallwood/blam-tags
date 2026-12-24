@@ -57,6 +57,7 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_layers::Category;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structure_cluster_palettes::cluster_palettes;
+use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structures::StructureClusterInfo;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::tag_files::{TagLoadError, Tags};
@@ -254,7 +255,7 @@ fn patchy(s: &TagStruct<'_>, color: &str, density: &str, distance: &str) -> Patc
 
 /// The `atmospheric fog palette` of a scenario or of its cluster data
 /// resource.
-fn read_fog_palette(root: &TagStruct<'_>) -> Vec<FogPaletteEntry> {
+pub(crate) fn read_fog_palette(root: &TagStruct<'_>) -> Vec<FogPaletteEntry> {
     let Some(b) = root.field("atmospheric fog palette").and_then(|f| f.as_block()) else { return Vec::new() };
     b.iter()
         .map(|e| FogPaletteEntry {
@@ -412,6 +413,8 @@ pub struct Halo2FogBsp {
     pub default_sky: Option<u16>,
     /// One cluster mask per planar palette row used by this BSP.
     pub planar_clusters: BTreeMap<u16, Vec<u64>>,
+    /// `sky owner cluster`: per scenario sky, the cluster that owns it.
+    pub sky_owner_clusters: Vec<i16>,
 }
 
 impl Halo2FogBsp {
@@ -444,6 +447,7 @@ impl Halo2FogBsp {
             portals: bsp.structure.parts.visibility.portals.portals.iter().map(portal).collect(),
             fog_planes: fog.as_ref().map(|fog| fog.planes.clone()).unwrap_or_default(),
             default_sky: stored.filter(|stored| stored.default_sky_enabled).and_then(|stored| stored.default_sky),
+            sky_owner_clusters: fog.as_ref().map(|fog| fog.sky_owners.clone()).unwrap_or_default(),
             ..Halo2FogBsp::default()
         };
         result.index_planar_clusters(planar_rows);
@@ -469,6 +473,8 @@ pub(super) struct StructureFog {
     /// Per cluster: `planar fog designator` and `visible fog plane index`.
     pub(super) clusters: Vec<(i8, i8)>,
     pub(super) planes: Vec<FogPlane>,
+    /// `sky owner cluster`, per scenario sky.
+    pub(super) sky_owners: Vec<i16>,
 }
 
 impl RuntimeTag for StructureFog {
@@ -480,11 +486,15 @@ impl RuntimeTag for StructureFog {
         let root = tag.root();
         let cluster = |c: &TagStruct<'_>| (c.int_or("planar fog designator", -1) as i8, c.int_or("visible fog plane index", -1) as i8);
         let plane = |p: &TagStruct<'_>| FogPlane { planar_fog: p.int_or("scenario planar fog index", -1) as i16, plane: p.read_plane3d("plane") };
-        Ok(Self { clusters: root.elements("clusters").iter().map(cluster).collect(), planes: root.elements("fog planes").iter().map(plane).collect() })
+        Ok(Self {
+            clusters: root.elements("clusters").iter().map(cluster).collect(),
+            planes: root.elements("fog planes").iter().map(plane).collect(),
+            sky_owners: root.elements("sky owner cluster").iter().map(|owner| owner.int_or("cluster owner", -1) as i16).collect(),
+        })
     }
 
     fn heap_bytes(&self) -> usize {
-        self.clusters.capacity() * size_of::<(i8, i8)>() + self.planes.capacity() * size_of::<FogPlane>()
+        self.clusters.capacity() * size_of::<(i8, i8)>() + self.planes.capacity() * size_of::<FogPlane>() + self.sky_owners.capacity() * size_of::<i16>()
     }
 
     fn same(&self, old: &Self) -> bool {
@@ -825,6 +835,20 @@ impl Halo2FogLevel {
 
     pub fn bsp(&self, index: BspIndex) -> Option<&Halo2FogBsp> {
         self.bsps.iter().find(|b| b.index == index)
+    }
+
+    /// Whether `cluster` owns the sky the camera's cluster sees (H2 Sapien
+    /// 0x81D870): the camera stands in a cluster (0x826D70, set by
+    /// `render_view` 0x803204), that cluster sees a sky with a render model
+    /// ([`Self::visible_sky`]; `render_view` keeps the index and the answer of
+    /// 0x617BD0 at 0x803224 and 0x80321C), the BSP has `sky owner cluster`
+    /// elements, and that sky's element is `cluster`. The game also reads
+    /// byte 0xF6963F, which is 1 in the image and has no writer.
+    pub fn owns_visible_sky(&self, cluster: ClusterReference, camera: Option<ClusterReference>) -> bool {
+        let Some(camera) = camera.filter(|camera| camera.bsp == cluster.bsp) else { return false };
+        let Some(bsp) = self.bsp(camera.bsp) else { return false };
+        let Some(sky) = bsp.clusters.get(usize::from(camera.cluster)).and_then(|seen| self.visible_sky(seen)) else { return false };
+        bsp.sky_owner_clusters.get(usize::from(sky)).is_some_and(|&owner| owner >= 0 && owner as u16 == cluster.cluster)
     }
 
     /// `structure_cluster_in_planar_fog` (Sapien 0x5D5420) compares fog tag
@@ -1176,10 +1200,18 @@ pub fn bloom_parameters(o: &BloomOverride) -> (f32, f32) {
     (threshold, brightness)
 }
 
-/// Gamma for a view (`rasterizer_gamma_brightness_pass` M `0x944AC0`): 1.0,
-/// lerped toward the override's `gamma power` by its amount; below 0.1 → 1.0.
-pub fn gamma(o: &BloomOverride) -> f32 {
-    let mut g = 1.0f32;
+/// The gamma a view starts from: the render globals' `+0x3F8` (MCC Sapien
+/// `0xA92720`, read by the gamma pass at `0xAA2E9D`). Every reset sets it to
+/// 1.0 (`0xA92773`, `0xA92827`) and only a script command changes it
+/// (`0x719E70` → `0xA92840`, clamped to 0..5); the editor runs no scripts.
+pub const RENDER_GAMMA_AT_RESET: f32 = 1.0;
+
+/// Gamma for a view (`rasterizer_gamma_brightness_pass` M `0x944AC0`, MCC
+/// Sapien `0xAA2D90`): `base` ([`RENDER_GAMMA_AT_RESET`] unless a script set
+/// it), lerped toward the override's `gamma power` by its amount (`0xAA2EFA`);
+/// below 0.1 → 1.0 (`0xAA2F25`).
+pub fn gamma(o: &BloomOverride, base: f32) -> f32 {
+    let mut g = base;
     if o.amount > 0.0 {
         g += (o.gamma_power - g) * o.amount.clamp(0.0, 1.0);
     }
@@ -1273,6 +1305,7 @@ mod tests {
             fog_planes: Vec::new(),
             default_sky: None,
             planar_clusters: BTreeMap::new(),
+            sky_owner_clusters: Vec::new(),
         }
     }
 
@@ -1475,8 +1508,21 @@ mod tests {
         let (t, b) = bloom_parameters(&o);
         assert!((t - 0.7).abs() < 1e-6 && (b - 0.6875).abs() < 1e-6);
         // lerp(1, 0.05, 0.5) = 0.525.
-        assert!((gamma(&o) - 0.525).abs() < 1e-6);
-        assert_eq!(gamma(&BloomOverride { amount: 1.0, gamma_power: 0.05, ..o }), 1.0);
+        assert!((gamma(&o, RENDER_GAMMA_AT_RESET) - 0.525).abs() < 1e-6);
+        assert_eq!(gamma(&BloomOverride { amount: 1.0, gamma_power: 0.05, ..o }, RENDER_GAMMA_AT_RESET), 1.0);
+    }
+
+    /// The lerp starts from the global's gamma (`0xA92720`), not from 1: a
+    /// script's 3 with no override stays 3, and halfway to 2 is 2.5 (the
+    /// control: from the reset value, 1.5).
+    #[test]
+    fn the_gamma_lerp_starts_from_the_globals_gamma() {
+        assert_eq!(RENDER_GAMMA_AT_RESET, 1.0);
+        assert_eq!(gamma(&BloomOverride::default(), 3.0), 3.0);
+        let o = BloomOverride { amount: 0.5, gamma_power: 2.0, ..BloomOverride::default() };
+        assert_eq!(gamma(&o, 3.0), 2.5);
+        assert_eq!(gamma(&o, RENDER_GAMMA_AT_RESET), 1.5);
+        assert_eq!(gamma(&BloomOverride::default(), 0.05), 1.0, "under 0.1 after the lerp");
     }
 
     /// A cluster is in a planar fog when its designator names that fog,
@@ -1554,5 +1600,36 @@ mod tests {
         assert_eq!(planar_split_instances(&level, Some(0), separate, &structure, &objects), [vec![], vec![], vec![1, 10, 12]]);
         // No planar fog tag: nothing is inside.
         assert_eq!(planar_split_instances(&level, None, above, &structure, &objects), [vec![], vec![1, 2, 10, 11, 12], vec![]]);
+    }
+
+    /// H2 Sapien 0x81D870: a cluster owns the sky the camera's cluster sees
+    /// when that sky has a render model and the BSP's `sky owner cluster`
+    /// element for it names the cluster. Sky 0 under `always draw sky` counts
+    /// as seen.
+    #[test]
+    fn a_cluster_owns_the_sky_the_cameras_cluster_sees() {
+        let model = TagReference { group: Some(u32::from_be_bytes(*b"mode")), path: "sky\\model".into() };
+        let sky = |render_model: Option<TagReference>| Some(Halo2Sky { render_model, ..Halo2Sky::default() });
+        let cluster = |visible_sky: i8| ClusterFog { sky: -1, visible_sky, atmospheric_fog: -1, planar_fog_designator: -1, visible_fog_plane: -1 };
+        let mut level = Halo2FogLevel {
+            skies: vec![sky(Some(model)), sky(None)],
+            bsps: vec![Halo2FogBsp {
+                index: 0,
+                clusters: vec![cluster(0), cluster(-1), cluster(1)],
+                sky_owner_clusters: vec![1, 2],
+                ..Halo2FogBsp::default()
+            }],
+            ..Halo2FogLevel::default()
+        };
+        let at = |cluster: u16| ClusterReference { bsp: 0, cluster };
+        assert!(level.owns_visible_sky(at(1), Some(at(0))), "cluster 1 owns sky 0, which cluster 0 sees");
+        assert!(!level.owns_visible_sky(at(0), Some(at(0))), "cluster 0 owns no sky");
+        assert!(!level.owns_visible_sky(at(1), None), "a camera outside every cluster");
+        assert!(!level.owns_visible_sky(at(2), Some(at(2))), "sky 1 has no render model");
+        assert!(!level.owns_visible_sky(at(1), Some(at(1))), "cluster 1 sees no sky");
+        level.always_draw_sky = true;
+        assert!(level.owns_visible_sky(at(1), Some(at(1))), "always draw sky: sky 0");
+        level.bsps[0].sky_owner_clusters.clear();
+        assert!(!level.owns_visible_sky(at(1), Some(at(0))), "a BSP without owners");
     }
 }

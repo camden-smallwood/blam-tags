@@ -260,4 +260,16 @@ mod tests {
         assert_ne!(held, [0.25; 3], "control: any other hue is written");
         assert_eq!(rgb_colors_interpolate_halo2(HSV, magenta, yellow, 0.5), [1.0, 0.0, 1.0]);
     }
+
+    /// ODST's encode against numbers, not against itself: below zero is 0,
+    /// at or past 1 is 1, the linear toe `12.92·x` below 0.0031308, and
+    /// `1.055·x^(1/2.4) − 0.055` above.
+    #[test]
+    fn odst_srgb_matches_the_engine_curve() {
+        assert_eq!(linear_to_srgb_odst(-1.0), 0.0);
+        assert!((linear_to_srgb_odst(2.0) - 1.0).abs() < 1e-6);
+        assert!((linear_to_srgb_odst(0.002) - 0.02584).abs() < 1e-6);
+        assert!((linear_to_srgb_odst(0.5) - 0.735_356_6).abs() < 1e-4);
+        assert!((linear_to_srgb_odst(0.5) - linear_to_srgb(0.5)).abs() < 1e-5);
+    }
 }

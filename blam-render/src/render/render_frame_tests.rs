@@ -156,7 +156,9 @@ fn frame(world: &RenderWorld, stages: FrameDesc) -> ViewFrame {
         layers: LevelLayers::ALL_ON,
         game: GameView::Halo3(Box::default()),
         studio_light: None,
+        camouflaged: false,
         only: None,
+        hidden: Arc::default(),
         stages,
     }
 }
@@ -373,6 +375,7 @@ fn passes_of(stages: Vec<StageDesc>) -> Vec<Range<u16>> {
         transient: false,
         view_formats: false,
         uniform_limit: 1 << 16,
+        max_volume: 2048,
     };
     let out = FrameOutputs { depth: true, ..FrameOutputs::default() };
     let frame = FrameDesc { stages, ..FrameDesc::default() };
@@ -944,4 +947,62 @@ fn an_edit_of_one_slot_uploads_one_row() {
     world.edit(edit).expect("the world has the slot");
     assert_eq!(uploaded(&world), still + ROW);
     assert_eq!(uploaded(&world), still, "it is there now");
+}
+
+/// A hook that copies the depth it finds into a texture of its own.
+#[derive(Debug, Default)]
+struct SeesTheDepth(std::sync::Mutex<Option<wgpu::Texture>>);
+
+impl super::render_stages::FrameHook for SeesTheDepth {
+    fn record(&self, cx: &mut super::render_stages::HookContext<'_>) -> Result<(), String> {
+        let depth = cx.texture(TargetRef::Depth).texture.clone();
+        let seen = cx.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("the depth a hook saw"),
+            size: depth.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: depth.format(),
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        cx.encoder.copy_texture_to_texture(depth.as_image_copy(), seen.as_image_copy(), depth.size());
+        *self.0.lock().unwrap() = Some(seen);
+        Ok(())
+    }
+}
+
+/// A hook runs between the stages it stands between, against the depth the
+/// stages before it left: between a clear to 0 and a clear to 0.5 it sees 0;
+/// after both, 0.5 (the control that must disagree). No error. The picture is
+/// cleared last: every frame leaves its picture written.
+#[test]
+fn a_pass_runs_between_the_stages_it_names() {
+    let Some(gpu) = gpu_for("a pass between stages") else { return };
+    let world = empty_world();
+    let out = SceneTargets::new(gpu, SIZE);
+    let mut caches = ResourceCaches::new(gpu, Budget::UNLIMITED);
+    let clear = |depth: f32| StageDesc {
+        targets: TargetSet { depth: Some(TargetRef::Depth), ..TargetSet::default() },
+        clear: Some(ClearValues { color: None, depth: Some(depth), stencil: Some(0) }),
+        ..StageDesc::clear(StageId::Clear)
+    };
+    for (at, want) in [(1usize, 0.0f32), (2, 0.5)] {
+        let hook = Arc::new(SeesTheDepth::default());
+        let stage = StageDesc {
+            targets: TargetSet { depth: Some(TargetRef::Depth), ..TargetSet::default() },
+            depth_read_only: true,
+            ..StageDesc::hook(StageId::FlareCount, Arc::clone(&hook) as Arc<dyn super::render_stages::FrameHook>)
+        };
+        let mut stages = vec![clear(0.0), clear(0.5)];
+        stages.insert(at, stage);
+        // The frame's picture is its output, and a frame must write it.
+        stages.push(cleared([0.0; 4]));
+        let stats = draw_until_ready(gpu, &packet(&world, 1, frame(&world, FrameDesc { stages, ..FrameDesc::default() })), &mut caches, &out);
+        assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+        let seen = hook.0.lock().unwrap().take().expect("the hook ran");
+        let depth = read_back(gpu, &seen, wgpu::TextureAspect::DepthOnly, 0, 0).expect("the depth reads back");
+        let values: Vec<f32> = depth.as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v)).collect();
+        assert!(!values.is_empty() && values.iter().all(|&value| value == want), "the hook at stage {at} saw {:?}, not {want}", &values[..values.len().min(4)]);
+    }
 }
