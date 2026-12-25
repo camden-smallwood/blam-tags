@@ -23,7 +23,7 @@ use std::sync::{Arc, LazyLock};
 
 use blam_shade::engine_constants::{ConstantTable, EngineConstant, PassScope};
 use blam_shade::interface::{
-    BlockLifetime, MAX_SAMPLERS, StorageBinding, TextureBinding, TextureKind, TextureOrigin, UniformBlock, UniformMember, WgpuInterface,
+    BlockLifetime, MAX_SAMPLERS, StorageBinding, TextureBinding, TextureKind, TextureOrigin, UniformBlock, UniformMember, ValueType, WgpuInterface,
     texture_binding_name,
 };
 use blam_shade::shader_library::{PassRequest, PassResult, ShaderFault, ShaderFaultKind, TranslatedPass};
@@ -882,7 +882,7 @@ impl Builder<'_> {
             self.lod_bias(texture)
         } else {
             match surface {
-                Surface::Method(method) => self.method_value(method, spec, &member.name),
+                Surface::Method(method) => self.method_value(method, spec, member),
                 Surface::Material(form) => self.submit_value(form, spec, submit, &member.name),
             }
         };
@@ -939,8 +939,8 @@ impl Builder<'_> {
     /// `update_constants` (Halo 3 Sapien `0x14081E420`): the engine's value the
     /// option names, the category's option, the parameter, a bitmap's
     /// transform.
-    fn method_value(&mut self, method: &MethodSurface<'_>, spec: &EntrySpec, member: &str) -> Option<Known> {
-        let name = member.strip_prefix("UserParameter_")?;
+    fn method_value(&mut self, method: &MethodSurface<'_>, spec: &EntrySpec, member: &UniformMember) -> Option<Known> {
+        let name = member.name.strip_prefix("UserParameter_")?;
         if let Some(Some(source)) = method.declared(name) {
             return match source {
                 RenderMethodExtern::ObjectChangeColorPrimary => Some(Known::Moves(ValueSource::Engine(CHANGE_COLORS[0]), Need::INSTANCE)),
@@ -959,19 +959,21 @@ impl Builder<'_> {
             return Some(Known::Still(Gen3Value::Floats([chosen as f32; 4])));
         }
         if let Some(parameter) = method.form.parameter(name).filter(|parameter| parameter.bitmap.is_none()) {
-            return Some(self.value(spec, parameter));
+            return Some(self.value(spec, parameter, member.ty));
         }
         let bitmap = name.strip_suffix("_xform")?;
         Some(match method.form.parameter(bitmap) {
-            Some(parameter) => self.value(spec, parameter),
+            Some(parameter) => self.value(spec, parameter, member.ty),
             None => Known::Still(Gen3Value::Floats([1.0, 1.0, 0.0, 0.0])),
         })
     }
 
-    /// A parameter's number, color or transform with what animates it.
-    fn value(&mut self, spec: &EntrySpec, parameter: &FinishedParameter) -> Known {
+    /// A parameter's number, color or transform, as the list of a member of type
+    /// `declared` holds it, with what animates it.
+    fn value(&mut self, spec: &EntrySpec, parameter: &FinishedParameter, declared: ValueType) -> Known {
+        let baked = baked_constant(&parameter.value, declared);
         let Some(need) = value_animations(parameter).map(|animation| self.need(animation, spec.vertex)).reduce(Need::and) else {
-            return Known::Still(parameter.value.clone());
+            return Known::Still(baked);
         };
         let known = self.ranges.iter().find(|(name, _)| **name == *parameter.name).map(|(_, range)| range.clone());
         let animations = known.unwrap_or_else(|| {
@@ -981,7 +983,7 @@ impl Builder<'_> {
             self.ranges.push((parameter.name.clone(), range.clone()));
             range
         });
-        Known::Moves(ValueSource::Animated { base: parameter.value.clone(), animations }, need)
+        Known::Moves(ValueSource::Animated { base: baked, animations }, need)
     }
 
     /// What `animation` depends on besides the shader.
@@ -1226,6 +1228,24 @@ fn reads(animation: &Gen3Animation) -> (bool, bool) {
     let unnamed = animation.input.is_none() && animation.range.is_none();
     let screen_clock = animation.clock == Gen3Clock::ScaledIndexScreen && (animation.input == names.time || animation.input == names.render_time);
     (copy, !copy && !unnamed && !screen_clock)
+}
+
+/// `value` as the game bakes it into the constant list of its template. A
+/// template lists a parameter by the type the shader declares, whatever the
+/// option's own type is: `layers_of_4` is an `int` option that the shader
+/// declares `float`, and stands among the `float constants`.
+/// - The real list holds an int or a bool as the number, in all four lanes
+///   (Sapien, types 3 and 4: Halo 3 `0x140803F10`, ODST `0x14088D8B0`, Reach
+///   `0x140B22A60`).
+/// - The int list keeps the integer (Halo 3 `0x140803D10`) and the bool list
+///   the switch (`0x140803AD0`).
+pub(super) fn baked_constant(value: &Gen3Value, declared: ValueType) -> Gen3Value {
+    use ValueType as T;
+    match (value, declared) {
+        (Gen3Value::Integer(number), T::Float | T::Vec2 | T::Vec3 | T::Vec4 | T::Mat3 | T::Mat4 | T::Mat4x3) => Gen3Value::Floats([*number as f32; 4]),
+        (Gen3Value::Integer(_), T::Int | T::IVec2 | T::IVec3 | T::IVec4 | T::UInt | T::UVec2 | T::UVec3 | T::UVec4)
+        | (Gen3Value::Floats(_) | Gen3Value::FloatArray(_), _) => value.clone(),
+    }
 }
 
 /// A value as the four lanes a function writes into; one that is no vector

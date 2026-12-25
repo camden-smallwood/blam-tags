@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use blam_shade::interface::{BlockLifetime, TextureKind};
+use blam_shade::interface::{BlockLifetime, TextureKind, ValueType};
 use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
 use blam_shade::stage::StageSource;
 use blam_sim::render_methods::render_method_forms::{
@@ -28,8 +28,9 @@ use crate::render::render_structure::LightKind;
 use crate::render::render_world::MaterialStores;
 use crate::render_methods::dressed::{Dressed, EntryRest};
 use crate::render_methods::gen3_entries::{ALBEDO, DECAL, EntrySpec, H4_OBJECT, HALO3_DECAL, HALO3_OBJECT, LIT, ODST_OBJECT, REACH_OBJECT};
-use crate::render_methods::gen3_material::{Gen3Material, MaterialChange, engine_role, mask_unwritten_targets, names_texture, phase_mask, role_sampler, studio_turned_node};
+use crate::render_methods::gen3_material::{Gen3Material, MaterialChange, baked_constant, engine_role, mask_unwritten_targets, names_texture, phase_mask, role_sampler, studio_turned_node};
 use crate::render_methods::material_build::{PassStore, SurfaceInputs};
+use crate::render::render_transparents::TRANSPARENT_ENTRY;
 use crate::render_methods::render_method_submit::{EntryName, MaterialPasses, PassRef, VertexKind, ViewVariant};
 
 /// A kit with the stores a load has.
@@ -646,5 +647,37 @@ fn sampler_groups_fit_every_kit_material_pass() {
             of_game.iter().any(|(_, textures)| *textures > MAX_SAMPLERS as usize),
             "{game:?}: no pass of {of_game:?} reads more than {MAX_SAMPLERS} textures, so the grouping decided nothing"
         );
+    }
+}
+
+/// The declared type picks the list, and the list how a number is kept.
+#[test]
+fn a_parameter_is_baked_as_the_shader_declares_it() {
+    let four = Gen3Value::Integer(4);
+    assert_eq!(baked_constant(&four, ValueType::Float), Gen3Value::Floats([4.0; 4]));
+    assert_eq!(baked_constant(&four, ValueType::Vec4), Gen3Value::Floats([4.0; 4]));
+    assert_eq!(baked_constant(&four, ValueType::Int), four);
+    assert_eq!(baked_constant(&Gen3Value::Integer(1), ValueType::UInt), Gen3Value::Integer(1), "a switch");
+    let color = Gen3Value::Floats([0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(baked_constant(&color, ValueType::Float), color);
+}
+
+/// Multilayer halograms divide by `layers_of_4`, which none of these sets: the
+/// option's default, an int, reaches the float the shader declares. With 0
+/// they drew nothing.
+#[test]
+fn a_multilayer_halogram_has_its_layers() {
+    let games: [(GameId, &str, &'static [EntrySpec]); 3] = [
+        (GameId::Halo3, r"objects\halograms\130lb_earth\shaders\guardian_halogram", HALO3_OBJECT),
+        (GameId::Halo3Odst, r"levels\atlas\sc130\shaders\oni_wall_of_names_halogram", ODST_OBJECT),
+        (GameId::HaloReach, r"objects\multi\shaders\forge_blue_holo", REACH_OBJECT),
+    ];
+    for (game, name, entries) in games {
+        let Some(bench) = Bench::of(game) else { continue };
+        let method = bench.method(*b"rmhg", name);
+        let material = bench.made(&surface(&method), entries);
+        assert_eq!(kept(&material, TRANSPARENT_ENTRY, "UserParameter_layers_of_4"), Some(4.0), "{game}: {name}");
+        let two = edited(&method, "layers_of_4", |parameter| parameter.value = Gen3Value::Integer(2));
+        assert_eq!(kept(&bench.made(&two, entries), TRANSPARENT_ENTRY, "UserParameter_layers_of_4"), Some(2.0), "{game}: an edit");
     }
 }

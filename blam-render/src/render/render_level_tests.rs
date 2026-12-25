@@ -1390,3 +1390,30 @@ fn ce_a30_boulders_sink_into_the_valley_fog() {
     assert!(changed.differing > 2_000, "the fog changes {} of {} pixels", changed.differing, changed.pixels);
     assert!(changed.differing * 2 < changed.pixels, "control: what is above the plane stays clear: {}", changed.differing);
 }
+
+/// Guardian's hologram adds its light to the picture. Its shader divides by
+/// `layers_of_4`, an int option that the shader declares a float: written as 0
+/// it drew nothing, with no error. The control is the same frame without the
+/// hologram's instances.
+#[test]
+fn guardians_multilayer_hologram_is_lit() {
+    let Some(mut shot) = WorldShot::level(GameId::Halo3, r"levels\multi\guardian\guardian", None) else { return };
+    let world = &shot.preview.world;
+    let objects = world.objects.objects();
+    let (hologram, _) = objects
+        .iter()
+        .find(|(id, _)| objects.definition_of(*id).is_some_and(|definition| definition.tag.path.ends_with("guardian_halogram")))
+        .expect("Guardian places its hologram");
+    let slots: Vec<u32> = (0..world.instances.len() as u32).filter(|&slot| world.instances.get(slot).object == Some(hologram)).collect();
+    let input = shot.input(view_at(GameId::Halo3, [0.17, -19.55, 19.13], 2.7478, 0.6288, SIZE));
+    let with = shot.draw(&input);
+    let without = shot.draw_changed(&input, |frame| {
+        let visible = Arc::make_mut(&mut frame.visible);
+        visible.set.instances.retain(|(slot, _)| !slots.contains(slot));
+    });
+    assert!(with.stats.errors.is_empty(), "{:?}", with.stats.errors);
+    let (with, without) = (with.hdr.expect("a lit picture"), without.hdr.expect("a lit picture"));
+    let light = |texel: &[f32; 4]| texel[0] + texel[1] + texel[2];
+    let lit = with.as_chunks::<4>().0.iter().zip(without.as_chunks::<4>().0).filter(|(a, b)| light(a) > light(b) + 0.01).count();
+    assert!(lit > 5_000, "the hologram lights {lit} pixels of {}", SIZE[0] * SIZE[1]);
+}
