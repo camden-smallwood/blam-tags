@@ -658,11 +658,11 @@ impl MediaLibrary {
             drop(state);
             // A worker has no asker to answer. It lets go of the clip before it
             // wakes anyone, or their `release_inactive` finds the clip in use.
-            let answer = if here { answer } else { Answer::Pending };
+            let answer = here.then_some(answer);
             for wake in job.into_iter().flat_map(|job| job.wakes) {
                 wake();
             }
-            return answer;
+            return answer.unwrap_or(Answer::Pending);
         }
     }
 
@@ -1473,6 +1473,24 @@ mod tests {
         assert_eq!(frames(library.clip_from(1, Box::new(|| panic!("read again")), None)), 1);
         library.release_inactive();
         assert_eq!(library.stats().cached_bytes, 0);
+    }
+
+    /// The waker runs on the worker, so it sees what the worker still holds.
+    #[test]
+    fn a_worker_holds_no_clip_when_it_wakes_a_waiter() {
+        let library = library(1);
+        let media = tone("held by the worker");
+        let key = clip_key(&media);
+        let (seen, holders) = mpsc::channel();
+        let shared = Arc::downgrade(&library.shared);
+        let wake: Wake = Arc::new(move || {
+            let shared = shared.upgrade().expect("the library is open");
+            let held = shared.state().clips.peek(key).map(Arc::strong_count);
+            let _ = seen.send(held);
+        });
+        let _ = library.clip(&media, Some(&wake));
+        let held = holders.recv_timeout(Duration::from_secs(5)).expect("the clip is done");
+        assert_eq!(held, Some(1), "the cache alone holds the clip");
     }
 
     #[test]
